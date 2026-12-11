@@ -8,12 +8,21 @@ import {
 const SPRITES_API_BASE = "https://api.sprites.dev/v1";
 export const SPRITES2_BETA_HEADER = "2026-12-01";
 
+export interface Sprites2UsageBucketPoint {
+  readonly start: string;
+  readonly cpuSeconds: number;
+  readonly ramGbHours: number;
+  readonly estUsd: number;
+}
+
 export interface Sprites2UsageSummary {
   readonly cpuSeconds: number;
   readonly ramGbHours: number;
   readonly storageGbAvg: number;
   readonly estimatedMonthlyUsd: number;
+  readonly marginPercentAtNineUsd: number;
   readonly partial: boolean;
+  readonly series24h?: ReadonlyArray<Sprites2UsageBucketPoint>;
 }
 
 export interface SpriteLiveMetrics {
@@ -248,6 +257,38 @@ export class Sprites2Client {
     }
   }
 
+  async startSprite(name: string): Promise<void> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}/start`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 startSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    await res.text().catch(() => undefined);
+  }
+
+  async suspendSprite(name: string): Promise<void> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}/suspend`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      // Fall back to /stop if suspend is not allowed (e.g. >16 GB RAM).
+      const stopRes = await this.#request(`/sprites/${encodeURIComponent(name)}/stop`, {
+        method: "POST",
+      });
+      if (!stopRes.ok) {
+        const text = await stopRes.text().catch(() => "");
+        throw new Error(
+          `S2 suspendSprite(${name}) failed (${stopRes.status}): ${text.slice(0, 200)}`,
+        );
+      }
+      await stopRes.text().catch(() => undefined);
+      return;
+    }
+    await res.text().catch(() => undefined);
+  }
+
   async writeFile(input: {
     readonly name: string;
     readonly path: string;
@@ -430,21 +471,53 @@ export class Sprites2Client {
   async getUsage(name: string): Promise<Sprites2UsageSummary | undefined> {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const params = new URLSearchParams({
-      start: monthStart.toISOString(),
-      end: now.toISOString(),
-    });
-    const res = await this.#request(`/usage/${encodeURIComponent(name)}?${params.toString()}`);
-    if (!res.ok) return undefined;
-    const payload = (await res.json()) as {
-      readonly partial?: boolean;
-      readonly usage?: ReadonlyArray<{
-        readonly cpu_time_sec?: number;
-        readonly reserved_memory_byte_sec?: number;
-        readonly hot_storage_byte_sec?: number;
-        readonly storage_byte_sec?: number;
-      }>;
+    const dayStart = new Date(now.getTime() - 24 * 3600 * 1000);
+
+    type RawUsageBucket = {
+      readonly start?: string;
+      readonly cpu_time_sec?: number;
+      readonly reserved_memory_byte_sec?: number;
+      readonly hot_storage_byte_sec?: number;
+      readonly storage_byte_sec?: number;
     };
+    type RawUsagePayload = {
+      readonly partial?: boolean;
+      readonly usage?: ReadonlyArray<RawUsageBucket>;
+    };
+
+    const [monthRes, seriesRes] = await Promise.all([
+      this.#request(
+        `/usage/${encodeURIComponent(name)}?${new URLSearchParams({
+          start: monthStart.toISOString(),
+          end: now.toISOString(),
+        }).toString()}`,
+      ),
+      this.#request(
+        `/usage/${encodeURIComponent(name)}?${new URLSearchParams({
+          start: dayStart.toISOString(),
+          end: now.toISOString(),
+          interval: "1h",
+        }).toString()}`,
+      ).catch(() => null),
+    ]);
+
+    if (!monthRes.ok) return undefined;
+    const payload = (await monthRes.json()) as RawUsagePayload;
+    const GiB = 1024 ** 3;
+
+    const bucketCost = (b: RawUsageBucket) => {
+      const cpuSec = b.cpu_time_sec ?? 0;
+      const ramGbHr = (b.reserved_memory_byte_sec ?? 0) / (GiB * 3600);
+      const hotGbHr = (b.hot_storage_byte_sec ?? 0) / (GiB * 3600);
+      const coldGbHr = (b.storage_byte_sec ?? 0) / (GiB * 3600);
+      return {
+        cpuSec,
+        ramGbHr,
+        usd:
+          (cpuSec / 3600) * 0.0385 + ramGbHr * 0.021875 + hotGbHr * 0.000683 + coldGbHr * 0.000027,
+      };
+    };
+
     let cpuSeconds = 0;
     let memByteSec = 0;
     let hotStorageByteSec = 0;
@@ -455,7 +528,6 @@ export class Sprites2Client {
       hotStorageByteSec += bucket.hot_storage_byte_sec ?? 0;
       coldStorageByteSec += bucket.storage_byte_sec ?? 0;
     }
-    const GiB = 1024 ** 3;
     const ramGbHours = memByteSec / (GiB * 3600);
     const elapsedSec = Math.max(1, (now.getTime() - monthStart.getTime()) / 1000);
     const storageGbAvg = coldStorageByteSec / (GiB * elapsedSec);
@@ -466,14 +538,96 @@ export class Sprites2Client {
       ramGbHours * 0.021875 +
       hotGbHours * 0.000683 +
       coldGbHours * 0.000027;
+    // Net revenue on $9/mo after Stripe (2.9% + $0.30) is $8.44.
+    const marginPercentAtNineUsd = Math.round(((8.44 - estimatedMonthlyUsd) / 8.44) * 100);
+
+    let series24h: Sprites2UsageBucketPoint[] | undefined;
+    if (seriesRes?.ok) {
+      const seriesPayload = (await seriesRes.json().catch(() => null)) as RawUsagePayload | null;
+      if (seriesPayload?.usage) {
+        series24h = seriesPayload.usage.map((b) => {
+          const calc = bucketCost(b);
+          return {
+            start: b.start ?? "",
+            cpuSeconds: Math.round(calc.cpuSec * 10) / 10,
+            ramGbHours: Math.round(calc.ramGbHr * 1000) / 1000,
+            estUsd: Math.round(calc.usd * 10000) / 10000,
+          };
+        });
+      }
+    }
 
     return {
       cpuSeconds: Math.round(cpuSeconds * 10) / 10,
       ramGbHours: Math.round(ramGbHours * 100) / 100,
       storageGbAvg: Math.round(storageGbAvg * 100) / 100,
       estimatedMonthlyUsd: Math.round(estimatedMonthlyUsd * 100) / 100,
+      marginPercentAtNineUsd,
       partial: Boolean(payload.partial),
+      ...(series24h ? { series24h } : {}),
     };
+  }
+
+  /** Organization-wide month-to-date usage grouped by Sprite (for Grafana / Prometheus export). */
+  async getOrgUsageBySprite(): Promise<
+    ReadonlyArray<{
+      readonly spriteName: string;
+      readonly cpuSeconds: number;
+      readonly ramGbHours: number;
+      readonly storageGbAvg: number;
+      readonly estimatedMonthlyUsd: number;
+    }>
+  > {
+    const now = new Date();
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const params = new URLSearchParams({
+      start: monthStart.toISOString(),
+      end: now.toISOString(),
+      group_by: "sprite",
+    });
+    const res = await this.#request(`/usage?${params.toString()}`);
+    if (!res.ok) return [];
+    const payload = (await res.json()) as {
+      readonly usage?: ReadonlyArray<{
+        readonly sprite_ref?: string;
+        readonly cpu_time_sec?: number;
+        readonly reserved_memory_byte_sec?: number;
+        readonly hot_storage_byte_sec?: number;
+        readonly storage_byte_sec?: number;
+      }>;
+    };
+    const GiB = 1024 ** 3;
+    const elapsedSec = Math.max(1, (now.getTime() - monthStart.getTime()) / 1000);
+    const byName = new Map<
+      string,
+      { cpuSec: number; memByteSec: number; hotByteSec: number; coldByteSec: number }
+    >();
+    for (const b of payload.usage ?? []) {
+      const name = (b.sprite_ref ?? "unknown").split("/").at(-1) ?? "unknown";
+      const cur = byName.get(name) ?? { cpuSec: 0, memByteSec: 0, hotByteSec: 0, coldByteSec: 0 };
+      cur.cpuSec += b.cpu_time_sec ?? 0;
+      cur.memByteSec += b.reserved_memory_byte_sec ?? 0;
+      cur.hotByteSec += b.hot_storage_byte_sec ?? 0;
+      cur.coldByteSec += b.storage_byte_sec ?? 0;
+      byName.set(name, cur);
+    }
+    return Array.from(byName.entries()).map(([spriteName, v]) => {
+      const ramGbHours = v.memByteSec / (GiB * 3600);
+      const hotGbHours = v.hotByteSec / (GiB * 3600);
+      const coldGbHours = v.coldByteSec / (GiB * 3600);
+      const estimatedMonthlyUsd =
+        (v.cpuSec / 3600) * 0.0385 +
+        ramGbHours * 0.021875 +
+        hotGbHours * 0.000683 +
+        coldGbHours * 0.000027;
+      return {
+        spriteName,
+        cpuSeconds: Math.round(v.cpuSec * 10) / 10,
+        ramGbHours: Math.round(ramGbHours * 100) / 100,
+        storageGbAvg: Math.round((v.coldByteSec / (GiB * elapsedSec)) * 100) / 100,
+        estimatedMonthlyUsd: Math.round(estimatedMonthlyUsd * 100) / 100,
+      };
+    });
   }
 }
 

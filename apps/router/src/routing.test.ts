@@ -7,6 +7,7 @@ import { createLoginCodeRecord } from "./auth.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
 import { buildUpstreamRequest, classifyHost, shouldAllowTenantRequest } from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
+import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
 
 describe("edge host classification & proxying", () => {
@@ -492,5 +493,215 @@ describe("control API auth & routes", () => {
     );
     expect(freshSignup.status).toBe(201);
     expect(freshSignup.headers.get("set-cookie")).toBeNull();
+  });
+
+  test("Stripe proration helper increments, decrements, and prorate-cancels at zero servers", async () => {
+    const skipped = await syncTeamStripeQuantity({
+      stripeApiKey: "rk_test_123",
+      stripeSubscriptionId: null,
+      nextQuantity: 2,
+    });
+    expect(skipped.action).toBe("skipped");
+
+    const calls: Array<{ readonly url: string; readonly method: string; readonly body?: string }> =
+      [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = init?.body instanceof URLSearchParams ? init.body.toString() : undefined;
+      calls.push({ url, method, body });
+
+      if (method === "GET") {
+        return new Response(
+          JSON.stringify({ items: { data: [{ id: "si_item_1", quantity: 2 }] } }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ id: "sub_123" }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const inc = await syncTeamStripeQuantity({
+        stripeApiKey: "rk_test_123",
+        stripeSubscriptionId: "sub_123",
+        nextQuantity: 3,
+      });
+      expect(inc.action).toBe("incremented");
+      expect(inc.quantity).toBe(3);
+      expect(calls[1]?.body).toContain("items%5B0%5D%5Bquantity%5D=3");
+      expect(calls[1]?.body).toContain("proration_behavior=create_prorations");
+
+      const dec = await syncTeamStripeQuantity({
+        stripeApiKey: "rk_test_123",
+        stripeSubscriptionId: "sub_123",
+        nextQuantity: 1,
+      });
+      expect(dec.action).toBe("decremented");
+      expect(dec.quantity).toBe(1);
+
+      const canceled = await syncTeamStripeQuantity({
+        stripeApiKey: "rk_test_123",
+        stripeSubscriptionId: "sub_123",
+        nextQuantity: 0,
+      });
+      expect(canceled.action).toBe("canceled");
+      expect(calls.at(-1)?.method).toBe("DELETE");
+      expect(calls.at(-1)?.url).toContain("prorate=true");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("teammate assignment, server spin-down deletion, and Prometheus admin metrics", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    for (const file of [
+      "0001_initial.sql",
+      "0002_onboarding.sql",
+      "0003_warm_pool.sql",
+      "0004_accounts_and_sprites2.sql",
+    ]) {
+      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
+    }
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return {
+          ...makeBound([]),
+          bind: (...args: unknown[]) => makeBound(args),
+        };
+      },
+    } as unknown as cf.D1Database;
+
+    const deletedKvKeys: string[] = [];
+    const kv = {
+      get: async () => null,
+      put: async () => undefined,
+      delete: async (key: string) => {
+        deletedKvKeys.push(key);
+      },
+    } as unknown as cf.KVNamespace;
+
+    const scheduled: Array<Promise<unknown>> = [];
+    const deps = {
+      kv,
+      db: d1,
+      adminToken: "admin-secret",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+      scheduleBackground: (task: Promise<unknown>) => {
+        // Swallow background errors in offline unit test where no Fly token is set.
+        scheduled.push(task.catch(() => undefined));
+      },
+    };
+
+    const { code } = await createLoginCodeRecord(d1, "admin@citymech.com");
+    const verifyRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/verify-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({ email: "admin@citymech.com", code }),
+      }),
+      deps,
+    );
+    const cookiePair = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
+
+    const teamRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/teams", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ name: "City Mechanical" }),
+      }),
+      deps,
+    );
+    const { team } = (await teamRes.json()) as {
+      readonly team: { readonly id: string; readonly slug: string };
+    };
+
+    sqlite.exec(
+      `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, created_at)
+       VALUES ('TEAM-COMP', 100, 10, 0, '2026-12-11T00:00:00Z')`,
+    );
+
+    const assignRes = await handleControlRequest(
+      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({
+          handle: "alex-box",
+          assigneeEmail: "alex@citymech.com",
+          promoCode: "TEAM-COMP",
+        }),
+      }),
+      deps,
+    );
+    expect(assignRes.status).toBe(201);
+    const assignPayload = (await assignRes.json()) as {
+      readonly assigneeEmail: string;
+      readonly shareText: string;
+    };
+    expect(assignPayload.assigneeEmail).toBe("alex@citymech.com");
+    expect(assignPayload.shareText).toContain("https://alex-box.turbostart.dev");
+    const memberRow = sqlite
+      .query("SELECT role FROM members WHERE org_id = ? AND email = ?")
+      .get(team.id, "alex@citymech.com") as { readonly role: string } | null;
+    expect(memberRow?.role).toBe("member");
+
+    // Seed a live instance and verify Prometheus metrics + spin-down deletion.
+    sqlite.exec(
+      `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+       VALUES ('inst-1', '${team.id}', 'alex@citymech.com', 'alex-box', 'alex-box', 'fly-sprite-v2', 'starter', 'ts-alex-box', 'https://ts-alex-box.sprites.app', 'https://alex-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
+    );
+
+    const unauthMetrics = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/admin/metrics"),
+      deps,
+    );
+    expect(unauthMetrics.status).toBe(401);
+
+    const metricsRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/admin/metrics", {
+        headers: { authorization: "Bearer admin-secret" },
+      }),
+      deps,
+    );
+    expect(metricsRes.status).toBe(200);
+    expect(metricsRes.headers.get("content-type")).toContain("text/plain");
+    const metricsText = await metricsRes.text();
+    expect(metricsText).toContain("turbostart_teams_total 2");
+    expect(metricsText).toContain(
+      'turbostart_servers_total{status="running",provider="fly-sprite-v2"} 1',
+    );
+
+    const deleteRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/servers/alex-box", {
+        method: "DELETE",
+        headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+      }),
+      deps,
+    );
+    expect(deleteRes.status).toBe(200);
+    expect(deletedKvKeys).toContain("route:alex-box");
+    const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alex-box'").get();
+    expect(remaining).toBeNull();
   });
 });

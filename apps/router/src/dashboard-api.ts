@@ -1,14 +1,17 @@
 import type * as cf from "@cloudflare/workers-types";
-import { normalizeHandle, validateHandle } from "@turbostart/core";
+import { normalizeHandle, routeKeyForHandle, validateHandle } from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import {
   buildClearSessionCookie,
   buildSessionCookie,
+  buildTeammateShareMessage,
   createLoginCodeRecord,
+  ensureAccountForEmail,
   normalizeEmail,
   resolveAuthenticatedAccount,
   revokeAccountSession,
   sendLoginCodeEmail,
+  sendTeammateOnboardingEmail,
   verifyLoginCode,
 } from "./auth.ts";
 import {
@@ -28,6 +31,7 @@ import {
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
+import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 
 export interface DashboardDeps extends OnboardingDeps {
   readonly resendApiKey?: string;
@@ -52,12 +56,24 @@ const CreateTeamPayload = Schema.Struct({
 const CreateTeamServerPayload = Schema.Struct({
   handle: Schema.String,
   displayName: Schema.optional(Schema.String),
+  assigneeEmail: Schema.optional(Schema.String),
   promoCode: Schema.optional(Schema.String),
   returnOrigin: Schema.optional(Schema.String),
 });
 
 const ServerActionPayload = Schema.Struct({
-  action: Schema.Literals(["pair", "health", "restart", "update", "rollback", "metrics"]),
+  action: Schema.Literals([
+    "pair",
+    "health",
+    "restart",
+    "update",
+    "rollback",
+    "metrics",
+    "start",
+    "suspend",
+    "invite",
+  ]),
+  recipientEmail: Schema.optional(Schema.String),
 });
 
 const BillingPortalPayload = Schema.Struct({
@@ -139,6 +155,7 @@ interface TeamRow {
   readonly kind: string;
   readonly owner_email: string;
   readonly stripe_customer_id: string | null;
+  readonly stripe_subscription_id: string | null;
   readonly subscription_status: string;
   readonly created_at: string;
 }
@@ -146,6 +163,7 @@ interface TeamRow {
 interface InstanceDbRow {
   readonly id: string;
   readonly org_id: string;
+  readonly owner_email: string;
   readonly handle: string;
   readonly display_name: string;
   readonly provider: string;
@@ -166,7 +184,7 @@ async function loadTeamsForEmail(
   const normalized = normalizeEmail(email);
   const rows = await db
     .prepare(
-      `SELECT DISTINCT o.id, o.slug, o.name, o.kind, o.owner_email, o.stripe_customer_id, o.subscription_status, o.created_at
+      `SELECT DISTINCT o.id, o.slug, o.name, o.kind, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status, o.created_at
        FROM organizations o
        LEFT JOIN members m ON m.org_id = o.id
        WHERE lower(o.owner_email) = ? OR lower(m.email) = ?
@@ -215,6 +233,7 @@ async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<Team
     kind: "personal",
     owner_email: normalizeEmail(email),
     stripe_customer_id: null,
+    stripe_subscription_id: null,
     subscription_status: "inactive",
     created_at: now,
   };
@@ -232,12 +251,45 @@ async function canAccessInstance(
        FROM instances i
        JOIN organizations o ON o.id = i.org_id
        LEFT JOIN members m ON m.org_id = o.id
-       WHERE i.handle = ? AND (lower(i.owner_email) = ? OR lower(o.owner_email) = ? OR lower(m.email) = ?)
+       WHERE i.handle = ? AND i.status != 'deleted'
+         AND (lower(i.owner_email) = ? OR lower(o.owner_email) = ? OR lower(m.email) = ?)
        LIMIT 1`,
     )
     .bind(handle, normalized, normalized, normalized)
     .first<InstanceDbRow>();
   return row ?? null;
+}
+
+async function canDeleteInstance(
+  db: cf.D1Database,
+  email: string,
+  handle: string,
+): Promise<{ readonly instance: InstanceDbRow; readonly team: TeamRow } | null> {
+  const normalized = normalizeEmail(email);
+  const instance = await db
+    .prepare(
+      `SELECT i.*
+       FROM instances i
+       JOIN organizations o ON o.id = i.org_id
+       LEFT JOIN members m ON m.org_id = o.id AND lower(m.email) = ?
+       WHERE i.handle = ? AND i.status != 'deleted'
+         AND (lower(i.owner_email) = ? OR lower(o.owner_email) = ? OR m.role IN ('owner', 'admin'))
+       LIMIT 1`,
+    )
+    .bind(normalized, handle, normalized, normalized)
+    .first<InstanceDbRow>();
+  if (!instance) return null;
+
+  const team = await db
+    .prepare(
+      `SELECT id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, created_at
+       FROM organizations WHERE id = ?`,
+    )
+    .bind(instance.org_id)
+    .first<TeamRow>();
+  if (!team) return null;
+
+  return { instance, team };
 }
 
 export async function handleDashboardRequest(
@@ -335,25 +387,28 @@ export async function handleDashboardRequest(
     await ensureDefaultTeam(deps.db, account.email);
     const teams = await loadTeamsForEmail(deps.db, account.email);
 
-    const pendingSessions = await deps.db
-      .prepare(
-        `SELECT * FROM onboarding_sessions
-         WHERE lower(owner_email) = ? AND status != 'ready'
-         ORDER BY created_at DESC LIMIT 20`,
-      )
-      .bind(account.email)
-      .all<OnboardingSessionRow>();
-
     const hydratedTeams = await Promise.all(
       teams.map(async (team) => {
-        const instances = await deps.db
-          .prepare("SELECT * FROM instances WHERE org_id = ? ORDER BY created_at DESC")
-          .bind(team.id)
-          .all<InstanceDbRow>();
+        const [instances, pendingForTeam] = await Promise.all([
+          deps.db
+            .prepare(
+              "SELECT * FROM instances WHERE org_id = ? AND status != 'deleted' ORDER BY created_at DESC",
+            )
+            .bind(team.id)
+            .all<InstanceDbRow>(),
+          deps.db
+            .prepare(
+              `SELECT * FROM onboarding_sessions
+               WHERE org_slug = ? AND status != 'ready'
+               ORDER BY created_at DESC LIMIT 20`,
+            )
+            .bind(team.slug)
+            .all<OnboardingSessionRow>(),
+        ]);
 
         const instanceHandles = new Set((instances.results ?? []).map((i) => i.handle));
-        const teamPending = (pendingSessions.results ?? []).filter(
-          (s) => s.org_slug === team.slug && !instanceHandles.has(s.handle),
+        const teamPending = (pendingForTeam.results ?? []).filter(
+          (s) => !instanceHandles.has(s.handle),
         );
 
         return {
@@ -362,11 +417,13 @@ export async function handleDashboardRequest(
           name: team.name,
           subscriptionStatus: team.subscription_status,
           hasStripeCustomer: Boolean(team.stripe_customer_id),
+          hasStripeSubscription: Boolean(team.stripe_subscription_id),
           servers: [
             ...(instances.results ?? []).map((inst) => ({
               id: inst.id,
               handle: inst.handle,
               displayName: inst.display_name,
+              ownerEmail: inst.owner_email,
               publicUrl: inst.public_url,
               spriteName: inst.sprite_name,
               status: inst.status,
@@ -378,6 +435,7 @@ export async function handleDashboardRequest(
               id: sess.id,
               handle: sess.handle,
               displayName: sess.display_name,
+              ownerEmail: sess.owner_email,
               publicUrl: `https://${sess.handle}.${deps.baseDomain}`,
               spriteName: sess.sprite_name,
               status: sess.status === "failed" ? "error" : "provisioning",
@@ -395,6 +453,7 @@ export async function handleDashboardRequest(
     return jsonWithCors(request, deps.baseDomain, {
       account: { id: account.id, email: account.email },
       checkoutEnabled: Boolean(deps.stripeApiKey),
+      emailDeliveryConfigured: Boolean(deps.resendApiKey?.trim()),
       spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
       teams: hydratedTeams,
     });
@@ -460,6 +519,7 @@ export async function handleDashboardRequest(
           name,
           subscriptionStatus: "active",
           hasStripeCustomer: false,
+          hasStripeSubscription: false,
           servers: [],
         },
       },
@@ -490,7 +550,7 @@ export async function handleDashboardRequest(
     }
 
     const existingInstance = await deps.db
-      .prepare("SELECT handle FROM instances WHERE handle = ?")
+      .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
       .bind(check.handle)
       .first();
     if (existingInstance) {
@@ -499,6 +559,17 @@ export async function handleDashboardRequest(
         deps.baseDomain,
         { error: `${check.handle}.${deps.baseDomain} is already taken.` },
         409,
+      );
+    }
+
+    const rawAssignee = parsed.data.assigneeEmail?.trim();
+    const targetOwnerEmail = rawAssignee ? normalizeEmail(rawAssignee) : account.email;
+    if (rawAssignee && (!targetOwnerEmail.includes("@") || !targetOwnerEmail.includes("."))) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Enter a valid teammate email address." },
+        400,
       );
     }
 
@@ -548,6 +619,10 @@ export async function handleDashboardRequest(
       }
     }
 
+    const canProrateExistingSub = Boolean(
+      !isComped && deps.stripeApiKey && team.stripe_subscription_id,
+    );
+
     if (!isComped && !deps.stripeApiKey) {
       return jsonWithCors(
         request,
@@ -561,7 +636,42 @@ export async function handleDashboardRequest(
     const accessToken = crypto.randomUUID().replaceAll("-", "");
     const now = new Date().toISOString();
     const displayName = parsed.data.displayName?.trim() || check.handle;
-    const initialStatus = isComped ? "creating_sprite" : "awaiting_payment";
+    const isImmediate = isComped || canProrateExistingSub;
+    const initialStatus = isImmediate ? "creating_sprite" : "awaiting_payment";
+
+    if (targetOwnerEmail !== account.email) {
+      await ensureAccountForEmail(deps.db, targetOwnerEmail);
+      await deps.db
+        .prepare(
+          `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
+           VALUES (?, ?, ?, 'member', ?)`,
+        )
+        .bind(crypto.randomUUID(), team.id, targetOwnerEmail, now)
+        .run();
+    }
+
+    let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>> | undefined;
+    if (canProrateExistingSub) {
+      const countRow = await deps.db
+        .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
+        .bind(team.id)
+        .first<{ readonly total: number }>();
+      const nextQuantity = (countRow?.total ?? 0) + 1;
+      try {
+        proration = await syncTeamStripeQuantity({
+          stripeApiKey: deps.stripeApiKey,
+          stripeSubscriptionId: team.stripe_subscription_id,
+          nextQuantity,
+        });
+      } catch (err) {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          { error: err instanceof Error ? err.message : "Stripe proration failed." },
+          502,
+        );
+      }
+    }
 
     await deps.db
       .prepare(
@@ -574,7 +684,7 @@ export async function handleDashboardRequest(
         accessToken,
         check.handle,
         displayName,
-        account.email,
+        targetOwnerEmail,
         team.slug,
         promoCode,
         initialStatus,
@@ -584,21 +694,61 @@ export async function handleDashboardRequest(
       .run();
 
     const returnOrigin = parsed.data.returnOrigin?.trim() || `https://${deps.baseDomain}`;
+    const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(id)}&token=${encodeURIComponent(accessToken)}`;
+    const publicUrl = `https://${check.handle}.${deps.baseDomain}`;
 
-    if (isComped) {
+    if (isImmediate) {
+      const runAndNotify = async () => {
+        const finished = await runFullProvisioning(id, deps);
+        if (
+          targetOwnerEmail !== account.email &&
+          deps.resendApiKey?.trim() &&
+          finished.status === "ready"
+        ) {
+          await sendTeammateOnboardingEmail({
+            resendApiKey: deps.resendApiKey,
+            toEmail: targetOwnerEmail,
+            invitedByEmail: account.email,
+            teamName: team.name,
+            handle: check.handle,
+            publicUrl,
+            pairUrl: finished.pair_url ?? undefined,
+            setupUrl: onboardingUrl,
+            baseDomain: deps.baseDomain,
+          }).catch(() => undefined);
+        }
+      };
+
       if (deps.scheduleBackground) {
-        deps.scheduleBackground(runFullProvisioning(id, deps));
+        deps.scheduleBackground(runAndNotify());
       } else {
-        await runFullProvisioning(id, deps);
+        await runAndNotify();
       }
+
+      const shareText =
+        targetOwnerEmail !== account.email
+          ? buildTeammateShareMessage({
+              teamName: team.name,
+              publicUrl,
+              setupUrl: onboardingUrl,
+              baseDomain: deps.baseDomain,
+            })
+          : undefined;
+
       return jsonWithCors(
         request,
         deps.baseDomain,
         {
-          mode: "comp",
+          mode: canProrateExistingSub ? "prorated" : "comp",
           onboardingId: id,
           accessToken,
-          onboardingUrl: `${returnOrigin}/onboarding?id=${encodeURIComponent(id)}&token=${encodeURIComponent(accessToken)}`,
+          onboardingUrl,
+          assigneeEmail: targetOwnerEmail,
+          inviteEmailQueued: Boolean(
+            targetOwnerEmail !== account.email && deps.resendApiKey?.trim(),
+          ),
+          ...(proration ? { proration } : {}),
+          ...(shareText ? { shareText } : {}),
         },
         201,
       );
@@ -611,7 +761,7 @@ export async function handleDashboardRequest(
       accessToken,
       handle: check.handle,
       orgSlug: team.slug,
-      ownerEmail: account.email,
+      ownerEmail: targetOwnerEmail,
       returnOrigin,
     });
 
@@ -761,6 +911,132 @@ export async function handleDashboardRequest(
         });
       }
 
+      if (parsed.data.action === "start") {
+        if (sprites instanceof Sprites2Client) {
+          await sprites.startSprite(instance.sprite_name);
+        } else {
+          await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
+        }
+        await deps.db
+          .prepare("UPDATE instances SET status = 'running', updated_at = ? WHERE id = ?")
+          .bind(new Date().toISOString(), instance.id)
+          .run();
+        return jsonWithCors(request, deps.baseDomain, {
+          ok: true,
+          status: "running",
+          message: `Server started in ${Date.now() - startedAt} ms.`,
+          latencyMs: Date.now() - startedAt,
+        });
+      }
+
+      if (parsed.data.action === "suspend") {
+        if (!(sprites instanceof Sprites2Client)) {
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            { error: "Manual suspend is only supported on Sprites 2 servers." },
+            400,
+          );
+        }
+        await sprites.suspendSprite(instance.sprite_name);
+        await deps.db
+          .prepare("UPDATE instances SET status = 'sleeping', updated_at = ? WHERE id = ?")
+          .bind(new Date().toISOString(), instance.id)
+          .run();
+        return jsonWithCors(request, deps.baseDomain, {
+          ok: true,
+          status: "sleeping",
+          message: "Suspended to $0 compute. Disk is preserved and wakes on next request.",
+          latencyMs: Date.now() - startedAt,
+        });
+      }
+
+      if (parsed.data.action === "invite") {
+        const rawRecipient = parsed.data.recipientEmail?.trim();
+        const recipientEmail = rawRecipient ? normalizeEmail(rawRecipient) : instance.owner_email;
+        if (rawRecipient && (!recipientEmail.includes("@") || !recipientEmail.includes("."))) {
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            { error: "Enter a valid teammate email address." },
+            400,
+          );
+        }
+
+        const nowIso = new Date().toISOString();
+        if (rawRecipient && recipientEmail !== account.email) {
+          await ensureAccountForEmail(deps.db, recipientEmail);
+          await deps.db
+            .prepare(
+              `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
+               VALUES (?, ?, ?, 'member', ?)`,
+            )
+            .bind(crypto.randomUUID(), instance.org_id, recipientEmail, nowIso)
+            .run();
+        }
+
+        const execRes = await sprites.exec({
+          name: instance.sprite_name,
+          cmd: [
+            "bash",
+            "-c",
+            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(instance.public_url)} --ttl 30m --label ${shellQuote(`turbostart invite (${recipientEmail})`)} --json`,
+          ],
+        });
+        if (execRes.exitCode !== 0) {
+          throw new Error(
+            `Pairing create failed (${execRes.exitCode}): ${(execRes.stderr || execRes.stdout).slice(0, 200)}`,
+          );
+        }
+        const data = JSON.parse(execRes.stdout.trim()) as {
+          readonly credential?: string;
+          readonly pairUrl?: string;
+          readonly expiresAt?: string;
+        };
+        if (!data.credential || !data.expiresAt) {
+          throw new Error("Unexpected pairing output from T3 Code.");
+        }
+        const pairUrl = data.pairUrl ?? buildDirectPairUrl(instance.public_url, data.credential);
+        const mobileAppLink = buildMobileAppPairLink(pairUrl);
+
+        const teamRow = await deps.db
+          .prepare("SELECT name FROM organizations WHERE id = ?")
+          .bind(instance.org_id)
+          .first<{ readonly name: string }>();
+        const teamName = teamRow?.name ?? "turbostart";
+        const shareText = buildTeammateShareMessage({
+          teamName,
+          publicUrl: instance.public_url,
+          pairUrl,
+          baseDomain: deps.baseDomain,
+        });
+
+        let emailed = false;
+        if (deps.resendApiKey?.trim()) {
+          await sendTeammateOnboardingEmail({
+            resendApiKey: deps.resendApiKey,
+            toEmail: recipientEmail,
+            invitedByEmail: account.email,
+            teamName,
+            handle: instance.handle,
+            publicUrl: instance.public_url,
+            pairUrl,
+            baseDomain: deps.baseDomain,
+          });
+          emailed = true;
+        }
+
+        return jsonWithCors(request, deps.baseDomain, {
+          ok: true,
+          message: emailed
+            ? `Emailed setup instructions and a 30-minute pair link to ${recipientEmail}.`
+            : `Generated a 30-minute invite link for ${recipientEmail}. Copy and send it below.`,
+          latencyMs: Date.now() - startedAt,
+          pairing: { pairUrl, mobileAppLink, expiresAt: data.expiresAt },
+          invite: { recipientEmail, emailed, shareText },
+        });
+      }
+
       // rollback
       if (!instance.last_checkpoint_id) {
         return jsonWithCors(
@@ -785,6 +1061,98 @@ export async function handleDashboardRequest(
         500,
       );
     }
+  }
+
+  const serverDeleteMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);
+  if (serverDeleteMatch && request.method === "DELETE") {
+    const account = await resolveAuthenticatedAccount(request, deps.db);
+    if (!account) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
+    }
+
+    const handle = normalizeHandle(decodeURIComponent(serverDeleteMatch[1] ?? ""));
+    const target = await canDeleteInstance(deps.db, account.email, handle);
+    if (!target) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Server not found or you do not have permission to spin it down." },
+        404,
+      );
+    }
+
+    const { instance, team } = target;
+    if (deps.sprites2ApiToken || deps.flyApiToken) {
+      const sprites =
+        instance.provider === "fly-sprite" && deps.flyApiToken
+          ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg)
+          : getActiveSpritesClient(deps);
+      try {
+        await sprites.deleteSprite(instance.sprite_name);
+      } catch (err) {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          { error: err instanceof Error ? err.message : "Could not delete Fly Sprite." },
+          502,
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    await deps.kv.delete(routeKeyForHandle(instance.handle));
+    await deps.db.prepare("DELETE FROM instances WHERE id = ?").bind(instance.id).run();
+    await deps.db
+      .prepare("DELETE FROM onboarding_sessions WHERE handle = ?")
+      .bind(instance.handle)
+      .run();
+    await deps.db
+      .prepare(
+        `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
+         VALUES (?, ?, 'teardown', 200, 0, ?, ?)`,
+      )
+      .bind(crypto.randomUUID(), instance.handle, `Spun down by ${account.email}`, now)
+      .run();
+
+    const remainingRow = await deps.db
+      .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
+      .bind(team.id)
+      .first<{ readonly total: number }>();
+    const remainingCount = remainingRow?.total ?? 0;
+
+    let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>>;
+    try {
+      proration = await syncTeamStripeQuantity({
+        stripeApiKey: deps.stripeApiKey,
+        stripeSubscriptionId: team.stripe_subscription_id,
+        nextQuantity: remainingCount,
+      });
+      if (proration.action === "canceled") {
+        await deps.db
+          .prepare(
+            "UPDATE organizations SET subscription_status = 'canceled', stripe_subscription_id = NULL, updated_at = ? WHERE id = ?",
+          )
+          .bind(now, team.id)
+          .run();
+      }
+    } catch (err) {
+      proration = {
+        action: "skipped",
+        quantity: remainingCount,
+        detail:
+          err instanceof Error
+            ? `Server deleted, but Stripe proration failed: ${err.message}`
+            : "Server deleted, but Stripe proration failed.",
+      };
+    }
+
+    return jsonWithCors(request, deps.baseDomain, {
+      ok: true,
+      deleted: true,
+      handle: instance.handle,
+      remainingServers: remainingCount,
+      proration,
+    });
   }
 
   if (pathname === "/api/billing/portal" && request.method === "POST") {

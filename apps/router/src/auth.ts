@@ -305,3 +305,84 @@ export async function sendLoginCodeEmail(input: {
     throw new Error(`Resend delivery failed (${res.status}): ${body.slice(0, 200)}`);
   }
 }
+
+export function buildTeammateShareMessage(input: {
+  readonly teamName: string;
+  readonly publicUrl: string;
+  readonly pairUrl?: string;
+  readonly setupUrl?: string;
+  readonly baseDomain: string;
+}): string {
+  const lines = [
+    `Your private T3 Code server for ${input.teamName} is ready:`,
+    `Server: ${input.publicUrl}`,
+  ];
+  if (input.pairUrl) {
+    lines.push(`1-click web pair (30 min): ${input.pairUrl}`);
+  } else if (input.setupUrl) {
+    lines.push(`Setup & QR code: ${input.setupUrl}`);
+  }
+  lines.push(
+    "Steps:",
+    "1. Open the link above in your browser or install the official T3 Code mobile app.",
+    "2. Pair your device and sign in with your Claude, Codex, or Gemini account.",
+    `3. Manage your server anytime at https://${input.baseDomain}/login`,
+  );
+  return lines.join("\n");
+}
+
+export async function sendTeammateOnboardingEmail(input: {
+  readonly resendApiKey: string;
+  readonly toEmail: string;
+  readonly invitedByEmail: string;
+  readonly teamName: string;
+  readonly handle: string;
+  readonly publicUrl: string;
+  readonly pairUrl?: string;
+  readonly setupUrl?: string;
+  readonly baseDomain: string;
+}): Promise<void> {
+  const primaryLink = input.pairUrl ?? input.setupUrl ?? input.publicUrl;
+  const primaryLabel = input.pairUrl ? "Connect to T3 Code" : "Open server setup";
+  const text = buildTeammateShareMessage({
+    teamName: input.teamName,
+    publicUrl: input.publicUrl,
+    pairUrl: input.pairUrl,
+    setupUrl: input.setupUrl,
+    baseDomain: input.baseDomain,
+  });
+
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${input.resendApiKey.trim()}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      from: `turbostart <onboarding@${input.baseDomain}>`,
+      to: [input.toEmail],
+      subject: `Your T3 Code server (${input.handle}.${input.baseDomain}) is ready`,
+      text,
+      html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
+  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
+  <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">Your private T3 Code server is ready.</h2>
+  <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
+    <strong>${input.invitedByEmail}</strong> provisioned <code>${input.publicUrl}</code> for you in <strong>${input.teamName}</strong>.
+  </p>
+  <p style="margin:0 0 20px;">
+    <a href="${primaryLink}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:9px;">${primaryLabel}</a>
+  </p>
+  <ol style="font-size:13px;line-height:1.65;color:#444;padding-left:18px;margin:0 0 18px;">
+    <li>Click the button above to pair your browser, or install the official T3 Code app on iOS / Android.</li>
+    <li>Sign in with your own Claude, Codex, or Gemini account inside T3 Code.</li>
+    <li>Sign in anytime at <a href="https://${input.baseDomain}/login" style="color:#111;">https://${input.baseDomain}/login</a> to mint fresh QR codes or restart your server.</li>
+  </ol>
+  <p style="font-size:12px;color:#777;margin:0;">Direct pairing links expire after 30 minutes. You can mint a new one anytime from your dashboard.</p>
+</div>`,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Resend onboarding delivery failed (${res.status}): ${body.slice(0, 200)}`);
+  }
+}

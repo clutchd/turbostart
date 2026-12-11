@@ -819,13 +819,18 @@ export const handleControlRequest = async (
           )
           .bind(now, onboardingId)
           .run();
-        if ((claimed.meta?.changes ?? 0) > 0 && deps.scheduleBackground && deps.flyApiToken) {
+        if (
+          (claimed.meta?.changes ?? 0) > 0 &&
+          deps.scheduleBackground &&
+          (deps.sprites2ApiToken || deps.flyApiToken)
+        ) {
           deps.scheduleBackground(
             runFullProvisioning(onboardingId, {
               kv: deps.kv,
               db: deps.db,
               baseDomain: deps.baseDomain,
               flyApiToken: deps.flyApiToken,
+              sprites2ApiToken: deps.sprites2ApiToken,
               flyOrg: deps.flyOrg ?? "turbostart",
               stripeApiKey: deps.stripeApiKey,
               stripePriceId: deps.stripePriceId,
@@ -880,6 +885,82 @@ export const handleControlRequest = async (
   }
   if (!verifyBearerToken(request, deps.adminToken)) {
     return json({ error: "Unauthorized" }, 401);
+  }
+
+  // --- Prometheus / Grafana metrics scrape endpoint (admin-authed) ---
+  if (pathname === "/api/admin/metrics" && method === "GET") {
+    const esc = (value: string): string =>
+      value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+
+    const [teamCountRow, serverGroups, spriteUsage] = await Promise.all([
+      deps.db.prepare("SELECT COUNT(*) AS total FROM organizations").first<{ total: number }>(),
+      deps.db
+        .prepare(
+          `SELECT status, provider, COUNT(*) AS total
+           FROM instances
+           WHERE status != 'deleted'
+           GROUP BY status, provider`,
+        )
+        .all<{ status: string; provider: string; total: number }>(),
+      deps.sprites2ApiToken
+        ? new Sprites2Client(deps.sprites2ApiToken).getOrgUsageBySprite().catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const lines: string[] = [
+      "# HELP turbostart_teams_total Total teams in turbostart control plane.",
+      "# TYPE turbostart_teams_total gauge",
+      `turbostart_teams_total ${teamCountRow?.total ?? 0}`,
+      "# HELP turbostart_servers_total Active servers grouped by status and provider.",
+      "# TYPE turbostart_servers_total gauge",
+    ];
+    for (const row of serverGroups.results ?? []) {
+      lines.push(
+        `turbostart_servers_total{status="${esc(row.status)}",provider="${esc(row.provider)}"} ${row.total}`,
+      );
+    }
+
+    lines.push(
+      "# HELP turbostart_sprite_cpu_seconds_mtd Month-to-date CPU seconds per Fly Sprite 2.",
+      "# TYPE turbostart_sprite_cpu_seconds_mtd gauge",
+      "# HELP turbostart_sprite_ram_gb_hours_mtd Month-to-date reserved RAM GB-hours per Fly Sprite 2.",
+      "# TYPE turbostart_sprite_ram_gb_hours_mtd gauge",
+      "# HELP turbostart_sprite_storage_gb_avg Average disk footprint in GB per Fly Sprite 2.",
+      "# TYPE turbostart_sprite_storage_gb_avg gauge",
+      "# HELP turbostart_sprite_estimated_monthly_usd Estimated month-to-date Fly COGS in USD.",
+      "# TYPE turbostart_sprite_estimated_monthly_usd gauge",
+      "# HELP turbostart_sprite_margin_percent_at_9usd Estimated gross margin percent at $9/mo ($8.44 net after Stripe).",
+      "# TYPE turbostart_sprite_margin_percent_at_9usd gauge",
+    );
+
+    let totalEstimatedUsd = 0;
+    for (const s of spriteUsage) {
+      const spriteLabel = esc(s.spriteName);
+      const marginPct = Math.round(((8.44 - s.estimatedMonthlyUsd) / 8.44) * 1000) / 10;
+      totalEstimatedUsd += s.estimatedMonthlyUsd;
+      lines.push(`turbostart_sprite_cpu_seconds_mtd{sprite="${spriteLabel}"} ${s.cpuSeconds}`);
+      lines.push(`turbostart_sprite_ram_gb_hours_mtd{sprite="${spriteLabel}"} ${s.ramGbHours}`);
+      lines.push(`turbostart_sprite_storage_gb_avg{sprite="${spriteLabel}"} ${s.storageGbAvg}`);
+      lines.push(
+        `turbostart_sprite_estimated_monthly_usd{sprite="${spriteLabel}"} ${s.estimatedMonthlyUsd}`,
+      );
+      lines.push(`turbostart_sprite_margin_percent_at_9usd{sprite="${spriteLabel}"} ${marginPct}`);
+    }
+
+    lines.push(
+      "# HELP turbostart_org_estimated_monthly_usd_total Total estimated month-to-date Fly Sprites 2 COGS in USD.",
+      "# TYPE turbostart_org_estimated_monthly_usd_total gauge",
+      `turbostart_org_estimated_monthly_usd_total ${Math.round(totalEstimatedUsd * 100) / 100}`,
+      "",
+    );
+
+    return new Response(lines.join("\n"), {
+      status: 200,
+      headers: {
+        "content-type": "text/plain; version=0.0.4; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
   }
 
   // --- Admin promo / comp codes ---
@@ -986,6 +1067,10 @@ export const handleControlRequest = async (
 
     const spriteName = instance?.sprite_name ?? session?.sprite_name ?? spriteNameForHandle(handle);
 
+    if (deps.sprites2ApiToken) {
+      const sprites2 = new Sprites2Client(deps.sprites2ApiToken);
+      await sprites2.deleteSprite(spriteName).catch(() => undefined);
+    }
     if (deps.flyApiToken) {
       const sprites = new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart");
       await sprites.deleteSprite(spriteName).catch(() => undefined);

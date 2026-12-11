@@ -29,6 +29,13 @@ export interface AccountInfo {
   readonly email: string;
 }
 
+export interface ServerUsagePoint {
+  readonly start: string;
+  readonly cpuSeconds: number;
+  readonly ramGbHours: number;
+  readonly estUsd: number;
+}
+
 export interface ServerMetrics {
   readonly cpus: number;
   readonly memTotalMb: number;
@@ -46,7 +53,9 @@ export interface ServerMetrics {
     readonly ramGbHours: number;
     readonly storageGbAvg: number;
     readonly estimatedMonthlyUsd: number;
+    readonly marginPercentAtNineUsd?: number;
     readonly partial: boolean;
+    readonly series24h?: ReadonlyArray<ServerUsagePoint>;
   };
 }
 
@@ -54,6 +63,7 @@ export interface DashboardServer {
   readonly id: string;
   readonly handle: string;
   readonly displayName: string;
+  readonly ownerEmail?: string;
   readonly publicUrl: string;
   readonly spriteName: string | null;
   readonly status: string;
@@ -70,12 +80,14 @@ export interface DashboardTeam {
   readonly name: string;
   readonly subscriptionStatus: string;
   readonly hasStripeCustomer: boolean;
+  readonly hasStripeSubscription?: boolean;
   readonly servers: ReadonlyArray<DashboardServer>;
 }
 
 export interface DashboardPayload {
   readonly account: AccountInfo;
   readonly checkoutEnabled: boolean;
+  readonly emailDeliveryConfigured?: boolean;
   readonly spritesBackend: "sprites1" | "sprites2";
   readonly teams: ReadonlyArray<DashboardTeam>;
 }
@@ -87,7 +99,16 @@ export type DashboardServerAction =
   | "restart"
   | "update"
   | "rollback"
-  | "metrics";
+  | "metrics"
+  | "start"
+  | "suspend"
+  | "invite";
+
+export interface StripeProrationSummary {
+  readonly action: "incremented" | "decremented" | "canceled" | "skipped";
+  readonly quantity: number;
+  readonly detail: string;
+}
 
 export function getApiBaseUrl(): string {
   const envUrl = (import.meta as { readonly env?: Record<string, string | undefined> }).env
@@ -125,10 +146,14 @@ export async function checkHandleAvailability(handle: string): Promise<{
 
 export type SignupResponse =
   | {
-      readonly mode: "comp";
+      readonly mode: "comp" | "prorated";
       readonly onboardingId: string;
       readonly accessToken: string;
       readonly onboardingUrl: string;
+      readonly assigneeEmail?: string;
+      readonly inviteEmailQueued?: boolean;
+      readonly proration?: StripeProrationSummary;
+      readonly shareText?: string;
     }
   | {
       readonly mode: "checkout";
@@ -311,6 +336,7 @@ export async function createTeamServer(
   teamSlug: string,
   input: {
     readonly handle: string;
+    readonly assigneeEmail?: string;
     readonly promoCode?: string;
   },
 ): Promise<SignupResponse> {
@@ -320,6 +346,7 @@ export async function createTeamServer(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       handle: input.handle,
+      assigneeEmail: input.assigneeEmail,
       promoCode: input.promoCode,
       returnOrigin: window.location.origin,
     }),
@@ -336,14 +363,21 @@ export async function createTeamServer(
 export async function runServerAction(
   handle: string,
   action: DashboardServerAction,
+  extra?: { readonly recipientEmail?: string },
 ): Promise<{
   readonly ok: boolean;
   readonly message: string;
   readonly latencyMs: number;
+  readonly status?: string;
   readonly pairing?: {
     readonly pairUrl: string;
     readonly mobileAppLink: string;
     readonly expiresAt: string;
+  };
+  readonly invite?: {
+    readonly recipientEmail: string;
+    readonly emailed: boolean;
+    readonly shareText: string;
   };
   readonly metrics?: ServerMetrics;
   readonly t3Version?: string;
@@ -352,16 +386,25 @@ export async function runServerAction(
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({
+      action,
+      ...(extra?.recipientEmail ? { recipientEmail: extra.recipientEmail } : {}),
+    }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
     readonly ok?: boolean;
     readonly message?: string;
     readonly latencyMs?: number;
+    readonly status?: string;
     readonly pairing?: {
       readonly pairUrl: string;
       readonly mobileAppLink: string;
       readonly expiresAt: string;
+    };
+    readonly invite?: {
+      readonly recipientEmail: string;
+      readonly emailed: boolean;
+      readonly shareText: string;
     };
     readonly metrics?: ServerMetrics;
     readonly t3Version?: string;
@@ -374,9 +417,46 @@ export async function runServerAction(
     ok: payload.ok ?? true,
     message: payload.message ?? "Done.",
     latencyMs: payload.latencyMs ?? 0,
+    status: payload.status,
     pairing: payload.pairing,
+    invite: payload.invite,
     metrics: payload.metrics,
     t3Version: payload.t3Version,
+  };
+}
+
+export async function spinDownServer(handle: string): Promise<{
+  readonly ok: boolean;
+  readonly deleted: boolean;
+  readonly handle: string;
+  readonly remainingServers: number;
+  readonly proration: StripeProrationSummary;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/servers/${encodeURIComponent(handle)}`, {
+    method: "DELETE",
+    credentials: "include",
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly ok?: boolean;
+    readonly deleted?: boolean;
+    readonly handle?: string;
+    readonly remainingServers?: number;
+    readonly proration?: StripeProrationSummary;
+    readonly error?: string;
+  };
+  if (!res.ok || !payload.deleted) {
+    throw new Error(payload.error ?? `Could not spin down server (${res.status}).`);
+  }
+  return {
+    ok: payload.ok ?? true,
+    deleted: true,
+    handle: payload.handle ?? handle,
+    remainingServers: payload.remainingServers ?? 0,
+    proration: payload.proration ?? {
+      action: "skipped",
+      quantity: payload.remainingServers ?? 0,
+      detail: "Server deleted.",
+    },
   };
 }
 
