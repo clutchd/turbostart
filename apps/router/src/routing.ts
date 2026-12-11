@@ -51,6 +51,14 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   headers.set("x-forwarded-host", incomingUrl.host);
   headers.set("x-forwarded-proto", incomingUrl.protocol.replace(":", "") || "https");
 
+  // Fly.io overwrites Host and X-Forwarded-Host with *.sprites.app before T3 Code sees them.
+  // Translate Origin ONLY when it strictly matches the tenant's own public origin so same-origin
+  // browser cookies & WebSockets pass T3 Code's CSRF check while cross-origin sites still fail.
+  const incomingOrigin = headers.get("origin");
+  if (incomingOrigin && incomingOrigin.toLowerCase() === incomingUrl.origin.toLowerCase()) {
+    headers.set("origin", upstreamBase.origin);
+  }
+
   const init: RequestInit = {
     method: request.method,
     headers,

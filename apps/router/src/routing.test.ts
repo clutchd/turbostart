@@ -33,6 +33,7 @@ describe("edge host classification & proxying", () => {
       method: "GET",
       headers: {
         host: "jake.turbostart.dev",
+        origin: "https://jake.turbostart.dev",
         upgrade: "websocket",
         connection: "Upgrade",
         "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
@@ -41,9 +42,20 @@ describe("edge host classification & proxying", () => {
     const upstream = buildUpstreamRequest(incoming, "https://ts-jake-xyz.sprites.app");
     expect(upstream.url).toBe("https://ts-jake-xyz.sprites.app/ws?token=abc");
     expect(upstream.headers.get("upgrade")).toBe("websocket");
+    expect(upstream.headers.get("origin")).toBe("https://ts-jake-xyz.sprites.app");
     expect(upstream.headers.get("x-forwarded-host")).toBe("jake.turbostart.dev");
     expect(upstream.headers.get("x-forwarded-proto")).toBe("https");
     expect(upstream.headers.get("host")).toBeNull();
+
+    const crossOrigin = new Request("https://jake.turbostart.dev/ws?orchestrationProtocol=2", {
+      method: "GET",
+      headers: {
+        host: "jake.turbostart.dev",
+        origin: "https://evil.example",
+      },
+    });
+    const crossUpstream = buildUpstreamRequest(crossOrigin, "https://ts-jake-xyz.sprites.app");
+    expect(crossUpstream.headers.get("origin")).toBe("https://evil.example");
   });
 });
 
