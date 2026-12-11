@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@turbostart/provisioner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./exe": "./src/exe.ts",
+    "./dns": "./src/dns.ts",
+    "./t3": "./src/t3.ts",
+    "./provisioner": "./src/provisioner.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "effect": "catalog:",
+    "qrcode": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/qrcode": "catalog:",
+    "typescript": "catalog:"
+  }
+}

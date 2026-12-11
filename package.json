@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "turbostart",
+  "private": true,
+  "description": "One-click cloud hosting for open-source AI tools on exe.dev — starting with hosted T3 Code.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/clutchd/turbostart"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "turbo run build",
+    "cli": "bun packages/provisioner/src/cli.ts",
+    "dev": "turbo run dev",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint .",
+    "test": "turbo run test",
+    "typecheck": "turbo run typecheck"
+  },
+  "devDependencies": {
+    "oxfmt": "0.72.0",
+    "oxlint": "1.87.0",
+    "turbo": "2.11.7",
+    "typescript": "catalog:"
+  },
+  "packageManager": "bun@1.4.2",
+  "catalog": {
+    "@types/bun": "1.4.4",
+    "@types/qrcode": "1.5.5",
+    "effect": "4.0.5",
+    "qrcode": "1.5.4",
+    "typescript": "5.9.3"
+  }
+}

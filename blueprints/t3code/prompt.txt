@@ -1,0 +1,8 @@
+Set up a Clutchd-managed T3 Code server on this exe.dev VM.
+
+Run the following steps in order and verify each one:
+1. Install official T3 Code (`curl -fsSL https://t3.codes/install.sh | sh`) and add `~/.local/bin` to PATH.
+2. If this VM uses exe.dev's managed LLM gateway, run `exeuntu configure claude` and `exeuntu configure codex`. Otherwise leave personal Claude/Codex/Antigravity subscription auth clean.
+3. Write `T3CODE_HOST=0.0.0.0` and `T3CODE_PORT=3773` to `~/.t3/service.env`, run `t3 service install`, initialize `~/workspace` as a git repo, and register it with `t3 project add ~/workspace`.
+4. Confirm `t3 service status` reports installed and `curl -fsS http://127.0.0.1:3773/.well-known/t3/environment` succeeds.
+5. Do not print or create a pairing token yet; finish by reporting the VM hostname and confirmation that T3 Code is listening on port 3773.

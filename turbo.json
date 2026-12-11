@@ -1,0 +1,31 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "globalEnv": [
+    "CUSTOM_BASE_DOMAIN",
+    "DEFAULT_SKILLS_REPO",
+    "EXE_IMAGE",
+    "EXE_POOL",
+    "EXE_VM_TAG",
+    "INSTALL_EXECUTOR",
+    "NEXT_PUBLIC_*",
+    "NODE_ENV"
+  ],
+  "globalPassThroughEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ZONE_ID", "EXE_TOKEN"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+    },
+    "dev": {
+      "dependsOn": ["^build"],
+      "cache": false,
+      "persistent": true
+    },
+    "test": {
+      "dependsOn": ["^build"]
+    },
+    "typecheck": {
+      "dependsOn": ["^build", "^typecheck"]
+    }
+  }
+}
