@@ -217,6 +217,7 @@ export function DashboardPage({
     makeDraftRow(),
   ]);
   const [newPromo, setNewPromo] = useState("");
+  const [showNewPromo, setShowNewPromo] = useState(false);
   const [serverCreateBusy, setServerCreateBusy] = useState(false);
   const [serverCreateError, setServerCreateError] = useState<string | null>(null);
   const [handoff, setHandoff] = useState<ProvisionedHandoff | null>(null);
@@ -364,6 +365,7 @@ export function DashboardPage({
       setNewServerMode(mode);
       setServerDrafts([makeDraftRow(email)]);
       setNewPromo("");
+      setShowNewPromo(false);
       setServerCreateError(null);
       setHandoff(null);
       setNewServerOpen(true);
@@ -511,6 +513,12 @@ export function DashboardPage({
         assigneeEmail = trimmedEmail;
       }
       prepared.push({ handle: check.handle, ...(assigneeEmail ? { assigneeEmail } : {}) });
+    }
+
+    const canUseCheckout = Boolean(data?.checkoutEnabled || activeTeam.hasStripeSubscription);
+    if (!canUseCheckout && newPromo.trim().length === 0) {
+      setServerCreateError("Enter your invite code to spin up a server during private beta.");
+      return;
     }
 
     setServerCreateBusy(true);
@@ -2173,139 +2181,208 @@ export function DashboardPage({
                   </div>
                 )}
 
-                <div className="space-y-3">
-                  {serverDrafts.map((row, idx) => (
-                    <div
-                      key={row.id}
-                      className={serverDrafts.length > 1 ? "surface-well p-3" : "space-y-3"}
-                    >
-                      {serverDrafts.length > 1 && (
-                        <div className="mb-2 flex items-center justify-between">
-                          <span className="tui-label">Server #{idx + 1}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setServerDrafts((prev) => prev.filter((item) => item.id !== row.id))
-                            }
-                            aria-label={`Remove server ${idx + 1}`}
-                            className="btn-ghost flex h-6 w-6 cursor-pointer items-center justify-center"
+                <div className="space-y-4">
+                  {newServerMode === "self" ? (
+                    <div className="space-y-2.5">
+                      <label
+                        htmlFor={`modal-handle-${serverDrafts[0]?.id}`}
+                        className="tui-label block"
+                      >
+                        {serverDrafts.length === 1
+                          ? "Server address"
+                          : `Server addresses (${serverDrafts.length})`}
+                      </label>
+                      {serverDrafts.map((row, idx) => (
+                        <div key={row.id} className="flex items-center gap-1.5">
+                          <label
+                            htmlFor={`modal-handle-${row.id}`}
+                            className="input-shell flex h-9 min-w-0 flex-1 cursor-text items-center px-3"
                           >
-                            <CloseIcon className="h-3 w-3" />
-                          </button>
-                        </div>
-                      )}
-
-                      {newServerMode === "teammate" && (
-                        <div className="mb-2.5">
-                          <label htmlFor={`modal-assignee-${row.id}`} className="tui-label block">
-                            Teammate email
+                            <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
+                              https://
+                            </span>
+                            <input
+                              id={`modal-handle-${row.id}`}
+                              type="text"
+                              autoFocus={idx === serverDrafts.length - 1}
+                              {...NO_AUTOFILL}
+                              spellCheck={false}
+                              value={row.handle}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setServerDrafts((prev) =>
+                                  prev.map((item) =>
+                                    item.id === row.id
+                                      ? {
+                                          ...item,
+                                          handle: val,
+                                          handleEdited: val.trim().length > 0,
+                                        }
+                                      : item,
+                                  ),
+                                );
+                                if (serverCreateError) setServerCreateError(null);
+                              }}
+                              placeholder={idx === 0 ? "ops-box" : `ops-box-${idx + 1}`}
+                              className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                            />
+                            <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
+                              .turbostart.dev
+                            </span>
                           </label>
-                          <input
-                            id={`modal-assignee-${row.id}`}
-                            type="email"
-                            autoFocus={idx === 0}
-                            {...NO_AUTOFILL}
-                            value={row.assigneeEmail}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setServerDrafts((prev) =>
-                                prev.map((item) =>
-                                  item.id === row.id
-                                    ? {
-                                        ...item,
-                                        assigneeEmail: val,
-                                        handle: item.handleEdited
-                                          ? item.handle
-                                          : suggestHandleFromEmail(val),
-                                      }
-                                    : item,
-                                ),
-                              );
-                              if (serverCreateError) setServerCreateError(null);
-                            }}
-                            placeholder="alex@acme.com"
-                            className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
-                          />
-                          {idx === 0 && otherMembers.length > 0 && (
-                            <div className="mt-1.5 flex flex-wrap gap-1.5">
-                              {otherMembers.map((m) => (
+                          {serverDrafts.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setServerDrafts((prev) => prev.filter((item) => item.id !== row.id))
+                              }
+                              aria-label={`Remove server ${idx + 1}`}
+                              className="btn-ghost flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center"
+                            >
+                              <CloseIcon className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div>
+                      {serverDrafts.map((row, idx) => (
+                        <div
+                          key={row.id}
+                          className={`space-y-3 ${idx > 0 ? "hairline-t mt-4 pt-4" : ""}`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-2">
+                              <label
+                                htmlFor={`modal-assignee-${row.id}`}
+                                className="tui-label block"
+                              >
+                                {serverDrafts.length > 1
+                                  ? `Teammate #${idx + 1} email`
+                                  : "Teammate email"}
+                              </label>
+                              {serverDrafts.length > 1 && (
                                 <button
-                                  key={m.id}
                                   type="button"
                                   onClick={() =>
                                     setServerDrafts((prev) =>
-                                      prev.map((item) =>
-                                        item.id === row.id
-                                          ? {
-                                              ...item,
-                                              assigneeEmail: m.email,
-                                              handle: item.handleEdited
-                                                ? item.handle
-                                                : suggestHandleFromEmail(m.email),
-                                            }
-                                          : item,
-                                      ),
+                                      prev.filter((item) => item.id !== row.id),
                                     )
                                   }
-                                  className="chip-interactive"
+                                  aria-label={`Remove server ${idx + 1}`}
+                                  className="btn-ghost -mr-1 flex h-6 w-6 cursor-pointer items-center justify-center"
                                 >
-                                  {m.email}
+                                  <CloseIcon className="h-3 w-3" />
                                 </button>
-                              ))}
+                              )}
                             </div>
-                          )}
-                        </div>
-                      )}
+                            <input
+                              id={`modal-assignee-${row.id}`}
+                              type="email"
+                              autoFocus={idx === serverDrafts.length - 1}
+                              {...NO_AUTOFILL}
+                              value={row.assigneeEmail}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setServerDrafts((prev) =>
+                                  prev.map((item) =>
+                                    item.id === row.id
+                                      ? {
+                                          ...item,
+                                          assigneeEmail: val,
+                                          handle: item.handleEdited
+                                            ? item.handle
+                                            : suggestHandleFromEmail(val),
+                                        }
+                                      : item,
+                                  ),
+                                );
+                                if (serverCreateError) setServerCreateError(null);
+                              }}
+                              placeholder="alex@acme.com"
+                              className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                            />
+                            {idx === 0 && otherMembers.length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                {otherMembers.map((m) => (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setServerDrafts((prev) =>
+                                        prev.map((item) =>
+                                          item.id === row.id
+                                            ? {
+                                                ...item,
+                                                assigneeEmail: m.email,
+                                                handle: item.handleEdited
+                                                  ? item.handle
+                                                  : suggestHandleFromEmail(m.email),
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    className="chip-interactive"
+                                  >
+                                    {m.email}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
 
-                      <div>
-                        <label htmlFor={`modal-handle-${row.id}`} className="tui-label block">
-                          Server address
-                        </label>
-                        <label
-                          htmlFor={`modal-handle-${row.id}`}
-                          className="input-shell mt-1.5 flex h-9 cursor-text items-center px-3"
-                        >
-                          <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
-                            https://
-                          </span>
-                          <input
-                            id={`modal-handle-${row.id}`}
-                            type="text"
-                            autoFocus={idx === 0 && newServerMode === "self"}
-                            {...NO_AUTOFILL}
-                            spellCheck={false}
-                            value={row.handle}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setServerDrafts((prev) =>
-                                prev.map((item) =>
-                                  item.id === row.id
-                                    ? {
-                                        ...item,
-                                        handle: val,
-                                        handleEdited: val.trim().length > 0,
-                                      }
-                                    : item,
-                                ),
-                              );
-                              if (serverCreateError) setServerCreateError(null);
-                            }}
-                            placeholder={newServerMode === "teammate" ? "alex" : "ops-box"}
-                            className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
-                          />
-                          <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
-                            .turbostart.dev
-                          </span>
-                        </label>
-                      </div>
+                          <div>
+                            <label htmlFor={`modal-handle-${row.id}`} className="tui-label block">
+                              Server address
+                            </label>
+                            <label
+                              htmlFor={`modal-handle-${row.id}`}
+                              className="input-shell mt-1.5 flex h-9 cursor-text items-center px-3"
+                            >
+                              <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
+                                https://
+                              </span>
+                              <input
+                                id={`modal-handle-${row.id}`}
+                                type="text"
+                                {...NO_AUTOFILL}
+                                spellCheck={false}
+                                value={row.handle}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setServerDrafts((prev) =>
+                                    prev.map((item) =>
+                                      item.id === row.id
+                                        ? {
+                                            ...item,
+                                            handle: val,
+                                            handleEdited: val.trim().length > 0,
+                                          }
+                                        : item,
+                                    ),
+                                  );
+                                  if (serverCreateError) setServerCreateError(null);
+                                }}
+                                placeholder="alex"
+                                className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                              />
+                              <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
+                                .turbostart.dev
+                              </span>
+                            </label>
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
 
                   {serverDrafts.length < 10 && (
                     <button
                       type="button"
                       onClick={() => setServerDrafts((prev) => [...prev, makeDraftRow()])}
-                      className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs"
+                      className="btn-ghost -ml-2 inline-flex h-8 cursor-pointer items-center gap-1.5 px-2 text-xs leading-none"
                     >
                       <PlusIcon className="h-3.5 w-3.5" />
                       <span>Add another server</span>
@@ -2313,61 +2390,76 @@ export function DashboardPage({
                   )}
                 </div>
 
-                <div>
-                  <label htmlFor="modal-new-promo" className="tui-label block">
-                    {data.checkoutEnabled || activeTeam.hasStripeSubscription
-                      ? "Invite code (optional)"
-                      : "Invite code"}
-                  </label>
-                  <input
-                    id="modal-new-promo"
-                    type="text"
-                    {...NO_AUTOFILL}
-                    spellCheck={false}
-                    value={newPromo}
-                    onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
-                    placeholder={
-                      data.checkoutEnabled || activeTeam.hasStripeSubscription
-                        ? "Optional 100% off code"
-                        : "Enter invite code"
-                    }
-                    className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
-                  />
-                </div>
+                {(() => {
+                  const canUseCheckout = data.checkoutEnabled || activeTeam.hasStripeSubscription;
+                  const usingPromo = newPromo.trim().length > 0 || !canUseCheckout;
+                  const promoFieldVisible = !canUseCheckout || showNewPromo || newPromo.length > 0;
+                  return (
+                    <div className="hairline-t space-y-4 pt-4">
+                      {!promoFieldVisible ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPromo(true)}
+                          className="cursor-pointer bg-transparent p-0 text-xs text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
+                        >
+                          Have an invite code?
+                        </button>
+                      ) : (
+                        <div>
+                          <label htmlFor="modal-new-promo" className="tui-label block">
+                            Invite code
+                          </label>
+                          <input
+                            id="modal-new-promo"
+                            type="text"
+                            {...NO_AUTOFILL}
+                            spellCheck={false}
+                            value={newPromo}
+                            onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
+                            placeholder={
+                              canUseCheckout ? "Optional 100% off code" : "Enter invite code"
+                            }
+                            className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                          />
+                        </div>
+                      )}
 
-                {serverCreateError && (
-                  <p role="alert" className="text-xs" style={{ color: "var(--danger-fg)" }}>
-                    ! {serverCreateError}
-                  </p>
-                )}
+                      {serverCreateError && (
+                        <p role="alert" className="text-xs" style={{ color: "var(--danger-fg)" }}>
+                          ! {serverCreateError}
+                        </p>
+                      )}
 
-                <div className="hairline-t flex flex-wrap items-center justify-between gap-3 pt-4">
-                  <div className="tabular-nums">
-                    <div className="text-xs font-medium text-[var(--ink-primary)]">
-                      {newPromo.trim().length > 0
-                        ? `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · invite code`
-                        : `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · $${serverDrafts.length * 9}/mo`}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="tabular-nums">
+                          <div className="text-xs font-medium text-[var(--ink-primary)]">
+                            {usingPromo
+                              ? `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · invite code`
+                              : `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · $${serverDrafts.length * 9}/mo`}
+                          </div>
+                          <div className="text-[11px] text-[var(--ink-muted)]">
+                            {usingPromo
+                              ? "Applies to every server in this batch."
+                              : activeTeam.hasStripeSubscription
+                                ? "Prorated onto your workspace card on file."
+                                : "Paid via Stripe Checkout before provisioning."}
+                          </div>
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={serverCreateBusy}
+                          className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
+                        >
+                          {usingPromo
+                            ? "Redeem & spin up"
+                            : activeTeam.hasStripeSubscription
+                              ? `Confirm $${serverDrafts.length * 9}/mo & spin up`
+                              : `Checkout · $${serverDrafts.length * 9}/mo`}
+                        </button>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[var(--ink-muted)]">
-                      {newPromo.trim().length > 0
-                        ? "Requires 1 code redemption per server."
-                        : activeTeam.hasStripeSubscription
-                          ? "Prorated onto your workspace card on file."
-                          : "Paid via Stripe Checkout before provisioning."}
-                    </div>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={serverCreateBusy}
-                    className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
-                  >
-                    {newPromo.trim().length > 0
-                      ? "Redeem & spin up"
-                      : activeTeam.hasStripeSubscription
-                        ? `Confirm $${serverDrafts.length * 9}/mo & spin up`
-                        : `Checkout · $${serverDrafts.length * 9}/mo`}
-                  </button>
-                </div>
+                  );
+                })()}
               </form>
             )}
           </div>
