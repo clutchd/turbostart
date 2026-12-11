@@ -1,0 +1,135 @@
+import * as NodeURL from "node:url";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Stripe from "@alchemy.run/stripe";
+import { MACHINE_TIER_SPECS } from "@turbostart/core";
+import * as Alchemy from "alchemy";
+import { adopt } from "alchemy/AdoptPolicy";
+import type { Input } from "alchemy/Input";
+import * as Output from "alchemy/Output";
+import { retain } from "alchemy/RemovalPolicy";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import { StageSettings } from "./stage.ts";
+
+const migrationsDir = NodeURL.fileURLToPath(new URL("../../../../migrations", import.meta.url));
+
+/** Adopts the existing Cloudflare zone for `turbostart.dev` without taking destructive ownership. */
+export const TurboStartZone = StageSettings.pipe(
+  Effect.flatMap(({ baseDomain }) =>
+    Cloudflare.Zone.Zone("TurboStartZone", { name: baseDomain }).pipe(adopt(true), retain()),
+  ),
+);
+
+/** Edge KV table mapping `route:<handle>` -> Fly Sprite upstream metadata. */
+export const TenantRoutes = StageSettings.pipe(
+  Effect.flatMap(({ production, safeStage }) => {
+    const kv = Cloudflare.KV.Namespace("TenantRoutes", {
+      title: production ? "turbostart-tenant-routes" : `turbostart-tenant-routes-${safeStage}`,
+    });
+    return production ? kv.pipe(adopt(true), retain()) : kv;
+  }),
+);
+
+/** Control-plane D1 database holding organizations, members, instances, and health telemetry. */
+export const ControlPlaneDb = StageSettings.pipe(
+  Effect.flatMap(({ production, safeStage }) => {
+    const db = Cloudflare.D1.Database("ControlPlaneDb", {
+      name: production ? "turbostart-control-plane" : `turbostart-control-plane-${safeStage}`,
+      primaryLocationHint: "wnam",
+      migrations: migrationsDir,
+    });
+    return production ? db.pipe(adopt(true), retain()) : db;
+  }),
+);
+
+/** Auto-generated bearer token protecting internal control-plane endpoints. */
+export const RouterAdminSecret = Alchemy.makeRandom("RouterAdminSecret", { bytes: 32 });
+
+/**
+ * Proxied wildcard placeholder + Worker Route so every `https://<handle>.turbostart.dev`
+ * hits the edge router with Cloudflare Universal SSL and full WebSocket support.
+ */
+export const WildcardEdgeRouting = (workerName: Input<string>) =>
+  Effect.gen(function* () {
+    const { baseDomain, wildcardPattern } = yield* StageSettings;
+    const zone = yield* TurboStartZone;
+
+    const dnsRecord = yield* Cloudflare.DNS.Record("WildcardEdgeRecord", {
+      zoneId: zone.zoneId,
+      name: `*.${baseDomain}`,
+      type: "AAAA",
+      content: "100::",
+      proxied: true,
+      comment: "TurboStart wildcard edge proxy placeholder (managed by Alchemy)",
+    }).pipe(adopt(true));
+
+    const route = yield* Cloudflare.Workers.WorkerRoute("WildcardEdgeRoute", {
+      zoneId: zone.zoneId,
+      pattern: wildcardPattern,
+      script: workerName,
+    }).pipe(adopt(true));
+
+    return { zone, dnsRecord, route };
+  });
+
+/**
+ * Simple v1 Stripe catalog: one Starter monthly plan ($15/mo) + webhook endpoint.
+ * Skipped cleanly until `STRIPE_API_KEY` is provided so Cloudflare-only deploys work immediately.
+ */
+export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>) =>
+  Effect.gen(function* () {
+    const apiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
+    const hasKey = Option.isSome(apiKey) && Redacted.value(apiKey.value).trim().length > 0;
+    if (!hasKey) {
+      return undefined;
+    }
+
+    const { production, stage } = yield* StageSettings;
+    const suffix = production ? "" : ` (${stage})`;
+
+    const product = yield* Stripe.Product("StarterProduct", {
+      name: `TurboStart Hosted T3 Code${suffix}`,
+      description:
+        "Unofficial managed cloud hosting for official T3 Code on Fly.io Sprites by Clutchd, LLC.",
+      unitLabel: "server",
+      statementDescriptor: "TURBOSTART CLOUD",
+      metadata: {
+        tier: "starter",
+        provider: "fly-sprite",
+      },
+    });
+
+    const monthlyPrice = yield* Stripe.Price("StarterMonthlyPrice", {
+      product,
+      currency: "usd",
+      unitAmount: MACHINE_TIER_SPECS.starter.monthlyPriceUsdCents,
+      recurring: {
+        interval: "month",
+        usageType: "licensed",
+      },
+      metadata: {
+        tier: "starter",
+      },
+    });
+
+    const webhook = yield* Stripe.WebhookEndpoint("BillingWebhook", {
+      url: Output.interpolate`${webhookBaseUrl}/api/webhooks/stripe`,
+      description: `TurboStart billing lifecycle webhook (${stage})`,
+      enabledEvents: [
+        "checkout.session.completed",
+        "customer.subscription.created",
+        "customer.subscription.updated",
+        "customer.subscription.deleted",
+        "invoice.payment_failed",
+      ],
+    });
+
+    return {
+      productId: product.id,
+      monthlyPriceId: monthlyPrice.id,
+      webhookId: webhook.id,
+      webhookSecret: webhook.secret,
+    };
+  });

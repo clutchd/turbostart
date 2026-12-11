@@ -2,36 +2,68 @@
   "$schema": "https://json.schemastore.org/package.json",
   "name": "turbostart",
   "private": true,
-  "description": "One-click cloud hosting for open-source AI tools on exe.dev — starting with hosted T3 Code.",
+  "description": "Open-source managed hosting control plane for official T3 Code on Fly.io Sprites and Cloudflare, wired with Alchemy v2.",
   "repository": {
     "type": "git",
     "url": "https://github.com/clutchd/turbostart"
   },
   "workspaces": [
+    "apps/*",
     "packages/*"
   ],
+  "type": "module",
   "scripts": {
     "build": "turbo run build",
-    "cli": "bun packages/provisioner/src/cli.ts",
-    "dev": "turbo run dev",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "dev": "alchemy dev",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "lint": "oxlint .",
     "test": "turbo run test",
-    "typecheck": "turbo run typecheck"
+    "turbostart": "bun packages/provisioner/src/cli.ts",
+    "typecheck": "turbo run typecheck && tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "catalog:",
+    "@alchemy.run/fly": "catalog:",
+    "@alchemy.run/stripe": "catalog:",
+    "@turbostart/core": "workspace:*",
+    "@turbostart/router": "workspace:*",
+    "alchemy": "catalog:",
+    "effect": "catalog:"
   },
   "devDependencies": {
-    "oxfmt": "0.72.0",
-    "oxlint": "1.87.0",
-    "turbo": "2.11.7",
+    "@cloudflare/workers-types": "catalog:",
+    "@effect/platform-bun": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@types/bun": "catalog:",
+    "oxfmt": "0.73.0",
+    "oxlint": "1.88.0",
+    "turbo": "2.11.9",
     "typescript": "catalog:"
+  },
+  "engines": {
+    "bun": "1.4.2"
   },
   "packageManager": "bun@1.4.2",
   "catalog": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@alchemy.run/fly": "2.0.0-beta.88",
+    "@alchemy.run/stripe": "2.0.0-beta.88",
+    "@cloudflare/workers-types": "5.20261016.1",
+    "@distilled.cloud/fly-io": "1.0.0-rc.18",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
     "@types/bun": "1.4.4",
     "@types/qrcode": "1.5.5",
-    "effect": "4.0.5",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1",
     "qrcode": "1.5.4",
     "typescript": "5.9.3"
-  }
+  },
+  "trustedDependencies": [
+    "esbuild",
+    "workerd"
+  ]
 }

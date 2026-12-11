@@ -1,4 +1,9 @@
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export const T3_SERVICE_NAME = "t3code";
+export const T3_SERVICE_PORT = 3773;
+export const T3_HEALTH_PATH = "/.well-known/t3/environment";
 
 export class T3OutputParseError extends Schema.TaggedError<T3OutputParseError>()(
   "T3.OutputParseError",
@@ -8,30 +13,44 @@ export class T3OutputParseError extends Schema.TaggedError<T3OutputParseError>()
   },
 ) {}
 
+export interface T3PairingCredential {
+  readonly id: string;
+  readonly credential: string;
+  readonly label?: string;
+  readonly scopes: ReadonlyArray<string>;
+  readonly expiresAt: string;
+  readonly pairUrl?: string;
+}
+
 export const T3PairingCredential = Schema.Struct({
   id: Schema.String,
   credential: Schema.String,
-  label: Schema.optionalKey(Schema.String),
+  label: Schema.optional(Schema.String),
   scopes: Schema.Array(Schema.String),
   expiresAt: Schema.String,
-  pairUrl: Schema.optionalKey(Schema.String),
+  pairUrl: Schema.optional(Schema.String),
 });
 
-export interface T3PairingCredential extends Schema.Schema.Type<typeof T3PairingCredential> {}
+export interface T3ConnectRequestResult {
+  readonly requestId?: string;
+  readonly status: string;
+  readonly code?: string;
+  readonly for?: string;
+  readonly expiresAt?: string;
+  readonly message?: string;
+}
 
 export const T3ConnectRequestResult = Schema.Struct({
-  requestId: Schema.optionalKey(Schema.String),
+  requestId: Schema.optional(Schema.String),
   status: Schema.String,
-  code: Schema.optionalKey(Schema.String),
-  for: Schema.optionalKey(Schema.String),
-  expiresAt: Schema.optionalKey(Schema.String),
-  message: Schema.optionalKey(Schema.String),
+  code: Schema.optional(Schema.String),
+  for: Schema.optional(Schema.String),
+  expiresAt: Schema.optional(Schema.String),
+  message: Schema.optional(Schema.String),
 });
 
-export interface T3ConnectRequestResult extends Schema.Schema.Type<typeof T3ConnectRequestResult> {}
-
 export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 export function buildMobileAppPairLink(pairUrl: string): string {
@@ -47,7 +66,7 @@ export function buildDirectPairUrl(baseUrl: string, token: string): string {
 
 export const parsePairingJson = Effect.fn("T3.parsePairingJson")(function* (raw: string) {
   const parsed = yield* Effect.try({
-    try: () => JSON.parse(raw),
+    try: () => JSON.parse(raw) as unknown,
     catch: (cause) =>
       new T3OutputParseError({
         command: "t3 auth pairing create --json",
@@ -69,7 +88,7 @@ export const parseConnectRequestJson = Effect.fn("T3.parseConnectRequestJson")(f
   raw: string,
 ) {
   const parsed = yield* Effect.try({
-    try: () => JSON.parse(raw),
+    try: () => JSON.parse(raw) as unknown,
     catch: (cause) =>
       new T3OutputParseError({
         command: "t3 connect --for --json",

@@ -1,59 +1,54 @@
-# TurboStart (`turbostart.dev`)
+# TurboStart
 
-One-click managed cloud hosting for open-source AI tools on `exe.dev` — built by Clutchd, LLC for normal people who just want things working on their phone in 60 seconds.
+Managed cloud hosting infrastructure for **official T3 Code** on Fly.io Sprites and Cloudflare, wired declaratively with [Alchemy v2](https://alchemy.run) and Effect v4.
 
-> **Attribution:** TurboStart is an independent, unofficial hosting service by Clutchd, LLC. T3 Code is MIT-licensed software by T3 Tools, Inc. (`pingdotgg/t3code`); TurboStart is not affiliated with or endorsed by T3 Tools, Inc.
+> **Unofficial hosting notice:** TurboStart is an independent, unofficial managed hosting service built by Clutchd, LLC for the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. Customers run official unmodified `t3` on isolated cloud VMs, manage their own updates, and pair with the official T3 Code mobile and desktop apps.
 
-## Structure
+## Why it's open source
 
-```text
-turbostart/
-├── blueprints/
-│   └── t3code/               # Blueprint #1: Official T3 Code server on exe.dev
-│       ├── setup.sh          # Idempotent VM bootstrap (t3 service, workspace, skills, BYO/managed LLMs)
-│       ├── Dockerfile        # Optional pre-baked exeuntu image for sub-5s boots
-│       ├── prompt.txt        # Native exe.dev Shelley recipe
-│       └── skills-template/  # Starter AGENTS.md template for company skill packs
-└── packages/
-    └── provisioner/          # Effect v4 exe.dev + Cloudflare DNS + T3 pairing/connect library & CLI
-```
+Every line of our edge proxy, provisioning script, and control plane is open so users and teams can audit that TurboStart never reads, logs, or harvests prompts, code, or provider credentials.
 
-## Quick Start
+## Stack
+
+- **Infrastructure as Code:** [Alchemy v2](https://alchemy.run) (`alchemy.run.ts`) managing Cloudflare DNS (`*.turbostart.dev`), Worker routes, KV edge routing, D1 control-plane database + SQL migrations, and optional Stripe Product/Price/Webhook resources.
+- **Customer Compute:** [Fly.io Sprites](https://sprites.dev) — isolated persistent Linux sandboxes that hibernate to `$0` when idle, wake in ~300ms on HTTP/WebSocket traffic, and support 300ms copy-on-write disk checkpoints for instant rollback.
+- **Edge Routing & Control Plane:** Cloudflare Worker (`apps/router`) proxying `https://<handle>.turbostart.dev` (HTTP + WebSockets) straight to each customer's Fly Sprite, with an organization-first D1 schema supporting both individual subscribers (1 VM) and business organizations (20–1,000+ managed VMs).
+
+## Quickstart
 
 ```bash
-bun install
 cp .env.example .env
-```
+# Fill in CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, and FLY_API_TOKEN
 
-### Dry-run a full user rollout (zero API calls)
+bun install
+bun run typecheck
+bun run test
 
-```bash
-bun run cli provision \
+# Deploy Cloudflare router, KV, D1 (+ migrations), and wildcard DNS
+bun run deploy -- --stage prod
+
+# Provision a hosted T3 Code instance (supports --dry-run)
+bun run turbostart provision \
   --handle jake \
-  --name "Jake's Cloud Box" \
+  --name "Jake Ops" \
   --email jake@citymechanical.com \
-  --domain turbostart.dev \
-  --providers byo \
-  --pairing both \
+  --org city-mechanical \
   --dry-run
 ```
 
-### One-time `*.turbostart.dev` wildcard TLS setup (`exe.dev` Work + Cloudflare)
+## Self-service recovery & maintenance
 
 ```bash
-bun run cli dns-setup --domain turbostart.dev
+bun run turbostart health     --handle jake
+bun run turbostart restart    --handle jake
+bun run turbostart update     --handle jake
+bun run turbostart checkpoint --handle jake --comment "before risky change"
+bun run turbostart snapshots  --handle jake
+bun run turbostart rollback   --handle jake --checkpoint v1
+bun run turbostart pair       --handle jake
+bun run turbostart teardown   --handle jake
 ```
 
-### Mint a scoped `exe.dev` API token
+## License
 
-Run inside `exe.dev` **Lobby** (or prefix with `ssh exe.dev` in your terminal):
-
-```sh
-ssh-key generate-api-key \
-  --label=turbostart \
-  --tag=turbostart \
-  --cmds=new,ls,ssh,rm,pause,resume,"share port","share set-public","share set-private","share add","share show","domain add","domain rm","domain ls" \
-  --exp=90d
-```
-
-Set `EXE_TOKEN`, `CLOUDFLARE_API_TOKEN`, and `CLOUDFLARE_ZONE_ID` in `.env`, then run `provision` without `--dry-run`.
+MIT — see [LICENSE](./LICENSE).

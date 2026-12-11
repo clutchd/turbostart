@@ -1,0 +1,152 @@
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import { TenantRouteRecord, routeKeyForHandle } from "@turbostart/core";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { handleControlRequest } from "./control-api.ts";
+import { ControlPlaneDb, RouterAdminSecret, TenantRoutes } from "./infra/resources.ts";
+import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
+import { buildUpstreamRequest, classifyHost, renderStatusPage } from "./routing.ts";
+
+const decodeRoute = Schema.decodeUnknownOption(TenantRouteRecord);
+
+const toEffectResponse = (webResponse: Response): HttpServerResponse.HttpServerResponse => {
+  // Preserve 101 Switching Protocols raw responses untouched so Cloudflare's WebSocket upgrade passes through.
+  if (webResponse.status === 101) {
+    return HttpServerResponse.setBody(
+      HttpServerResponse.empty({ status: 101 }),
+      HttpBody.raw(webResponse),
+    );
+  }
+  return HttpServerResponse.fromWeb(webResponse);
+};
+
+export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
+
+export const layer = Router.make(
+  StageSettings.pipe(
+    Effect.map(({ workerName, apiHost, attachLiveDomains }) => ({
+      name: workerName,
+      main: import.meta.filename,
+      compatibility: COMPATIBILITY,
+      ...(attachLiveDomains ? { domain: apiHost } : {}),
+    })),
+  ),
+  Effect.gen(function* () {
+    const { stage, baseDomain } = yield* StageSettings;
+    const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
+    const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
+    const randomAdminSecret = yield* RouterAdminSecret;
+    const adminSecret = yield* randomAdminSecret;
+    const stripeWebhookSecret = yield* Config.option(Config.Redacted("STRIPE_WEBHOOK_SECRET"));
+
+    return {
+      fetch: Effect.gen(function* () {
+        const request = yield* Cloudflare.Workers.Request;
+        const execCtx = yield* Cloudflare.Workers.WorkerExecutionContext;
+        const kv = yield* routesKv.raw;
+        const db = yield* controlDb.raw;
+        const adminToken = Redacted.value(yield* adminSecret);
+        const webhookSecret = Option.isSome(stripeWebhookSecret)
+          ? Redacted.value(stripeWebhookSecret.value)
+          : undefined;
+
+        const target = classifyHost(new URL(request.url).host, baseDomain);
+
+        if (target.kind === "control") {
+          const response = yield* Effect.promise(() =>
+            handleControlRequest(request, {
+              kv,
+              db,
+              adminToken,
+              stripeWebhookSecret: webhookSecret,
+              stage,
+              baseDomain,
+            }),
+          );
+          return toEffectResponse(response);
+        }
+
+        // Tenant edge reverse proxy: https://<handle>.turbostart.dev/* -> Fly Sprite
+        const rawRoute = yield* Effect.promise(() =>
+          kv.get(routeKeyForHandle(target.handle), "json"),
+        );
+        const parsedRoute = decodeRoute(rawRoute);
+
+        if (Option.isNone(parsedRoute)) {
+          return toEffectResponse(
+            renderStatusPage({
+              status: 404,
+              title: "Workspace not found",
+              message: `No hosted workspace is registered for ${target.handle}.${baseDomain}.`,
+              detail: "Check the URL or provision this handle from TurboStart.",
+            }),
+          );
+        }
+
+        const route = parsedRoute.value;
+        if (route.status === "suspended") {
+          return toEffectResponse(
+            renderStatusPage({
+              status: 402,
+              title: "Workspace paused",
+              message:
+                "This workspace is paused because its organization subscription is inactive.",
+              detail: `Organization: ${route.orgSlug}`,
+            }),
+          );
+        }
+
+        const startedAt = Date.now();
+        const upstreamRequest = buildUpstreamRequest(request, route.spriteUrl);
+
+        const upstreamResponse = yield* Effect.tryPromise({
+          try: () => fetch(upstreamRequest),
+          catch: (cause) => cause,
+        }).pipe(
+          Effect.catch((cause) => {
+            const detail = cause instanceof Error ? cause.message : String(cause);
+            const latencyMs = Date.now() - startedAt;
+            execCtx.raw.waitUntil(
+              db
+                .prepare(
+                  "INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at) VALUES (?, ?, 'proxy_error', 502, ?, ?, ?)",
+                )
+                .bind(
+                  crypto.randomUUID(),
+                  route.handle,
+                  latencyMs,
+                  detail,
+                  new Date().toISOString(),
+                )
+                .run()
+                .catch(() => undefined),
+            );
+            return Effect.succeed(
+              renderStatusPage({
+                status: 502,
+                title: "Workspace is waking up",
+                message:
+                  "Your cloud workspace did not answer yet. Refresh in a few seconds, or use TurboStart recovery to restart T3 Code.",
+                detail: `Sprite: ${route.spriteName}`,
+              }),
+            );
+          }),
+        );
+
+        return toEffectResponse(upstreamResponse);
+      }),
+    };
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(Cloudflare.KV.ReadWriteNamespaceBinding, Cloudflare.D1.QueryDatabaseBinding),
+    ),
+  ),
+);
+
+export default layer;

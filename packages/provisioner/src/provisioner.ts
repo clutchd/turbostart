@@ -1,251 +1,532 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { Effect } from "effect";
-import { DnsClient, type DnsApiError } from "./dns";
-import { ExeClient, type ExeError } from "./exe";
+import { readFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+  InvalidHandleError,
+  type MachineTier,
+  spriteNameForHandle,
+  validateHandle,
+} from "@turbostart/core";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { RouterClient, type RouterClientError } from "./router-client.ts";
+import { type SpriteCheckpoint, SpritesApiError, SpritesClient } from "./sprites.ts";
+import {
+  OFFICIAL_MOBILE_APPS,
+  T3_HEALTH_PATH,
+  T3_SERVICE_NAME,
+  T3_SERVICE_PORT,
+  type T3ConnectRequestResult,
+  type T3OutputParseError,
   buildDirectPairUrl,
   buildMobileAppPairLink,
   parseConnectRequestJson,
   parsePairingJson,
   shellQuote,
-  type T3ConnectRequestResult,
-  type T3OutputParseError,
-} from "./t3";
+} from "./t3.ts";
 
-export type ProviderMode = "byo" | "managed";
-export type PairingStrategy = "direct" | "connect" | "both";
+const BLUEPRINT_DIR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../../../blueprints/t3code",
+);
+const SETUP_SCRIPT_LOCAL = resolve(BLUEPRINT_DIR, "setup.sh");
+const DEFAULT_AGENTS_MD_LOCAL = resolve(BLUEPRINT_DIR, "skills-template/AGENTS.md");
+const REMOTE_SETUP_PATH = "/home/sprite/.turbostart/setup.sh";
 
-export interface ProvisionUserInput {
-  /** Short URL-safe handle, e.g. `jake` -> VM `t3-jake` & optional `jake.<baseDomain>`. */
+export class ProvisionerExecError extends Schema.TaggedError<ProvisionerExecError>()(
+  "Provisioner.ExecError",
+  {
+    step: Schema.String,
+    spriteName: Schema.String,
+    exitCode: Schema.Number,
+    stderr: Schema.String,
+  },
+) {}
+
+export interface ProvisionRequest {
   readonly handle: string;
   readonly displayName: string;
-  readonly email: string;
-  readonly providerMode: ProviderMode;
-  readonly pairingStrategy: PairingStrategy;
-  readonly image?: string;
-  readonly pool?: string;
-  readonly customBaseDomain?: string;
+  readonly userEmail: string;
+  readonly orgSlug?: string;
+  readonly machineTier?: MachineTier;
+  readonly baseDomain?: string;
   readonly skillsRepo?: string;
   readonly installExecutor?: boolean;
+  readonly requestT3Connect?: boolean;
+  readonly pairingTtl?: string;
+  readonly registerInOrg?: boolean;
+  readonly bypassBilling?: boolean;
 }
 
-export interface DirectPairingBundle {
-  readonly pairingId: string;
-  readonly token: string;
-  readonly expiresAt: string;
-  readonly browserPairUrl: string;
-  readonly mobileDeepLink: string;
+export interface ProvisionResult {
+  readonly handle: string;
+  readonly orgSlug: string;
+  readonly spriteName: string;
+  readonly spriteUrl: string;
+  readonly publicUrl: string;
+  readonly baselineCheckpointId: string;
+  readonly t3Version: string;
+  readonly pairing: {
+    readonly pairUrl: string;
+    readonly mobileAppLink: string;
+    readonly expiresAt: string;
+    readonly credentialId: string;
+  };
+  readonly t3Connect?: T3ConnectRequestResult;
+  readonly apps: typeof OFFICIAL_MOBILE_APPS;
 }
 
-export interface ProvisionUserResult {
-  readonly vmName: string;
-  readonly exeHostname: string;
-  readonly friendlyUrl: string;
-  readonly customDomain?: string;
-  readonly previewUrl: string;
-  readonly engineVersion: string;
-  readonly providerMode: ProviderMode;
-  readonly directPairing?: DirectPairingBundle;
-  readonly connectRequest?: T3ConnectRequestResult;
-  readonly dryRun: boolean;
+export interface HealthReport {
+  readonly handle: string;
+  readonly spriteName: string;
+  readonly spriteStatus: "cold" | "warm" | "running" | "missing";
+  readonly t3Healthy: boolean;
+  readonly latencyMs: number;
+  readonly detail?: string;
 }
 
-export type ProvisionError = ExeError | DnsApiError | T3OutputParseError;
+export type ProvisionerError =
+  | InvalidHandleError
+  | SpritesApiError
+  | RouterClientError
+  | ProvisionerExecError
+  | T3OutputParseError;
 
-export function sanitizeHandle(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32);
-  return cleaned.length > 0 ? cleaned : "user";
-}
-
-export function vmNameForHandle(handle: string): string {
-  return `t3-${sanitizeHandle(handle)}`.slice(0, 48).replace(/-+$/, "");
-}
-
-function loadBlueprintSetupScript(): string {
-  const path = resolve(import.meta.dir, "../../../blueprints/t3code/setup.sh");
-  return readFileSync(path, "utf8");
-}
-
-function wrapSetupWithEnv(baseScript: string, env: Record<string, string>): string {
-  const exports = Object.entries(env)
-    .filter(([, value]) => value.length > 0)
-    .map(([key, value]) => `export ${key}=${shellQuote(value)}`)
-    .join("\n");
-  return `#!/usr/bin/env bash\nset -euo pipefail\n${exports}\n${baseScript}`;
-}
-
-export const provisionUserServer = Effect.fn("Provisioner.provisionUserServer")(function* (
-  input: ProvisionUserInput,
-): Effect.fn.Return<ProvisionUserResult, ProvisionError, ExeClient | DnsClient> {
-  const exe = yield* ExeClient;
-  const dns = yield* DnsClient;
-
-  const handle = sanitizeHandle(input.handle);
-  const vmName = vmNameForHandle(handle);
-  const exeHostname = `${vmName}.exe.xyz`;
-  const image = input.image?.trim() || "exeuntu26";
-
-  // 1. Create the exe.dev VM
-  const createFlags = [`--name=${vmName}`, `--image=${image}`];
-  if (input.pool?.trim()) {
-    createFlags.push(`--pool=${input.pool.trim()}`);
-  }
-  yield* exe.execControl(`new ${createFlags.join(" ")}`);
-
-  // 2. Run the idempotent blueprint/setup.sh on the VM
-  const setupScript = wrapSetupWithEnv(loadBlueprintSetupScript(), {
-    DISPLAY_NAME: input.displayName.trim() || `${handle}'s T3 Code`,
-    PROVIDER_MODE: input.providerMode,
-    GIT_USER_NAME: input.displayName.trim() || handle,
-    GIT_USER_EMAIL: input.email.trim(),
-    SKILLS_REPO: input.skillsRepo?.trim() ?? "",
-    INSTALL_EXECUTOR: input.installExecutor ? "1" : "0",
+const resolveValidHandle = (rawHandle: string) =>
+  Effect.suspend(() => {
+    const check = validateHandle(rawHandle);
+    return check.ok
+      ? Effect.succeed(check.handle)
+      : Effect.fail(new InvalidHandleError({ handle: rawHandle, reason: check.reason }));
   });
-  const boot = yield* exe.execVmBash(vmName, setupScript);
-  const engineVersion = boot.stdout.trim().split(/\r?\n/).at(-1)?.trim() || "installed";
 
-  // 3. Configure HTTPS routing (+ friendly custom domain on your domain if enabled)
-  const usePublicDirect =
-    input.pairingStrategy === "direct" ||
-    input.pairingStrategy === "both" ||
-    Boolean(input.customBaseDomain?.trim());
-
-  let customDomain: string | undefined;
-  let friendlyUrl = `https://${exeHostname}:3773`;
-
-  if (usePublicDirect) {
-    yield* exe.execControl(`share port ${vmName} 3773`);
-    yield* exe.execControl(`share set-public ${vmName}`);
-    friendlyUrl = `https://${exeHostname}`;
-
-    if (input.customBaseDomain?.trim()) {
-      const domain = `${handle}.${input.customBaseDomain.trim().replace(/^\.+/, "")}`;
-      yield* dns.upsertExeCname({ fqdn: domain, targetExeHost: exeHostname });
-      yield* exe.execControl(`domain add --wildcard ${vmName} ${domain}`);
-      customDomain = domain;
-      friendlyUrl = `https://${domain}`;
+const runCheckedExec = (input: {
+  readonly step: string;
+  readonly spriteName: string;
+  readonly cmd: ReadonlyArray<string>;
+  readonly env?: ReadonlyArray<string>;
+}) =>
+  Effect.gen(function* () {
+    const sprites = yield* SpritesClient;
+    const result = yield* sprites.exec({
+      name: input.spriteName,
+      cmd: input.cmd,
+      env: input.env,
+    });
+    if (result.exitCode !== 0) {
+      return yield* new ProvisionerExecError({
+        step: input.step,
+        spriteName: input.spriteName,
+        exitCode: result.exitCode,
+        stderr: result.stderr || result.stdout,
+      });
     }
+    return result.stdout.trim();
+  });
+
+const installT3SpriteService = (spriteName: string) =>
+  Effect.gen(function* () {
+    const sprites = yield* SpritesClient;
+    yield* sprites.putService({
+      name: spriteName,
+      serviceName: T3_SERVICE_NAME,
+      cmd: "bash",
+      args: [
+        "-lc",
+        `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
+      ],
+      dir: "/home/sprite/workspace",
+      httpPort: T3_SERVICE_PORT,
+    });
+  });
+
+/**
+ * Provision an isolated Fly.io Sprite running official T3 Code, take a baseline
+ * recovery checkpoint, register its `<handle>.turbostart.dev` edge route, and
+ * mint pairing credentials for the official T3 Code mobile/desktop app.
+ */
+export const provisionInstance = Effect.fn("Provisioner.provisionInstance")(function* (
+  req: ProvisionRequest,
+) {
+  const startedAt = Date.now();
+  const handle = yield* resolveValidHandle(req.handle);
+  const orgSlug = req.orgSlug ?? handle;
+  const machineTier = req.machineTier ?? "starter";
+  const baseDomain = req.baseDomain ?? "turbostart.dev";
+  const spriteName = spriteNameForHandle(handle);
+  const publicUrl = `https://${handle}.${baseDomain}`;
+
+  const sprites = yield* SpritesClient;
+  const router = yield* RouterClient;
+
+  // 1. Create or adopt the Fly Sprite with org + handle ownership labels.
+  const sprite = yield* sprites.ensureSprite({
+    name: spriteName,
+    labels: [
+      "managed-by=turbostart",
+      `turbostart.org=${orgSlug}`,
+      `turbostart.handle=${handle}`,
+      `turbostart.tier=${machineTier}`,
+    ],
+  });
+
+  // 2. Upload blueprint setup script and friendly default AGENTS.md.
+  const setupScript = yield* Effect.tryPromise({
+    try: () => readFile(SETUP_SCRIPT_LOCAL, "utf8"),
+    catch: (cause) =>
+      new SpritesApiError({
+        operation: "readSetupScript",
+        spriteName,
+        detail: cause instanceof Error ? cause.message : String(cause),
+      }),
+  });
+  yield* sprites.writeFile({
+    name: sprite.name,
+    path: REMOTE_SETUP_PATH,
+    content: setupScript,
+    mode: "0755",
+  });
+
+  if (!req.skillsRepo) {
+    const agentsMd = yield* Effect.tryPromise({
+      try: () => readFile(DEFAULT_AGENTS_MD_LOCAL, "utf8"),
+      catch: () => "",
+    }).pipe(Effect.orElseSucceed(() => ""));
+    if (agentsMd.length > 0) {
+      yield* sprites.writeFile({
+        name: sprite.name,
+        path: "/home/sprite/workspace/AGENTS.md",
+        content: agentsMd,
+        mode: "0644",
+      });
+    }
+  }
+
+  // 3. Run idempotent official T3 Code bootstrap inside the Sprite.
+  const t3Version = yield* runCheckedExec({
+    step: "bootstrap-t3code",
+    spriteName: sprite.name,
+    cmd: ["bash", REMOTE_SETUP_PATH],
+    env: [
+      `DISPLAY_NAME=${req.displayName}`,
+      `PUBLIC_URL=${publicUrl}`,
+      `GIT_USER_NAME=${req.displayName}`,
+      `GIT_USER_EMAIL=${req.userEmail}`,
+      `SKILLS_REPO=${req.skillsRepo ?? ""}`,
+      `INSTALL_EXECUTOR=${req.installExecutor ? "1" : "0"}`,
+      `T3_PORT=${T3_SERVICE_PORT}`,
+    ],
+  });
+
+  // 4. Register official `t3 serve` as a Fly Sprite HTTP service on port 3773.
+  yield* installT3SpriteService(sprite.name);
+
+  // 5. Wait for T3 Code to answer its local health endpoint.
+  yield* runCheckedExec({
+    step: "wait-for-t3-health",
+    spriteName: sprite.name,
+    cmd: [
+      "bash",
+      "-lc",
+      `for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 1; done; exit 1`,
+    ],
+  });
+
+  // 6. Snapshot a clean 300ms baseline checkpoint so the user can always roll back.
+  const checkpoint = yield* sprites.createCheckpoint({
+    name: sprite.name,
+    comment: `baseline (${t3Version || "t3"})`,
+  });
+
+  // 7. Register the <handle>.turbostart.dev route in Cloudflare KV (and D1 when org-backed).
+  if (req.registerInOrg) {
+    yield* router.registerOrgInstance({
+      orgSlug,
+      handle,
+      displayName: req.displayName,
+      ownerEmail: req.userEmail,
+      spriteName: sprite.name,
+      spriteUrl: sprite.url,
+      machineTier,
+      lastCheckpointId: checkpoint.id,
+      t3Version,
+      bypassBilling: req.bypassBilling,
+    });
   } else {
-    // Keep VM completely private behind exe.dev SSO + T3 Connect relay
-    yield* exe.execControl(`share add ${vmName} ${input.email.trim()}`);
-  }
-
-  // 4. Generate direct pairing link + mobile deep link (`t3code://pair?...`)
-  let directPairing: DirectPairingBundle | undefined;
-  if (input.pairingStrategy === "direct" || input.pairingStrategy === "both") {
-    directPairing = yield* mintPairing({
-      vmName,
-      publicBaseUrl: friendlyUrl,
-      label: `${input.displayName.trim() || handle} Phone`,
-      ttl: "30m",
+    yield* router.upsertRoute({
+      handle,
+      orgSlug,
+      spriteName: sprite.name,
+      spriteUrl: sprite.url,
+      status: "active",
     });
   }
 
-  // 5. Optionally enroll via T3 Connect (`t3 connect --for <email> --json`)
-  let connectRequest: T3ConnectRequestResult | undefined;
-  if (input.pairingStrategy === "connect" || input.pairingStrategy === "both") {
-    connectRequest = yield* requestT3Connect({
-      vmName,
-      email: input.email.trim(),
-    });
-  }
+  // 8. Mint pairing link for the official T3 Code iOS/Android/Desktop app.
+  const pairing = yield* createPairing({
+    handle,
+    baseDomain,
+    ttl: req.pairingTtl,
+    label: "TurboStart onboarding",
+    userEmail: req.requestT3Connect ? req.userEmail : undefined,
+  });
+
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "provision",
+      statusCode: 200,
+      latencyMs: Date.now() - startedAt,
+      detail: `tier=${machineTier} checkpoint=${checkpoint.id}`,
+    })
+    .pipe(Effect.ignore);
 
   return {
-    vmName,
-    exeHostname,
-    friendlyUrl,
-    customDomain,
-    previewUrl: `https://${exeHostname}:8000`,
-    engineVersion,
-    providerMode: input.providerMode,
-    directPairing,
-    connectRequest,
-    dryRun: exe.mode === "dry-run",
-  };
+    handle,
+    orgSlug,
+    spriteName: sprite.name,
+    spriteUrl: sprite.url,
+    publicUrl,
+    baselineCheckpointId: checkpoint.id,
+    t3Version,
+    pairing: pairing.pairing,
+    t3Connect: pairing.t3Connect,
+    apps: OFFICIAL_MOBILE_APPS,
+  } satisfies ProvisionResult;
 });
 
-export const mintPairing = Effect.fn("Provisioner.mintPairing")(function* (input: {
-  readonly vmName: string;
-  readonly publicBaseUrl: string;
-  readonly label: string;
+/** Mint a fresh pairing QR link (and optional `t3 connect` code) for an existing instance. */
+export const createPairing = Effect.fn("Provisioner.createPairing")(function* (input: {
+  readonly handle: string;
+  readonly baseDomain?: string;
   readonly ttl?: string;
-}): Effect.fn.Return<DirectPairingBundle, ExeError | T3OutputParseError, ExeClient> {
-  const exe = yield* ExeClient;
+  readonly label?: string;
+  readonly userEmail?: string;
+}) {
+  const handle = yield* resolveValidHandle(input.handle);
+  const spriteName = spriteNameForHandle(handle);
+  const publicUrl = `https://${handle}.${input.baseDomain ?? "turbostart.dev"}`;
   const ttl = input.ttl ?? "30m";
-  const script = `#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-t3 auth pairing create --base-url ${shellQuote(input.publicBaseUrl)} --ttl ${shellQuote(ttl)} --label ${shellQuote(input.label)} --json
-`;
-  const res = yield* exe.execVmBash(input.vmName, script);
-  const parsed = yield* parsePairingJson(res.stdout);
-  const browserPairUrl =
-    parsed.pairUrl ?? buildDirectPairUrl(input.publicBaseUrl, parsed.credential);
+  const label = input.label ?? "TurboStart device pairing";
+
+  const pairingStdout = yield* runCheckedExec({
+    step: "mint-pairing-token",
+    spriteName,
+    cmd: [
+      "bash",
+      "-lc",
+      `export PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(publicUrl)} --ttl ${shellQuote(ttl)} --label ${shellQuote(label)} --json`,
+    ],
+  });
+  const credential = yield* parsePairingJson(pairingStdout);
+  const pairUrl = credential.pairUrl ?? buildDirectPairUrl(publicUrl, credential.credential);
+  const mobileAppLink = buildMobileAppPairLink(pairUrl);
+
+  let t3Connect: T3ConnectRequestResult | undefined;
+  if (input.userEmail) {
+    const connectStdout = yield* runCheckedExec({
+      step: "request-t3-connect",
+      spriteName,
+      cmd: [
+        "bash",
+        "-lc",
+        `export PATH="$HOME/.local/bin:$PATH"; t3 connect --for ${shellQuote(input.userEmail)} --json`,
+      ],
+    });
+    t3Connect = yield* parseConnectRequestJson(connectStdout);
+  }
 
   return {
-    pairingId: parsed.id,
-    token: parsed.credential,
-    expiresAt: parsed.expiresAt,
-    browserPairUrl,
-    mobileDeepLink: buildMobileAppPairLink(browserPairUrl),
+    handle,
+    spriteName,
+    publicUrl,
+    pairing: {
+      pairUrl,
+      mobileAppLink,
+      expiresAt: credential.expiresAt,
+      credentialId: credential.id,
+    },
+    t3Connect,
+    apps: OFFICIAL_MOBILE_APPS,
   };
 });
 
-export const requestT3Connect = Effect.fn("Provisioner.requestT3Connect")(function* (input: {
-  readonly vmName: string;
-  readonly email: string;
-}): Effect.fn.Return<T3ConnectRequestResult, ExeError | T3OutputParseError, ExeClient> {
-  const exe = yield* ExeClient;
-  const script = `#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-t3 connect --for ${shellQuote(input.email)} --json
-`;
-  const res = yield* exe.execVmBash(input.vmName, script);
-  return yield* parseConnectRequestJson(res.stdout);
-});
+/** Check Sprite status and probe T3 Code's `/.well-known/t3/environment` health endpoint. */
+export const healthCheck = Effect.fn("Provisioner.healthCheck")(function* (rawHandle: string) {
+  const startedAt = Date.now();
+  const handle = yield* resolveValidHandle(rawHandle);
+  const spriteName = spriteNameForHandle(handle);
+  const sprites = yield* SpritesClient;
+  const router = yield* RouterClient;
 
-export const updateServer = Effect.fn("Provisioner.updateServer")(function* (vmName: string) {
-  const exe = yield* ExeClient;
-  const script = `#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-t3 update --yes
-if command -v exeuntu >/dev/null 2>&1; then
-  sudo exeuntu update claude || true
-  sudo exeuntu update codex || true
-fi
-t3 service restart
-t3 --version || echo "updated"
-`;
-  const res = yield* exe.execVmBash(vmName, script);
-  return { version: res.stdout.trim().split(/\r?\n/).at(-1)?.trim() || "updated" };
-});
-
-export const pauseServer = Effect.fn("Provisioner.pauseServer")(function* (vmName: string) {
-  const exe = yield* ExeClient;
-  yield* exe.execControl(`pause ${vmName}`);
-});
-
-export const resumeServer = Effect.fn("Provisioner.resumeServer")(function* (vmName: string) {
-  const exe = yield* ExeClient;
-  yield* exe.execControl(`resume ${vmName}`);
-});
-
-export const destroyServer = Effect.fn("Provisioner.destroyServer")(function* (input: {
-  readonly vmName: string;
-  readonly customDomain?: string;
-}) {
-  const exe = yield* ExeClient;
-  const dns = yield* DnsClient;
-  if (input.customDomain?.trim()) {
-    yield* dns.deleteCname(input.customDomain.trim());
+  const sprite = yield* sprites.getSprite(spriteName);
+  if (!sprite) {
+    return {
+      handle,
+      spriteName,
+      spriteStatus: "missing",
+      t3Healthy: false,
+      latencyMs: Date.now() - startedAt,
+      detail: "Sprite not found on Fly.io",
+    } satisfies HealthReport;
   }
-  yield* exe.execControl(`rm ${input.vmName}`);
+
+  const probe = yield* sprites.exec({
+    name: sprite.name,
+    cmd: ["bash", "-lc", `curl -fsS http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}`],
+  });
+  const latencyMs = Date.now() - startedAt;
+  const t3Healthy = probe.exitCode === 0;
+
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "health_check",
+      statusCode: t3Healthy ? 200 : 503,
+      latencyMs,
+      detail: `sprite=${sprite.status}`,
+    })
+    .pipe(Effect.ignore);
+
+  return {
+    handle,
+    spriteName: sprite.name,
+    spriteStatus: sprite.status,
+    t3Healthy,
+    latencyMs,
+    detail: t3Healthy ? undefined : probe.stderr || "T3 Code did not answer health probe",
+  } satisfies HealthReport;
+});
+
+/** Self-service recovery: restart the `t3code` process inside the Sprite and re-verify health. */
+export const restartT3 = Effect.fn("Provisioner.restartT3")(function* (rawHandle: string) {
+  const startedAt = Date.now();
+  const handle = yield* resolveValidHandle(rawHandle);
+  const spriteName = spriteNameForHandle(handle);
+  const sprites = yield* SpritesClient;
+  const router = yield* RouterClient;
+
+  yield* sprites
+    .restartService({ name: spriteName, serviceName: T3_SERVICE_NAME })
+    .pipe(Effect.catch(() => installT3SpriteService(spriteName)));
+
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "restart",
+      statusCode: 200,
+      latencyMs: Date.now() - startedAt,
+    })
+    .pipe(Effect.ignore);
+
+  return yield* healthCheck(handle);
+});
+
+/** Self-service update: run official `t3 update --yes` inside the Sprite and restart T3 Code. */
+export const updateT3 = Effect.fn("Provisioner.updateT3")(function* (rawHandle: string) {
+  const startedAt = Date.now();
+  const handle = yield* resolveValidHandle(rawHandle);
+  const spriteName = spriteNameForHandle(handle);
+  const router = yield* RouterClient;
+
+  const output = yield* runCheckedExec({
+    step: "update-t3code",
+    spriteName,
+    cmd: ["bash", "-lc", 'export PATH="$HOME/.local/bin:$PATH"; t3 update --yes && t3 --version'],
+  });
+
+  const health = yield* restartT3(handle);
+
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "update",
+      statusCode: health.t3Healthy ? 200 : 503,
+      latencyMs: Date.now() - startedAt,
+      detail: output.slice(0, 200),
+    })
+    .pipe(Effect.ignore);
+
+  return { handle, spriteName, output, health };
+});
+
+/** Self-service snapshot: take a 300ms copy-on-write disk checkpoint before risky changes. */
+export const createSnapshot = Effect.fn("Provisioner.createSnapshot")(function* (input: {
+  readonly handle: string;
+  readonly comment?: string;
+}) {
+  const handle = yield* resolveValidHandle(input.handle);
+  const spriteName = spriteNameForHandle(handle);
+  const sprites = yield* SpritesClient;
+  const router = yield* RouterClient;
+
+  const checkpoint = yield* sprites.createCheckpoint({
+    name: spriteName,
+    comment: input.comment ?? `manual snapshot ${new Date().toISOString()}`,
+  });
+
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "checkpoint",
+      statusCode: 200,
+      detail: `checkpoint=${checkpoint.id}`,
+    })
+    .pipe(Effect.ignore);
+
+  return { handle, spriteName, checkpoint };
+});
+
+/** List available recovery checkpoints for a customer instance. */
+export const listSnapshots = Effect.fn("Provisioner.listSnapshots")(function* (rawHandle: string) {
+  const handle = yield* resolveValidHandle(rawHandle);
+  const spriteName = spriteNameForHandle(handle);
+  const sprites = yield* SpritesClient;
+  const checkpoints: ReadonlyArray<SpriteCheckpoint> = yield* sprites.listCheckpoints(spriteName);
+  return { handle, spriteName, checkpoints };
+});
+
+/**
+ * Self-service "unfuck yourself" rollback: rewind the Sprite disk to a known-good
+ * checkpoint (e.g. `baseline`), restart T3 Code, and verify health.
+ */
+export const rollbackSnapshot = Effect.fn("Provisioner.rollbackSnapshot")(function* (input: {
+  readonly handle: string;
+  readonly checkpointId: string;
+}) {
+  const startedAt = Date.now();
+  const handle = yield* resolveValidHandle(input.handle);
+  const spriteName = spriteNameForHandle(handle);
+  const sprites = yield* SpritesClient;
+  const router = yield* RouterClient;
+
+  yield* sprites.restoreCheckpoint({ name: spriteName, checkpointId: input.checkpointId });
+  const health = yield* restartT3(handle);
+
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "rollback",
+      statusCode: health.t3Healthy ? 200 : 503,
+      latencyMs: Date.now() - startedAt,
+      detail: `restored=${input.checkpointId}`,
+    })
+    .pipe(Effect.ignore);
+
+  return { handle, spriteName, restoredCheckpointId: input.checkpointId, health };
+});
+
+/** Remove the edge route and permanently delete the Fly Sprite. */
+export const teardownInstance = Effect.fn("Provisioner.teardownInstance")(function* (
+  rawHandle: string,
+) {
+  const handle = yield* resolveValidHandle(rawHandle);
+  const spriteName = spriteNameForHandle(handle);
+  const sprites = yield* SpritesClient;
+  const router = yield* RouterClient;
+
+  yield* router.deleteRoute(handle).pipe(Effect.ignore);
+  yield* sprites.deleteSprite(spriteName);
+  yield* router
+    .recordHealthEvent(handle, {
+      eventType: "teardown",
+      statusCode: 200,
+    })
+    .pipe(Effect.ignore);
+
+  return { handle, spriteName, deleted: true as const };
 });

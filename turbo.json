@@ -1,23 +1,28 @@
 {
   "$schema": "https://turborepo.dev/schema.json",
   "globalEnv": [
-    "CUSTOM_BASE_DOMAIN",
+    "ALCHEMY_STAGE",
     "DEFAULT_SKILLS_REPO",
-    "EXE_IMAGE",
-    "EXE_POOL",
-    "EXE_VM_TAG",
     "INSTALL_EXECUTOR",
-    "NEXT_PUBLIC_*",
-    "NODE_ENV"
+    "NODE_ENV",
+    "TURBOSTART_DOMAIN",
+    "TURBOSTART_ZONE_ID"
   ],
-  "globalPassThroughEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ZONE_ID", "EXE_TOKEN"],
+  "globalPassThroughEnv": [
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_API_TOKEN",
+    "FLY_API_TOKEN",
+    "ROUTER_ADMIN_TOKEN",
+    "STRIPE_API_KEY",
+    "STRIPE_WEBHOOK_SECRET",
+    "TURBOSTART_API_URL"
+  ],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+      "outputs": ["dist/**"]
     },
     "dev": {
-      "dependsOn": ["^build"],
       "cache": false,
       "persistent": true
     },

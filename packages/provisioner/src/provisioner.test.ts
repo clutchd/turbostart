@@ -1,149 +1,140 @@
 import { describe, expect, test } from "bun:test";
-import { Effect, Layer } from "effect";
-import { makeCloudflareDnsLayer, makeDnsNoopLayer } from "./dns";
-import { encodeRemoteBash, makeExeDryRunLayer, makeExeLiveLayer, parseNdjsonOutput } from "./exe";
-import { destroyServer, provisionUserServer, sanitizeHandle, vmNameForHandle } from "./provisioner";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import {
+  createSnapshot,
+  healthCheck,
+  provisionInstance,
+  restartT3,
+  rollbackSnapshot,
+  teardownInstance,
+  updateT3,
+} from "./provisioner.ts";
+import { RouterClient, RouterClientDryRun } from "./router-client.ts";
+import { SpritesClient, SpritesClientDryRun } from "./sprites.ts";
 
-describe("@turbostart/provisioner blueprint & provisioner", () => {
-  test("sanitizes user handles into DNS-safe exe.dev VM names", () => {
-    expect(sanitizeHandle("Jake's Ops!")).toBe("jake-s-ops");
-    expect(vmNameForHandle("Jake")).toBe("t3-jake");
-  });
+const dryLayer = Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun);
 
-  test("parses exe.dev NDJSON streams including 30s blank keepalives", async () => {
-    const raw = [
-      `{"stdout":"${Buffer.from("ready\n").toString("base64")}"}`,
-      "",
-      `{"stderr":"${Buffer.from("note\n").toString("base64")}"}`,
-      `{"exit_code":0}`,
-    ].join("\n");
+describe("TurboStart Fly Sprites provisioner", () => {
+  test("provisions Sprite, takes baseline checkpoint, registers route, and mints official T3 pairing link", async () => {
+    const recordedRoutes: Array<{ handle: string; orgSlug: string; spriteUrl: string }> = [];
+    const recordedEvents: Array<string> = [];
 
-    const parsed = await Effect.runPromise(parseNdjsonOutput(raw));
-    expect(parsed).toEqual({ stdout: "ready\n", stderr: "note\n", exitCode: 0 });
-  });
-
-  test("base64-encodes multi-line setup scripts cleanly across two shell layers", () => {
-    const cmd = encodeRemoteBash("t3-jake", "echo 'hi'\n");
-    expect(cmd.startsWith('ssh t3-jake "echo ')).toBe(true);
-    expect(cmd.endsWith(' | base64 -d | bash -euo pipefail"')).toBe(true);
-  });
-
-  test("provisions VM, DNS-only Cloudflare CNAME, wildcard domain, and both pairing methods", async () => {
-    const exeCalls: string[] = [];
-    const cfBodies: Array<{ method: string; url: string; body: string | null }> = [];
-
-    const mockExeFetch: typeof fetch = Object.assign(
-      async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        const body = String(init?.body ?? "");
-        exeCalls.push(body);
-
-        if (body.startsWith("ssh t3-jake")) {
-          const b64 = body.match(/echo ([A-Za-z0-9+/=]+) \|/)?.[1] ?? "";
-          const script = Buffer.from(b64, "base64").toString("utf8");
-          let out = "0.1.15\n";
-          if (script.includes("t3 auth pairing create")) {
-            out = JSON.stringify({
-              id: "pair_1",
-              credential: "tok_abc123",
-              label: "Jake Phone",
-              scopes: ["orchestration:operate"],
-              expiresAt: "2026-12-12T00:00:00.000Z",
-              pairUrl: "https://jake.t3host.dev/pair#token=tok_abc123",
-            });
-          } else if (script.includes("t3 connect --for")) {
-            out = JSON.stringify({
-              requestId: "req_1",
-              status: "pending",
-              code: "K4M9-PQ2R",
-              for: "j***@citymechanical.com",
-              expiresAt: "2026-12-18T00:00:00.000Z",
-            });
-          }
-          const ndjson = [
-            `{"stdout":"${Buffer.from(out).toString("base64")}"}`,
-            `{"exit_code":0}`,
-          ].join("\n");
-          return new Response(ndjson, { status: 200 });
-        }
-
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      },
-      { preconnect: fetch.preconnect },
-    );
-
-    const mockCfFetch: typeof fetch = Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        const url = String(input);
-        const method = init?.method ?? "GET";
-        const body = typeof init?.body === "string" ? init.body : null;
-        cfBodies.push({ method, url, body });
-
-        if (method === "GET") {
-          return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ success: true, result: { id: "cf_rec_1" } }), {
-          status: 200,
-        });
-      },
-      { preconnect: fetch.preconnect },
-    );
-
-    const layer = Layer.merge(
-      makeExeLiveLayer({ token: "exe1.test", fetchImpl: mockExeFetch }),
-      makeCloudflareDnsLayer({ apiToken: "cf_tok", zoneId: "zone_1", fetchImpl: mockCfFetch }),
+    const spyRouter = Layer.succeed(
+      RouterClient,
+      RouterClient.of({
+        upsertRoute: (input) => {
+          recordedRoutes.push({
+            handle: input.handle,
+            orgSlug: input.orgSlug,
+            spriteUrl: input.spriteUrl,
+          });
+          return Effect.succeed({
+            handle: input.handle,
+            orgSlug: input.orgSlug,
+            spriteName: input.spriteName,
+            spriteUrl: input.spriteUrl,
+            status: "active",
+            updatedAt: new Date().toISOString(),
+          });
+        },
+        deleteRoute: () => Effect.void,
+        registerOrgInstance: () => Effect.void,
+        recordHealthEvent: (_handle, event) => {
+          recordedEvents.push(event.eventType);
+          return Effect.void;
+        },
+      }),
     );
 
     const result = await Effect.runPromise(
-      provisionUserServer({
-        handle: "jake",
-        displayName: "Jake",
-        email: "jake@citymechanical.com",
-        providerMode: "byo",
-        pairingStrategy: "both",
-        customBaseDomain: "t3host.dev",
-      }).pipe(Effect.provide(layer)),
+      provisionInstance({
+        handle: "Jake_Ops",
+        displayName: "Jake Ops",
+        userEmail: "jake@citymechanical.com",
+        orgSlug: "city-mechanical",
+        requestT3Connect: true,
+      }).pipe(Effect.provide(Layer.mergeAll(SpritesClientDryRun, spyRouter))),
     );
 
-    expect(result.vmName).toBe("t3-jake");
-    expect(result.friendlyUrl).toBe("https://jake.t3host.dev");
-    expect(result.customDomain).toBe("jake.t3host.dev");
-    expect(result.directPairing?.mobileDeepLink).toStartWith("t3code://pair?pairingUrl=");
-    expect(result.connectRequest?.code).toBe("K4M9-PQ2R");
-
-    expect(exeCalls[0]).toBe("new --name=t3-jake --image=exeuntu26");
-    expect(exeCalls).toContain("share port t3-jake 3773");
-    expect(exeCalls).toContain("share set-public t3-jake");
-    expect(exeCalls).toContain("domain add --wildcard t3-jake jake.t3host.dev");
-
-    const createCall = cfBodies.find((c) => c.method === "POST");
-    expect(createCall?.body).toContain('"proxied":false');
-    expect(createCall?.body).toContain('"content":"t3-jake.exe.xyz"');
+    expect(result.handle).toBe("jake-ops");
+    expect(result.orgSlug).toBe("city-mechanical");
+    expect(result.spriteName).toBe("ts-jake-ops");
+    expect(result.publicUrl).toBe("https://jake-ops.turbostart.dev");
+    expect(result.baselineCheckpointId).toBe("v1-dryrun");
+    expect(result.pairing.mobileAppLink).toStartWith("t3code://pair?pairingUrl=");
+    expect(result.t3Connect?.code).toBe("DRY-1234");
+    expect(recordedRoutes).toEqual([
+      {
+        handle: "jake-ops",
+        orgSlug: "city-mechanical",
+        spriteUrl: "https://ts-jake-ops-dryrun.sprites.app",
+      },
+    ]);
+    expect(recordedEvents).toContain("provision");
   });
 
-  test("dry-run layer records full lifecycle including destroy without external calls", async () => {
-    const log: string[] = [];
-    const layer = Layer.merge(makeExeDryRunLayer(log), makeDnsNoopLayer(log));
-
-    const res = await Effect.runPromise(
-      provisionUserServer({
-        handle: "ops",
-        displayName: "Ops Manager",
-        email: "ops@citymechanical.com",
-        providerMode: "managed",
-        pairingStrategy: "direct",
-        customBaseDomain: "example.com",
-      }).pipe(Effect.provide(layer)),
+  test("rejects reserved subdomains before touching Fly or Cloudflare", async () => {
+    let touchedSprite = false;
+    const spySprites = Layer.succeed(
+      SpritesClient,
+      SpritesClient.of({
+        ensureSprite: () => {
+          touchedSprite = true;
+          return Effect.die("should not be called");
+        },
+        getSprite: () => Effect.succeed(undefined),
+        deleteSprite: () => Effect.void,
+        writeFile: () => Effect.void,
+        exec: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
+        putService: () => Effect.void,
+        restartService: () => Effect.void,
+        createCheckpoint: () => Effect.succeed({ id: "v1" }),
+        listCheckpoints: () => Effect.succeed([]),
+        restoreCheckpoint: () => Effect.void,
+      }),
     );
 
-    await Effect.runPromise(
-      destroyServer({ vmName: res.vmName, customDomain: res.customDomain }).pipe(
-        Effect.provide(layer),
+    const exit = await Effect.runPromiseExit(
+      provisionInstance({
+        handle: "api",
+        displayName: "Reserved",
+        userEmail: "test@example.com",
+      }).pipe(Effect.provide(Layer.mergeAll(spySprites, RouterClientDryRun))),
+    );
+
+    expect(exit._tag).toBe("Failure");
+    expect(touchedSprite).toBe(false);
+  });
+
+  test("supports self-service health check, restart, update, checkpoint, rollback, and teardown", async () => {
+    const health = await Effect.runPromise(healthCheck("jake-ops").pipe(Effect.provide(dryLayer)));
+    expect(health.t3Healthy).toBe(true);
+
+    const restarted = await Effect.runPromise(restartT3("jake-ops").pipe(Effect.provide(dryLayer)));
+    expect(restarted.t3Healthy).toBe(true);
+
+    const updated = await Effect.runPromise(updateT3("jake-ops").pipe(Effect.provide(dryLayer)));
+    expect(updated.health.t3Healthy).toBe(true);
+
+    const snap = await Effect.runPromise(
+      createSnapshot({ handle: "jake-ops", comment: "before experiment" }).pipe(
+        Effect.provide(dryLayer),
       ),
     );
+    expect(snap.checkpoint.id).toBe("v1-dryrun");
 
-    expect(res.dryRun).toBe(true);
-    expect(log).toContain("domain add --wildcard t3-ops ops.example.com");
-    expect(log).toContain("dns delete CNAME ops.example.com");
-    expect(log).toContain("rm t3-ops");
+    const rolledBack = await Effect.runPromise(
+      rollbackSnapshot({ handle: "jake-ops", checkpointId: snap.checkpoint.id }).pipe(
+        Effect.provide(dryLayer),
+      ),
+    );
+    expect(rolledBack.restoredCheckpointId).toBe("v1-dryrun");
+    expect(rolledBack.health.t3Healthy).toBe(true);
+
+    const tornDown = await Effect.runPromise(
+      teardownInstance("jake-ops").pipe(Effect.provide(dryLayer)),
+    );
+    expect(tornDown.deleted).toBe(true);
   });
 });
