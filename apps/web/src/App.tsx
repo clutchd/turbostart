@@ -1,6 +1,6 @@
 import { validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type AccountInfo, fetchCurrentAccount, getApiBaseUrl } from "./api.ts";
+import { type AccountInfo, fetchCurrentAccount, getApiBaseUrl, isCanaryHost } from "./api.ts";
 import { DashboardPage } from "./components/DashboardPage.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
 import { TurbostartMark } from "./components/Mark.tsx";
@@ -15,7 +15,7 @@ const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3too
 
 type AppRoute =
   | { readonly kind: "home" }
-  | { readonly kind: "login" }
+  | { readonly kind: "login"; readonly initialEmail?: string; readonly nextPath?: string }
   | { readonly kind: "dashboard" }
   | {
       readonly kind: "onboarding";
@@ -26,10 +26,19 @@ type AppRoute =
 
 function readAppRoute(): AppRoute {
   const path = window.location.pathname;
-  if (path === "/login") return { kind: "login" };
+  const params = new URLSearchParams(window.location.search);
+  if (path === "/login") {
+    const rawNext = params.get("next") ?? undefined;
+    const safeNext =
+      rawNext && rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : undefined;
+    return {
+      kind: "login",
+      initialEmail: params.get("email") ?? undefined,
+      nextPath: safeNext,
+    };
+  }
   if (path === "/dashboard") return { kind: "dashboard" };
   if (path === "/onboarding") {
-    const params = new URLSearchParams(window.location.search);
     const id = params.get("id");
     const token = params.get("token");
     if (id && token) {
@@ -158,9 +167,22 @@ export function App() {
     navigateTo("/dashboard", { kind: "dashboard" });
   }, [navigateTo]);
 
-  const goLogin = useCallback(() => {
-    navigateTo("/login", { kind: "login" });
-  }, [navigateTo]);
+  const goLogin = useCallback(
+    (options?: { readonly email?: string; readonly nextPath?: string }) => {
+      const params = new URLSearchParams();
+      if (options?.email) params.set("email", options.email);
+      if (options?.nextPath && options.nextPath.startsWith("/")) {
+        params.set("next", options.nextPath);
+      }
+      const query = params.toString();
+      navigateTo(query ? `/login?${query}` : "/login", {
+        kind: "login",
+        initialEmail: options?.email,
+        nextPath: options?.nextPath,
+      });
+    },
+    [navigateTo],
+  );
 
   useEffect(() => {
     if (modalState.open || route.kind !== "home") return;
@@ -203,6 +225,7 @@ export function App() {
   const previewHandle =
     rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "clutchd";
   const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";
+  const canary = isCanaryHost();
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--surface-canvas)] text-[var(--ink-primary)]">
@@ -211,27 +234,32 @@ export function App() {
       </a>
 
       <header
-        className="hairline-b sticky top-0 bg-[var(--surface-canvas)]/90 backdrop-blur-md"
+        className="hairline-b sticky top-0 bg-[var(--surface-canvas)]/92 backdrop-blur-md"
         style={{ zIndex: "var(--z-sticky)" }}
       >
-        <div className="mx-auto flex h-14 max-w-[920px] items-center justify-between px-5 sm:px-8">
-          <a
-            href="/"
-            onClick={(e) => {
-              if (route.kind !== "home") {
-                e.preventDefault();
-                goHome();
-              }
-            }}
-            className="flex items-center gap-2.5 text-[var(--ink-primary)] no-underline"
-          >
-            <TurbostartMark className="h-[18px] w-[18px]" />
-            <span className="font-mono text-[14px] font-medium tracking-[-0.02em]">turbostart</span>
-          </a>
+        <div className="mx-auto flex h-14 max-w-[940px] items-center justify-between px-5 sm:px-8">
+          <div className="flex items-center gap-2.5">
+            <a
+              href="/"
+              onClick={(e) => {
+                if (route.kind !== "home") {
+                  e.preventDefault();
+                  goHome();
+                }
+              }}
+              className="flex items-center gap-2.5 text-[var(--ink-primary)] no-underline"
+            >
+              <TurbostartMark className="h-[18px] w-[18px]" />
+              <span className="font-mono text-[14px] font-medium tracking-[-0.02em]">
+                turbostart
+              </span>
+            </a>
+            {canary && <span className="badge-micro uppercase tracking-[0.04em]">canary</span>}
+          </div>
 
-          <div className="flex items-center gap-4 sm:gap-5">
+          <div className="flex items-center gap-3 sm:gap-4">
             {route.kind === "home" && (
-              <nav aria-label="Primary" className="hidden items-center gap-5 text-[14px] sm:flex">
+              <nav aria-label="Primary" className="hidden items-center gap-5 text-[13.5px] sm:flex">
                 <a
                   href="#pricing"
                   className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
@@ -257,7 +285,7 @@ export function App() {
                   if (account) goDashboard();
                   else goLogin();
                 }}
-                className="btn-secondary rounded-[8px] px-3 py-1.5 text-[13px] no-underline"
+                className="btn-secondary inline-flex h-8 items-center px-3 text-[13px] no-underline"
               >
                 {account ? "Dashboard" : "Sign in"}
               </a>
@@ -271,7 +299,7 @@ export function App() {
                 theme === "dark" ? "Switch to light theme (T)" : "Switch to dark theme (T)"
               }
               title="Toggle theme (T)"
-              className="btn-ghost relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-[8px] before:absolute before:-inset-1"
+              className="btn-ghost relative flex h-8 w-8 cursor-pointer items-center justify-center before:absolute before:-inset-1"
             >
               {theme === "dark" ? (
                 <svg
@@ -305,7 +333,7 @@ export function App() {
         </div>
       </header>
 
-      <main id="main-content" className="mx-auto w-full max-w-[920px] flex-1 px-5 sm:px-8">
+      <main id="main-content" className="mx-auto w-full max-w-[940px] flex-1 px-5 sm:px-8">
         {route.kind === "onboarding" ? (
           <OnboardingPage
             id={route.id}
@@ -317,15 +345,28 @@ export function App() {
         ) : route.kind === "login" ? (
           <LoginPage
             emailDeliveryConfigured={emailDeliveryConfigured}
+            initialEmail={route.initialEmail}
             onAuthenticated={(signedIn) => {
               setAccount(signedIn);
-              goDashboard();
+              if (route.nextPath) {
+                navigateTo(route.nextPath, { kind: "dashboard" });
+              } else {
+                goDashboard();
+              }
             }}
             onBackHome={goHome}
           />
         ) : route.kind === "dashboard" ? (
           <DashboardPage
-            onRequireLogin={goLogin}
+            onRequireLogin={() => {
+              const params = new URLSearchParams(window.location.search);
+              const emailHint = params.get("email") ?? undefined;
+              const connectTarget = params.get("connect");
+              const nextPath = connectTarget
+                ? `/dashboard?connect=${encodeURIComponent(connectTarget)}`
+                : undefined;
+              goLogin({ email: emailHint, nextPath });
+            }}
             onSignedOut={() => {
               setAccount(null);
               goHome();
@@ -335,12 +376,12 @@ export function App() {
         ) : (
           <>
             {checkoutCanceled && (
-              <div className="mt-6 flex items-center justify-between gap-4 rounded-[10px] bg-[var(--surface-recessed)] px-4 py-3 text-[14px] text-[var(--ink-secondary)]">
+              <div className="surface-well mt-6 flex items-center justify-between gap-4 px-4 py-2.5 text-[13.5px] text-[var(--ink-secondary)]">
                 <span>Checkout canceled. Nothing was charged.</span>
                 <button
                   type="button"
                   onClick={() => setCheckoutCanceled(false)}
-                  className="btn-ghost cursor-pointer rounded-[6px] px-2 py-1 text-[13px]"
+                  className="btn-ghost h-7 cursor-pointer px-2 text-[12.5px]"
                 >
                   Dismiss
                 </button>
@@ -388,7 +429,7 @@ export function App() {
                       <label
                         htmlFor="hero-handle"
                         data-invalid={showHandleError ? "true" : undefined}
-                        className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-elevated)] px-3.5"
+                        className="input-shell mt-1.5 flex h-11 cursor-text items-center bg-[var(--surface-elevated)] px-3.5"
                       >
                         <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
                           https://
@@ -408,7 +449,7 @@ export function App() {
                           data-1p-ignore=""
                           placeholder="clutchd"
                           aria-invalid={showHandleError}
-                          className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                          className="min-w-0 flex-1 bg-transparent font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                         />
                         <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
                           .turbostart.dev
@@ -420,7 +461,7 @@ export function App() {
                       ref={heroSubmitRef}
                       type="submit"
                       title="Start hosting (G)"
-                      className="btn-primary h-[46px] cursor-pointer whitespace-nowrap rounded-[10px] px-5 text-[15px]"
+                      className="btn-primary h-11 cursor-pointer whitespace-nowrap px-5 text-[14px]"
                     >
                       Start hosting
                     </button>
@@ -506,8 +547,8 @@ export function App() {
                 </p>
               </div>
 
-              <div className="surface-card mt-8 grid gap-6 rounded-[14px] p-6 sm:p-8 md:grid-cols-[0.95fr_1.05fr] md:items-center md:gap-10">
-                <div>
+              <div className="surface-card mt-8 grid overflow-hidden md:grid-cols-[0.95fr_1.05fr]">
+                <div className="p-6 sm:p-8">
                   <div className="flex items-baseline gap-1.5">
                     <span className="text-[40px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
                       $9
@@ -523,13 +564,13 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setModalState({ open: true, instant: false })}
-                    className="btn-primary mt-6 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px] sm:w-auto sm:px-5"
+                    className="btn-primary mt-6 h-10 w-full cursor-pointer px-4 text-[14px] sm:w-auto sm:px-5"
                   >
                     Reserve {previewHandle}.turbostart.dev
                   </button>
                 </div>
 
-                <ul className="hairline-t space-y-2.5 pt-5 text-[14px] text-[var(--ink-secondary)] md:border-t-0 md:border-l md:border-[var(--border-subtle)] md:pt-0 md:pl-8">
+                <ul className="hairline-t flex flex-col justify-center space-y-2.5 bg-[var(--surface-recessed)]/35 p-6 text-[14px] text-[var(--ink-secondary)] sm:p-8 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
                   <li>
                     Your own{" "}
                     <span className="font-mono text-[13px] text-[var(--ink-primary)]">
@@ -556,7 +597,7 @@ export function App() {
         className="hairline-t mt-6"
         style={{ paddingBottom: "max(2rem, env(safe-area-inset-bottom))" }}
       >
-        <div className="mx-auto max-w-[920px] px-5 pt-8 sm:px-8">
+        <div className="mx-auto max-w-[940px] px-5 pt-8 sm:px-8">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
             <div className="flex flex-wrap items-center gap-2.5 text-[13px] text-[var(--ink-secondary)]">
               <TurbostartMark className="h-4 w-4" />

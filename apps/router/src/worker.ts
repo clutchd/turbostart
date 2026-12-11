@@ -35,11 +35,11 @@ export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
 
 export const layer = Router.make(
   StageSettings.pipe(
-    Effect.map(({ workerName, apiHost, attachLiveDomains }) => ({
+    Effect.map(({ workerName, apiDomain, attachCustomDomains }) => ({
       name: workerName,
       main: import.meta.filename,
       compatibility: COMPATIBILITY,
-      ...(attachLiveDomains ? { domain: apiHost } : {}),
+      ...(attachCustomDomains && apiDomain ? { domain: apiDomain } : {}),
     })),
   ),
   Effect.gen(function* () {

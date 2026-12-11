@@ -3,10 +3,12 @@ import * as Schema from "effect/Schema";
 export const RESERVED_HANDLES = new Set([
   "www",
   "api",
+  "api-canary",
   "app",
   "admin",
   "auth",
   "billing",
+  "canary",
   "cdn",
   "cloud",
   "connect",

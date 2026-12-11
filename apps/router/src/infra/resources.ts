@@ -108,6 +108,31 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
   });
 
 /**
+ * Exact-host Worker Routes for staging (`canary.<baseDomain>/*` and `api-canary.<baseDomain>/*`)
+ * so they cleanly take precedence over production's `*.<baseDomain>/*` wildcard Worker Route.
+ */
+export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName: Input<string>) =>
+  Effect.gen(function* () {
+    const { webDomain, apiDomain } = yield* StageSettings;
+    if (!webDomain || !apiDomain) return undefined;
+    const zone = yield* TurboStartZone;
+
+    const webRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryWebRoute", {
+      zoneId: zone.zoneId,
+      pattern: `${webDomain}/*`,
+      script: webWorkerName,
+    }).pipe(adopt(true));
+
+    const apiRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryApiRoute", {
+      zoneId: zone.zoneId,
+      pattern: `${apiDomain}/*`,
+      script: routerWorkerName,
+    }).pipe(adopt(true));
+
+    return { webRoute, apiRoute };
+  });
+
+/**
  * Simple v1 Stripe catalog: one Starter monthly plan ($9/mo) + webhook endpoint.
  * Skipped cleanly until `STRIPE_API_KEY` is provided so Cloudflare-only deploys work immediately.
  */

@@ -3,7 +3,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
-import { createLoginCodeRecord } from "./auth.ts";
+import { validateHandle } from "@turbostart/core";
+import { buildSessionCookie, createLoginCodeRecord, sessionCookieName } from "./auth.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
 import { buildUpstreamRequest, classifyHost, shouldAllowTenantRequest } from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
@@ -21,9 +22,15 @@ describe("edge host classification & proxying", () => {
       handle: "ops-west",
     });
     expect(classifyHost("api.turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
+    expect(classifyHost("canary.turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
+    expect(classifyHost("api-canary.turbostart.dev", "turbostart.dev")).toEqual({
+      kind: "control",
+    });
     expect(classifyHost("api-dev-will.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "control",
     });
+    expect(validateHandle("canary").ok).toBe(false);
+    expect(validateHandle("api-canary").ok).toBe(false);
     expect(classifyHost("turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
     expect(classifyHost("turbostart-router.clutchd.workers.dev", "turbostart.dev")).toEqual({
       kind: "control",
@@ -417,7 +424,17 @@ describe("control API auth & routes", () => {
     );
     expect(goodVerify.status).toBe(200);
     const setCookie = goodVerify.headers.get("set-cookie");
-    expect(setCookie).toContain("turbostart_session=");
+    expect(setCookie).toContain("turbostart_session_test=");
+    expect(sessionCookieName("prod")).toBe("turbostart_session");
+    expect(sessionCookieName("staging")).toBe("turbostart_session_staging");
+    expect(
+      buildSessionCookie(
+        new Request("https://api-canary.turbostart.dev/api/auth/verify-code"),
+        "tok123",
+        "turbostart.dev",
+        "staging",
+      ),
+    ).toContain("turbostart_session_staging=tok123");
     const cookiePair = setCookie!.split(";")[0]!;
 
     const dashRes = await handleControlRequest(
@@ -1047,5 +1064,149 @@ describe("control API auth & routes", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test("invite emails use scanner-safe dashboard links, log telemetry, and report delivery errors honestly", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    for (const file of [
+      "0001_initial.sql",
+      "0002_onboarding.sql",
+      "0003_warm_pool.sql",
+      "0004_accounts_and_sprites2.sql",
+      "0005_team_permissions.sql",
+    ]) {
+      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
+    }
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
+      },
+    } as unknown as cf.D1Database;
+
+    const sent: Array<Record<string, unknown>> = [];
+    let shouldFail = false;
+    const sendEmailBinding = {
+      send: async (message: Record<string, unknown>) => {
+        if (shouldFail) throw new Error("Simulated Cloudflare Email error");
+        sent.push(message);
+        return { messageId: "msg_invite_42" };
+      },
+    } as unknown as cf.SendEmail;
+
+    const deps = {
+      kv: {
+        get: async () => null,
+        put: async () => undefined,
+        delete: async () => undefined,
+      } as unknown as cf.KVNamespace,
+      db: d1,
+      adminToken: "admin-secret",
+      sendEmailBinding,
+      emailSendingDomain: "mail.turbostart.dev",
+      stage: "staging",
+      baseDomain: "turbostart.dev",
+    };
+
+    const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
+    const verifyRes = await handleControlRequest(
+      new Request("https://api-canary.turbostart.dev/api/auth/verify-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://canary.turbostart.dev" },
+        body: JSON.stringify({ email: "owner@acme.example", code }),
+      }),
+      deps,
+    );
+    const cookiePair = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
+    expect(cookiePair).toStartWith("turbostart_session_staging=");
+
+    const dash = (await (
+      await handleControlRequest(
+        new Request("https://api-canary.turbostart.dev/api/dashboard", {
+          headers: { cookie: cookiePair, origin: "https://canary.turbostart.dev" },
+        }),
+        deps,
+      )
+    ).json()) as { readonly teams: ReadonlyArray<{ readonly id: string; readonly slug: string }> };
+    const team = dash.teams[0]!;
+
+    // Seed an instance and test scanner-safe invite email (no raw /pair#token=).
+    sqlite.exec(
+      `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+       VALUES ('inst-inv', '${team.id}', 'owner@acme.example', 'demo-box', 'demo-box', 'fly-sprite-v2', 'starter', 'ts-demo-box', 'https://ts-demo-box.sprites.app', 'https://demo-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
+    );
+
+    const inviteRes = await handleControlRequest(
+      new Request("https://api-canary.turbostart.dev/api/servers/demo-box/actions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://canary.turbostart.dev",
+        },
+        body: JSON.stringify({
+          action: "invite",
+          recipientEmail: "owner@acme.example",
+        }),
+      }),
+      deps,
+    );
+    expect(inviteRes.status).toBe(200);
+    const invitePayload = (await inviteRes.json()) as {
+      readonly invite: {
+        readonly emailed: boolean;
+        readonly messageId?: string;
+        readonly connectUrl?: string;
+      };
+    };
+    expect(invitePayload.invite.emailed).toBe(true);
+    expect(invitePayload.invite.messageId).toBe("msg_invite_42");
+    expect(invitePayload.invite.connectUrl).toBe(
+      "https://canary.turbostart.dev/dashboard?connect=demo-box&email=owner%40acme.example",
+    );
+    expect(sent.length).toBe(1);
+    expect(String(sent[0]?.html)).not.toContain("/pair#token=");
+    expect(String(sent[0]?.html)).toContain(
+      "https://canary.turbostart.dev/dashboard?connect=demo-box&email=owner%40acme.example",
+    );
+
+    // Telemetry recorded in health_events.
+    const eventRow = sqlite
+      .query("SELECT detail FROM health_events WHERE instance_handle = 'demo-box' LIMIT 1")
+      .get() as { readonly detail: string } | null;
+    expect(eventRow?.detail).toContain("msg_invite_42");
+
+    // Failed member invite email must report emailed: false + emailError honestly.
+    shouldFail = true;
+    const memberFailRes = await handleControlRequest(
+      new Request(`https://api-canary.turbostart.dev/api/teams/${team.slug}/members`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://canary.turbostart.dev",
+        },
+        body: JSON.stringify({ email: "alex@acme.example", role: "member" }),
+      }),
+      deps,
+    );
+    expect(memberFailRes.status).toBe(201);
+    const memberFail = (await memberFailRes.json()) as {
+      readonly emailed: boolean;
+      readonly emailError?: string;
+    };
+    expect(memberFail.emailed).toBe(false);
+    expect(memberFail.emailError).toContain("Simulated Cloudflare Email error");
   });
 });

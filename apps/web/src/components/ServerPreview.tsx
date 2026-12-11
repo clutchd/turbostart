@@ -218,8 +218,8 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
   const activeRecovery = RECOVERY_ACTIONS[recoveryState.activeKey];
 
   return (
-    <div className="surface-card rounded-[16px] p-[6px]">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+    <div className="surface-card overflow-hidden">
+      <div className="hairline-b flex flex-wrap items-center justify-between gap-2 bg-[var(--surface-recessed)]/55 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
@@ -235,7 +235,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
             onClick={handleCopyUrl}
             aria-label={copied ? "Copied server address" : "Copy server address (C)"}
             title="Copy address (C)"
-            className="btn-ghost relative shrink-0 cursor-pointer rounded-[6px] px-2 py-1 font-mono text-[12px] before:absolute before:-inset-2"
+            className="btn-ghost relative shrink-0 cursor-pointer px-2 py-1 font-mono text-[12px] before:absolute before:-inset-2"
           >
             {copied ? <span style={{ color: "var(--signal)" }}>Copied</span> : <span>Copy</span>}
           </button>
@@ -245,7 +245,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           role="tablist"
           aria-label="Server views"
           onKeyDown={handleTabListKeyDown}
-          className="flex items-center gap-1 rounded-[8px] bg-[var(--surface-recessed)] p-[3px]"
+          className="segmented flex items-center gap-0.5"
         >
           {TABS.map((tab) => {
             const selected = activeTab === tab.id;
@@ -261,7 +261,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 aria-selected={selected}
                 title={`${tab.label} (${tab.keyHint})`}
                 onClick={() => setActiveTab(tab.id)}
-                className={`cursor-pointer whitespace-nowrap rounded-[5px] px-2.5 py-1 text-[13px] font-medium ${
+                className={`cursor-pointer whitespace-nowrap rounded-[var(--r-micro)] px-2.5 py-1 text-[12.5px] font-medium ${
                   selected
                     ? "tab-active"
                     : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
@@ -274,23 +274,19 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
         </div>
       </div>
 
-      {/* Concentric nested body: outer 16px - padding 6px = 10px */}
-      <div className="grid gap-[6px] rounded-[10px] bg-[var(--surface-recessed)] p-[6px] md:grid-cols-[1.35fr_0.65fr]">
-        <div
-          role="tabpanel"
-          className="flex min-h-[208px] flex-col justify-between rounded-[6px] bg-[var(--surface-elevated)] p-5"
-        >
+      <div className="grid md:grid-cols-[1.35fr_0.65fr]">
+        <div role="tabpanel" className="flex min-h-[212px] flex-col justify-between p-5 sm:p-6">
           {activeTab === "connect" && (
             <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
               <div
-                className="pointer-events-none grid w-fit shrink-0 select-none gap-[2px] rounded-[8px] bg-[var(--surface-recessed)] p-3"
+                className="surface-well pointer-events-none grid w-fit shrink-0 select-none gap-[2px] p-3"
                 style={{ gridTemplateColumns: `repeat(${QR_SIZE}, 5px)` }}
                 aria-hidden="true"
               >
                 {qrCells.map((filled, idx) => (
                   <span
                     key={idx}
-                    className="h-[5px] w-[5px] rounded-[1px]"
+                    className="h-[5px] w-[5px]"
                     style={{
                       backgroundColor: filled ? "var(--ink-primary)" : "transparent",
                     }}
@@ -305,7 +301,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 <p className="text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
                   Point the official T3 Code app at your server’s QR code. Nothing to configure.
                 </p>
-                <div className="inline-flex max-w-full items-center rounded-[6px] bg-[var(--surface-recessed)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-secondary)]">
+                <div className="surface-well inline-flex max-w-full items-center px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-secondary)]">
                   <span className="truncate">https://{host}/pair</span>
                 </div>
               </div>
@@ -337,7 +333,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                       type="button"
                       title={`${action.label} (${action.keyHint})`}
                       onClick={() => runRecoveryDemo(key)}
-                      className={`btn-secondary cursor-pointer rounded-[8px] px-3 py-2 text-[13px] ${
+                      className={`btn-secondary h-8 cursor-pointer px-3 text-[13px] ${
                         isCurrent ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]"
                       }`}
                     >
@@ -349,7 +345,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
 
               <div
                 aria-live="polite"
-                className="flex items-center justify-between gap-3 rounded-[6px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-[12px]"
+                className="surface-well flex items-center justify-between gap-3 px-3 py-2 font-mono text-[12px]"
               >
                 <span className="truncate text-[var(--ink-secondary)]">
                   $ turbostart {activeRecovery.command} --handle {handle}
@@ -382,11 +378,11 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 </p>
               </div>
 
-              <ul className="divide-y divide-[var(--border-subtle)] rounded-[6px] bg-[var(--surface-recessed)] px-3.5">
+              <ul className="surface-well divide-y divide-[var(--border-subtle)] px-3.5">
                 {PROVIDERS.map((provider) => (
                   <li
                     key={provider.name}
-                    className="flex items-baseline justify-between gap-3 py-2.5 text-[13px]"
+                    className="flex items-baseline justify-between gap-3 py-2 text-[13px]"
                   >
                     <span className="font-medium text-[var(--ink-primary)]">{provider.name}</span>
                     <span className="text-[var(--ink-muted)]">{provider.plan}</span>
@@ -397,7 +393,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           )}
         </div>
 
-        <dl className="flex flex-col justify-between rounded-[6px] bg-[var(--surface-elevated)] p-5 text-[13px]">
+        <dl className="hairline-t flex flex-col justify-between bg-[var(--surface-recessed)]/35 p-5 text-[13px] sm:p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
           <div className="space-y-3">
             <div className="flex items-baseline justify-between gap-3">
               <dt className="text-[var(--ink-muted)]">Server</dt>

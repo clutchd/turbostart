@@ -13,7 +13,13 @@ import {
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
-import { normalizeEmail, resolveAuthenticatedAccount } from "./auth.ts";
+import {
+  isEmailTransportConfigured,
+  normalizeEmail,
+  resolveAppHost,
+  resolveAuthenticatedAccount,
+  sendTeammateOnboardingEmail,
+} from "./auth.ts";
 import { corsHeadersForRequest, handleDashboardRequest } from "./dashboard-api.ts";
 import {
   type OnboardingSessionRow,
@@ -462,7 +468,7 @@ export const handleControlRequest = async (
 
     // Security: never let an unauthenticated signup attach to an email that already
     // owns an account or server. Existing accounts must sign in first to add servers.
-    const authedAccount = await resolveAuthenticatedAccount(request, deps.db);
+    const authedAccount = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!authedAccount || authedAccount.email !== email) {
       const [existingAccount, existingOrg, existingOwnedInstance] = await Promise.all([
         deps.db.prepare("SELECT id FROM accounts WHERE lower(email) = ?").bind(email).first(),
@@ -833,6 +839,14 @@ export const handleControlRequest = async (
         ]),
       );
 
+      const emailTransport = {
+        sendEmailBinding: deps.sendEmailBinding,
+        sendingDomain: deps.emailSendingDomain,
+        resendApiKey: deps.resendApiKey,
+      };
+      const emailReady = isEmailTransportConfigured(emailTransport);
+      const appHost = resolveAppHost(deps.baseDomain, deps.stage);
+
       for (const sessionRowId of targetIds) {
         const claimed = await deps.db
           .prepare(
@@ -846,16 +860,64 @@ export const handleControlRequest = async (
           (deps.sprites2ApiToken || deps.flyApiToken)
         ) {
           deps.scheduleBackground(
-            runFullProvisioning(sessionRowId, {
-              kv: deps.kv,
-              db: deps.db,
-              baseDomain: deps.baseDomain,
-              flyApiToken: deps.flyApiToken,
-              sprites2ApiToken: deps.sprites2ApiToken,
-              flyOrg: deps.flyOrg ?? "turbostart",
-              stripeApiKey: deps.stripeApiKey,
-              stripePriceId: deps.stripePriceId,
-            }),
+            (async () => {
+              const finished = await runFullProvisioning(sessionRowId, {
+                kv: deps.kv,
+                db: deps.db,
+                baseDomain: deps.baseDomain,
+                flyApiToken: deps.flyApiToken,
+                sprites2ApiToken: deps.sprites2ApiToken,
+                flyOrg: deps.flyOrg ?? "turbostart",
+                stripeApiKey: deps.stripeApiKey,
+                stripePriceId: deps.stripePriceId,
+              });
+              if (!emailReady || finished.status !== "ready") return;
+              const teamRow = await deps.db
+                .prepare("SELECT name, owner_email FROM organizations WHERE slug = ?")
+                .bind(finished.org_slug)
+                .first<{ readonly name: string; readonly owner_email: string }>();
+              if (!teamRow) return;
+              const targetEmail = normalizeEmail(finished.owner_email);
+              if (targetEmail === normalizeEmail(teamRow.owner_email)) return;
+              try {
+                const delivered = await sendTeammateOnboardingEmail({
+                  transport: emailTransport,
+                  toEmail: targetEmail,
+                  invitedByEmail: normalizeEmail(teamRow.owner_email),
+                  teamName: teamRow.name,
+                  handle: finished.handle,
+                  publicUrl: `https://${finished.handle}.${deps.baseDomain}`,
+                  baseDomain: deps.baseDomain,
+                  appHost,
+                });
+                await deps.db
+                  .prepare(
+                    "INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at) VALUES (?, ?, 'provision', 200, 0, ?, ?)",
+                  )
+                  .bind(
+                    crypto.randomUUID(),
+                    finished.handle,
+                    `Invite email sent to ${targetEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
+                    new Date().toISOString(),
+                  )
+                  .run()
+                  .catch(() => undefined);
+              } catch (err) {
+                const detail = err instanceof Error ? err.message : String(err);
+                await deps.db
+                  .prepare(
+                    "INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at) VALUES (?, ?, 'provision', 502, 0, ?, ?)",
+                  )
+                  .bind(
+                    crypto.randomUUID(),
+                    finished.handle,
+                    `Invite email failed for ${targetEmail}: ${detail.slice(0, 200)}`,
+                    new Date().toISOString(),
+                  )
+                  .run()
+                  .catch(() => undefined);
+              }
+            })(),
           );
         }
       }

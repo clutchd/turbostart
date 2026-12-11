@@ -5,6 +5,7 @@ import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import {
+  CanaryEdgeRoutes,
   ControlPlaneDb,
   OptionalCloudflareEmailSending,
   OptionalStripeBilling,
@@ -28,16 +29,27 @@ export default Alchemy.Stack(
     ).pipe(Layer.orDie),
   },
   Effect.gen(function* () {
-    const { stage, safeStage, production, baseDomain, apiHost, attachLiveDomains } =
-      yield* StageSettings;
+    const {
+      stage,
+      safeStage,
+      dev,
+      production,
+      staging,
+      baseDomain,
+      webDomain,
+      apiDomain,
+      attachCustomDomains,
+      attachLiveDomains,
+    } = yield* StageSettings;
     const routesKv = yield* TenantRoutes;
     const controlDb = yield* ControlPlaneDb;
     const adminToken = yield* RouterAdminSecret;
     const router = yield* RouterWorker.Router;
 
     // Static marketing & onboarding site hosted on Cloudflare Workers Assets.
+    const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
     const web = yield* Cloudflare.Website.StaticSite("Web", {
-      name: production ? "turbostart-web" : `turbostart-web-${safeStage}`,
+      name: webWorkerName,
       cwd: "apps/web",
       command: "bun run build",
       outdir: "dist",
@@ -45,24 +57,28 @@ export default Alchemy.Stack(
         notFoundHandling: "single-page-application",
       },
       dev: { command: "bun run dev" },
-      ...(attachLiveDomains ? { domain: baseDomain } : {}),
+      ...(attachCustomDomains && webDomain ? { domain: webDomain } : {}),
     });
 
     // Attach *.turbostart.dev wildcard DNS + Worker route in production.
     const wildcard = attachLiveDomains ? yield* WildcardEdgeRouting(router.workerName) : undefined;
 
+    // Attach exact-host routes for canary.turbostart.dev & api-canary.turbostart.dev so they override *.turbostart.dev/*.
+    const canaryRoutes =
+      staging && !dev ? yield* CanaryEdgeRoutes(webWorkerName, router.workerName) : undefined;
+
     // Onboard native Cloudflare Email Sending subdomain (mail.turbostart.dev) when enabled.
     const emailSending = yield* OptionalCloudflareEmailSending;
 
     // Provision Stripe Starter product, monthly price, and webhook when a stage-appropriate STRIPE_API_KEY is set.
-    const webhookBaseUrl = attachLiveDomains ? `https://${apiHost}` : router.url;
+    const webhookBaseUrl = attachCustomDomains && apiDomain ? `https://${apiDomain}` : router.url;
     const stripe = yield* OptionalStripeBilling(webhookBaseUrl);
 
     return {
       stage,
       baseDomain,
-      webUrl: web.url,
-      routerUrl: router.url,
+      webUrl: attachCustomDomains && webDomain ? `https://${webDomain}` : web.url,
+      routerUrl: attachCustomDomains && apiDomain ? `https://${apiDomain}` : router.url,
       routerWorkerName: router.workerName,
       routesKvNamespaceId: routesKv.namespaceId,
       controlPlaneDbId: controlDb.databaseId,
@@ -74,9 +90,21 @@ export default Alchemy.Stack(
             wildcardDnsRecordId: wildcard.dnsRecord.recordId,
           }
         : {}),
+      ...(canaryRoutes
+        ? {
+            canaryWebRoute: canaryRoutes.webRoute.pattern,
+            canaryApiRoute: canaryRoutes.apiRoute.pattern,
+          }
+        : {}),
       ...(emailSending
         ? {
             emailSendingDomain: emailSending.domain,
+            ...(canaryRoutes
+              ? {
+                  canaryWebRoute: canaryRoutes.webRoute.pattern,
+                  canaryApiRoute: canaryRoutes.apiRoute.pattern,
+                }
+              : {}),
             ...(emailSending.managedByThisStage
               ? {
                   emailSendingSubdomainId: emailSending.subdomainId,

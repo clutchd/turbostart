@@ -4,7 +4,15 @@ export type HostClassification =
   | { readonly kind: "control" }
   | { readonly kind: "tenant"; readonly handle: string };
 
-const CONTROL_SUBDOMAINS = new Set(["www", "api", "app", "admin", "dashboard"]);
+const CONTROL_SUBDOMAINS = new Set([
+  "www",
+  "api",
+  "api-canary",
+  "app",
+  "admin",
+  "canary",
+  "dashboard",
+]);
 
 /** Classify an incoming request host as control-plane vs customer tenant `<handle>.<baseDomain>`. */
 export const classifyHost = (rawHost: string, baseDomain: string): HostClassification => {
@@ -165,7 +173,7 @@ export const renderStatusPage = (input: {
       width: 100%;
       max-width: 440px;
       border: 1px solid #27272a;
-      border-radius: 10px;
+      border-radius: 8px;
       padding: 24px;
       background: #111113;
     }
@@ -191,7 +199,7 @@ export const renderStatusPage = (input: {
       display: inline-block;
       margin-top: 16px;
       padding: 9px 14px;
-      border-radius: 8px;
+      border-radius: 6px;
       background: #fafafa;
       color: #0a0a0b;
       font-size: 13px;

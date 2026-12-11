@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   type EmailTransport,
   buildClearSessionCookie,
+  buildServerConnectUrl,
   buildSessionCookie,
   buildTeamInviteMessage,
   buildTeammateShareMessage,
@@ -11,6 +12,7 @@ import {
   ensureAccountForEmail,
   isEmailTransportConfigured,
   normalizeEmail,
+  resolveAppHost,
   resolveAuthenticatedAccount,
   revokeAccountSession,
   sendLoginCodeEmail,
@@ -52,6 +54,28 @@ function getEmailTransport(deps: DashboardDeps): EmailTransport {
     sendingDomain: deps.emailSendingDomain,
     resendApiKey: deps.resendApiKey,
   };
+}
+
+async function recordEmailTelemetry(
+  db: cf.D1Database,
+  handle: string,
+  ok: boolean,
+  detail: string,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
+       VALUES (?, ?, 'provision', ?, 0, ?, ?)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      handle,
+      ok ? 200 : 502,
+      detail.slice(0, 240),
+      new Date().toISOString(),
+    )
+    .run()
+    .catch(() => undefined);
 }
 
 const RequestCodePayload = Schema.Struct({
@@ -98,6 +122,7 @@ const CreateTeamServerPayload = Schema.Struct({
   displayName: Schema.optional(Schema.String),
   assigneeEmail: Schema.optional(Schema.String),
   servers: Schema.optional(Schema.Array(ServerRequestItem)),
+  sendInvite: Schema.optional(Schema.Boolean),
   promoCode: Schema.optional(Schema.String),
   confirmProration: Schema.optional(Schema.Boolean),
   returnOrigin: Schema.optional(Schema.String),
@@ -370,10 +395,11 @@ export async function handleDashboardRequest(
 ): Promise<Response | null> {
   const url = new URL(request.url);
   const { pathname } = url;
+  const appHost = resolveAppHost(deps.baseDomain, deps.stage);
 
   // --- Passwordless Email Sign-In ---
   if (pathname === "/api/auth/me" && request.method === "GET") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     return jsonWithCors(request, deps.baseDomain, {
       account: account ? { id: account.id, email: account.email } : null,
       emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
@@ -439,20 +465,20 @@ export async function handleDashboardRequest(
     await ensureDefaultTeam(deps.db, result.account.email);
 
     return jsonWithCors(request, deps.baseDomain, { ok: true, account: result.account }, 200, {
-      "set-cookie": buildSessionCookie(request, result.token, deps.baseDomain),
+      "set-cookie": buildSessionCookie(request, result.token, deps.baseDomain, deps.stage),
     });
   }
 
   if (pathname === "/api/auth/logout" && request.method === "POST") {
-    await revokeAccountSession(request, deps.db);
+    await revokeAccountSession(request, deps.db, deps.stage);
     return jsonWithCors(request, deps.baseDomain, { ok: true }, 200, {
-      "set-cookie": buildClearSessionCookie(request, deps.baseDomain),
+      "set-cookie": buildClearSessionCookie(request, deps.baseDomain, deps.stage),
     });
   }
 
   // --- Authenticated Dashboard, Teams, Servers, Metrics & Billing ---
   if (pathname === "/api/dashboard" && request.method === "GET") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -609,7 +635,7 @@ export async function handleDashboardRequest(
   }
 
   if (pathname === "/api/teams" && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -691,7 +717,7 @@ export async function handleDashboardRequest(
 
   const teamDeleteMatch = /^\/api\/teams\/([^/]+)$/.exec(pathname);
   if (teamDeleteMatch && request.method === "DELETE") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -763,7 +789,7 @@ export async function handleDashboardRequest(
   // --- Team settings & member management ---
   const teamSettingsMatch = /^\/api\/teams\/([^/]+)\/settings$/.exec(pathname);
   if (teamSettingsMatch && request.method === "PATCH") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -818,7 +844,7 @@ export async function handleDashboardRequest(
 
   const teamMembersMatch = /^\/api\/teams\/([^/]+)\/members$/.exec(pathname);
   if (teamMembersMatch && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -876,21 +902,30 @@ export async function handleDashboardRequest(
     const shareText = buildTeamInviteMessage({
       teamName: team.name,
       membersCanProvision,
-      baseDomain: deps.baseDomain,
+      appHost,
+      recipientEmail: email,
     });
 
     const transport = getEmailTransport(deps);
     let emailed = false;
-    if (isEmailTransportConfigured(transport) && email !== account.email) {
-      await sendTeamMemberInviteEmail({
-        transport,
-        toEmail: email,
-        invitedByEmail: account.email,
-        teamName: team.name,
-        membersCanProvision,
-        baseDomain: deps.baseDomain,
-      }).catch(() => undefined);
-      emailed = true;
+    let messageId: string | undefined;
+    let emailError: string | undefined;
+    if (isEmailTransportConfigured(transport)) {
+      try {
+        const delivered = await sendTeamMemberInviteEmail({
+          transport,
+          toEmail: email,
+          invitedByEmail: account.email,
+          teamName: team.name,
+          membersCanProvision,
+          baseDomain: deps.baseDomain,
+          appHost,
+        });
+        emailed = true;
+        messageId = delivered.messageId;
+      } catch (err) {
+        emailError = err instanceof Error ? err.message : "Could not send invite email.";
+      }
     }
 
     return jsonWithCors(
@@ -906,6 +941,8 @@ export async function handleDashboardRequest(
           createdAt: existing?.created_at ?? now,
         },
         emailed,
+        ...(messageId ? { messageId } : {}),
+        ...(emailError ? { emailError } : {}),
         shareText,
       },
       201,
@@ -914,7 +951,7 @@ export async function handleDashboardRequest(
 
   const teamMemberItemMatch = /^\/api\/teams\/([^/]+)\/members\/([^/]+)$/.exec(pathname);
   if (teamMemberItemMatch && (request.method === "PATCH" || request.method === "DELETE")) {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -980,7 +1017,7 @@ export async function handleDashboardRequest(
 
   const teamServerMatch = /^\/api\/teams\/([^/]+)\/servers$/.exec(pathname);
   if (teamServerMatch && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -1207,6 +1244,7 @@ export async function handleDashboardRequest(
       readonly ownerEmail: string;
       readonly publicUrl: string;
       readonly onboardingUrl: string;
+      readonly shouldInvite: boolean;
       readonly shareText?: string;
     }> = [];
 
@@ -1215,6 +1253,7 @@ export async function handleDashboardRequest(
       const accessToken = crypto.randomUUID().replaceAll("-", "");
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(id)}&token=${encodeURIComponent(accessToken)}`;
       const publicUrl = `https://${item.handle}.${deps.baseDomain}`;
+      const shouldInvite = parsed.data.sendInvite === true || item.ownerEmail !== account.email;
 
       if (isImmediate && item.ownerEmail !== account.email) {
         await ensureAccountForEmail(deps.db, item.ownerEmail);
@@ -1247,6 +1286,12 @@ export async function handleDashboardRequest(
         )
         .run();
 
+      const connectUrl = buildServerConnectUrl({
+        appHost,
+        handle: item.handle,
+        recipientEmail: item.ownerEmail,
+      });
+
       createdSessions.push({
         id,
         accessToken,
@@ -1254,15 +1299,15 @@ export async function handleDashboardRequest(
         ownerEmail: item.ownerEmail,
         publicUrl,
         onboardingUrl,
-        shareText:
-          item.ownerEmail !== account.email
-            ? buildTeammateShareMessage({
-                teamName: team.name,
-                publicUrl,
-                setupUrl: onboardingUrl,
-                baseDomain: deps.baseDomain,
-              })
-            : undefined,
+        shouldInvite,
+        shareText: shouldInvite
+          ? buildTeammateShareMessage({
+              teamName: team.name,
+              publicUrl,
+              connectUrl,
+              appHost,
+            })
+          : undefined,
       });
     }
 
@@ -1274,18 +1319,33 @@ export async function handleDashboardRequest(
       const runBatch = Promise.all(
         createdSessions.map(async (sess) => {
           const finished = await runFullProvisioning(sess.id, deps);
-          if (sess.ownerEmail !== account.email && emailReady && finished.status === "ready") {
-            await sendTeammateOnboardingEmail({
-              transport,
-              toEmail: sess.ownerEmail,
-              invitedByEmail: account.email,
-              teamName: team.name,
-              handle: sess.handle,
-              publicUrl: sess.publicUrl,
-              pairUrl: finished.pair_url ?? undefined,
-              setupUrl: sess.onboardingUrl,
-              baseDomain: deps.baseDomain,
-            }).catch(() => undefined);
+          if (sess.shouldInvite && emailReady && finished.status === "ready") {
+            try {
+              const delivered = await sendTeammateOnboardingEmail({
+                transport,
+                toEmail: sess.ownerEmail,
+                invitedByEmail: account.email,
+                teamName: team.name,
+                handle: sess.handle,
+                publicUrl: sess.publicUrl,
+                baseDomain: deps.baseDomain,
+                appHost,
+              });
+              await recordEmailTelemetry(
+                deps.db,
+                sess.handle,
+                true,
+                `Invite email sent to ${sess.ownerEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
+              );
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              await recordEmailTelemetry(
+                deps.db,
+                sess.handle,
+                false,
+                `Invite email failed for ${sess.ownerEmail}: ${detail}`,
+              );
+            }
           }
         }),
       );
@@ -1371,7 +1431,7 @@ export async function handleDashboardRequest(
 
   const serverActionMatch = /^\/api\/servers\/([^/]+)\/actions$/.exec(pathname);
   if (serverActionMatch && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -1386,13 +1446,14 @@ export async function handleDashboardRequest(
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
     const startedAt = Date.now();
-    const sprites =
+    const getSprites = () =>
       instance.provider === "fly-sprite" && deps.flyApiToken
         ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg)
         : getActiveSpritesClient(deps);
 
     try {
       if (parsed.data.action === "pair") {
+        const sprites = getSprites();
         const execRes = await sprites.exec({
           name: instance.sprite_name,
           cmd: [
@@ -1425,6 +1486,7 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "metrics") {
+        const sprites = getSprites();
         const [spriteInfo, usage] = await Promise.all([
           sprites.getSprite(instance.sprite_name).catch(() => undefined),
           sprites instanceof Sprites2Client
@@ -1445,6 +1507,7 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "health") {
+        const sprites = getSprites();
         const probe = await sprites.exec({
           name: instance.sprite_name,
           cmd: [
@@ -1465,6 +1528,7 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "restart") {
+        const sprites = getSprites();
         await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
         const latencyMs = Date.now() - startedAt;
         return jsonWithCors(request, deps.baseDomain, {
@@ -1475,6 +1539,7 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "update") {
+        const sprites = getSprites();
         const updateRes = await sprites.exec({
           name: instance.sprite_name,
           cmd: [
@@ -1503,6 +1568,7 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "start") {
+        const sprites = getSprites();
         if (sprites instanceof Sprites2Client) {
           await sprites.startSprite(instance.sprite_name);
         } else {
@@ -1521,6 +1587,7 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "suspend") {
+        const sprites = getSprites();
         if (!(sprites instanceof Sprites2Client)) {
           return jsonWithCors(
             request,
@@ -1595,66 +1662,75 @@ export async function handleDashboardRequest(
           }
         }
 
-        const execRes = await sprites.exec({
-          name: instance.sprite_name,
-          cmd: [
-            "bash",
-            "-c",
-            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(instance.public_url)} --ttl 30m --label ${shellQuote(`turbostart invite (${recipientEmail})`)} --json`,
-          ],
-        });
-        if (execRes.exitCode !== 0) {
-          throw new Error(
-            `Pairing create failed (${execRes.exitCode}): ${(execRes.stderr || execRes.stdout).slice(0, 200)}`,
-          );
-        }
-        const data = JSON.parse(execRes.stdout.trim()) as {
-          readonly credential?: string;
-          readonly pairUrl?: string;
-          readonly expiresAt?: string;
-        };
-        if (!data.credential || !data.expiresAt) {
-          throw new Error("Unexpected pairing output from T3 Code.");
-        }
-        const pairUrl = data.pairUrl ?? buildDirectPairUrl(instance.public_url, data.credential);
-        const mobileAppLink = buildMobileAppPairLink(pairUrl);
-
         const teamRow = await deps.db
           .prepare("SELECT name FROM organizations WHERE id = ?")
           .bind(instance.org_id)
           .first<{ readonly name: string }>();
         const teamName = teamRow?.name ?? "turbostart";
+        const connectUrl = buildServerConnectUrl({
+          appHost,
+          handle: instance.handle,
+          recipientEmail,
+        });
         const shareText = buildTeammateShareMessage({
           teamName,
           publicUrl: instance.public_url,
-          pairUrl,
-          baseDomain: deps.baseDomain,
+          connectUrl,
+          appHost,
         });
 
         const transport = getEmailTransport(deps);
         let emailed = false;
+        let messageId: string | undefined;
+        let emailError: string | undefined;
         if (isEmailTransportConfigured(transport)) {
-          await sendTeammateOnboardingEmail({
-            transport,
-            toEmail: recipientEmail,
-            invitedByEmail: account.email,
-            teamName,
-            handle: instance.handle,
-            publicUrl: instance.public_url,
-            pairUrl,
-            baseDomain: deps.baseDomain,
-          });
-          emailed = true;
+          try {
+            const delivered = await sendTeammateOnboardingEmail({
+              transport,
+              toEmail: recipientEmail,
+              invitedByEmail: account.email,
+              teamName,
+              handle: instance.handle,
+              publicUrl: instance.public_url,
+              baseDomain: deps.baseDomain,
+              appHost,
+            });
+            emailed = true;
+            messageId = delivered.messageId;
+            await recordEmailTelemetry(
+              deps.db,
+              instance.handle,
+              true,
+              `Invite email sent to ${recipientEmail}${messageId ? ` (${messageId})` : ""}`,
+            );
+          } catch (err) {
+            emailError = err instanceof Error ? err.message : "Could not send invite email.";
+            await recordEmailTelemetry(
+              deps.db,
+              instance.handle,
+              false,
+              `Invite email failed for ${recipientEmail}: ${emailError}`,
+            );
+          }
         }
 
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
           message: emailed
-            ? `${transferred ? "Assigned server and emailed" : "Emailed"} setup link to ${recipientEmail}.`
-            : `${transferred ? `Assigned server to ${recipientEmail} and generated` : "Generated"} a 30-minute invite link.`,
+            ? `${transferred ? "Assigned server and emailed" : "Emailed"} sign-in link to ${recipientEmail}.`
+            : emailError
+              ? `${transferred ? `Assigned server to ${recipientEmail}, but email failed` : "Email failed"}: ${emailError}`
+              : `${transferred ? `Assigned server to ${recipientEmail} and prepared` : "Prepared"} sign-in link.`,
           latencyMs: Date.now() - startedAt,
-          pairing: { pairUrl, mobileAppLink, expiresAt: data.expiresAt },
-          invite: { recipientEmail, emailed, transferred, shareText },
+          invite: {
+            recipientEmail,
+            emailed,
+            ...(messageId ? { messageId } : {}),
+            ...(emailError ? { emailError } : {}),
+            transferred,
+            connectUrl,
+            shareText,
+          },
         });
       }
 
@@ -1667,6 +1743,7 @@ export async function handleDashboardRequest(
           400,
         );
       }
+      const sprites = getSprites();
       await sprites.restoreCheckpoint(instance.sprite_name, instance.last_checkpoint_id);
       await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
       return jsonWithCors(request, deps.baseDomain, {
@@ -1686,7 +1763,7 @@ export async function handleDashboardRequest(
 
   const serverItemMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);
   if (serverItemMatch && request.method === "PATCH") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -1732,7 +1809,7 @@ export async function handleDashboardRequest(
 
   const serverDeleteMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);
   if (serverDeleteMatch && request.method === "DELETE") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -1823,7 +1900,7 @@ export async function handleDashboardRequest(
   }
 
   if (pathname === "/api/billing/checkout-complete" && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
@@ -1890,7 +1967,6 @@ export async function handleDashboardRequest(
 
     const transport = getEmailTransport(deps);
     const emailReady = isEmailTransportConfigured(transport);
-    const returnOrigin = parsed.data.returnOrigin?.trim() || `https://${deps.baseDomain}`;
 
     const launched: OnboardingSessionRow[] = [];
     for (const sess of sessions) {
@@ -1922,18 +1998,32 @@ export async function handleDashboardRequest(
           const targetEmail = normalizeEmail(sess.owner_email);
           if (targetEmail !== account.email && emailReady && finished.status === "ready") {
             const publicUrl = `https://${sess.handle}.${deps.baseDomain}`;
-            const setupUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(sess.id)}&token=${encodeURIComponent(sess.access_token)}`;
-            await sendTeammateOnboardingEmail({
-              transport,
-              toEmail: targetEmail,
-              invitedByEmail: account.email,
-              teamName: team.name,
-              handle: sess.handle,
-              publicUrl,
-              pairUrl: finished.pair_url ?? undefined,
-              setupUrl,
-              baseDomain: deps.baseDomain,
-            }).catch(() => undefined);
+            try {
+              const delivered = await sendTeammateOnboardingEmail({
+                transport,
+                toEmail: targetEmail,
+                invitedByEmail: account.email,
+                teamName: team.name,
+                handle: sess.handle,
+                publicUrl,
+                baseDomain: deps.baseDomain,
+                appHost,
+              });
+              await recordEmailTelemetry(
+                deps.db,
+                sess.handle,
+                true,
+                `Invite email sent to ${targetEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
+              );
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              await recordEmailTelemetry(
+                deps.db,
+                sess.handle,
+                false,
+                `Invite email failed for ${targetEmail}: ${detail}`,
+              );
+            }
           }
         }),
       );
@@ -1953,7 +2043,7 @@ export async function handleDashboardRequest(
   }
 
   if (pathname === "/api/billing/portal" && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db);
+    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }

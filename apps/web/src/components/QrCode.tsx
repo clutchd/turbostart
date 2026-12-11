@@ -28,7 +28,7 @@ export function QrCode({ value, size = 200 }: QrCodeProps) {
 
   return (
     <div
-      className="inline-block rounded-[10px] bg-white p-3"
+      className="inline-block rounded-[var(--r-control)] bg-white p-2.5"
       style={{
         outline: "1px solid rgb(0 0 0 / 0.1)",
         outlineOffset: "-1px",

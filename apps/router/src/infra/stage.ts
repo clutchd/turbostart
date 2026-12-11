@@ -21,20 +21,32 @@ export const StageSettings = Effect.gen(function* () {
     Config.withDefault("turbostart.dev"),
   );
   const production = stage === "prod" || stage === "production";
+  const staging = stage === "staging" || stage === "canary";
   const safeStage = sanitizeStage(stage);
   const workerName = production ? "turbostart-router" : `turbostart-router-${safeStage}`;
+  const webDomain = production ? baseDomain : staging ? `canary.${baseDomain}` : undefined;
+  const apiDomain = production
+    ? `api.${baseDomain}`
+    : staging
+      ? `api-canary.${baseDomain}`
+      : undefined;
 
   return {
     stage,
     safeStage,
     dev,
     production,
+    staging,
     baseDomain,
     workerName,
-    apiHost: production ? `api.${baseDomain}` : `api-${safeStage}.${baseDomain}`,
+    webDomain,
+    apiDomain,
+    apiHost: apiDomain ?? `api-${safeStage}.${baseDomain}`,
     wildcardHost: `*.${baseDomain}`,
     wildcardPattern: `*.${baseDomain}/*`,
-    /** Only production attaches custom domains and owns the zone-wide wildcard route. */
+    /** Prod and staging attach predictable custom domains (`turbostart.dev` / `canary.turbostart.dev`). */
+    attachCustomDomains: (production || staging) && !dev,
+    /** Only production owns zone-wide wildcard edge routing and the shared Email Sending subdomain. */
     attachLiveDomains: production && !dev,
   };
 });

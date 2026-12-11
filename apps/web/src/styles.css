@@ -3,16 +3,21 @@
 :root {
   color-scheme: light;
 
-  /* Perceptually even OKLCH neutral ramp (warm stone hue 95) */
-  --gray-1: oklch(0.985 0.003 95);
-  --gray-2: oklch(0.962 0.004 95);
-  --gray-3: oklch(0.936 0.005 95);
-  --gray-4: oklch(0.885 0.006 95);
-  --gray-9: oklch(0.44 0.008 95);
-  --gray-11: oklch(0.35 0.008 95);
-  --gray-12: oklch(0.16 0.006 95);
+  /* Strict 3-step architectural corner radius scale */
+  --r-panel: 8px;
+  --r-control: 6px;
+  --r-micro: 4px;
 
-  /* Semantic tokens */
+  /* Perceptually even OKLCH neutral ramp (warm stone hue 95) */
+  --gray-1: oklch(0.985 0.002 95);
+  --gray-2: oklch(0.958 0.003 95);
+  --gray-3: oklch(0.93 0.004 95);
+  --gray-4: oklch(0.875 0.005 95);
+  --gray-9: oklch(0.45 0.007 95);
+  --gray-11: oklch(0.34 0.007 95);
+  --gray-12: oklch(0.155 0.005 95);
+
+  /* Semantic surfaces */
   --surface-canvas: var(--gray-1);
   --surface-elevated: oklch(1 0 0);
   --surface-recessed: var(--gray-2);
@@ -22,9 +27,9 @@
   --ink-secondary: var(--gray-11);
   --ink-muted: var(--gray-9);
 
-  /* Alpha borders that recede naturally against any surface */
-  --border-subtle: oklch(0.16 0.006 95 / 0.08);
-  --border-strong: oklch(0.16 0.006 95 / 0.16);
+  /* Crisp structural alpha borders */
+  --border-subtle: oklch(0.155 0.005 95 / 0.1);
+  --border-strong: oklch(0.155 0.005 95 / 0.18);
   --border-hairline: 1px;
 
   /* Primary control */
@@ -38,20 +43,16 @@
   --danger: oklch(0.54 0.19 25);
 
   /* Focus ring: strictly neutral */
-  --focus-ring: oklch(0.2 0.006 95);
-  --focus-halo: oklch(0.16 0.006 95 / 0.12);
+  --focus-ring: oklch(0.2 0.005 95);
+  --focus-halo: oklch(0.155 0.005 95 / 0.12);
 
-  /* Layered physical shadows for raised surfaces */
-  --elevation-raised:
-    0 0 0 1px oklch(0.16 0.006 95 / 0.06), 0 1px 2px oklch(0.16 0.006 95 / 0.04),
-    0 8px 20px -8px oklch(0.16 0.006 95 / 0.07);
-  --elevation-raised-hover:
-    0 0 0 1px oklch(0.16 0.006 95 / 0.09), 0 2px 4px oklch(0.16 0.006 95 / 0.05),
-    0 10px 24px -8px oklch(0.16 0.006 95 / 0.09);
-  --elevation-tab: 0 0 0 1px oklch(0.16 0.006 95 / 0.05), 0 1px 2px oklch(0.16 0.006 95 / 0.06);
+  /* Architectural shadows: crisp 1px border + minimal contact shadow */
+  --elevation-panel:
+    0 1px 2px oklch(0.155 0.005 95 / 0.03), 0 4px 12px -4px oklch(0.155 0.005 95 / 0.04);
+  --elevation-control: 0 1px 1px oklch(0.155 0.005 95 / 0.04);
+  --elevation-tab: 0 1px 2px oklch(0.155 0.005 95 / 0.07);
   --elevation-modal:
-    0 0 0 1px oklch(0.16 0.006 95 / 0.08), 0 8px 24px -4px oklch(0.16 0.006 95 / 0.12),
-    0 24px 48px -12px oklch(0.16 0.006 95 / 0.16);
+    0 10px 28px -6px oklch(0.155 0.005 95 / 0.14), 0 24px 54px -16px oklch(0.155 0.005 95 / 0.16);
 
   /* Z-index scale */
   --z-sticky: 100;
@@ -81,43 +82,41 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --gray-1: oklch(0.145 0.004 260);
-  --gray-2: oklch(0.185 0.005 260);
-  --gray-3: oklch(0.225 0.006 260);
-  --gray-4: oklch(0.29 0.007 260);
-  --gray-9: oklch(0.69 0.008 260);
-  --gray-11: oklch(0.81 0.007 260);
-  --gray-12: oklch(0.965 0.004 95);
+  --gray-1: oklch(0.135 0.004 260);
+  --gray-2: oklch(0.17 0.005 260);
+  --gray-3: oklch(0.215 0.005 260);
+  --gray-4: oklch(0.28 0.006 260);
+  --gray-9: oklch(0.66 0.007 260);
+  --gray-11: oklch(0.8 0.006 260);
+  --gray-12: oklch(0.96 0.003 95);
 
   --surface-canvas: var(--gray-1);
-  --surface-elevated: oklch(0.185 0.005 260);
-  --surface-recessed: oklch(0.125 0.004 260);
+  --surface-elevated: oklch(0.168 0.005 260);
+  --surface-recessed: oklch(0.115 0.004 260);
   --surface-hover: var(--gray-3);
 
   --ink-primary: var(--gray-12);
   --ink-secondary: var(--gray-11);
   --ink-muted: var(--gray-9);
 
-  --border-subtle: oklch(1 0 0 / 0.09);
-  --border-strong: oklch(1 0 0 / 0.17);
+  --border-subtle: oklch(1 0 0 / 0.1);
+  --border-strong: oklch(1 0 0 / 0.18);
 
   --btn-bg: var(--gray-12);
-  --btn-fg: oklch(0.145 0.004 260);
+  --btn-fg: oklch(0.135 0.004 260);
   --btn-hover: color-mix(in oklch, var(--btn-bg) 88%, black);
 
-  /* Same hue (152 / 25), re-picked L per role for dark ground */
   --signal: oklch(0.72 0.155 152);
-  --signal-tint: oklch(0.23 0.04 152);
+  --signal-tint: oklch(0.22 0.04 152);
   --danger: oklch(0.71 0.17 25);
 
-  --focus-ring: oklch(0.92 0.004 95);
+  --focus-ring: oklch(0.92 0.003 95);
   --focus-halo: oklch(1 0 0 / 0.14);
 
-  /* Dark mode flattens depth shadows into a clean 1px white ring */
-  --elevation-raised: 0 0 0 1px oklch(1 0 0 / 0.09);
-  --elevation-raised-hover: 0 0 0 1px oklch(1 0 0 / 0.15);
-  --elevation-tab: 0 0 0 1px oklch(1 0 0 / 0.08);
-  --elevation-modal: 0 0 0 1px oklch(1 0 0 / 0.14), 0 24px 64px -16px oklch(0 0 0 / 0.7);
+  --elevation-panel: none;
+  --elevation-control: none;
+  --elevation-tab: none;
+  --elevation-modal: 0 24px 64px -16px oklch(0 0 0 / 0.72);
 }
 
 @layer base {
@@ -195,38 +194,63 @@ html.theme-switching *::after {
     border-top: var(--border-hairline) solid var(--border-subtle);
   }
 
+  /* Architectural panels: one uniform 8px radius, crisp 1px border */
   .surface-card {
     background-color: var(--surface-elevated);
-    box-shadow: var(--elevation-raised);
-  }
-
-  .surface-recessed-card {
-    background-color: var(--surface-recessed);
-    box-shadow: inset 0 0 0 1px var(--border-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-panel);
+    box-shadow: var(--elevation-panel);
   }
 
   .surface-modal {
     background-color: var(--surface-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-panel);
     box-shadow: var(--elevation-modal);
+  }
+
+  .surface-menu {
+    background-color: var(--surface-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-control);
+    box-shadow: var(--elevation-modal);
+  }
+
+  .surface-well {
+    background-color: var(--surface-recessed);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-control);
+  }
+
+  /* Segmented control track (6px) + active tab (4px, concentric with 2px padding) */
+  .segmented {
+    background-color: var(--surface-recessed);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-control);
+    padding: 2px;
   }
 
   .tab-active {
     background-color: var(--surface-elevated);
     color: var(--ink-primary);
-    box-shadow: var(--elevation-tab);
+    border-radius: var(--r-micro);
+    box-shadow:
+      0 0 0 1px var(--border-subtle),
+      var(--elevation-tab);
   }
 
   /* Compound input wrapper (https:// [input] .turbostart.dev): one clean outer focus ring */
   .input-shell {
     border: 1px solid var(--border-strong);
+    border-radius: var(--r-control);
     transition:
-      border-color 150ms ease,
-      box-shadow 150ms ease;
+      border-color 140ms ease,
+      box-shadow 140ms ease;
   }
 
   .input-shell:has(input:focus) {
     border-color: var(--ink-primary);
-    box-shadow: 0 0 0 3px var(--focus-halo);
+    box-shadow: 0 0 0 2px var(--focus-halo);
   }
 
   .input-shell[data-invalid="true"] {
@@ -238,22 +262,37 @@ html.theme-switching *::after {
     outline: none;
   }
 
-  /* Standalone text input */
+  /* Standalone text input & select */
   .field-input {
     border: 1px solid var(--border-strong);
+    border-radius: var(--r-control);
     outline: none;
     transition:
-      border-color 150ms ease,
-      box-shadow 150ms ease;
+      border-color 140ms ease,
+      box-shadow 140ms ease;
   }
 
   .field-input:focus {
     border-color: var(--ink-primary);
-    box-shadow: 0 0 0 3px var(--focus-halo);
+    box-shadow: 0 0 0 2px var(--focus-halo);
   }
 
   .field-input[aria-invalid="true"] {
     border-color: var(--danger);
+  }
+
+  .badge-micro {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border-radius: var(--r-micro);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--surface-recessed);
+    padding: 2px 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--ink-secondary);
   }
 
   .kbd {
@@ -263,13 +302,13 @@ html.theme-switching *::after {
     min-width: 19px;
     height: 19px;
     padding-inline: 5px;
-    border-radius: 4px;
+    border-radius: var(--r-micro);
+    border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1;
     color: var(--ink-muted);
     background-color: var(--surface-recessed);
-    box-shadow: inset 0 0 0 1px var(--border-subtle);
     user-select: none;
   }
 
@@ -281,8 +320,8 @@ html.theme-switching *::after {
     text-decoration-skip-ink: auto;
     text-decoration-color: var(--border-strong);
     transition:
-      color 150ms ease,
-      text-decoration-color 150ms ease;
+      color 140ms ease,
+      text-decoration-color 140ms ease;
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -293,12 +332,13 @@ html.theme-switching *::after {
   }
 
   .btn-primary {
+    border-radius: var(--r-control);
     background-color: var(--btn-bg);
     color: var(--btn-fg);
     font-weight: var(--font-weight-medium);
     transition:
-      background-color 150ms ease,
-      transform 150ms var(--ease-out-quad);
+      background-color 140ms ease,
+      transform 140ms var(--ease-out-quad);
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -309,38 +349,40 @@ html.theme-switching *::after {
 
   .btn-primary:active:not(:disabled),
   .btn-primary[data-pressed="true"] {
-    transform: scale(0.97);
+    transform: scale(0.98);
   }
 
   .btn-secondary {
+    border-radius: var(--r-control);
+    border: 1px solid var(--border-strong);
     background-color: var(--surface-elevated);
     color: var(--ink-primary);
-    box-shadow: var(--elevation-raised);
+    box-shadow: var(--elevation-control);
     font-weight: var(--font-weight-medium);
     transition:
-      background-color 150ms ease,
-      box-shadow 150ms ease,
-      transform 150ms var(--ease-out-quad);
+      background-color 140ms ease,
+      border-color 140ms ease,
+      transform 140ms var(--ease-out-quad);
   }
 
   @media (hover: hover) and (pointer: fine) {
     .btn-secondary:hover:not(:disabled) {
       background-color: var(--surface-hover);
-      box-shadow: var(--elevation-raised-hover);
     }
   }
 
   .btn-secondary:active:not(:disabled),
   .btn-secondary[data-pressed="true"] {
-    transform: scale(0.97);
+    transform: scale(0.98);
   }
 
   .btn-ghost {
+    border-radius: var(--r-control);
     color: var(--ink-secondary);
     transition:
-      color 150ms ease,
-      background-color 150ms ease,
-      transform 150ms var(--ease-out-quad);
+      color 140ms ease,
+      background-color 140ms ease,
+      transform 140ms var(--ease-out-quad);
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -352,7 +394,7 @@ html.theme-switching *::after {
 
   .btn-ghost:active:not(:disabled),
   .btn-ghost[data-pressed="true"] {
-    transform: scale(0.97);
+    transform: scale(0.98);
   }
 
   .skip-link {
@@ -361,7 +403,7 @@ html.theme-switching *::after {
     left: 12px;
     z-index: var(--z-modal);
     padding: 8px 12px;
-    border-radius: 8px;
+    border-radius: var(--r-control);
     background-color: var(--btn-bg);
     color: var(--btn-fg);
     font-size: 13px;
@@ -377,15 +419,15 @@ html.theme-switching *::after {
   /* Modal entrance using CSS @starting-style; keyboard-opened skips motion */
   .modal-backdrop {
     opacity: 1;
-    transition: opacity 180ms ease-out;
+    transition: opacity 160ms ease-out;
   }
 
   .modal-panel {
     opacity: 1;
     transform: scale(1) translateY(0);
     transition:
-      opacity 200ms var(--ease-out-expo),
-      transform 220ms var(--ease-out-expo);
+      opacity 180ms var(--ease-out-expo),
+      transform 200ms var(--ease-out-expo);
   }
 
   .modal-backdrop.modal-instant,
@@ -399,7 +441,7 @@ html.theme-switching *::after {
     }
     .modal-backdrop:not(.modal-instant) .modal-panel {
       opacity: 0;
-      transform: scale(0.96) translateY(6px);
+      transform: scale(0.97) translateY(4px);
     }
   }
 
@@ -445,7 +487,7 @@ html.theme-switching *::after {
 
   .modal-panel {
     transform: none;
-    transition: opacity 150ms ease;
+    transition: opacity 140ms ease;
   }
 
   @starting-style {

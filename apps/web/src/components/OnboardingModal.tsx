@@ -1,6 +1,7 @@
 import { validateHandle } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
 import { checkHandleAvailability, startSignup } from "../api.ts";
+import { CloseIcon } from "./Icons.tsx";
 
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
 const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
@@ -194,211 +195,210 @@ export function OnboardingModal({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="modal-panel surface-modal w-full max-w-[460px] rounded-[16px] p-[6px] outline-none"
+        className="modal-panel surface-modal w-full max-w-[448px] p-6 outline-none"
       >
-        <div className="rounded-[10px] bg-[var(--surface-elevated)] p-5">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h2
-                id="onboarding-title"
-                className="text-[18px] leading-[1.25] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]"
-              >
-                Start your server
-              </h2>
-              <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
-                {checkoutEnabled
-                  ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
-                  : "Private beta. Enter an invite code to start your T3\u00A0Code server."}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close dialog (Escape)"
-              className="btn-ghost relative -mt-0.5 -mr-0.5 inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] px-2 before:absolute before:-inset-1.5"
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2
+              id="onboarding-title"
+              className="text-[17px] leading-[1.25] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
             >
-              <kbd className="kbd">Esc</kbd>
-            </button>
+              Start your server
+            </h2>
+            <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+              {checkoutEnabled
+                ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
+                : "Private beta. Enter an invite code to start your T3\u00A0Code server."}
+            </p>
           </div>
 
-          <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4" noValidate>
-            <div>
-              <label
-                htmlFor="modal-handle"
-                className="block text-[13px] font-medium text-[var(--ink-primary)]"
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close dialog (Escape)"
+            title="Close (Esc)"
+            className="btn-ghost relative -mt-0.5 -mr-1 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center before:absolute before:-inset-1.5"
+          >
+            <CloseIcon />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4" noValidate>
+          <div>
+            <label
+              htmlFor="modal-handle"
+              className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
+            >
+              Server address
+            </label>
+            <label
+              htmlFor="modal-handle"
+              data-invalid={handleError ? "true" : undefined}
+              className="input-shell mt-1.5 flex h-9 cursor-text items-center bg-[var(--surface-canvas)] px-3"
+            >
+              <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                https://
+              </span>
+              <input
+                ref={handleInputRef}
+                id="modal-handle"
+                type="text"
+                value={handleInput}
+                onChange={(e) => {
+                  setHandleInput(e.target.value);
+                  if (availabilityError) setAvailabilityError(null);
+                }}
+                onBlur={() => void checkAvailabilityOnBlur()}
+                spellCheck={false}
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore=""
+                placeholder="clutchd"
+                aria-invalid={handleError !== null}
+                className="min-w-0 flex-1 bg-transparent font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+              />
+              <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                .turbostart.dev
+              </span>
+            </label>
+            {handleError && (
+              <p
+                role="alert"
+                className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-[1.4]"
+                style={{ color: "var(--danger)" }}
               >
-                Server address
-              </label>
-              <label
-                htmlFor="modal-handle"
-                data-invalid={handleError ? "true" : undefined}
-                className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-recessed)] px-3"
-              >
-                <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
-                  https://
+                <span aria-hidden="true" className="font-semibold">
+                  !
                 </span>
+                <span>{handleError}</span>
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label
+              htmlFor="modal-email"
+              className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
+            >
+              Email
+            </label>
+            <input
+              id="modal-email"
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => {
+                const next = e.target.value;
+                setEmail(next);
+                if (emailError) setEmailError(validateEmailValue(next));
+              }}
+              onBlur={() => setEmailError(validateEmailValue(email))}
+              placeholder="you@domain.com"
+              aria-invalid={emailError !== null}
+              className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+            />
+            {emailError && (
+              <p
+                role="alert"
+                className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-[1.4]"
+                style={{ color: "var(--danger)" }}
+              >
+                <span aria-hidden="true" className="font-semibold">
+                  !
+                </span>
+                <span>{emailError}</span>
+              </p>
+            )}
+          </div>
+
+          <div>
+            {!showPromoField ? (
+              <button
+                type="button"
+                onClick={() => setShowPromoField(true)}
+                className="cursor-pointer text-[12.5px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+              >
+                Have an invite code?
+              </button>
+            ) : (
+              <div>
+                <label
+                  htmlFor="modal-promo"
+                  className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
+                >
+                  Invite code
+                </label>
                 <input
-                  ref={handleInputRef}
-                  id="modal-handle"
+                  id="modal-promo"
                   type="text"
-                  value={handleInput}
+                  value={promoCode}
                   onChange={(e) => {
-                    setHandleInput(e.target.value);
-                    if (availabilityError) setAvailabilityError(null);
+                    setPromoCode(e.target.value.toUpperCase());
+                    if (promoError) setPromoError(null);
                   }}
-                  onBlur={() => void checkAvailabilityOnBlur()}
                   spellCheck={false}
                   autoComplete="off"
                   data-lpignore="true"
                   data-1p-ignore=""
-                  placeholder="clutchd"
-                  aria-invalid={handleError !== null}
-                  className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                  aria-invalid={promoError !== null}
+                  placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
+                  className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
                 />
-                <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
-                  .turbostart.dev
-                </span>
-              </label>
-              {handleError && (
-                <p
-                  role="alert"
-                  className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
-                  style={{ color: "var(--danger)" }}
-                >
-                  <span aria-hidden="true" className="font-semibold">
-                    !
-                  </span>
-                  <span>{handleError}</span>
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label
-                htmlFor="modal-email"
-                className="block text-[13px] font-medium text-[var(--ink-primary)]"
-              >
-                Email
-              </label>
-              <input
-                id="modal-email"
-                type="email"
-                autoComplete="email"
-                value={email}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setEmail(next);
-                  if (emailError) setEmailError(validateEmailValue(next));
-                }}
-                onBlur={() => setEmailError(validateEmailValue(email))}
-                placeholder="you@domain.com"
-                aria-invalid={emailError !== null}
-                className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-              />
-              {emailError && (
-                <p
-                  role="alert"
-                  className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
-                  style={{ color: "var(--danger)" }}
-                >
-                  <span aria-hidden="true" className="font-semibold">
-                    !
-                  </span>
-                  <span>{emailError}</span>
-                </p>
-              )}
-            </div>
-
-            <div>
-              {!showPromoField ? (
-                <button
-                  type="button"
-                  onClick={() => setShowPromoField(true)}
-                  className="cursor-pointer text-[13px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 transition-[color] duration-150 hover:text-[var(--ink-primary)]"
-                >
-                  Have an invite code?
-                </button>
-              ) : (
-                <div>
-                  <label
-                    htmlFor="modal-promo"
-                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                {promoError && (
+                  <p
+                    role="alert"
+                    className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-[1.4]"
+                    style={{ color: "var(--danger)" }}
                   >
-                    Invite code
-                  </label>
-                  <input
-                    id="modal-promo"
-                    type="text"
-                    value={promoCode}
-                    onChange={(e) => {
-                      setPromoCode(e.target.value.toUpperCase());
-                      if (promoError) setPromoError(null);
-                    }}
-                    spellCheck={false}
-                    autoComplete="off"
-                    data-lpignore="true"
-                    data-1p-ignore=""
-                    aria-invalid={promoError !== null}
-                    placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
-                    className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                  />
-                  {promoError && (
-                    <p
-                      role="alert"
-                      className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
-                      style={{ color: "var(--danger)" }}
-                    >
-                      <span aria-hidden="true" className="font-semibold">
-                        !
-                      </span>
-                      <span>{promoError}</span>
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {submitError && (
-              <p
-                role="alert"
-                className="flex items-start gap-2 rounded-[8px] bg-[var(--surface-recessed)] px-3 py-2.5 text-[13px]"
-                style={{ color: "var(--danger)" }}
-              >
-                <span aria-hidden="true">!</span>
-                <span>{submitError}</span>
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting}
-              className="btn-primary w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {submitting
-                ? hasPromoCode
-                  ? "Starting your server…"
-                  : "Opening checkout…"
-                : hasPromoCode || !checkoutEnabled
-                  ? check.ok
-                    ? `Spin up ${check.handle}.turbostart.dev`
-                    : "Spin up server"
-                  : "Continue to checkout"}
-            </button>
-
-            <div className="hairline-t flex items-center justify-between pt-3.5 text-[13px] text-[var(--ink-muted)]">
-              <span>Official T3 Code app</span>
-              <div className="flex items-center gap-4">
-                <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                  App Store
-                </a>
-                <a href={ANDROID_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                  Google Play
-                </a>
+                    <span aria-hidden="true" className="font-semibold">
+                      !
+                    </span>
+                    <span>{promoError}</span>
+                  </p>
+                )}
               </div>
+            )}
+          </div>
+
+          {submitError && (
+            <p
+              role="alert"
+              className="surface-well flex items-start gap-2 px-3 py-2 text-[12.5px]"
+              style={{ color: "var(--danger)" }}
+            >
+              <span aria-hidden="true">!</span>
+              <span>{submitError}</span>
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="btn-primary h-9 w-full cursor-pointer px-4 text-[13.5px] disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {submitting
+              ? hasPromoCode
+                ? "Starting your server…"
+                : "Opening checkout…"
+              : hasPromoCode || !checkoutEnabled
+                ? check.ok
+                  ? `Spin up ${check.handle}.turbostart.dev`
+                  : "Spin up server"
+                : "Continue to checkout"}
+          </button>
+
+          <div className="hairline-t flex items-center justify-between pt-3.5 text-[12.5px] text-[var(--ink-muted)]">
+            <span>Official T3 Code app</span>
+            <div className="flex items-center gap-4">
+              <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
+                App Store
+              </a>
+              <a href={ANDROID_APP_URL} target="_blank" rel="noreferrer" className="text-link">
+                Google Play
+              </a>
             </div>
-          </form>
-        </div>
+          </div>
+        </form>
       </div>
     </div>
   );

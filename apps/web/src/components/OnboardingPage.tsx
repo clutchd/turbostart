@@ -184,7 +184,7 @@ export function OnboardingPage({
         <button
           type="button"
           onClick={onBackHome}
-          className="btn-ghost cursor-pointer rounded-[8px] px-2.5 py-1.5 text-[14px]"
+          className="btn-ghost h-8 cursor-pointer px-2.5 text-[13px]"
         >
           ← Back
         </button>
@@ -194,7 +194,7 @@ export function OnboardingPage({
       </div>
 
       {!session && !loadError && (
-        <div className="surface-card mt-8 flex items-center gap-3 rounded-[14px] p-6">
+        <div className="surface-card mt-6 flex items-center gap-3 p-6">
           <span className="spinner-ring shrink-0" aria-hidden="true" />
           <span className="text-[14px] text-[var(--ink-secondary)]">
             Loading your server status…
@@ -203,16 +203,16 @@ export function OnboardingPage({
       )}
 
       {loadError && !session && (
-        <div className="surface-card mt-8 rounded-[14px] p-6 sm:p-8">
-          <h1 className="text-[22px] font-semibold text-[var(--ink-primary)]">
+        <div className="surface-card mt-6 p-6 sm:p-8">
+          <h1 className="text-[20px] font-semibold text-[var(--ink-primary)]">
             Could not open this setup link.
           </h1>
-          <p className="mt-2 text-[15px] text-[var(--ink-secondary)]">{loadError}</p>
+          <p className="mt-2 text-[14px] text-[var(--ink-secondary)]">{loadError}</p>
         </div>
       )}
 
       {session && session.status !== "ready" && (
-        <div className="surface-card mt-8 overflow-hidden rounded-[14px]">
+        <div className="surface-card mt-6 overflow-hidden">
           {/* GPU-composited progress bar across top edge */}
           <div className="h-[2px] w-full bg-[var(--surface-recessed)]">
             <div
@@ -313,7 +313,7 @@ export function OnboardingPage({
                 {session.errorDetail && (
                   <pre
                     role="alert"
-                    className="overflow-x-auto rounded-[8px] bg-[var(--surface-recessed)] p-3.5 font-mono text-[12px] leading-[1.5]"
+                    className="surface-well overflow-x-auto p-3.5 font-mono text-[12px] leading-[1.5]"
                     style={{ color: "var(--danger)" }}
                   >
                     {session.errorDetail}
@@ -323,7 +323,7 @@ export function OnboardingPage({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void runAction("retry")}
-                  className="btn-primary cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px] disabled:opacity-60"
+                  className="btn-primary h-9 cursor-pointer px-4 text-[13.5px] disabled:opacity-60"
                 >
                   {busyAction === "retry" ? "Retrying…" : "Retry setup"}
                 </button>
@@ -334,9 +334,9 @@ export function OnboardingPage({
       )}
 
       {session && session.status === "ready" && (
-        <div className="mt-8 space-y-6">
-          <div className="surface-card rounded-[16px] p-[6px]">
-            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+        <div className="mt-6 space-y-5">
+          <div className="surface-card overflow-hidden">
+            <div className="hairline-b flex flex-wrap items-center justify-between gap-3 bg-[var(--surface-recessed)]/55 px-5 py-3">
               <div className="flex items-center gap-2.5">
                 <span
                   className="h-2 w-2 rounded-full"
@@ -348,7 +348,7 @@ export function OnboardingPage({
                 <button
                   type="button"
                   onClick={() => copyValue(session.publicUrl, "url")}
-                  className="btn-ghost cursor-pointer rounded-[6px] px-2 py-1 font-mono text-[12px]"
+                  className="btn-ghost cursor-pointer px-2 py-1 font-mono text-[12px]"
                 >
                   {copiedKey === "url" ? (
                     <span style={{ color: "var(--signal)" }}>Copied</span>
@@ -363,31 +363,31 @@ export function OnboardingPage({
               </span>
             </div>
 
-            <div className="grid gap-[6px] rounded-[10px] bg-[var(--surface-recessed)] p-[6px] md:grid-cols-[auto_1fr]">
-              <div className="flex flex-col items-center justify-center rounded-[6px] bg-[var(--surface-elevated)] p-6">
+            <div className="grid md:grid-cols-[auto_1fr]">
+              <div className="flex flex-col items-center justify-center bg-[var(--surface-recessed)]/35 p-6">
                 {session.pairing ? (
-                  <QrCode value={session.pairing.pairUrl} size={196} />
+                  <QrCode value={session.pairing.pairUrl} size={188} />
                 ) : (
                   <p className="text-[13px] text-[var(--ink-muted)]">No pairing token yet.</p>
                 )}
               </div>
 
-              <div className="flex flex-col justify-between rounded-[6px] bg-[var(--surface-elevated)] p-6">
+              <div className="hairline-t flex flex-col justify-between p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
                 <div>
-                  <h1 className="text-[24px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                  <h1 className="text-[22px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
                     Your server is live.
                   </h1>
-                  <p className="mt-2 max-w-[48ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
+                  <p className="mt-2 max-w-[48ch] text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
                     Scan this QR code with your phone camera or inside the official T3 Code app,
                     then sign in with your own Claude, Codex, or Gemini account.
                   </p>
 
-                  <div className="mt-5 flex flex-wrap gap-2.5">
+                  <div className="mt-5 flex flex-wrap gap-2">
                     {session.pairing && (
                       <>
                         <a
                           href={session.pairing.mobileAppLink}
-                          className="btn-primary inline-flex items-center rounded-[10px] px-4 py-2.5 text-[14px] no-underline"
+                          className="btn-primary inline-flex h-9 items-center px-3.5 text-[13.5px] no-underline"
                         >
                           Open mobile app
                         </a>
@@ -395,14 +395,14 @@ export function OnboardingPage({
                           href={session.pairing.pairUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="btn-secondary inline-flex items-center rounded-[10px] px-4 py-2.5 text-[14px] no-underline"
+                          className="btn-secondary inline-flex h-9 items-center px-3.5 text-[13.5px] no-underline"
                         >
                           Open web app
                         </a>
                         <button
                           type="button"
                           onClick={() => copyValue(session.pairing!.pairUrl, "pair")}
-                          className="btn-secondary cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px]"
+                          className="btn-secondary h-9 cursor-pointer px-3.5 text-[13.5px]"
                         >
                           {copiedKey === "pair" ? "Copied pair link" : "Copy pair link"}
                         </button>
@@ -431,7 +431,7 @@ export function OnboardingPage({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void runAction("pair")}
-                    className="btn-ghost cursor-pointer rounded-[6px] px-2.5 py-1 text-[13px]"
+                    className="btn-ghost h-8 cursor-pointer px-2.5 text-[13px]"
                   >
                     {busyAction === "pair" ? "Minting…" : "New QR code"}
                   </button>
@@ -440,13 +440,13 @@ export function OnboardingPage({
             </div>
           </div>
 
-          <div className="surface-card rounded-[14px] p-6">
+          <div className="surface-card p-6">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--ink-primary)]">
+                <h2 className="text-[15px] font-semibold text-[var(--ink-primary)]">
                   Server controls
                 </h2>
-                <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
+                <p className="mt-1 text-[13.5px] text-[var(--ink-secondary)]">
                   Manage servers, teams, metrics, and billing anytime from your{" "}
                   <button
                     type="button"
@@ -465,7 +465,7 @@ export function OnboardingPage({
               )}
             </div>
 
-            <div className="mt-4 flex flex-wrap gap-2.5">
+            <div className="mt-4 flex flex-wrap gap-2">
               {(
                 [
                   { id: "health", label: "Check health" },
@@ -479,7 +479,7 @@ export function OnboardingPage({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void runAction(item.id)}
-                  className="btn-secondary cursor-pointer rounded-[8px] px-3.5 py-2 text-[13px] disabled:opacity-60"
+                  className="btn-secondary h-8 cursor-pointer px-3 text-[13px] disabled:opacity-60"
                 >
                   {busyAction === item.id ? "Working…" : item.label}
                 </button>

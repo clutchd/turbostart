@@ -5,6 +5,24 @@ const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const LOGIN_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_CODE_ATTEMPTS = 5;
 
+export function sessionCookieName(stage?: string): string {
+  if (!stage || stage === "prod" || stage === "production") {
+    return SESSION_COOKIE_NAME;
+  }
+  const safe = stage
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return safe ? `${SESSION_COOKIE_NAME}_${safe}` : SESSION_COOKIE_NAME;
+}
+
+export function resolveAppHost(baseDomain: string, stage?: string): string {
+  if (stage === "staging" || stage === "canary") {
+    return `canary.${baseDomain}`;
+  }
+  return baseDomain;
+}
+
 export interface AuthenticatedAccount {
   readonly id: string;
   readonly email: string;
@@ -58,17 +76,23 @@ export function resolveCookieDomain(request: Request, baseDomain: string): strin
   return undefined;
 }
 
-export function buildSessionCookie(request: Request, token: string, baseDomain: string): string {
+export function buildSessionCookie(
+  request: Request,
+  token: string,
+  baseDomain: string,
+  stage?: string,
+): string {
   const url = new URL(request.url);
   const secure = url.protocol === "https:";
   const domain = resolveCookieDomain(request, baseDomain);
+  const cookieName = sessionCookieName(stage);
   const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `${cookieName}=${encodeURIComponent(token)}`,
     "Path=/",
     "HttpOnly",
     `Max-Age=${SESSION_TTL_SECONDS}`,
-    // Cross-subdomain prod uses SameSite=Lax with Domain=.turbostart.dev;
-    // staging workers.dev origins are cross-site so SameSite=None; Secure is required there.
+    // Cross-subdomain prod & canary use SameSite=Lax with Domain=.turbostart.dev and stage-scoped cookie names;
+    // workers.dev origins are cross-site so SameSite=None; Secure is required there.
     domain ? "SameSite=Lax" : secure ? "SameSite=None" : "SameSite=Lax",
   ];
   if (domain) parts.push(`Domain=${domain}`);
@@ -76,12 +100,17 @@ export function buildSessionCookie(request: Request, token: string, baseDomain: 
   return parts.join("; ");
 }
 
-export function buildClearSessionCookie(request: Request, baseDomain: string): string {
+export function buildClearSessionCookie(
+  request: Request,
+  baseDomain: string,
+  stage?: string,
+): string {
   const url = new URL(request.url);
   const secure = url.protocol === "https:";
   const domain = resolveCookieDomain(request, baseDomain);
+  const cookieName = sessionCookieName(stage);
   const parts = [
-    `${SESSION_COOKIE_NAME}=`,
+    `${cookieName}=`,
     "Path=/",
     "HttpOnly",
     "Max-Age=0",
@@ -147,9 +176,10 @@ export async function createAccountSession(
 export async function resolveAuthenticatedAccount(
   request: Request,
   db: cf.D1Database,
+  stage?: string,
 ): Promise<AuthenticatedAccount | null> {
   const cookies = parseCookieHeader(request.headers.get("cookie"));
-  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  const cookieToken = cookies[sessionCookieName(stage)];
   const authHeader = request.headers.get("authorization");
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
   const rawToken = cookieToken || bearerToken;
@@ -184,9 +214,13 @@ export async function resolveAuthenticatedAccount(
   };
 }
 
-export async function revokeAccountSession(request: Request, db: cf.D1Database): Promise<void> {
+export async function revokeAccountSession(
+  request: Request,
+  db: cf.D1Database,
+  stage?: string,
+): Promise<void> {
   const cookies = parseCookieHeader(request.headers.get("cookie"));
-  const rawToken = cookies[SESSION_COOKIE_NAME];
+  const rawToken = cookies[sessionCookieName(stage)];
   if (!rawToken) return;
   const tokenHash = await sha256Hex(rawToken);
   await db.prepare("DELETE FROM account_sessions WHERE token_hash = ?").bind(tokenHash).run();
@@ -277,6 +311,11 @@ export interface EmailTransport {
   readonly resendApiKey?: string;
 }
 
+export interface EmailDeliveryResult {
+  readonly provider: "cloudflare" | "resend";
+  readonly messageId?: string;
+}
+
 export function isEmailTransportConfigured(transport: EmailTransport): boolean {
   return Boolean(
     (transport.sendEmailBinding && transport.sendingDomain) || transport.resendApiKey?.trim(),
@@ -293,9 +332,9 @@ async function deliverEmail(
     readonly text: string;
     readonly html: string;
   },
-): Promise<void> {
+): Promise<EmailDeliveryResult> {
   if (transport.sendEmailBinding && transport.sendingDomain) {
-    await transport.sendEmailBinding.send({
+    const rawResult = (await transport.sendEmailBinding.send({
       from: {
         name: "turbostart",
         email: `${input.fromLocal}@${transport.sendingDomain}`,
@@ -304,8 +343,14 @@ async function deliverEmail(
       subject: input.subject,
       text: input.text,
       html: input.html,
-    });
-    return;
+    })) as { readonly messageId?: string } | void;
+    return {
+      provider: "cloudflare",
+      messageId:
+        rawResult && typeof rawResult === "object" && typeof rawResult.messageId === "string"
+          ? rawResult.messageId
+          : undefined,
+    };
   }
 
   if (!transport.resendApiKey?.trim()) {
@@ -330,6 +375,11 @@ async function deliverEmail(
     const body = await res.text().catch(() => "");
     throw new Error(`Email delivery failed (${res.status}): ${body.slice(0, 200)}`);
   }
+  const data = (await res.json().catch(() => ({}))) as { readonly id?: string };
+  return {
+    provider: "resend",
+    messageId: typeof data.id === "string" ? data.id : undefined,
+  };
 }
 
 export async function sendLoginCodeEmail(input: {
@@ -337,8 +387,8 @@ export async function sendLoginCodeEmail(input: {
   readonly toEmail: string;
   readonly code: string;
   readonly baseDomain: string;
-}): Promise<void> {
-  await deliverEmail(input.transport, {
+}): Promise<EmailDeliveryResult> {
+  return deliverEmail(input.transport, {
     fromLocal: "login",
     baseDomain: input.baseDomain,
     toEmail: input.toEmail,
@@ -351,37 +401,46 @@ export async function sendLoginCodeEmail(input: {
     html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#111;">
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
   <p style="font-size:15px;line-height:1.5;margin:0 0 16px;">Enter this code to sign in to your turbostart dashboard:</p>
-  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:600;letter-spacing:0.18em;background:#f4f4f2;padding:14px 18px;border-radius:10px;text-align:center;margin:0 0 16px;">${input.code}</p>
+  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:600;letter-spacing:0.18em;background:#f4f4f2;padding:14px 18px;border-radius:6px;text-align:center;margin:0 0 16px;">${input.code}</p>
   <p style="font-size:13px;color:#666;margin:0;">This code expires in 10 minutes.</p>
 </div>`,
   });
 }
 
+export function buildServerConnectUrl(input: {
+  readonly appHost: string;
+  readonly handle: string;
+  readonly recipientEmail?: string;
+}): string {
+  const params = new URLSearchParams({ connect: input.handle });
+  if (input.recipientEmail) {
+    params.set("email", normalizeEmail(input.recipientEmail));
+  }
+  return `https://${input.appHost}/dashboard?${params.toString()}`;
+}
+
 export function buildTeammateShareMessage(input: {
   readonly teamName: string;
   readonly publicUrl: string;
-  readonly pairUrl?: string;
-  readonly setupUrl?: string;
-  readonly baseDomain: string;
+  readonly connectUrl: string;
+  readonly appHost: string;
 }): string {
-  const lines = [
+  return [
     `Your private T3 Code server for ${input.teamName} is ready:`,
     `Server: ${input.publicUrl}`,
-  ];
-  if (input.pairUrl) {
-    lines.push(`1-click web pair (30 min): ${input.pairUrl}`);
-  } else if (input.setupUrl) {
-    lines.push(`Setup & QR code: ${input.setupUrl}`);
-  }
-  lines.push(
+    `Open & pair: ${input.connectUrl}`,
     "Steps:",
-    "1. Open the link above in your browser or install the official T3 Code mobile app.",
-    "2. Pair your device and sign in with your Claude, Codex, or Gemini account.",
-    `3. Manage your server anytime at https://${input.baseDomain}/login`,
-  );
-  return lines.join("\n");
+    "1. Open the link above and sign in with your email code.",
+    "2. Click Open web app or scan the QR code in the official T3 Code mobile app.",
+    `3. Manage or restart your server anytime at https://${input.appHost}/dashboard`,
+  ].join("\n");
 }
 
+/**
+ * Emails link to `/dashboard?connect=<handle>` instead of a raw one-time `/pair#token=...` URL.
+ * Corporate email scanners (Safe Links, Proofpoint, Mimecast) pre-fetch emailed URLs in headless
+ * browsers, which would otherwise redeem and invalidate one-time pairing tokens before the user clicks.
+ */
 export async function sendTeammateOnboardingEmail(input: {
   readonly transport: EmailTransport;
   readonly toEmail: string;
@@ -389,21 +448,23 @@ export async function sendTeammateOnboardingEmail(input: {
   readonly teamName: string;
   readonly handle: string;
   readonly publicUrl: string;
-  readonly pairUrl?: string;
-  readonly setupUrl?: string;
   readonly baseDomain: string;
-}): Promise<void> {
-  const primaryLink = input.pairUrl ?? input.setupUrl ?? input.publicUrl;
-  const primaryLabel = input.pairUrl ? "Connect to T3 Code" : "Open server setup";
+  readonly appHost?: string;
+}): Promise<EmailDeliveryResult> {
+  const appHost = input.appHost ?? input.baseDomain;
+  const connectUrl = buildServerConnectUrl({
+    appHost,
+    handle: input.handle,
+    recipientEmail: input.toEmail,
+  });
   const text = buildTeammateShareMessage({
     teamName: input.teamName,
     publicUrl: input.publicUrl,
-    pairUrl: input.pairUrl,
-    setupUrl: input.setupUrl,
-    baseDomain: input.baseDomain,
+    connectUrl,
+    appHost,
   });
 
-  await deliverEmail(input.transport, {
+  return deliverEmail(input.transport, {
     fromLocal: "onboarding",
     baseDomain: input.baseDomain,
     toEmail: input.toEmail,
@@ -413,17 +474,17 @@ export async function sendTeammateOnboardingEmail(input: {
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
   <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">Your private T3 Code server is ready.</h2>
   <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
-    <strong>${input.invitedByEmail}</strong> provisioned <code>${input.publicUrl}</code> for you in <strong>${input.teamName}</strong>.
+    <strong>${input.invitedByEmail}</strong> assigned <code>${input.publicUrl}</code> to you in <strong>${input.teamName}</strong>.
   </p>
   <p style="margin:0 0 20px;">
-    <a href="${primaryLink}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:9px;">${primaryLabel}</a>
+    <a href="${connectUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:6px;">Open &amp; pair server</a>
   </p>
   <ol style="font-size:13px;line-height:1.65;color:#444;padding-left:18px;margin:0 0 18px;">
-    <li>Click the button above to pair your browser, or install the official T3 Code app on iOS / Android.</li>
+    <li>Click the button above and sign in with your email address (${input.toEmail}).</li>
+    <li>Open the T3 Code web app or scan the QR code in the official T3 Code mobile app.</li>
     <li>Sign in with your own Claude, Codex, or Gemini account inside T3 Code.</li>
-    <li>Sign in anytime at <a href="https://${input.baseDomain}/login" style="color:#111;">https://${input.baseDomain}/login</a> to mint fresh QR codes or restart your server.</li>
   </ol>
-  <p style="font-size:12px;color:#777;margin:0;">Direct pairing links expire after 30 minutes. You can mint a new one anytime from your dashboard.</p>
+  <p style="font-size:12px;color:#777;margin:0;">This link stays valid anytime you need to pair a new browser or device.</p>
 </div>`,
   });
 }
@@ -431,9 +492,12 @@ export async function sendTeammateOnboardingEmail(input: {
 export function buildTeamInviteMessage(input: {
   readonly teamName: string;
   readonly membersCanProvision: boolean;
-  readonly baseDomain: string;
+  readonly appHost: string;
+  readonly recipientEmail?: string;
 }): string {
-  const loginUrl = `https://${input.baseDomain}/login`;
+  const loginUrl = input.recipientEmail
+    ? `https://${input.appHost}/login?email=${encodeURIComponent(normalizeEmail(input.recipientEmail))}`
+    : `https://${input.appHost}/login`;
   return [
     `You've been added to the ${input.teamName} team on turbostart.`,
     input.membersCanProvision
@@ -450,15 +514,18 @@ export async function sendTeamMemberInviteEmail(input: {
   readonly teamName: string;
   readonly membersCanProvision: boolean;
   readonly baseDomain: string;
-}): Promise<void> {
-  const loginUrl = `https://${input.baseDomain}/login`;
+  readonly appHost?: string;
+}): Promise<EmailDeliveryResult> {
+  const appHost = input.appHost ?? input.baseDomain;
+  const loginUrl = `https://${appHost}/login?email=${encodeURIComponent(normalizeEmail(input.toEmail))}`;
   const text = buildTeamInviteMessage({
     teamName: input.teamName,
     membersCanProvision: input.membersCanProvision,
-    baseDomain: input.baseDomain,
+    appHost,
+    recipientEmail: input.toEmail,
   });
 
-  await deliverEmail(input.transport, {
+  return deliverEmail(input.transport, {
     fromLocal: "onboarding",
     baseDomain: input.baseDomain,
     toEmail: input.toEmail,
@@ -475,7 +542,7 @@ export async function sendTeamMemberInviteEmail(input: {
     }
   </p>
   <p style="margin:0 0 18px;">
-    <a href="${loginUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:9px;">Sign in to dashboard</a>
+    <a href="${loginUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:6px;">Sign in to dashboard</a>
   </p>
 </div>`,
   });

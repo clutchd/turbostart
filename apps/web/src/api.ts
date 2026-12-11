@@ -130,13 +130,20 @@ export function getApiBaseUrl(): string {
     return envUrl.replace(/\/$/, "");
   }
   const host = window.location.hostname.toLowerCase();
-  if (host.includes("turbostart-web-staging")) {
-    return "https://turbostart-router-staging.clutchd-llc-da9.workers.dev";
-  }
-  if (host === "localhost" || host === "127.0.0.1") {
-    return "https://turbostart-router-staging.clutchd-llc-da9.workers.dev";
+  if (
+    host === "canary.turbostart.dev" ||
+    host.includes("turbostart-web-staging") ||
+    host === "localhost" ||
+    host === "127.0.0.1"
+  ) {
+    return "https://api-canary.turbostart.dev";
   }
   return "https://api.turbostart.dev";
+}
+
+export function isCanaryHost(): boolean {
+  const host = window.location.hostname.toLowerCase();
+  return host === "canary.turbostart.dev" || host.includes("turbostart-web-staging");
 }
 
 export async function checkHandleAvailability(handle: string): Promise<{
@@ -385,6 +392,8 @@ export async function addTeamMember(
 ): Promise<{
   readonly member: DashboardMember;
   readonly emailed: boolean;
+  readonly messageId?: string;
+  readonly emailError?: string;
   readonly shareText: string;
 }> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/members`, {
@@ -396,6 +405,8 @@ export async function addTeamMember(
   const payload = (await res.json().catch(() => ({}))) as {
     readonly member?: DashboardMember;
     readonly emailed?: boolean;
+    readonly messageId?: string;
+    readonly emailError?: string;
     readonly shareText?: string;
     readonly error?: string;
   };
@@ -405,6 +416,8 @@ export async function addTeamMember(
   return {
     member: payload.member,
     emailed: Boolean(payload.emailed),
+    messageId: payload.messageId,
+    emailError: payload.emailError,
     shareText: payload.shareText ?? "",
   };
 }
@@ -463,6 +476,7 @@ export async function createTeamServer(
       readonly handle: string;
       readonly assigneeEmail?: string;
     }>;
+    readonly sendInvite?: boolean;
     readonly promoCode?: string;
     readonly confirmProration?: boolean;
   },
@@ -475,6 +489,7 @@ export async function createTeamServer(
       handle: input.handle,
       assigneeEmail: input.assigneeEmail,
       servers: input.servers,
+      sendInvite: input.sendInvite,
       promoCode: input.promoCode,
       confirmProration: input.confirmProration,
       returnOrigin: window.location.origin,
@@ -536,7 +551,10 @@ export async function runServerAction(
   readonly invite?: {
     readonly recipientEmail: string;
     readonly emailed: boolean;
+    readonly messageId?: string;
+    readonly emailError?: string;
     readonly transferred?: boolean;
+    readonly connectUrl?: string;
     readonly shareText: string;
   };
   readonly metrics?: ServerMetrics;
@@ -565,7 +583,10 @@ export async function runServerAction(
     readonly invite?: {
       readonly recipientEmail: string;
       readonly emailed: boolean;
+      readonly messageId?: string;
+      readonly emailError?: string;
       readonly transferred?: boolean;
+      readonly connectUrl?: string;
       readonly shareText: string;
     };
     readonly metrics?: ServerMetrics;
