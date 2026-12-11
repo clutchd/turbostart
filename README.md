@@ -1,12 +1,12 @@
-# TurboStart
+# turbostart
 
 Managed cloud hosting infrastructure for **official T3 Code** on Fly.io Sprites and Cloudflare, wired declaratively with [Alchemy v2](https://alchemy.run) and Effect v4.
 
-> **Unofficial hosting notice:** TurboStart is an independent, unofficial managed hosting service built by Clutchd, LLC for the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. Customers run official unmodified `t3` on isolated cloud VMs, manage their own updates, and pair with the official T3 Code mobile and desktop apps.
+> **Unofficial hosting notice:** turbostart is an independent, unofficial managed hosting service built by Clutchd, LLC for the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. Customers run official unmodified `t3` on isolated cloud VMs, manage their own updates, and pair with the official T3 Code mobile and desktop apps.
 
 ## Why it's open source
 
-Every line of our edge proxy, provisioning script, and control plane is open so users and teams can audit that TurboStart never reads, logs, or harvests prompts, code, or provider credentials.
+Every line of our edge proxy, provisioning script, and control plane is open so users and teams can audit that turbostart never reads, logs, or harvests prompts, code, or provider credentials.
 
 ## Stack
 

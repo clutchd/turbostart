@@ -1,6 +1,6 @@
 # AGENTS.md
 
-TurboStart (`turbostart.dev`) is an open-source, auditable managed hosting control plane by Clutchd, LLC for running official, unmodified T3 Code instances on isolated Fly.io Sprites behind a Cloudflare edge router.
+turbostart (`turbostart.dev`) is an open-source, auditable managed hosting control plane by Clutchd, LLC for running official, unmodified T3 Code instances on isolated Fly.io Sprites behind a Cloudflare edge router.
 
 ## Architecture
 

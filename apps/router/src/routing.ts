@@ -85,7 +85,7 @@ export const renderStatusPage = (input: {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(input.title)} — TurboStart</title>
+  <title>${escapeHtml(input.title)} — turbostart</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -129,7 +129,7 @@ export const renderStatusPage = (input: {
 </head>
 <body>
   <main>
-    <p class="eyebrow">TurboStart · HTTP ${input.status}</p>
+    <p class="eyebrow">turbostart · HTTP ${input.status}</p>
     <h1>${escapeHtml(input.title)}</h1>
     <p>${escapeHtml(input.message)}</p>
     ${detailBlock}

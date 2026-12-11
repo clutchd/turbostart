@@ -17,7 +17,7 @@ import {
 import { RouterClientDryRun, makeRouterClientLive } from "./router-client.ts";
 import { SpritesClientDryRun, SpritesClientLive } from "./sprites.ts";
 
-const USAGE = `TurboStart CLI — Managed hosting & recovery for official T3 Code on Fly.io Sprites
+const USAGE = `turbostart CLI — Managed hosting & recovery for official T3 Code on Fly.io Sprites
 
 Usage:
   bun run turbostart provision  --handle <slug> --name <label> --email <addr> [options]
@@ -127,7 +127,7 @@ async function main() {
         small: true,
       });
 
-      console.log(`\nTurboStart instance ready${values["dry-run"] ? " (dry-run)" : ""}`);
+      console.log(`\nturbostart instance ready${values["dry-run"] ? " (dry-run)" : ""}`);
       console.log(`  URL:          ${result.publicUrl}`);
       console.log(`  Organization: ${result.orgSlug}`);
       console.log(`  Fly Sprite:   ${result.spriteName} (${result.spriteUrl})`);

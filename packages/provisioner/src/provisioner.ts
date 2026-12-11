@@ -267,7 +267,7 @@ export const provisionInstance = Effect.fn("Provisioner.provisionInstance")(func
     handle,
     baseDomain,
     ttl: req.pairingTtl,
-    label: "TurboStart onboarding",
+    label: "turbostart onboarding",
     userEmail: req.requestT3Connect ? req.userEmail : undefined,
   });
 
@@ -306,7 +306,7 @@ export const createPairing = Effect.fn("Provisioner.createPairing")(function* (i
   const spriteName = spriteNameForHandle(handle);
   const publicUrl = `https://${handle}.${input.baseDomain ?? "turbostart.dev"}`;
   const ttl = input.ttl ?? "30m";
-  const label = input.label ?? "TurboStart device pairing";
+  const label = input.label ?? "turbostart device pairing";
 
   const pairingStdout = yield* runCheckedExec({
     step: "mint-pairing-token",

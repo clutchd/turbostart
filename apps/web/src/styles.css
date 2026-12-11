@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg: #f6f6f3;
+  --surface: #ffffff;
+  --surface-subtle: #f3f3ef;
+  --surface-hover: #ecece6;
+  --ink: #141413;
+  --ink-secondary: #4a4a45;
+  --ink-muted: #767670;
+  --border: #e3e3dc;
+  --border-strong: #c8c8bf;
+  --btn-bg: #141413;
+  --btn-fg: #ffffff;
+  --btn-hover: #2b2b28;
+  --signal: #16a34a;
+  --signal-soft: rgba(22, 163, 74, 0.12);
+  --danger: #dc2626;
+  --dot: rgba(20, 20, 19, 0.14);
+  --font-sans:
+    "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0a0a0b;
+  --surface: #111113;
+  --surface-subtle: #17171a;
+  --surface-hover: #1f1f23;
+  --ink: #f3f3ef;
+  --ink-secondary: #b4b4ad;
+  --ink-muted: #7b7b75;
+  --border: #242428;
+  --border-strong: #393940;
+  --btn-bg: #f3f3ef;
+  --btn-fg: #0a0a0b;
+  --btn-hover: #dcdcd6;
+  --signal: #22c55e;
+  --signal-soft: rgba(34, 197, 94, 0.14);
+  --danger: #f87171;
+  --dot: rgba(243, 243, 239, 0.12);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+/* OpenCode-inspired stippled structural band between major sections */
+.stipple-band {
+  background-color: var(--surface-subtle);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+  background-size: 14px 14px;
+}
+
+.hero-wash {
+  background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.55) 0%, transparent 100%);
+}
+
+/* Crisp corner registration crosshairs */
+.rail-tick {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  pointer-events: none;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 9px;
+  text-align: center;
+  user-select: none;
+}
+
+::selection {
+  background: var(--ink);
+  color: var(--surface);
+}

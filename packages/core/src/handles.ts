@@ -64,7 +64,7 @@ export const validateHandle = (
   if (RESERVED_HANDLES.has(handle)) {
     return {
       ok: false,
-      reason: `Handle "${handle}" is reserved by TurboStart.`,
+      reason: `Handle "${handle}" is reserved by turbostart.`,
     };
   }
   return { ok: true, handle };

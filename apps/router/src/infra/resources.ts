@@ -62,7 +62,7 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
       type: "AAAA",
       content: "100::",
       proxied: true,
-      comment: "TurboStart wildcard edge proxy placeholder (managed by Alchemy)",
+      comment: "turbostart wildcard edge proxy placeholder (managed by Alchemy)",
     }).pipe(adopt(true));
 
     const route = yield* Cloudflare.Workers.WorkerRoute("WildcardEdgeRoute", {
@@ -81,20 +81,29 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
 export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>) =>
   Effect.gen(function* () {
     const apiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
-    const hasKey = Option.isSome(apiKey) && Redacted.value(apiKey.value).trim().length > 0;
-    if (!hasKey) {
+    const rawKey = Option.isSome(apiKey) ? Redacted.value(apiKey.value).trim() : "";
+    if (rawKey.length === 0) {
       return undefined;
     }
 
     const { production, stage } = yield* StageSettings;
+    const isTestKey = rawKey.startsWith("rk_test_") || rawKey.startsWith("sk_test_");
+    // Never attach test-mode Stripe resources to prod, or live-mode Stripe keys to non-prod stages.
+    if (production && isTestKey) {
+      return undefined;
+    }
+    if (!production && !isTestKey) {
+      return undefined;
+    }
+
     const suffix = production ? "" : ` (${stage})`;
 
     const product = yield* Stripe.Product("StarterProduct", {
-      name: `TurboStart Hosted T3 Code${suffix}`,
+      name: `turbostart — Hosted T3 Code${suffix}`,
       description:
         "Unofficial managed cloud hosting for official T3 Code on Fly.io Sprites by Clutchd, LLC.",
       unitLabel: "server",
-      statementDescriptor: "TURBOSTART CLOUD",
+      statementDescriptor: "turbostart.dev",
       metadata: {
         tier: "starter",
         provider: "fly-sprite",
@@ -116,7 +125,7 @@ export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>)
 
     const webhook = yield* Stripe.WebhookEndpoint("BillingWebhook", {
       url: Output.interpolate`${webhookBaseUrl}/api/webhooks/stripe`,
-      description: `TurboStart billing lifecycle webhook (${stage})`,
+      description: `turbostart billing lifecycle webhook (${stage})`,
       enabledEvents: [
         "checkout.session.completed",
         "customer.subscription.created",

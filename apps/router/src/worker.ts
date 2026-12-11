@@ -56,7 +56,13 @@ export const layer = Router.make(
           ? Redacted.value(stripeWebhookSecret.value)
           : undefined;
 
-        const target = classifyHost(new URL(request.url).host, baseDomain);
+        const incomingUrl = new URL(request.url);
+        if (incomingUrl.hostname.toLowerCase() === `www.${baseDomain.toLowerCase()}`) {
+          incomingUrl.hostname = baseDomain;
+          return toEffectResponse(Response.redirect(incomingUrl.toString(), 301));
+        }
+
+        const target = classifyHost(incomingUrl.host, baseDomain);
 
         if (target.kind === "control") {
           const response = yield* Effect.promise(() =>
@@ -84,7 +90,7 @@ export const layer = Router.make(
               status: 404,
               title: "Workspace not found",
               message: `No hosted workspace is registered for ${target.handle}.${baseDomain}.`,
-              detail: "Check the URL or provision this handle from TurboStart.",
+              detail: "Check the URL or provision this handle from turbostart.",
             }),
           );
         }
@@ -132,7 +138,7 @@ export const layer = Router.make(
                 status: 502,
                 title: "Workspace is waking up",
                 message:
-                  "Your cloud workspace did not answer yet. Refresh in a few seconds, or use TurboStart recovery to restart T3 Code.",
+                  "Your cloud workspace did not answer yet. Refresh in a few seconds, or use turbostart recovery to restart T3 Code.",
                 detail: `Sprite: ${route.spriteName}`,
               }),
             );

@@ -280,7 +280,7 @@ export const SpritesClientDryRun: Layer.Layer<SpritesClient> = Layer.sync(Sprite
           stdout: JSON.stringify({
             id: "dry-pair-id",
             credential: "dry-run-pairing-token",
-            label: "TurboStart onboarding",
+            label: "turbostart onboarding",
             scopes: ["client"],
             expiresAt,
           }),

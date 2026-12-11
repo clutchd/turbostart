@@ -255,14 +255,24 @@ export const handleControlRequest = async (
   const method = request.method.toUpperCase();
 
   if (method === "GET" && (pathname === "/" || pathname === "/api/health")) {
-    return json({
-      ok: true,
-      service: "turbostart-router",
-      stage: deps.stage,
-      domain: deps.baseDomain,
-      notice:
-        "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",
-    });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        service: "turbostart-router",
+        stage: deps.stage,
+        domain: deps.baseDomain,
+        notice:
+          "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "access-control-allow-origin": "*",
+        },
+      },
+    );
   }
 
   // Stripe billing webhook (authenticated via Stripe-Signature HMAC, not admin bearer).

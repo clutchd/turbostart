@@ -15,7 +15,7 @@ import { SpritesClient, SpritesClientDryRun } from "./sprites.ts";
 
 const dryLayer = Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun);
 
-describe("TurboStart Fly Sprites provisioner", () => {
+describe("turbostart Fly Sprites provisioner", () => {
   test("provisions Sprite, takes baseline checkpoint, registers route, and mints official T3 pairing link", async () => {
     const recordedRoutes: Array<{ handle: string; orgSlug: string; spriteUrl: string }> = [];
     const recordedEvents: Array<string> = [];
