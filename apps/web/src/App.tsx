@@ -316,7 +316,7 @@ export function App() {
                 theme === "dark" ? "Switch to light theme (T)" : "Switch to dark theme (T)"
               }
               title="Toggle theme (T)"
-              className="btn-secondary relative flex h-8 w-8 cursor-pointer items-center justify-center before:absolute before:-inset-1"
+              className="btn-ghost relative flex h-8 w-8 cursor-pointer items-center justify-center before:absolute before:-inset-1"
             >
               {theme === "dark" ? (
                 <svg

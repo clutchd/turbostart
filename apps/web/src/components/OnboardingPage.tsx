@@ -184,7 +184,7 @@ export function OnboardingPage({
         <button
           type="button"
           onClick={onBackHome}
-          className="btn-secondary h-8 cursor-pointer px-2.5 text-xs"
+          className="btn-ghost -ml-2 h-8 cursor-pointer px-2 text-xs"
         >
           ← Back
         </button>
@@ -268,11 +268,11 @@ export function OnboardingPage({
                       className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[11px]"
                       style={{
                         borderColor: done
-                          ? "var(--signal-border)"
+                          ? "transparent"
                           : failedHere
-                            ? "var(--danger-border)"
+                            ? "transparent"
                             : active
-                              ? "var(--ink-primary)"
+                              ? "transparent"
                               : "var(--border-subtle)",
                         backgroundColor: done
                           ? "var(--signal-bg)"
@@ -443,11 +443,11 @@ export function OnboardingPage({
             </div>
           </div>
 
-          <div>
-            <p className="tui-label mb-2.5">Server controls</p>
-            <div className="surface-card p-6">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <p className="text-sm text-[var(--ink-secondary)]">
+          <div className="hairline-t pt-6">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ink-primary)]">Server controls</h2>
+                <p className="mt-1 text-xs text-[var(--ink-secondary)]">
                   Manage servers, teams, metrics, and billing anytime from your{" "}
                   <button
                     type="button"
@@ -458,42 +458,42 @@ export function OnboardingPage({
                   </button>
                   .
                 </p>
-                {session.baselineCheckpointId && (
-                  <span className="badge">Baseline: {session.baselineCheckpointId}</span>
-                )}
               </div>
-
-              <div className="mt-4 flex flex-wrap gap-2">
-                {(
-                  [
-                    { id: "health", label: "Check health" },
-                    { id: "restart", label: "Restart T3" },
-                    { id: "update", label: "Update T3" },
-                    { id: "rollback", label: "Rewind to baseline" },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => void runAction(item.id)}
-                    className="btn-secondary h-8 cursor-pointer px-3 text-xs disabled:opacity-60"
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
-              {actionNotice && (
-                <p
-                  role="status"
-                  className="mt-4 font-mono text-xs tabular-nums"
-                  style={{ color: actionNotice.ok ? "var(--signal-fg)" : "var(--danger-fg)" }}
-                >
-                  {actionNotice.text}
-                </p>
+              {session.baselineCheckpointId && (
+                <span className="badge">Baseline: {session.baselineCheckpointId}</span>
               )}
             </div>
+
+            <div className="mt-4 flex flex-wrap gap-2">
+              {(
+                [
+                  { id: "health", label: "Check health" },
+                  { id: "restart", label: "Restart T3" },
+                  { id: "update", label: "Update T3" },
+                  { id: "rollback", label: "Rewind to baseline" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(item.id)}
+                  className="btn-secondary h-8 cursor-pointer px-3 text-xs disabled:opacity-60"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {actionNotice && (
+              <p
+                role="status"
+                className="mt-4 font-mono text-xs tabular-nums"
+                style={{ color: actionNotice.ok ? "var(--signal-fg)" : "var(--danger-fg)" }}
+              >
+                {actionNotice.text}
+              </p>
+            )}
           </div>
         </div>
       )}

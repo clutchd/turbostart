@@ -3,61 +3,51 @@
 :root {
   color-scheme: light;
 
-  /* Formbro + OpenCode sharp geometry:
-     0px sharp for informational/tabular/structural elements;
-     tight crisp rounding ONLY for interactive controls & cards/dialogs. */
+  /* Crisp, restrained corner scale (OpenCode / Linear precision) */
   --r-sharp: 0px;
   --r-control: 5px;
   --r-card: 6px;
 
-  /* Formbro-aligned neutral OKLCH palette with crisp solid borders */
-  --surface-canvas: oklch(0.995 0.002 260);
+  /* Light theme: crisp neutral ground with whisper-quiet structural dividers */
+  --surface-canvas: oklch(0.99 0.001 260);
   --surface-elevated: oklch(1 0 0);
-  --surface-recessed: oklch(0.96 0.002 260);
-  --surface-header: oklch(0.985 0.002 260);
-  --surface-hover: oklch(0.955 0.002 260);
+  --surface-recessed: oklch(0.945 0.002 260);
+  --surface-active: oklch(1 0 0);
+  --surface-header: oklch(0.99 0.001 260);
+  --surface-hover: oklch(0.935 0.002 260);
 
-  --ink-primary: oklch(0.15 0.0025 260);
-  --ink-secondary: oklch(0.34 0.0025 260);
-  --ink-muted: oklch(0.5 0.0025 260);
+  --ink-primary: oklch(0.145 0.003 260);
+  --ink-secondary: oklch(0.36 0.004 260);
+  --ink-muted: oklch(0.52 0.004 260);
 
-  /* Strong, contrasting solid borders (zero fuzzy shadows) */
-  --border-subtle: oklch(0.85 0.002 260);
-  --border-strong: oklch(0.74 0.002 260);
+  /* Quiet structural hairlines, crisp interactive borders */
+  --border-subtle: oklch(0 0 0 / 0.085);
+  --border-strong: oklch(0 0 0 / 0.16);
 
-  /* Primary control */
-  --btn-bg: oklch(0.205 0.0025 260);
-  --btn-fg: oklch(0.985 0.002 260);
-  --btn-hover: oklch(0.28 0.0025 260);
+  --btn-bg: oklch(0.16 0.003 260);
+  --btn-fg: oklch(0.99 0 0);
+  --btn-hover: oklch(0.24 0.003 260);
 
-  /* Semantic status palette (matching Formbro status badges) */
-  --signal: oklch(0.47 0.14 148);
-  --signal-bg: oklch(0.95 0.04 148);
-  --signal-border: oklch(0.82 0.09 148);
-  --signal-fg: oklch(0.27 0.08 148);
+  --signal: oklch(0.5 0.15 150);
+  --signal-bg: oklch(0.95 0.035 150);
+  --signal-fg: oklch(0.34 0.11 150);
 
   --warning-bg: oklch(0.96 0.04 82);
-  --warning-border: oklch(0.84 0.09 82);
-  --warning-fg: oklch(0.35 0.08 75);
+  --warning-fg: oklch(0.4 0.1 75);
 
   --info-bg: oklch(0.95 0.03 245);
-  --info-border: oklch(0.82 0.07 245);
-  --info-fg: oklch(0.32 0.09 245);
+  --info-fg: oklch(0.36 0.1 245);
 
-  --danger: oklch(0.57 0.22 27);
-  --danger-bg: oklch(0.96 0.03 27);
-  --danger-border: oklch(0.84 0.08 27);
-  --danger-fg: oklch(0.35 0.14 27);
+  --danger: oklch(0.56 0.21 25);
+  --danger-bg: oklch(0.96 0.03 25);
+  --danger-fg: oklch(0.46 0.17 25);
 
-  /* Focus ring: sharp neutral */
-  --focus-ring: oklch(0.74 0.002 260);
-  --focus-halo: oklch(0.15 0.0025 260 / 0.14);
+  --focus-ring: oklch(0.2 0.003 260 / 0.45);
+  --focus-halo: oklch(0 0 0 / 0.08);
 
-  /* Z-index scale */
   --z-sticky: 100;
   --z-modal: 200;
 
-  /* Formbro typography stacks */
   --font-display:
     "Manrope", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-sans:
@@ -68,43 +58,41 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --surface-canvas: oklch(0.145 0.0025 260);
-  --surface-elevated: oklch(0.17 0.0025 260);
-  --surface-recessed: oklch(0.205 0.0025 260);
-  --surface-header: oklch(0.165 0.003 260);
-  --surface-hover: oklch(0.22 0.0025 260);
+  /* Deep architectural carbon with whisper-quiet borders (zero bright wireframes) */
+  --surface-canvas: oklch(0.125 0.003 260);
+  --surface-elevated: oklch(0.16 0.003 260);
+  --surface-recessed: oklch(0.18 0.004 260);
+  --surface-active: oklch(0.245 0.004 260);
+  --surface-header: oklch(0.125 0.003 260);
+  --surface-hover: oklch(0.21 0.004 260);
 
-  --ink-primary: oklch(0.985 0.002 260);
-  --ink-secondary: oklch(0.8 0.0025 260);
-  --ink-muted: oklch(0.6 0.0025 260);
+  --ink-primary: oklch(0.96 0.002 260);
+  --ink-secondary: oklch(0.76 0.004 260);
+  --ink-muted: oklch(0.56 0.005 260);
 
-  --border-subtle: oklch(0.34 0.0025 260);
-  --border-strong: oklch(0.46 0.0025 260);
+  --border-subtle: oklch(1 0 0 / 0.08);
+  --border-strong: oklch(1 0 0 / 0.15);
 
-  --btn-bg: oklch(0.92 0.0025 260);
-  --btn-fg: oklch(0.18 0.0025 260);
-  --btn-hover: oklch(0.84 0.0025 260);
+  --btn-bg: oklch(0.95 0.002 260);
+  --btn-fg: oklch(0.14 0.003 260);
+  --btn-hover: oklch(0.87 0.002 260);
 
-  --signal: oklch(0.74 0.15 148);
-  --signal-bg: oklch(0.24 0.05 148);
-  --signal-border: oklch(0.45 0.1 148);
-  --signal-fg: oklch(0.86 0.08 148);
+  --signal: oklch(0.72 0.15 150);
+  --signal-bg: oklch(0.24 0.05 150);
+  --signal-fg: oklch(0.78 0.13 150);
 
-  --warning-bg: oklch(0.25 0.05 80);
-  --warning-border: oklch(0.48 0.1 80);
-  --warning-fg: oklch(0.88 0.08 82);
+  --warning-bg: oklch(0.24 0.05 80);
+  --warning-fg: oklch(0.84 0.1 82);
 
   --info-bg: oklch(0.24 0.05 245);
-  --info-border: oklch(0.45 0.1 245);
-  --info-fg: oklch(0.86 0.07 245);
+  --info-fg: oklch(0.8 0.09 245);
 
-  --danger: oklch(0.66 0.21 27);
-  --danger-bg: oklch(0.24 0.06 27);
-  --danger-border: oklch(0.45 0.11 27);
-  --danger-fg: oklch(0.88 0.09 27);
+  --danger: oklch(0.63 0.21 25);
+  --danger-bg: oklch(0.23 0.05 25);
+  --danger-fg: oklch(0.76 0.16 25);
 
-  --focus-ring: oklch(0.55 0.0025 260);
-  --focus-halo: oklch(1 0 0 / 0.16);
+  --focus-ring: oklch(1 0 0 / 0.32);
+  --focus-halo: oklch(1 0 0 / 0.1);
 }
 
 @layer base {
@@ -141,9 +129,15 @@
     text-wrap: pretty;
   }
 
+  /* Clean keyboard-only focus (never draws harsh boxes on mouse clicks) */
+  button:focus,
+  a:focus {
+    outline: none;
+  }
+
   button:focus-visible,
   a:focus-visible {
-    outline: 2px solid var(--focus-ring);
+    outline: 1.5px solid var(--focus-ring);
     outline-offset: 2px;
   }
 
@@ -164,7 +158,7 @@
     font-family: var(--font-mono);
   }
 
-  /* Formbro TUI metadata label: Geist Mono, extra-small, uppercase, widely tracked */
+  /* Technical mono uppercase label */
   .tui-label {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -186,7 +180,7 @@
     border-top: 1px solid var(--border-subtle);
   }
 
-  /* Top-level rounded containers (cards & modals): crisp solid border, zero drop shadow */
+  /* Quiet elevated containers (used sparingly: login card, modals, menus) */
   .surface-card {
     background-color: var(--surface-elevated);
     border: 1px solid var(--border-subtle);
@@ -201,55 +195,35 @@
 
   .surface-menu {
     background-color: var(--surface-elevated);
-    border: 1px solid var(--border-subtle);
+    border: 1px solid var(--border-strong);
     border-radius: var(--r-control);
   }
 
-  /* Sharp informational/structural boxes (0px corners: drawers, code blocks, metrics wells, icon boxes) */
+  /* Sharp structural frames (0px corners, single whisper border) */
   .surface-sharp {
     background-color: var(--surface-elevated);
     border: 1px solid var(--border-subtle);
     border-radius: var(--r-sharp);
   }
 
+  /* Borderless recessed well (code, inline feedback, secondary callouts) */
   .surface-well {
     background-color: var(--surface-recessed);
-    border: 1px solid var(--border-subtle);
     border-radius: var(--r-sharp);
   }
 
-  .icon-box {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--r-sharp);
-    background-color: var(--surface-canvas);
-    color: var(--ink-muted);
-  }
-
-  .icon-box-dashed {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--r-sharp);
-    color: var(--ink-muted);
-  }
-
-  /* Sharp status & metadata badges (NEVER rounded, per Formbro design rule) */
+  /* Sharp borderless status tags (zero wireframe boxes) */
   .badge {
     display: inline-flex;
     align-items: center;
     gap: 5px;
     border-radius: var(--r-sharp);
-    border: 1px solid var(--border-subtle);
     background-color: var(--surface-recessed);
-    padding: 1px 6px;
+    padding: 2px 6px;
     font-family: var(--font-mono);
     font-size: 10px;
     font-weight: 500;
-    line-height: 16px;
+    line-height: 15px;
     letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--ink-muted);
@@ -258,38 +232,33 @@
   }
 
   .badge-success {
-    border-color: var(--signal-border);
     background-color: var(--signal-bg);
     color: var(--signal-fg);
   }
 
   .badge-warning {
-    border-color: var(--warning-border);
     background-color: var(--warning-bg);
     color: var(--warning-fg);
   }
 
   .badge-info {
-    border-color: var(--info-border);
     background-color: var(--info-bg);
     color: var(--info-fg);
   }
 
   .badge-error {
-    border-color: var(--danger-border);
     background-color: var(--danger-bg);
     color: var(--danger-fg);
   }
 
-  /* Interactive chip (clickable -> slightly rounded per Formbro rule) */
+  /* Clickable server/member chip (soft fill, zero harsh border) */
   .chip-interactive {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     border-radius: var(--r-control);
-    border: 1px solid var(--border-subtle);
-    background-color: var(--surface-canvas);
-    padding: 2px 8px;
+    background-color: var(--surface-recessed);
+    padding: 3px 8px;
     font-family: var(--font-mono);
     font-size: 11.5px;
     line-height: 1.4;
@@ -299,26 +268,35 @@
 
   .chip-interactive:hover {
     background-color: var(--surface-hover);
-    border-color: var(--border-strong);
     color: var(--ink-primary);
   }
 
-  /* Segmented interactive control */
+  /* Segmented control: zero double borders, recessed track with elevated active pill */
   .segmented {
     background-color: var(--surface-recessed);
-    border: 1px solid var(--border-subtle);
     border-radius: var(--r-control);
-    padding: 2px;
+    padding: 3px;
+  }
+
+  .segmented button:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 1.5px var(--focus-ring);
   }
 
   .tab-active {
-    background-color: var(--surface-elevated);
+    background-color: var(--surface-active);
     color: var(--ink-primary);
     border-radius: 3px;
-    border: 1px solid var(--border-subtle);
+    box-shadow: 0 1px 2px oklch(0 0 0 / 0.08);
   }
 
-  /* Interactive inputs (rounded-md / 5px, crisp solid border, zero drop shadow) */
+  /* Underline navigation tab: never shows a focus rectangle around the border-b */
+  .nav-tab:focus-visible {
+    outline: none;
+    background-color: var(--surface-hover);
+  }
+
+  /* Interactive inputs */
   .input-shell {
     border: 1px solid var(--border-strong);
     border-radius: var(--r-control);
@@ -355,7 +333,7 @@
     border-color: var(--danger);
   }
 
-  /* Sharp informational kbd key */
+  /* Minimal sharp kbd key (no heavy border) */
   .kbd {
     display: inline-flex;
     align-items: center;
@@ -364,7 +342,6 @@
     height: 18px;
     padding-inline: 4px;
     border-radius: var(--r-sharp);
-    border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 10px;
     line-height: 1;
@@ -386,10 +363,9 @@
     text-decoration-color: var(--ink-primary);
   }
 
-  /* Buttons: instant crisp response, zero lag */
+  /* Buttons: instant crisp response */
   .btn-primary {
     border-radius: var(--r-control);
-    border: 1px solid var(--btn-bg);
     background-color: var(--btn-bg);
     color: var(--btn-fg);
     font-weight: 500;
@@ -397,25 +373,23 @@
 
   .btn-primary:hover:not(:disabled) {
     background-color: var(--btn-hover);
-    border-color: var(--btn-hover);
   }
 
   .btn-secondary {
     border-radius: var(--r-control);
-    border: 1px solid var(--border-subtle);
-    background-color: var(--surface-elevated);
+    border: 1px solid var(--border-strong);
+    background-color: transparent;
     color: var(--ink-primary);
     font-weight: 500;
   }
 
   .btn-secondary:hover:not(:disabled) {
     background-color: var(--surface-hover);
-    border-color: var(--border-strong);
   }
 
   .btn-ghost {
     border-radius: var(--r-control);
-    color: var(--ink-secondary);
+    color: var(--ink-muted);
   }
 
   .btn-ghost:hover:not(:disabled) {
@@ -425,7 +399,6 @@
 
   .btn-danger {
     border-radius: var(--r-control);
-    border: 1px solid var(--danger);
     background-color: var(--danger);
     color: #ffffff;
     font-weight: 500;
@@ -433,6 +406,19 @@
 
   .btn-danger:hover:not(:disabled) {
     filter: brightness(0.92);
+  }
+
+  .btn-danger-ghost {
+    border-radius: var(--r-control);
+    border: 1px solid var(--border-strong);
+    background-color: transparent;
+    color: var(--danger-fg);
+    font-weight: 500;
+  }
+
+  .btn-danger-ghost:hover:not(:disabled) {
+    background-color: var(--danger-bg);
+    border-color: var(--danger);
   }
 
   .skip-link {
@@ -454,7 +440,6 @@
     transform: translateY(0);
   }
 
-  /* Instantaneous modals (zero fade/scale lag, matching Formbro duration-0) */
   .modal-backdrop {
     opacity: 1;
   }
@@ -463,7 +448,6 @@
     opacity: 1;
   }
 
-  /* Subtle text-only stepped ellipsis (Formbro pattern, zero circular spinners) */
   .loading-dots-text::after {
     content: ".";
     animation: ts-loading-dots 0.8s steps(1, end) infinite;

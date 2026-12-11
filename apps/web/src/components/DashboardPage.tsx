@@ -28,6 +28,7 @@ import {
   ActivityIcon,
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   CloseIcon,
   CopyIcon,
   CreditCardIcon,
@@ -121,17 +122,11 @@ function suggestHandleFromEmail(email: string): string {
   return cleaned.length >= 3 ? cleaned.slice(0, 24) : "";
 }
 
-function ServerStatusBadge({ status }: { readonly status: string }) {
-  if (status === "running") {
-    return <span className="badge badge-success">Running</span>;
-  }
-  if (status === "sleeping") {
-    return <span className="badge">Sleeping</span>;
-  }
-  if (status === "error") {
-    return <span className="badge badge-error">Error</span>;
-  }
-  return <span className="badge badge-warning">Provisioning</span>;
+function serverStatusMeta(status: string): { readonly label: string; readonly color: string } {
+  if (status === "running") return { label: "Running", color: "var(--signal)" };
+  if (status === "sleeping") return { label: "Sleeping", color: "var(--ink-muted)" };
+  if (status === "error") return { label: "Error", color: "var(--danger)" };
+  return { label: "Provisioning", color: "var(--warning-fg)" };
 }
 
 function MemberRoleBadge({ role }: { readonly role: DashboardMember["role"] }) {
@@ -942,41 +937,35 @@ export function DashboardPage({
 
   return (
     <section ref={menuContainerRef} className="pt-7 pb-16 sm:pt-8">
-      {/* Top workspace switcher + account strip */}
+      {/* Top workspace switcher + account strip (borderless inline controls, zero double lines) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="tablist"
-            aria-label="Workspaces"
-            className="segmented inline-flex flex-wrap items-center gap-0.5"
-          >
-            {data.teams.map((team) => {
-              const selected = activeTeam.slug === team.slug;
-              return (
-                <button
-                  key={team.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => {
-                    setSelectedTeamSlug(team.slug);
-                    setBanner(null);
-                    setMemberInviteShare(null);
-                  }}
-                  className={`h-7 cursor-pointer px-2.5 text-[13px] font-medium ${
-                    selected
-                      ? "tab-active"
-                      : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                  }`}
-                >
-                  {team.name}
-                  <span className="ml-1.5 font-mono text-[11px] tabular-nums opacity-60">
-                    {team.servers.length}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+        <div role="tablist" aria-label="Workspaces" className="flex flex-wrap items-center gap-1">
+          {data.teams.map((team) => {
+            const selected = activeTeam.slug === team.slug;
+            return (
+              <button
+                key={team.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => {
+                  setSelectedTeamSlug(team.slug);
+                  setBanner(null);
+                  setMemberInviteShare(null);
+                }}
+                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 text-[13px] font-medium ${
+                  selected
+                    ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
+                    : "text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                <span>{team.name}</span>
+                <span className="font-mono text-[11px] tabular-nums opacity-60">
+                  {team.servers.length}
+                </span>
+              </button>
+            );
+          })}
 
           <button
             type="button"
@@ -986,23 +975,23 @@ export function DashboardPage({
               setTeamError(null);
               setNewTeamOpen(true);
             }}
-            aria-label="Create new team"
+            aria-label="Create new workspace"
             title="New workspace"
-            className="btn-secondary flex h-8 w-8 cursor-pointer items-center justify-center"
+            className="btn-ghost flex h-7 w-7 cursor-pointer items-center justify-center"
           >
-            <PlusIcon />
+            <PlusIcon className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="hidden font-mono text-xs text-[var(--ink-muted)] sm:inline">
+        <div className="flex items-center gap-1">
+          <span className="mr-2 hidden font-mono text-xs text-[var(--ink-muted)] sm:inline">
             {data.account.email}
           </span>
           <button
             type="button"
             disabled={billingBusy}
             onClick={() => void handleBillingPortal()}
-            className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs disabled:opacity-60"
+            className="btn-ghost inline-flex h-7 cursor-pointer items-center gap-1.5 px-2.5 text-xs disabled:opacity-60"
           >
             <CreditCardIcon className="h-3.5 w-3.5" />
             <span>Billing</span>
@@ -1012,36 +1001,37 @@ export function DashboardPage({
             onClick={() => void handleSignOut()}
             aria-label="Sign out"
             title="Sign out"
-            className="btn-secondary flex h-8 w-8 cursor-pointer items-center justify-center"
+            className="btn-ghost flex h-7 w-7 cursor-pointer items-center justify-center"
           >
             <LogOutIcon className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Formbro-style page header: Manrope bold H1 + Geist Mono uppercase subheading */}
+      {/* Page header: Manrope bold H1 + single quiet mono summary line */}
       <div className="mt-7 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl leading-tight text-[var(--ink-primary)]">
             {activeTeam.name}
           </h1>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <p className="tui-label tabular-nums">
+          <div className="tui-label mt-1.5 flex flex-wrap items-center gap-1.5 tabular-nums">
+            <span>
               {activeTeam.servers.length === 0
                 ? "0 servers"
                 : `${activeTeam.servers.length} ${activeTeam.servers.length === 1 ? "server" : "servers"} · ${runningCount} running${sleepingCount > 0 ? ` · ${sleepingCount} sleeping` : ""} · $${monthlyTotal}/mo`}
-            </p>
+            </span>
+            <span aria-hidden="true">·</span>
             {isTeamAdmin ? (
               <button
                 type="button"
                 onClick={() => setActiveTab("team")}
                 title="Change team provisioning policy"
-                className="chip-interactive !py-0 !text-[10px] font-mono uppercase tracking-wider"
+                className="cursor-pointer bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--ink-muted)] underline-offset-4 hover:text-[var(--ink-primary)] hover:underline"
               >
                 {activeTeam.membersCanProvision ? "Members self-serve" : "Admin-provisioned"}
               </button>
             ) : (
-              <span className="badge">
+              <span>
                 {activeTeam.membersCanProvision ? "Members self-serve" : "Admin-provisioned"}
               </span>
             )}
@@ -1052,13 +1042,13 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => openNewServerModal()}
-            className="btn-primary inline-flex h-9 cursor-pointer items-center gap-2 px-3.5 text-sm"
+            className="btn-primary inline-flex h-9 cursor-pointer items-center gap-2 px-3.5 text-sm leading-none"
           >
-            <PlusIcon />
+            <PlusIcon className="h-3.5 w-3.5" />
             <span>New server</span>
-            <kbd className="hidden border border-white/25 bg-white/10 px-1 font-mono text-[10px] leading-4 pointer-fine:inline-block">
+            <span className="hidden font-mono text-[11px] leading-none opacity-45 pointer-fine:inline">
               N
-            </kbd>
+            </span>
           </button>
         ) : (
           <span className="badge">Ask a team admin to spin up a server</span>
@@ -1070,9 +1060,9 @@ export function DashboardPage({
         <button
           type="button"
           onClick={() => setActiveTab("servers")}
-          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-xs font-mono uppercase tracking-wider ${
+          className={`nav-tab relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 font-mono text-xs leading-none uppercase tracking-wider ${
             activeTab === "servers"
-              ? "border-[var(--ink-primary)] text-[var(--ink-primary)] font-medium"
+              ? "border-[var(--ink-primary)] font-medium text-[var(--ink-primary)]"
               : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
           }`}
         >
@@ -1084,9 +1074,9 @@ export function DashboardPage({
         <button
           type="button"
           onClick={() => setActiveTab("team")}
-          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-xs font-mono uppercase tracking-wider ${
+          className={`nav-tab relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 font-mono text-xs leading-none uppercase tracking-wider ${
             activeTab === "team"
-              ? "border-[var(--ink-primary)] text-[var(--ink-primary)] font-medium"
+              ? "border-[var(--ink-primary)] font-medium text-[var(--ink-primary)]"
               : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
           }`}
         >
@@ -1114,15 +1104,13 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* SERVERS VIEW: Formbro sharp bordered stacked list */}
+      {/* SERVERS VIEW: flat canvas list, single hairline between rows */}
       {activeTab === "servers" && (
         <div className="mt-6">
           {activeTeam.servers.length === 0 ? (
-            <div className="surface-sharp flex flex-col items-center justify-center px-6 py-14 text-center">
-              <div className="icon-box-dashed h-9 w-9">
-                <ServerIcon className="h-4 w-4" />
-              </div>
-              <p className="tui-label mt-3 text-[var(--ink-primary)]">No servers yet</p>
+            <div className="surface-well flex flex-col items-center justify-center px-6 py-14 text-center">
+              <ServerIcon className="h-5 w-5 text-[var(--ink-muted)]" />
+              <p className="mt-3 text-sm font-medium text-[var(--ink-primary)]">No servers yet</p>
               <p className="mt-1 max-w-[42ch] text-xs text-[var(--ink-muted)]">
                 {activeTeam.canProvision
                   ? "Spin up an isolated T3 Code server for yourself or send one directly to a teammate."
@@ -1133,16 +1121,16 @@ export function DashboardPage({
                   <button
                     type="button"
                     onClick={() => openNewServerModal({ mode: "self" })}
-                    className="btn-primary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs"
+                    className="btn-primary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs leading-none"
                   >
-                    <PlusIcon />
+                    <PlusIcon className="h-3.5 w-3.5" />
                     <span>Spin up a server</span>
                   </button>
                   {isTeamAdmin && (
                     <button
                       type="button"
                       onClick={() => openNewServerModal({ mode: "teammate" })}
-                      className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs"
+                      className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs leading-none"
                     >
                       <SendIcon className="h-3.5 w-3.5" />
                       <span>Send to a teammate</span>
@@ -1153,6 +1141,13 @@ export function DashboardPage({
             </div>
           ) : (
             <div>
+              <div className="hairline-b hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(7rem,0.55fr)_auto] items-center gap-4 px-2 pb-2.5 md:grid">
+                <span className="tui-label">Server</span>
+                <span className="tui-label">Assigned to</span>
+                <span className="tui-label">Compute</span>
+                <span className="tui-label text-right">Actions</span>
+              </div>
+
               {activeTeam.servers.map((server) => {
                 const busy = busyMap[server.handle];
                 const notice = rowNotice[server.handle];
@@ -1164,6 +1159,7 @@ export function DashboardPage({
                 const isRunning = server.status === "running";
                 const isLive = isRunning || isSleeping;
                 const menuOpen = openMenuHandle === server.handle;
+                const statusMeta = serverStatusMeta(server.status);
                 const specsLabel = server.specs
                   ? `${server.specs.cpus} vCPU · ${server.specs.ramGb} GB`
                   : "8 vCPU · 4 GB";
@@ -1172,83 +1168,83 @@ export function DashboardPage({
                   assignedEmail.toLowerCase() === data.account.email.toLowerCase();
 
                 return (
-                  <div
-                    key={server.id}
-                    className="border border-b-0 border-[var(--border-subtle)] bg-[var(--surface-elevated)] last:border-b"
-                  >
-                    <div className="grid grid-cols-1 gap-4 px-5 py-4 md:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)_minmax(7rem,0.5fr)_auto] md:items-center">
-                      {/* Identity: sharp square icon box + handle + sharp status badge */}
-                      <div className="flex min-w-0 items-center gap-3">
-                        <div className="icon-box h-9 w-9 shrink-0">
-                          <ServerIcon className="h-4 w-4" />
+                  <div key={server.id} className="hairline-b">
+                    <div className="grid grid-cols-1 gap-3 px-2 py-3.5 hover:bg-[var(--surface-recessed)]/45 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(7rem,0.55fr)_auto] md:items-center md:gap-4">
+                      {/* Identity: crisp status dot + address + version */}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="h-1.5 w-1.5 shrink-0"
+                            style={{ backgroundColor: statusMeta.color }}
+                            title={statusMeta.label}
+                          />
+                          <span className="truncate font-mono text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {server.handle}.turbostart.dev
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(`url-${server.handle}`, server.publicUrl)}
+                            aria-label={`Copy ${server.publicUrl}`}
+                            title="Copy URL"
+                            className="btn-ghost flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center"
+                          >
+                            {copiedKey === `url-${server.handle}` ? (
+                              <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
+                            ) : (
+                              <CopyIcon className="h-3 w-3" />
+                            )}
+                          </button>
                         </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate font-mono text-sm font-medium text-[var(--ink-primary)]">
-                              {server.handle}.turbostart.dev
-                            </span>
-                            <ServerStatusBadge status={server.status} />
-                            <button
-                              type="button"
-                              onClick={() => copyText(`url-${server.handle}`, server.publicUrl)}
-                              aria-label={`Copy ${server.publicUrl}`}
-                              title="Copy URL"
-                              className="btn-ghost flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center"
-                            >
-                              {copiedKey === `url-${server.handle}` ? (
-                                <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
-                              ) : (
-                                <CopyIcon className="h-3 w-3" />
-                              )}
-                            </button>
-                          </div>
-                          <p className="mt-0.5 truncate font-mono text-xs text-[var(--ink-muted)]">
-                            {server.t3Version ?? "official t3"}
-                          </p>
-                        </div>
+                        <p className="mt-0.5 pl-3.5 font-mono text-xs text-[var(--ink-muted)]">
+                          {statusMeta.label} · {server.t3Version ?? "official t3"}
+                        </p>
                       </div>
 
-                      {/* Metric 1: Assigned to (always visible!) */}
+                      {/* Assigned to */}
                       <div className="min-w-0">
-                        <p className="tui-label">Assigned to</p>
-                        <div className="mt-1 flex items-center gap-1.5">
+                        <p className="tui-label mb-0.5 md:hidden">Assigned to</p>
+                        <div className="flex items-center gap-1.5">
                           {isLive && isTeamAdmin ? (
                             <button
                               type="button"
                               onClick={() => toggleServerDrawer(server, "send")}
                               title="Reassign or email sign-in link"
-                              className="truncate cursor-pointer bg-transparent p-0 font-mono text-xs font-medium text-[var(--ink-primary)] underline-offset-4 hover:underline"
+                              className="truncate cursor-pointer bg-transparent p-0 font-mono text-xs text-[var(--ink-secondary)] underline-offset-4 hover:text-[var(--ink-primary)] hover:underline"
                             >
                               {assignedEmail}
                             </button>
                           ) : (
-                            <span className="truncate font-mono text-xs font-medium text-[var(--ink-primary)]">
+                            <span className="truncate font-mono text-xs text-[var(--ink-secondary)]">
                               {assignedEmail}
                             </span>
                           )}
-                          {isAssignedToMe && <span className="badge">You</span>}
+                          {isAssignedToMe && (
+                            <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">
+                              (you)
+                            </span>
+                          )}
                         </div>
                       </div>
 
-                      {/* Metric 2: Compute specs (click to inspect live metrics) */}
+                      {/* Compute specs */}
                       <div className="min-w-0">
-                        <p className="tui-label">Compute</p>
+                        <p className="tui-label mb-0.5 md:hidden">Compute</p>
                         {isLive ? (
                           <button
                             type="button"
                             onClick={() => toggleServerDrawer(server, "metrics")}
-                            className="mt-1 block truncate cursor-pointer bg-transparent p-0 font-mono text-xs font-medium tabular-nums text-[var(--ink-primary)] underline-offset-4 hover:underline"
+                            className="block truncate cursor-pointer bg-transparent p-0 font-mono text-xs tabular-nums text-[var(--ink-secondary)] underline-offset-4 hover:text-[var(--ink-primary)] hover:underline"
                           >
                             {specsLabel}
                           </button>
                         ) : (
-                          <p className="mt-1 truncate font-mono text-xs tabular-nums text-[var(--ink-muted)]">
+                          <p className="truncate font-mono text-xs tabular-nums text-[var(--ink-muted)]">
                             {specsLabel}
                           </p>
                         )}
                       </div>
 
-                      {/* Actions */}
+                      {/* Actions: 1 primary CTA + borderless ghost icons */}
                       {!isLive && server.onboardingId && server.onboardingToken ? (
                         <div className="flex items-center justify-start md:justify-end">
                           <button
@@ -1267,7 +1263,7 @@ export function DashboardPage({
                       ) : (
                         <div
                           data-menu-root
-                          className="relative flex items-center justify-start gap-1.5 md:justify-end"
+                          className="relative flex items-center justify-start gap-1 md:justify-end"
                         >
                           <button
                             type="button"
@@ -1277,10 +1273,10 @@ export function DashboardPage({
                                 openWebAfterPair: true,
                               })
                             }
-                            className="btn-primary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs disabled:opacity-60"
+                            className="btn-primary mr-1 inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs leading-none disabled:opacity-60"
                           >
                             <span>Open</span>
-                            <ArrowUpRightIcon />
+                            <ArrowUpRightIcon className="h-3.5 w-3.5" />
                           </button>
 
                           <button
@@ -1289,8 +1285,10 @@ export function DashboardPage({
                             aria-label="Pair phone QR code"
                             aria-expanded={drawer === "qr"}
                             title="Phone QR"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center ${
-                              drawer === "qr" ? "btn-primary" : "btn-secondary"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[5px] ${
+                              drawer === "qr"
+                                ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
+                                : "btn-ghost"
                             }`}
                           >
                             <QrIcon />
@@ -1302,8 +1300,10 @@ export function DashboardPage({
                             aria-label="Send or reassign server"
                             aria-expanded={drawer === "send"}
                             title="Send / reassign"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center ${
-                              drawer === "send" ? "btn-primary" : "btn-secondary"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[5px] ${
+                              drawer === "send"
+                                ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
+                                : "btn-ghost"
                             }`}
                           >
                             <SendIcon />
@@ -1319,8 +1319,10 @@ export function DashboardPage({
                             aria-label="More server actions"
                             aria-expanded={menuOpen}
                             title="More actions"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center ${
-                              menuOpen ? "btn-primary" : "btn-secondary"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[5px] ${
+                              menuOpen
+                                ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
+                                : "btn-ghost"
                             }`}
                           >
                             <DotsIcon />
@@ -1422,7 +1424,7 @@ export function DashboardPage({
 
                     {/* Inline status notice */}
                     {notice && (
-                      <div className="hairline-t bg-[var(--surface-recessed)]/50 px-5 py-2">
+                      <div className="surface-well mb-3 px-4 py-2">
                         <p
                           role="status"
                           className="font-mono text-xs tabular-nums"
@@ -1433,9 +1435,9 @@ export function DashboardPage({
                       </div>
                     )}
 
-                    {/* Sharp inline QR / Connect drawer */}
+                    {/* Inline QR / Connect drawer */}
                     {drawer === "qr" && (
-                      <div className="hairline-t bg-[var(--surface-recessed)]/60 px-5 py-4">
+                      <div className="surface-well mb-3 px-5 py-4">
                         <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
                           {pairing ? (
                             <>
@@ -1453,7 +1455,7 @@ export function DashboardPage({
                                     href={pairing.pairUrl}
                                     target="_blank"
                                     rel="noreferrer"
-                                    className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs no-underline"
+                                    className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs leading-none no-underline"
                                   >
                                     <span>Open web app</span>
                                     <ArrowUpRightIcon />
@@ -1498,9 +1500,9 @@ export function DashboardPage({
                       </div>
                     )}
 
-                    {/* Sharp inline Send / Reassign drawer */}
+                    {/* Inline Send / Reassign drawer */}
                     {drawer === "send" && (
-                      <div className="hairline-t bg-[var(--surface-recessed)]/60 px-5 py-4">
+                      <div className="surface-well mb-3 px-5 py-4">
                         <form
                           onSubmit={(e) => {
                             e.preventDefault();
@@ -1596,14 +1598,14 @@ export function DashboardPage({
                                 instead.
                               </p>
                             )}
-                            <pre className="surface-sharp overflow-x-auto whitespace-pre-wrap p-3 font-mono text-xs leading-relaxed text-[var(--ink-secondary)]">
+                            <pre className="overflow-x-auto whitespace-pre-wrap bg-[var(--surface-canvas)] p-3 font-mono text-xs leading-relaxed text-[var(--ink-secondary)]">
                               {invite.shareText}
                             </pre>
                             <div className="mt-2.5 flex items-center gap-2">
                               <button
                                 type="button"
                                 onClick={() => copyText(`share-${server.handle}`, invite.shareText)}
-                                className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs"
+                                className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs leading-none"
                               >
                                 {copiedKey === `share-${server.handle}` ? (
                                   <>
@@ -1623,9 +1625,9 @@ export function DashboardPage({
                       </div>
                     )}
 
-                    {/* Sharp inline Live Metrics drawer: instant grid, zero spinner */}
+                    {/* Inline Live Metrics drawer */}
                     {drawer === "metrics" && (
-                      <div className="hairline-t bg-[var(--surface-recessed)]/60 px-5 py-4">
+                      <div className="surface-well mb-3 px-5 py-4">
                         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
                           <div>
                             <div className="tui-label">CPU / Load</div>
@@ -1667,7 +1669,7 @@ export function DashboardPage({
                               type="button"
                               disabled={busy === "metrics"}
                               onClick={() => void handleServerAction(server.handle, "metrics")}
-                              className="btn-secondary inline-flex h-7 cursor-pointer items-center gap-1.5 px-2.5 text-xs disabled:opacity-60"
+                              className="btn-ghost inline-flex h-7 cursor-pointer items-center gap-1.5 px-2.5 text-xs leading-none disabled:opacity-60"
                             >
                               <RefreshIcon className="h-3 w-3" />
                               <span>Refresh</span>
@@ -1684,158 +1686,160 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* TEAM & SETTINGS VIEW: Formbro settings layout */}
+      {/* TEAM & SETTINGS VIEW: flat spacious sections on canvas, zero stacked card cages */}
       {activeTab === "team" && (
-        <div className="mt-6 space-y-6">
-          {/* Provisioning policy */}
-          <div>
-            <p className="tui-label mb-2.5">Provisioning policy</p>
-            <div className="surface-card flex flex-col justify-between gap-4 p-5 sm:flex-row sm:items-center">
-              <div className="max-w-[52ch]">
-                <h2 className="font-display text-base text-[var(--ink-primary)]">
-                  Server provisioning mode
-                </h2>
-                <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
-                  {activeTeam.membersCanProvision
-                    ? "Members can sign in and spin up their own T3 Code servers under this workspace's billing."
-                    : "Only owners and admins can spin up new servers and assign them to teammates."}
-                </p>
-              </div>
+        <div className="max-w-[760px]">
+          {/* Section 1: Provisioning policy */}
+          <div className="flex flex-col justify-between gap-4 py-6 sm:flex-row sm:items-center">
+            <div className="max-w-[48ch]">
+              <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+                Server provisioning
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--ink-muted)]">
+                {activeTeam.membersCanProvision
+                  ? "Members can sign in and spin up their own T3 Code servers under this workspace's billing."
+                  : "Only owners and admins can spin up new servers and assign them to teammates."}
+              </p>
+            </div>
 
-              <div
-                role="radiogroup"
-                aria-label="Server provisioning mode"
-                className="segmented inline-grid shrink-0 grid-cols-2 gap-0.5"
+            <div
+              role="radiogroup"
+              aria-label="Server provisioning mode"
+              className="segmented inline-grid shrink-0 grid-cols-2 gap-0.5"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!activeTeam.membersCanProvision}
+                disabled={!isTeamAdmin}
+                onClick={() => void handleSetProvisioningPolicy(false)}
+                className={`h-7 px-3 text-xs font-medium whitespace-nowrap ${
+                  !activeTeam.membersCanProvision
+                    ? "tab-active"
+                    : "rounded-[3px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
               >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={!activeTeam.membersCanProvision}
-                  disabled={!isTeamAdmin}
-                  onClick={() => void handleSetProvisioningPolicy(false)}
-                  className={`h-7 px-3 text-xs font-medium whitespace-nowrap ${
-                    !activeTeam.membersCanProvision
-                      ? "tab-active"
-                      : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                  } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
-                >
-                  Admin-provisioned
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={activeTeam.membersCanProvision}
-                  disabled={!isTeamAdmin}
-                  onClick={() => void handleSetProvisioningPolicy(true)}
-                  className={`h-7 px-3 text-xs font-medium whitespace-nowrap ${
-                    activeTeam.membersCanProvision
-                      ? "tab-active"
-                      : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                  } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
-                >
-                  Members self-serve
-                </button>
-              </div>
+                Admin-provisioned
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeTeam.membersCanProvision}
+                disabled={!isTeamAdmin}
+                onClick={() => void handleSetProvisioningPolicy(true)}
+                className={`h-7 px-3 text-xs font-medium whitespace-nowrap ${
+                  activeTeam.membersCanProvision
+                    ? "tab-active"
+                    : "rounded-[3px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+              >
+                Members self-serve
+              </button>
             </div>
           </div>
 
-          {/* Members + exact assigned servers */}
-          <div>
-            <p className="tui-label mb-2.5">Members - {activeTeam.members.length}</p>
-            <div className="surface-card">
-              {isTeamAdmin && (
-                <div className="hairline-b p-5">
-                  <form
-                    onSubmit={(e) => void handleAddMember(e)}
-                    className="flex flex-wrap items-end gap-2.5"
-                  >
-                    <div className="min-w-[210px] flex-1">
-                      <label htmlFor="add-member-email" className="tui-label block">
-                        Invite teammate
-                      </label>
-                      <input
-                        id="add-member-email"
-                        type="email"
-                        {...NO_AUTOFILL}
-                        value={memberEmailInput}
-                        onChange={(e) => setMemberEmailInput(e.target.value)}
-                        placeholder="alex@acme.com"
-                        className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
-                      />
-                    </div>
+          {/* Section 2: Members + assigned servers */}
+          <div className="hairline-t py-6">
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="text-sm font-semibold text-[var(--ink-primary)]">Members</h2>
+              <span className="tui-label tabular-nums">{activeTeam.members.length} total</span>
+            </div>
 
-                    <div>
-                      <label htmlFor="add-member-role" className="tui-label block">
-                        Role
-                      </label>
+            {isTeamAdmin && (
+              <div className="mt-4">
+                <form
+                  onSubmit={(e) => void handleAddMember(e)}
+                  className="flex flex-wrap items-end gap-2.5"
+                >
+                  <div className="min-w-[210px] flex-1">
+                    <label htmlFor="add-member-email" className="tui-label block">
+                      Invite teammate
+                    </label>
+                    <input
+                      id="add-member-email"
+                      type="email"
+                      {...NO_AUTOFILL}
+                      value={memberEmailInput}
+                      onChange={(e) => setMemberEmailInput(e.target.value)}
+                      placeholder="alex@acme.com"
+                      className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="add-member-role" className="tui-label block">
+                      Role
+                    </label>
+                    <div className="relative mt-1.5">
                       <select
                         id="add-member-role"
                         value={memberRoleInput}
                         onChange={(e) => setMemberRoleInput(e.target.value as "member" | "admin")}
-                        className="field-input mt-1.5 h-9 px-2.5 text-sm text-[var(--ink-primary)]"
+                        className="field-input h-9 cursor-pointer appearance-none pr-8 pl-3 text-sm text-[var(--ink-primary)]"
                       >
                         <option value="member">Member</option>
                         <option value="admin">Admin</option>
                       </select>
+                      <ChevronDownIcon className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-muted)]" />
                     </div>
+                  </div>
 
-                    <button
-                      type="submit"
-                      disabled={memberBusy}
-                      className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
-                    >
-                      Add member
-                    </button>
-                  </form>
+                  <button
+                    type="submit"
+                    disabled={memberBusy}
+                    className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
+                  >
+                    Add member
+                  </button>
+                </form>
 
-                  {memberInviteShare && (
-                    <div className="surface-well mt-3.5 p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span
-                          className="text-xs"
-                          style={{
-                            color: memberInviteShare.emailError
-                              ? "var(--danger-fg)"
-                              : "var(--ink-primary)",
-                          }}
+                {memberInviteShare && (
+                  <div className="surface-well mt-3.5 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span
+                        className="text-xs"
+                        style={{
+                          color: memberInviteShare.emailError
+                            ? "var(--danger-fg)"
+                            : "var(--ink-primary)",
+                        }}
+                      >
+                        Added <span className="font-mono">{memberInviteShare.email}</span>
+                        {memberInviteShare.emailed
+                          ? " and emailed sign-in instructions."
+                          : memberInviteShare.emailError
+                            ? `, but email failed (${memberInviteShare.emailError}). Copy the invite below.`
+                            : ". Share the sign-in note below or spin up a server for them."}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => copyText("team-invite-share", memberInviteShare.shareText)}
+                          className="btn-secondary h-7 cursor-pointer px-2.5 text-xs"
                         >
-                          Added <span className="font-mono">{memberInviteShare.email}</span>
-                          {memberInviteShare.emailed
-                            ? " and emailed sign-in instructions."
-                            : memberInviteShare.emailError
-                              ? `, but email failed (${memberInviteShare.emailError}). Copy the invite below.`
-                              : ". Share the sign-in note below or spin up a server for them."}
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              copyText("team-invite-share", memberInviteShare.shareText)
-                            }
-                            className="btn-secondary h-7 cursor-pointer px-2.5 text-xs"
-                          >
-                            {copiedKey === "team-invite-share" ? "Copied" : "Copy invite"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openNewServerModal({
-                                mode: "teammate",
-                                email: memberInviteShare.email,
-                              })
-                            }
-                            className="btn-primary h-7 cursor-pointer px-2.5 text-xs"
-                          >
-                            Spin up server
-                          </button>
-                        </div>
+                          {copiedKey === "team-invite-share" ? "Copied" : "Copy invite"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openNewServerModal({
+                              mode: "teammate",
+                              email: memberInviteShare.email,
+                            })
+                          }
+                          className="btn-primary h-7 cursor-pointer px-2.5 text-xs"
+                        >
+                          Spin up server
+                        </button>
                       </div>
                     </div>
-                  )}
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
+            )}
 
-              {activeTeam.members.map((member, idx) => {
+            <div className="mt-5">
+              {activeTeam.members.map((member) => {
                 const isSelf = member.email === data.account.email;
                 const canManageMember = isTeamAdmin && member.role !== "owner" && !isSelf;
                 const memberMenuOpen = openMemberMenuId === member.id;
@@ -1846,20 +1850,20 @@ export function DashboardPage({
                 return (
                   <div
                     key={member.id}
-                    className={`flex flex-wrap items-start justify-between gap-3 px-5 py-4 ${
-                      idx > 0 ? "hairline-t" : ""
-                    }`}
+                    className="hairline-t flex flex-wrap items-center justify-between gap-3 py-3.5"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate font-mono text-sm font-medium text-[var(--ink-primary)]">
+                        <span className="truncate font-mono text-[13.5px] font-medium text-[var(--ink-primary)]">
                           {member.email}
                         </span>
-                        {isSelf && <span className="badge">You</span>}
+                        {isSelf && (
+                          <span className="font-mono text-xs text-[var(--ink-muted)]">(you)</span>
+                        )}
                         <MemberRoleBadge role={member.role} />
                       </div>
 
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         {assignedServers.length > 0 ? (
                           assignedServers.map((srv) => (
                             <button
@@ -1887,12 +1891,14 @@ export function DashboardPage({
                             </button>
                           ))
                         ) : (
-                          <span className="tui-label">No servers assigned</span>
+                          <span className="text-xs text-[var(--ink-muted)]">
+                            No servers assigned
+                          </span>
                         )}
                       </div>
                     </div>
 
-                    <div data-menu-root className="relative flex shrink-0 items-center gap-1.5">
+                    <div data-menu-root className="relative flex shrink-0 items-center gap-1">
                       {isTeamAdmin && (
                         <button
                           type="button"
@@ -1903,7 +1909,7 @@ export function DashboardPage({
                             })
                           }
                           title={`Spin up a server for ${member.email}`}
-                          className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1 px-2.5 text-xs"
+                          className="btn-ghost inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs leading-none"
                         >
                           <PlusIcon className="h-3 w-3" />
                           <span>Server</span>
@@ -1918,7 +1924,11 @@ export function DashboardPage({
                               setOpenMemberMenuId((prev) => (prev === member.id ? null : member.id))
                             }
                             aria-label={`Manage ${member.email}`}
-                            className="btn-secondary flex h-8 w-8 cursor-pointer items-center justify-center"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[5px] ${
+                              memberMenuOpen
+                                ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
+                                : "btn-ghost"
+                            }`}
                           >
                             <DotsIcon className="h-3.5 w-3.5" />
                           </button>
@@ -1961,49 +1971,45 @@ export function DashboardPage({
             </div>
           </div>
 
-          {/* Workspace rename & Danger zone */}
+          {/* Section 3: Workspace name & Delete */}
           {isTeamAdmin && (
-            <div className="space-y-4">
-              <p className="tui-label">Workspace settings</p>
-              <div className="surface-card p-5">
-                <form
-                  onSubmit={(e) => void handleRenameTeam(e)}
-                  className="flex flex-wrap items-end gap-2.5"
+            <div className="hairline-t py-6">
+              <h2 className="text-sm font-semibold text-[var(--ink-primary)]">Workspace</h2>
+
+              <form
+                onSubmit={(e) => void handleRenameTeam(e)}
+                className="mt-4 flex flex-wrap items-end gap-2.5"
+              >
+                <div className="min-w-[220px] flex-1">
+                  <label htmlFor="rename-team-input" className="tui-label block">
+                    Workspace name
+                  </label>
+                  <input
+                    id="rename-team-input"
+                    type="text"
+                    {...NO_AUTOFILL}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    placeholder="Acme Inc"
+                    className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={renameDraft.trim().length < 2 || renameDraft.trim() === activeTeam.name}
+                  className="btn-secondary h-9 cursor-pointer px-3.5 text-xs disabled:opacity-45"
                 >
-                  <div className="min-w-[220px] flex-1">
-                    <label htmlFor="rename-team-input" className="tui-label block">
-                      Workspace name
-                    </label>
-                    <input
-                      id="rename-team-input"
-                      type="text"
-                      {...NO_AUTOFILL}
-                      value={renameDraft}
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      placeholder="Acme Inc"
-                      className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={
-                      renameDraft.trim().length < 2 || renameDraft.trim() === activeTeam.name
-                    }
-                    className="btn-secondary h-9 cursor-pointer px-3.5 text-xs disabled:opacity-45"
-                  >
-                    Save name
-                  </button>
-                </form>
-              </div>
+                  Save name
+                </button>
+              </form>
 
               {isTeamOwner && (
-                <div
-                  className="surface-card flex flex-wrap items-center justify-between gap-4 p-5"
-                  style={{ borderColor: "var(--danger-border)" }}
-                >
+                <div className="hairline-t mt-6 flex flex-wrap items-center justify-between gap-4 pt-5">
                   <div>
-                    <p className="tui-label text-[var(--ink-primary)]">Delete workspace</p>
-                    <p className="mt-1 text-xs text-[var(--ink-secondary)]">
+                    <p className="text-sm font-medium text-[var(--ink-primary)]">
+                      Delete workspace
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
                       {data.teams.length <= 1
                         ? "You need at least one workspace on your account."
                         : activeTeam.servers.length > 0
@@ -2015,7 +2021,7 @@ export function DashboardPage({
                     type="button"
                     disabled={data.teams.length <= 1 || activeTeam.servers.length > 0}
                     onClick={() => setDeleteTeamOpen(true)}
-                    className="btn-danger h-8 cursor-pointer px-3 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+                    className="btn-danger-ghost h-8 cursor-pointer px-3 text-xs disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Delete workspace
                   </button>
@@ -2146,7 +2152,7 @@ export function DashboardPage({
                       className={`h-7 cursor-pointer text-xs font-medium ${
                         newServerMode === "self"
                           ? "tab-active"
-                          : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          : "rounded-[3px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                       }`}
                     >
                       For myself
@@ -2159,7 +2165,7 @@ export function DashboardPage({
                       className={`h-7 cursor-pointer text-xs font-medium ${
                         newServerMode === "teammate"
                           ? "tab-active"
-                          : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          : "rounded-[3px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                       }`}
                     >
                       Send to teammates

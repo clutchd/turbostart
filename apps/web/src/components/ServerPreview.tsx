@@ -260,7 +260,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 className={`h-7 cursor-pointer whitespace-nowrap px-2.5 text-xs font-medium ${
                   selected
                     ? "tab-active"
-                    : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    : "rounded-[3px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                 }`}
               >
                 {tab.label}

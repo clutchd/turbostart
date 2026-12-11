@@ -81,7 +81,7 @@ export function LoginPage({
       <button
         type="button"
         onClick={onBackHome}
-        className="btn-secondary h-8 cursor-pointer px-2.5 text-xs"
+        className="btn-ghost -ml-2 h-8 cursor-pointer px-2 text-xs"
       >
         ← Back
       </button>
