@@ -1,18 +1,47 @@
-import { validateHandle } from "@turbostart/core";
-import { useCallback, useEffect, useState } from "react";
+import { normalizeHandle, validateHandle } from "@turbostart/core";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  type DashboardMember,
   type DashboardPayload,
+  type DashboardServer,
   type DashboardServerAction,
   type ServerMetrics,
   type ServerUsagePoint,
+  addTeamMember,
   createTeam,
   createTeamServer,
   fetchDashboard,
   logoutAccount,
   openBillingPortal,
+  removeTeamMember,
   runServerAction,
   spinDownServer,
+  updateTeamMemberRole,
+  updateTeamSettings,
 } from "../api.ts";
+import { isEditableTarget } from "../keyboard.ts";
+import {
+  ActivityIcon,
+  ArrowUpRightIcon,
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  CreditCardIcon,
+  DotsIcon,
+  DownloadIcon,
+  HeartPulseIcon,
+  LogOutIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+  QrIcon,
+  RefreshIcon,
+  RewindIcon,
+  SendIcon,
+  ServerIcon,
+  TrashIcon,
+  UsersIcon,
+} from "./Icons.tsx";
 import { QrCode } from "./QrCode.tsx";
 
 interface DashboardPageProps {
@@ -30,10 +59,11 @@ interface PairingPanelState {
 interface InvitePanelState {
   readonly recipientEmail: string;
   readonly emailed: boolean;
+  readonly transferred?: boolean;
   readonly shareText: string;
 }
 
-interface ProvisionedInviteBanner {
+interface ProvisionedHandoff {
   readonly handle: string;
   readonly assigneeEmail: string;
   readonly onboardingId: string;
@@ -43,29 +73,43 @@ interface ProvisionedInviteBanner {
   readonly prorationDetail?: string;
 }
 
-function UsageChart24h({ series }: { readonly series: ReadonlyArray<ServerUsagePoint> }) {
+type ServerDrawerMode = "qr" | "send" | "metrics";
+
+function formatUptime(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins}m`;
+}
+
+function suggestHandleFromEmail(email: string): string {
+  const local = email.split("@")[0] ?? "";
+  const cleaned = normalizeHandle(local);
+  return cleaned.length >= 3 ? cleaned.slice(0, 24) : "";
+}
+
+function ActivityBars24h({ series }: { readonly series: ReadonlyArray<ServerUsagePoint> }) {
   if (series.length === 0) return null;
   const maxCpu = Math.max(1, ...series.map((p) => p.cpuSeconds));
-  const totalCpu24h = series.reduce((acc, p) => acc + p.cpuSeconds, 0);
-  const totalUsd24h = series.reduce((acc, p) => acc + p.estUsd, 0);
+  const totalCpu = series.reduce((acc, p) => acc + p.cpuSeconds, 0);
   const width = 480;
-  const height = 56;
+  const height = 44;
   const gap = 3;
   const barWidth = Math.max(4, (width - gap * (series.length - 1)) / series.length);
 
   return (
     <div className="hairline-t col-span-2 pt-3 sm:col-span-4">
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
-        <span>Last 24h hourly CPU activity</span>
-        <span>
-          {totalCpu24h.toFixed(1)} CPU-s · ${totalUsd24h.toFixed(3)} est.
-        </span>
+      <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
+        <span>24h compute activity</span>
+        <span>{totalCpu.toFixed(1)} CPU-s</span>
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="h-[56px] w-full overflow-visible"
+        className="h-[44px] w-full overflow-visible"
         role="img"
-        aria-label="24-hour hourly CPU usage chart"
+        aria-label="24-hour compute activity"
       >
         {series.map((point, idx) => {
           const ratio = point.cpuSeconds / maxCpu;
@@ -86,24 +130,13 @@ function UsageChart24h({ series }: { readonly series: ReadonlyArray<ServerUsageP
               fill={point.cpuSeconds > 0 ? "var(--signal)" : "var(--border-subtle)"}
               fillOpacity={point.cpuSeconds > 0 ? 0.85 : 0.65}
             >
-              <title>
-                {`${labelTime}: ${point.cpuSeconds} CPU-s, ${point.ramGbHours} GB-hr RAM ($${point.estUsd.toFixed(4)})`}
-              </title>
+              <title>{`${labelTime}: ${point.cpuSeconds} CPU-s`}</title>
             </rect>
           );
         })}
       </svg>
     </div>
   );
-}
-
-function formatUptime(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const mins = Math.floor(seconds / 60);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return `${hrs}h ${remMins}m`;
 }
 
 export function DashboardPage({
@@ -114,38 +147,64 @@ export function DashboardPage({
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedTeamSlug, setSelectedTeamSlug] = useState<string>("");
+  const [activeTab, setActiveTab] = useState<"servers" | "team">("servers");
+  const [banner, setBanner] = useState<{ readonly ok: boolean; readonly text: string } | null>(
+    null,
+  );
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [billingBusy, setBillingBusy] = useState(false);
 
-  // New team inline form
-  const [showNewTeam, setShowNewTeam] = useState(false);
+  // Modals
+  const [newTeamOpen, setNewTeamOpen] = useState(false);
   const [newTeamName, setNewTeamName] = useState("");
+  const [newTeamSelfServe, setNewTeamSelfServe] = useState(true);
   const [teamBusy, setTeamBusy] = useState(false);
   const [teamError, setTeamError] = useState<string | null>(null);
 
-  // New server inline form inside selected team
-  const [showNewServer, setShowNewServer] = useState(false);
+  const [newServerOpen, setNewServerOpen] = useState(false);
+  const [newServerMode, setNewServerMode] = useState<"self" | "teammate">("self");
   const [newHandle, setNewHandle] = useState("");
+  const [handleEditedManually, setHandleEditedManually] = useState(false);
   const [newAssigneeEmail, setNewAssigneeEmail] = useState("");
   const [newPromo, setNewPromo] = useState("");
   const [serverCreateBusy, setServerCreateBusy] = useState(false);
   const [serverCreateError, setServerCreateError] = useState<string | null>(null);
-  const [provisionedInvite, setProvisionedInvite] = useState<ProvisionedInviteBanner | null>(null);
+  const [handoff, setHandoff] = useState<ProvisionedHandoff | null>(null);
 
-  // Per-server interactive state
+  const [spinDownTarget, setSpinDownTarget] = useState<DashboardServer | null>(null);
+
+  // Per-server row state
+  const [openMenuHandle, setOpenMenuHandle] = useState<string | null>(null);
+  const [drawerByHandle, setDrawerByHandle] = useState<
+    Record<string, ServerDrawerMode | undefined>
+  >({});
   const [busyMap, setBusyMap] = useState<
     Record<string, DashboardServerAction | "delete" | undefined>
   >({});
-  const [noticeMap, setNoticeMap] = useState<
+  const [rowNotice, setRowNotice] = useState<
     Record<string, { readonly ok: boolean; readonly text: string } | undefined>
   >({});
   const [pairingMap, setPairingMap] = useState<Record<string, PairingPanelState | undefined>>({});
-  const [inviteMap, setInviteMap] = useState<Record<string, InvitePanelState | undefined>>({});
-  const [inviteDraftMap, setInviteDraftMap] = useState<Record<string, string | undefined>>({});
-  const [inviteFormOpen, setInviteFormOpen] = useState<Record<string, boolean | undefined>>({});
-  const [confirmDeleteHandle, setConfirmDeleteHandle] = useState<string | null>(null);
   const [metricsMap, setMetricsMap] = useState<Record<string, ServerMetrics | undefined>>({});
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [billingNotice, setBillingNotice] = useState<string | null>(null);
-  const [billingBusy, setBillingBusy] = useState(false);
+  const [inviteMap, setInviteMap] = useState<Record<string, InvitePanelState | undefined>>({});
+  const [sendEmailDraft, setSendEmailDraft] = useState<Record<string, string | undefined>>({});
+  const [sendTransferDraft, setSendTransferDraft] = useState<Record<string, boolean | undefined>>(
+    {},
+  );
+
+  // Team management state
+  const [memberEmailInput, setMemberEmailInput] = useState("");
+  const [memberRoleInput, setMemberRoleInput] = useState<"member" | "admin">("member");
+  const [memberBusy, setMemberBusy] = useState(false);
+  const [memberInviteShare, setMemberInviteShare] = useState<{
+    readonly email: string;
+    readonly emailed: boolean;
+    readonly shareText: string;
+  } | null>(null);
+  const [openMemberMenuId, setOpenMemberMenuId] = useState<string | null>(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
+
+  const menuContainerRef = useRef<HTMLDivElement>(null);
 
   const reload = useCallback(async () => {
     try {
@@ -174,6 +233,88 @@ export function DashboardPage({
     return () => window.clearTimeout(t);
   }, [copiedKey]);
 
+  const activeTeam = data?.teams.find((t) => t.slug === selectedTeamSlug) ?? data?.teams[0] ?? null;
+  const isTeamAdmin = activeTeam?.role === "owner" || activeTeam?.role === "admin";
+
+  const openNewServerModal = useCallback(
+    (prefill?: { readonly mode?: "self" | "teammate"; readonly email?: string }) => {
+      const mode = prefill?.mode ?? "self";
+      const email = prefill?.email ?? "";
+      setNewServerMode(mode);
+      setNewAssigneeEmail(email);
+      setNewHandle(email ? suggestHandleFromEmail(email) : "");
+      setHandleEditedManually(false);
+      setNewPromo("");
+      setServerCreateError(null);
+      setHandoff(null);
+      setNewServerOpen(true);
+    },
+    [],
+  );
+
+  // Global keyboard shortcuts: N for new server, Escape closes menus & modals.
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Escape") {
+        if (spinDownTarget) {
+          setSpinDownTarget(null);
+          return;
+        }
+        if (newServerOpen) {
+          setNewServerOpen(false);
+          return;
+        }
+        if (newTeamOpen) {
+          setNewTeamOpen(false);
+          return;
+        }
+        if (openMenuHandle) {
+          setOpenMenuHandle(null);
+          return;
+        }
+        if (openMemberMenuId) {
+          setOpenMemberMenuId(null);
+        }
+        return;
+      }
+      if (
+        !newServerOpen &&
+        !newTeamOpen &&
+        !spinDownTarget &&
+        !isEditableTarget(e.target) &&
+        e.key.toLowerCase() === "n" &&
+        activeTeam?.canProvision
+      ) {
+        e.preventDefault();
+        openNewServerModal();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeTeam?.canProvision,
+    newServerOpen,
+    newTeamOpen,
+    openMemberMenuId,
+    openMenuHandle,
+    openNewServerModal,
+    spinDownTarget,
+  ]);
+
+  // Dismiss dropdown menus on outside click.
+  useEffect(() => {
+    if (!openMenuHandle && !openMemberMenuId) return;
+    function onPointerDown(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-menu-root]")) return;
+      setOpenMenuHandle(null);
+      setOpenMemberMenuId(null);
+    }
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [openMemberMenuId, openMenuHandle]);
+
   function copyText(key: string, text: string) {
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text);
@@ -192,11 +333,12 @@ export function DashboardPage({
     setTeamBusy(true);
     setTeamError(null);
     try {
-      const created = await createTeam(trimmed);
+      const created = await createTeam(trimmed, { membersCanProvision: newTeamSelfServe });
       setNewTeamName("");
-      setShowNewTeam(false);
+      setNewTeamOpen(false);
       await reload();
       setSelectedTeamSlug(created.slug);
+      setActiveTab("servers");
     } catch (err) {
       setTeamError(err instanceof Error ? err.message : "Could not create team.");
     } finally {
@@ -206,7 +348,7 @@ export function DashboardPage({
 
   async function handleCreateServer(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (serverCreateBusy || !selectedTeamSlug) return;
+    if (serverCreateBusy || !activeTeam) return;
     const check = validateHandle(newHandle);
     if (!check.ok) {
       setServerCreateError(
@@ -216,27 +358,33 @@ export function DashboardPage({
       );
       return;
     }
+    if (newServerMode === "teammate") {
+      const trimmedEmail = newAssigneeEmail.trim();
+      if (!trimmedEmail.includes("@") || !trimmedEmail.includes(".")) {
+        setServerCreateError("Enter your teammate's email address.");
+        return;
+      }
+    }
+
     setServerCreateBusy(true);
     setServerCreateError(null);
     try {
-      const res = await createTeamServer(selectedTeamSlug, {
+      const assigneeEmail =
+        newServerMode === "teammate" ? newAssigneeEmail.trim().toLowerCase() : undefined;
+      const res = await createTeamServer(activeTeam.slug, {
         handle: check.handle,
-        assigneeEmail: newAssigneeEmail.trim() || undefined,
+        assigneeEmail,
         promoCode: newPromo.trim() || undefined,
       });
       if (res.mode === "checkout") {
         window.location.assign(res.checkoutUrl);
         return;
       }
-      setNewHandle("");
-      setNewAssigneeEmail("");
-      setNewPromo("");
-      setShowNewServer(false);
 
-      if (res.assigneeEmail && data && res.assigneeEmail !== data.account.email && res.shareText) {
-        setProvisionedInvite({
+      if (assigneeEmail && data && assigneeEmail !== data.account.email && res.shareText) {
+        setHandoff({
           handle: check.handle,
-          assigneeEmail: res.assigneeEmail,
+          assigneeEmail,
           onboardingId: res.onboardingId,
           accessToken: res.accessToken,
           emailed: Boolean(res.inviteEmailQueued),
@@ -247,6 +395,7 @@ export function DashboardPage({
         return;
       }
 
+      setNewServerOpen(false);
       onOpenOnboarding({ id: res.onboardingId, token: res.accessToken });
     } catch (err) {
       setServerCreateError(err instanceof Error ? err.message : "Could not start server.");
@@ -258,16 +407,24 @@ export function DashboardPage({
   async function handleServerAction(
     handle: string,
     action: DashboardServerAction,
-    options?: { readonly openWebAfterPair?: boolean; readonly recipientEmail?: string },
+    options?: {
+      readonly openWebAfterPair?: boolean;
+      readonly recipientEmail?: string;
+      readonly transferOwnership?: boolean;
+    },
   ) {
     if (busyMap[handle]) return;
+    setOpenMenuHandle(null);
     setBusyMap((prev) => ({ ...prev, [handle]: action }));
-    setNoticeMap((prev) => ({ ...prev, [handle]: undefined }));
+    setRowNotice((prev) => ({ ...prev, [handle]: undefined }));
     try {
       const result = await runServerAction(handle, action, {
         recipientEmail: options?.recipientEmail,
+        transferOwnership: options?.transferOwnership,
       });
-      setNoticeMap((prev) => ({ ...prev, [handle]: { ok: result.ok, text: result.message } }));
+      if (!options?.openWebAfterPair) {
+        setRowNotice((prev) => ({ ...prev, [handle]: { ok: result.ok, text: result.message } }));
+      }
       if (result.pairing) {
         setPairingMap((prev) => ({ ...prev, [handle]: result.pairing }));
         if (options?.openWebAfterPair) {
@@ -280,11 +437,11 @@ export function DashboardPage({
       if (result.metrics) {
         setMetricsMap((prev) => ({ ...prev, [handle]: result.metrics }));
       }
-      if (result.t3Version || result.status) {
+      if (result.t3Version || result.status || result.invite?.transferred) {
         await reload();
       }
     } catch (err) {
-      setNoticeMap((prev) => ({
+      setRowNotice((prev) => ({
         ...prev,
         [handle]: { ok: false, text: err instanceof Error ? err.message : "Action failed." },
       }));
@@ -293,34 +450,160 @@ export function DashboardPage({
     }
   }
 
-  async function handleSpinDown(handle: string) {
+  function toggleServerDrawer(server: DashboardServer, mode: ServerDrawerMode) {
+    const current = drawerByHandle[server.handle];
+    if (current === mode) {
+      setDrawerByHandle((prev) => ({ ...prev, [server.handle]: undefined }));
+      return;
+    }
+    setDrawerByHandle((prev) => ({ ...prev, [server.handle]: mode }));
+    if (mode === "qr" && !pairingMap[server.handle]) {
+      void handleServerAction(server.handle, "pair");
+    }
+    if (mode === "metrics" && !metricsMap[server.handle]) {
+      void handleServerAction(server.handle, "metrics");
+    }
+    if (mode === "send" && sendEmailDraft[server.handle] === undefined) {
+      setSendEmailDraft((prev) => ({
+        ...prev,
+        [server.handle]:
+          server.ownerEmail && data && server.ownerEmail !== data.account.email
+            ? server.ownerEmail
+            : "",
+      }));
+    }
+  }
+
+  async function handleConfirmSpinDown() {
+    if (!spinDownTarget) return;
+    const handle = spinDownTarget.handle;
     if (busyMap[handle]) return;
     setBusyMap((prev) => ({ ...prev, [handle]: "delete" }));
-    setNoticeMap((prev) => ({ ...prev, [handle]: undefined }));
     try {
       const result = await spinDownServer(handle);
-      setConfirmDeleteHandle(null);
-      setBillingNotice(`Spun down ${result.handle}.turbostart.dev. ${result.proration.detail}`);
+      setSpinDownTarget(null);
+      setBanner({
+        ok: true,
+        text: `Spun down ${result.handle}.turbostart.dev. ${result.proration.detail}`,
+      });
       await reload();
     } catch (err) {
-      setNoticeMap((prev) => ({
-        ...prev,
-        [handle]: { ok: false, text: err instanceof Error ? err.message : "Spin down failed." },
-      }));
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not spin down server.",
+      });
+      setSpinDownTarget(null);
     } finally {
       setBusyMap((prev) => ({ ...prev, [handle]: undefined }));
     }
   }
 
-  async function handleBillingPortal() {
-    if (billingBusy || !selectedTeamSlug) return;
-    setBillingBusy(true);
-    setBillingNotice(null);
+  async function handleToggleSelfServe() {
+    if (!activeTeam || !isTeamAdmin || policyBusy) return;
+    const nextValue = !activeTeam.membersCanProvision;
+    setPolicyBusy(true);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            teams: prev.teams.map((t) =>
+              t.slug === activeTeam.slug
+                ? { ...t, membersCanProvision: nextValue, canProvision: true }
+                : t,
+            ),
+          }
+        : prev,
+    );
     try {
-      const url = await openBillingPortal(selectedTeamSlug);
+      await updateTeamSettings(activeTeam.slug, { membersCanProvision: nextValue });
+      setBanner({
+        ok: true,
+        text: nextValue
+          ? "Team members can now spin up their own servers."
+          : "Only owners and admins can spin up new servers.",
+      });
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not update team policy.",
+      });
+      await reload();
+    } finally {
+      setPolicyBusy(false);
+    }
+  }
+
+  async function handleAddMember(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!activeTeam || memberBusy) return;
+    const email = memberEmailInput.trim().toLowerCase();
+    if (!email.includes("@") || !email.includes(".")) {
+      setBanner({ ok: false, text: "Enter a valid teammate email address." });
+      return;
+    }
+    setMemberBusy(true);
+    setBanner(null);
+    try {
+      const res = await addTeamMember(activeTeam.slug, { email, role: memberRoleInput });
+      setMemberEmailInput("");
+      setMemberInviteShare({
+        email: res.member.email,
+        emailed: res.emailed,
+        shareText: res.shareText,
+      });
+      await reload();
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not add teammate.",
+      });
+    } finally {
+      setMemberBusy(false);
+    }
+  }
+
+  async function handleChangeMemberRole(member: DashboardMember, nextRole: "admin" | "member") {
+    if (!activeTeam) return;
+    setOpenMemberMenuId(null);
+    try {
+      await updateTeamMemberRole(activeTeam.slug, member.id, nextRole);
+      setBanner({ ok: true, text: `Updated ${member.email} to ${nextRole}.` });
+      await reload();
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not update member role.",
+      });
+    }
+  }
+
+  async function handleRemoveMember(member: DashboardMember) {
+    if (!activeTeam) return;
+    setOpenMemberMenuId(null);
+    try {
+      await removeTeamMember(activeTeam.slug, member.id);
+      setBanner({ ok: true, text: `Removed ${member.email} from ${activeTeam.name}.` });
+      await reload();
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not remove member.",
+      });
+    }
+  }
+
+  async function handleBillingPortal() {
+    if (billingBusy || !activeTeam) return;
+    setBillingBusy(true);
+    setBanner(null);
+    try {
+      const url = await openBillingPortal(activeTeam.slug);
       window.location.assign(url);
     } catch (err) {
-      setBillingNotice(err instanceof Error ? err.message : "Could not open billing.");
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not open billing.",
+      });
     } finally {
       setBillingBusy(false);
     }
@@ -333,42 +616,47 @@ export function DashboardPage({
 
   if (!data && !loadError) {
     return (
-      <section className="pt-12 pb-16">
-        <div className="surface-card flex items-center gap-3 rounded-[14px] p-6">
+      <section className="pt-10 pb-16 sm:pt-12">
+        <div className="surface-card flex h-[72px] items-center gap-3 rounded-[14px] px-6">
           <span className="spinner-ring shrink-0" aria-hidden="true" />
-          <span className="text-[14px] text-[var(--ink-secondary)]">Loading your dashboard…</span>
+          <span className="text-[14px] text-[var(--ink-secondary)]">Loading workspace…</span>
         </div>
       </section>
     );
   }
 
-  if (loadError || !data) {
+  if (loadError || !data || !activeTeam) {
     return (
-      <section className="pt-12 pb-16">
+      <section className="pt-10 pb-16 sm:pt-12">
         <div className="surface-card rounded-[14px] p-6">
           <h1 className="text-[20px] font-semibold text-[var(--ink-primary)]">
             Could not load dashboard.
           </h1>
-          <p className="mt-2 text-[14px] text-[var(--ink-secondary)]">{loadError}</p>
+          <p className="mt-2 text-[14px] text-[var(--ink-secondary)]">
+            {loadError ?? "No workspace found."}
+          </p>
         </div>
       </section>
     );
   }
 
-  const activeTeam = data.teams.find((t) => t.slug === selectedTeamSlug) ?? data.teams[0] ?? null;
+  const runningCount = activeTeam.servers.filter((s) => s.status === "running").length;
+  const sleepingCount = activeTeam.servers.filter((s) => s.status === "sleeping").length;
+  const monthlyTotal = activeTeam.servers.length * 9;
+  const otherMembers = activeTeam.members.filter((m) => m.email !== data.account.email);
 
   return (
-    <section className="pt-10 pb-16 sm:pt-12">
-      {/* Top account + team switcher bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <section ref={menuContainerRef} className="pt-8 pb-16 sm:pt-10">
+      {/* Workspace switcher & account strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
             aria-label="Teams"
-            className="inline-flex flex-wrap items-center gap-1 rounded-[10px] bg-[var(--surface-recessed)] p-[3px]"
+            className="inline-flex flex-wrap items-center gap-0.5 rounded-[10px] bg-[var(--surface-recessed)] p-[3px]"
           >
             {data.teams.map((team) => {
-              const selected = activeTeam?.slug === team.slug;
+              const selected = activeTeam.slug === team.slug;
               return (
                 <button
                   key={team.id}
@@ -377,16 +665,17 @@ export function DashboardPage({
                   aria-selected={selected}
                   onClick={() => {
                     setSelectedTeamSlug(team.slug);
-                    setBillingNotice(null);
+                    setBanner(null);
+                    setMemberInviteShare(null);
                   }}
-                  className={`cursor-pointer rounded-[7px] px-3 py-1.5 text-[13px] font-medium ${
+                  className={`cursor-pointer rounded-[7px] px-3 py-1.5 text-[13px] font-medium transition-[color,background-color] duration-150 ${
                     selected
                       ? "tab-active"
                       : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
                   {team.name}
-                  <span className="ml-1.5 font-mono text-[11px] tabular-nums opacity-65">
+                  <span className="ml-1.5 font-mono text-[11px] tabular-nums opacity-60">
                     {team.servers.length}
                   </span>
                 </button>
@@ -397,16 +686,20 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => {
-              setShowNewTeam((v) => !v);
+              setNewTeamName("");
+              setNewTeamSelfServe(true);
               setTeamError(null);
+              setNewTeamOpen(true);
             }}
-            className="btn-secondary cursor-pointer rounded-[8px] px-3 py-1.5 text-[13px]"
+            aria-label="Create new team"
+            title="New team"
+            className="btn-secondary flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-[8px]"
           >
-            + New team
+            <PlusIcon />
           </button>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <span className="hidden font-mono text-[12px] text-[var(--ink-muted)] sm:inline">
             {data.account.email}
           </span>
@@ -414,348 +707,268 @@ export function DashboardPage({
             type="button"
             disabled={billingBusy}
             onClick={() => void handleBillingPortal()}
-            className="btn-secondary cursor-pointer rounded-[8px] px-3 py-1.5 text-[13px] disabled:opacity-60"
+            className="btn-ghost inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 text-[13px] disabled:opacity-60"
           >
-            {billingBusy ? "Opening…" : "Billing"}
+            <CreditCardIcon />
+            <span>{billingBusy ? "Opening…" : "Billing"}</span>
           </button>
           <button
             type="button"
             onClick={() => void handleSignOut()}
-            className="btn-ghost cursor-pointer rounded-[8px] px-2.5 py-1.5 text-[13px]"
+            aria-label="Sign out"
+            title="Sign out"
+            className="btn-ghost flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-[8px]"
           >
-            Sign out
+            <LogOutIcon />
           </button>
         </div>
       </div>
 
-      {billingNotice && (
-        <p
+      {/* Team header + single primary CTA */}
+      <div className="mt-7 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-[26px] leading-[1.15] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
+            {activeTeam.name}
+          </h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] tabular-nums text-[var(--ink-secondary)]">
+            <span>
+              {activeTeam.servers.length === 0
+                ? "No servers yet"
+                : `${activeTeam.servers.length} ${activeTeam.servers.length === 1 ? "server" : "servers"}`}
+            </span>
+            {activeTeam.servers.length > 0 && (
+              <>
+                <span aria-hidden="true" className="text-[var(--border-strong)]">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{
+                      backgroundColor: runningCount > 0 ? "var(--signal)" : "var(--ink-muted)",
+                    }}
+                  />
+                  {runningCount} running
+                  {sleepingCount > 0 ? `, ${sleepingCount} sleeping` : ""}
+                </span>
+                <span aria-hidden="true" className="text-[var(--border-strong)]">
+                  ·
+                </span>
+                <span className="font-mono text-[12px] text-[var(--ink-muted)]">
+                  ${monthlyTotal}/mo
+                </span>
+              </>
+            )}
+            <span aria-hidden="true" className="text-[var(--border-strong)]">
+              ·
+            </span>
+            <span className="text-[var(--ink-muted)]">
+              {activeTeam.membersCanProvision ? "Members can self-provision" : "Admin-provisioned"}
+            </span>
+          </div>
+        </div>
+
+        {activeTeam.canProvision ? (
+          <button
+            type="button"
+            onClick={() => openNewServerModal()}
+            className="btn-primary inline-flex h-[38px] cursor-pointer items-center gap-2 rounded-[9px] px-3.5 text-[13px]"
+          >
+            <PlusIcon />
+            <span>New server</span>
+            <kbd className="hidden rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px] leading-none pointer-fine:inline-block">
+              N
+            </kbd>
+          </button>
+        ) : (
+          <span className="rounded-[8px] bg-[var(--surface-recessed)] px-3 py-1.5 text-[12px] text-[var(--ink-muted)]">
+            Ask a team admin to spin up a server
+          </span>
+        )}
+      </div>
+
+      {/* Sub-navigation: Servers / Team */}
+      <div className="hairline-b mt-6 flex items-center gap-5">
+        <button
+          type="button"
+          onClick={() => setActiveTab("servers")}
+          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-[13px] font-medium transition-[color,border-color] duration-150 ${
+            activeTab === "servers"
+              ? "border-[var(--ink-primary)] text-[var(--ink-primary)]"
+              : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          }`}
+        >
+          <ServerIcon className="h-3.5 w-3.5" />
+          <span>Servers</span>
+          <span className="font-mono text-[11px] tabular-nums opacity-65">
+            {activeTeam.servers.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab("team")}
+          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-[13px] font-medium transition-[color,border-color] duration-150 ${
+            activeTab === "team"
+              ? "border-[var(--ink-primary)] text-[var(--ink-primary)]"
+              : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          }`}
+        >
+          <UsersIcon className="h-3.5 w-3.5" />
+          <span>Team</span>
+          <span className="font-mono text-[11px] tabular-nums opacity-65">
+            {activeTeam.members.length}
+          </span>
+        </button>
+      </div>
+
+      {banner && (
+        <div
           role="status"
-          className="mt-4 rounded-[10px] bg-[var(--surface-recessed)] px-4 py-2.5 text-[13px] text-[var(--ink-secondary)]"
+          className="mt-4 flex items-center justify-between gap-3 rounded-[10px] bg-[var(--surface-recessed)] px-4 py-2.5 text-[13px]"
+          style={{ color: banner.ok ? "var(--ink-primary)" : "var(--danger)" }}
         >
-          {billingNotice}
-        </p>
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            aria-label="Dismiss message"
+            className="btn-ghost flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px]"
+          >
+            <CloseIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
 
-      {showNewTeam && (
-        <form
-          onSubmit={(e) => void handleCreateTeam(e)}
-          className="surface-card mt-5 rounded-[14px] p-5"
-          noValidate
-        >
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="min-w-[220px] flex-1">
-              <label
-                htmlFor="new-team-name"
-                className="block text-[13px] font-medium text-[var(--ink-primary)]"
-              >
-                New team name
-              </label>
-              <input
-                id="new-team-name"
-                type="text"
-                value={newTeamName}
-                onChange={(e) => {
-                  setNewTeamName(e.target.value);
-                  if (teamError) setTeamError(null);
-                }}
-                placeholder="City Mechanical"
-                className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={teamBusy}
-              className="btn-primary h-[40px] cursor-pointer rounded-[10px] px-4 text-[14px] disabled:opacity-60"
-            >
-              {teamBusy ? "Creating…" : "Create team"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowNewTeam(false)}
-              className="btn-ghost h-[40px] cursor-pointer rounded-[8px] px-3 text-[13px]"
-            >
-              Cancel
-            </button>
-          </div>
-          <p className="mt-2 text-[12px] text-[var(--ink-muted)]">
-            Every team isolates its own servers, members, and billing.
-          </p>
-          {teamError && (
-            <p className="mt-2 text-[13px]" style={{ color: "var(--danger)" }}>
-              ! {teamError}
-            </p>
-          )}
-        </form>
-      )}
-
-      {/* Selected team header + New server button */}
-      {activeTeam && (
-        <div className="mt-8">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h1 className="text-[24px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-                {activeTeam.name}
-              </h1>
-              <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
-                {activeTeam.servers.length === 0
-                  ? "No servers in this team yet."
-                  : `${activeTeam.servers.length} isolated T3\u00A0Code ${activeTeam.servers.length === 1 ? "server" : "servers"} · $9/mo per server`}
+      {/* SERVERS VIEW */}
+      {activeTab === "servers" && (
+        <div className="mt-5">
+          {activeTeam.servers.length === 0 ? (
+            <div className="surface-card flex flex-col items-center justify-center rounded-[14px] px-6 py-12 text-center">
+              <p className="text-[15px] font-medium text-[var(--ink-primary)]">
+                No servers in {activeTeam.name} yet.
               </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setShowNewServer((v) => !v);
-                setServerCreateError(null);
-              }}
-              className="btn-primary cursor-pointer rounded-[10px] px-4 py-2 text-[14px]"
-            >
-              + New server
-            </button>
-          </div>
-
-          {showNewServer && (
-            <form
-              onSubmit={(e) => void handleCreateServer(e)}
-              className="surface-card mt-5 rounded-[14px] p-5"
-              noValidate
-            >
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="dash-new-handle"
-                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
-                  >
-                    Server address
-                  </label>
-                  <label
-                    htmlFor="dash-new-handle"
-                    className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-recessed)] px-3"
-                  >
-                    <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                      https://
-                    </span>
-                    <input
-                      id="dash-new-handle"
-                      type="text"
-                      value={newHandle}
-                      onChange={(e) => {
-                        setNewHandle(e.target.value);
-                        if (serverCreateError) setServerCreateError(null);
-                      }}
-                      spellCheck={false}
-                      autoComplete="off"
-                      placeholder="ops-box"
-                      className="min-w-0 flex-1 bg-transparent py-2 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                    />
-                    <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                      .turbostart.dev
-                    </span>
-                  </label>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="dash-new-assignee"
-                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
-                  >
-                    Assign to teammate (optional)
-                  </label>
-                  <input
-                    id="dash-new-assignee"
-                    type="email"
-                    value={newAssigneeEmail}
-                    onChange={(e) => setNewAssigneeEmail(e.target.value)}
-                    autoComplete="off"
-                    placeholder="teammate@company.com"
-                    className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                  />
-                </div>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-end gap-3">
-                <div className="min-w-[200px] flex-1">
-                  <label
-                    htmlFor="dash-new-promo"
-                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
-                  >
-                    {data.checkoutEnabled || activeTeam.hasStripeSubscription
-                      ? "Invite code (optional)"
-                      : "Invite code"}
-                  </label>
-                  <input
-                    id="dash-new-promo"
-                    type="text"
-                    value={newPromo}
-                    onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
-                    spellCheck={false}
-                    autoComplete="off"
-                    placeholder="CLUTCHD-FOUNDER"
-                    className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={serverCreateBusy}
-                  className="btn-primary h-[42px] cursor-pointer rounded-[10px] px-4 text-[14px] disabled:opacity-60"
-                >
-                  {serverCreateBusy ? "Starting…" : "Spin up"}
-                </button>
-              </div>
-
-              <p className="mt-2.5 text-[12px] text-[var(--ink-muted)]">
-                {activeTeam.hasStripeSubscription
-                  ? "Adds a prorated $9/mo server to this team's Stripe subscription. Spin it down anytime for an automatic prorated credit."
-                  : "Leave teammate blank to assign this server to yourself. Teammates receive setup instructions and a direct pairing link."}
+              <p className="mt-1.5 max-w-[42ch] text-[13px] text-[var(--ink-secondary)]">
+                {activeTeam.canProvision
+                  ? "Spin up an isolated T3 Code server for yourself or send one directly to a teammate in under 10 seconds."
+                  : "When a team admin assigns a server to you, it will appear right here."}
               </p>
-
-              {serverCreateError && (
-                <p className="mt-2.5 text-[13px]" style={{ color: "var(--danger)" }}>
-                  ! {serverCreateError}
-                </p>
-              )}
-            </form>
-          )}
-
-          {provisionedInvite && (
-            <div className="surface-card mt-5 rounded-[14px] p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <p className="text-[14px] font-medium text-[var(--ink-primary)]">
-                    Provisioning {provisionedInvite.handle}.turbostart.dev for{" "}
-                    <span className="font-mono">{provisionedInvite.assigneeEmail}</span>
-                  </p>
-                  <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
-                    {provisionedInvite.emailed
-                      ? "We will email them setup instructions as soon as the server boots. You can also copy the handoff message below."
-                      : "Copy the onboarding message below and send it to your teammate so they can pair their phone or browser."}
-                  </p>
-                  {provisionedInvite.prorationDetail && (
-                    <p className="mt-1 font-mono text-[12px] text-[var(--ink-muted)]">
-                      {provisionedInvite.prorationDetail}
-                    </p>
+              {activeTeam.canProvision && (
+                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openNewServerModal({ mode: "self" })}
+                    className="btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] px-3.5 py-2 text-[13px]"
+                  >
+                    <PlusIcon />
+                    <span>Spin up a server</span>
+                  </button>
+                  {isTeamAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => openNewServerModal({ mode: "teammate" })}
+                      className="btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] px-3.5 py-2 text-[13px]"
+                    >
+                      <SendIcon className="h-3.5 w-3.5" />
+                      <span>Send to a teammate</span>
+                    </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setProvisionedInvite(null)}
-                  className="btn-ghost cursor-pointer rounded-[6px] px-2 py-1 text-[12px]"
-                >
-                  Dismiss
-                </button>
-              </div>
-              <pre className="mt-3 overflow-x-auto whitespace-pre-wrap rounded-[10px] bg-[var(--surface-recessed)] p-3 font-mono text-[12px] text-[var(--ink-secondary)]">
-                {provisionedInvite.shareText}
-              </pre>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => copyText("provisioned-invite", provisionedInvite.shareText)}
-                  className="btn-primary cursor-pointer rounded-[8px] px-3 py-1.5 text-[13px]"
-                >
-                  {copiedKey === "provisioned-invite" ? "Copied invite" : "Copy invite message"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenOnboarding({
-                      id: provisionedInvite.onboardingId,
-                      token: provisionedInvite.accessToken,
-                    })
-                  }
-                  className="btn-secondary cursor-pointer rounded-[8px] px-3 py-1.5 text-[13px]"
-                >
-                  View setup status
-                </button>
-              </div>
+              )}
             </div>
-          )}
-
-          {/* Servers list */}
-          <div className="mt-6 space-y-4">
-            {activeTeam.servers.length === 0 ? (
-              <div className="surface-card rounded-[14px] p-8 text-center">
-                <p className="text-[15px] font-medium text-[var(--ink-primary)]">
-                  Ready for your first server in {activeTeam.name}.
-                </p>
-                <p className="mt-1.5 text-[14px] text-[var(--ink-secondary)]">
-                  Click + New server above to spin up an isolated T3&nbsp;Code box in seconds.
-                </p>
-              </div>
-            ) : (
-              activeTeam.servers.map((server) => {
+          ) : (
+            <div className="surface-card rounded-[14px]">
+              {activeTeam.servers.map((server, idx) => {
                 const busy = busyMap[server.handle];
-                const notice = noticeMap[server.handle];
+                const notice = rowNotice[server.handle];
+                const drawer = drawerByHandle[server.handle];
                 const pairing = pairingMap[server.handle];
-                const inviteResult = inviteMap[server.handle];
-                const isInviteOpen = Boolean(inviteFormOpen[server.handle]);
                 const metrics = metricsMap[server.handle];
+                const invite = inviteMap[server.handle];
                 const isSleeping = server.status === "sleeping";
-                const isLive = server.status === "running" || isSleeping;
-                const isAssignedTeammate =
-                  Boolean(server.ownerEmail) && server.ownerEmail !== data.account.email;
-                const isConfirmingDelete = confirmDeleteHandle === server.handle;
+                const isRunning = server.status === "running";
+                const isLive = isRunning || isSleeping;
+                const menuOpen = openMenuHandle === server.handle;
+                const specsLabel = server.specs
+                  ? `${server.specs.cpus} vCPU · ${server.specs.ramGb} GB`
+                  : "8 vCPU · 4 GB";
+                const assigneeLabel =
+                  server.ownerEmail && server.ownerEmail !== data.account.email
+                    ? server.ownerEmail
+                    : null;
 
                 return (
-                  <div key={server.id} className="surface-card rounded-[16px] p-[6px]">
-                    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <span
-                          className="h-2 w-2 rounded-full"
-                          style={{
-                            backgroundColor:
-                              server.status === "running"
+                  <div key={server.id} className={idx > 0 ? "hairline-t" : ""}>
+                    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+                      {/* Left: status, address, at-a-glance specs & assignee */}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            title={
+                              isRunning
+                                ? "Running"
+                                : isSleeping
+                                  ? "Sleeping (auto-wakes on connect)"
+                                  : server.status
+                            }
+                            className="inline-block h-2 w-2 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: isRunning
                                 ? "var(--signal)"
                                 : server.status === "error"
                                   ? "var(--danger)"
-                                  : "var(--ink-muted)",
-                          }}
-                        />
-                        <span className="font-mono text-[13px] font-medium text-[var(--ink-primary)]">
-                          {server.publicUrl}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => copyText(`url-${server.handle}`, server.publicUrl)}
-                          className="btn-ghost cursor-pointer rounded-[6px] px-2 py-0.5 font-mono text-[12px]"
-                        >
-                          {copiedKey === `url-${server.handle}` ? (
-                            <span style={{ color: "var(--signal)" }}>Copied</span>
-                          ) : (
-                            "Copy"
+                                  : "transparent",
+                              boxShadow:
+                                !isRunning && server.status !== "error"
+                                  ? "inset 0 0 0 1.5px var(--ink-muted)"
+                                  : undefined,
+                            }}
+                          />
+                          <span className="truncate font-mono text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {server.handle}.turbostart.dev
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(`url-${server.handle}`, server.publicUrl)}
+                            aria-label={`Copy ${server.publicUrl}`}
+                            title="Copy URL"
+                            className="btn-ghost flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[5px]"
+                          >
+                            {copiedKey === `url-${server.handle}` ? (
+                              <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
+                            ) : (
+                              <CopyIcon className="h-3 w-3" />
+                            )}
+                          </button>
+                          {assigneeLabel && (
+                            <span className="rounded-[5px] bg-[var(--surface-recessed)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                              {assigneeLabel}
+                            </span>
                           )}
-                        </button>
-                        {isSleeping && (
-                          <span className="rounded-[6px] bg-[var(--surface-recessed)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-muted)]">
-                            suspended
-                          </span>
-                        )}
-                        {isAssignedTeammate && (
-                          <span className="rounded-[6px] bg-[var(--surface-recessed)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                            {server.ownerEmail}
-                          </span>
-                        )}
+                        </div>
+
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4 text-[12px] tabular-nums text-[var(--ink-muted)]">
+                          {isLive ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleServerDrawer(server, "metrics")}
+                              className="cursor-pointer bg-transparent p-0 text-left text-[12px] text-[var(--ink-muted)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                            >
+                              {isRunning ? "Running" : "Sleeping"} · {specsLabel}
+                              {server.t3Version ? ` · ${server.t3Version}` : ""}
+                            </button>
+                          ) : (
+                            <span>
+                              {server.status === "error" ? "Setup failed" : "Provisioning…"} ·{" "}
+                              {specsLabel}
+                            </span>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-3 font-mono text-[12px] text-[var(--ink-muted)]">
-                        {server.t3Version && <span>{server.t3Version}</span>}
-                        {server.baselineCheckpointId && (
-                          <span>baseline: {server.baselineCheckpointId}</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="rounded-[10px] bg-[var(--surface-elevated)] p-5">
+                      {/* Right: clean 4-control action cluster */}
                       {!isLive && server.onboardingId && server.onboardingToken ? (
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <span className="text-[14px] text-[var(--ink-secondary)]">
-                            {server.status === "error"
-                              ? "Setup ran into an error."
-                              : "Server is still provisioning."}
-                          </span>
+                        <div className="flex items-center gap-2 pl-4 sm:pl-0">
                           <button
                             type="button"
                             onClick={() =>
@@ -764,246 +977,369 @@ export function DashboardPage({
                                 token: server.onboardingToken!,
                               })
                             }
-                            className="btn-primary cursor-pointer rounded-[8px] px-3.5 py-2 text-[13px]"
+                            className="btn-primary h-[34px] cursor-pointer rounded-[8px] px-3 text-[13px]"
                           >
-                            View setup status
+                            View setup
                           </button>
                         </div>
                       ) : (
-                        <>
-                          <div className="flex flex-wrap items-center gap-2.5">
-                            <button
-                              type="button"
-                              disabled={Boolean(busy)}
-                              onClick={() =>
-                                void handleServerAction(server.handle, "pair", {
-                                  openWebAfterPair: true,
-                                })
-                              }
-                              className="btn-primary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px] disabled:opacity-60"
+                        <div
+                          data-menu-root
+                          className="relative flex items-center gap-1.5 pl-4 sm:pl-0"
+                        >
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() =>
+                              void handleServerAction(server.handle, "pair", {
+                                openWebAfterPair: true,
+                              })
+                            }
+                            className="btn-primary inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-[8px] pr-2.5 pl-3 text-[13px] disabled:opacity-60"
+                          >
+                            <span>{busy === "pair" ? "Opening…" : "Open"}</span>
+                            <ArrowUpRightIcon />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() => toggleServerDrawer(server, "qr")}
+                            aria-label="Pair phone QR code"
+                            aria-expanded={drawer === "qr"}
+                            title="Phone QR"
+                            className={`flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-[8px] disabled:opacity-60 ${
+                              drawer === "qr" ? "tab-active" : "btn-ghost"
+                            }`}
+                          >
+                            <QrIcon />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() => toggleServerDrawer(server, "send")}
+                            aria-label="Send server to user"
+                            aria-expanded={drawer === "send"}
+                            title="Send to teammate"
+                            className={`flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-[8px] disabled:opacity-60 ${
+                              drawer === "send" ? "tab-active" : "btn-ghost"
+                            }`}
+                          >
+                            <SendIcon />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() =>
+                              setOpenMenuHandle((prev) =>
+                                prev === server.handle ? null : server.handle,
+                              )
+                            }
+                            aria-label="More server actions"
+                            aria-expanded={menuOpen}
+                            title="More actions"
+                            className={`flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-[8px] disabled:opacity-60 ${
+                              menuOpen ? "tab-active" : "btn-ghost"
+                            }`}
+                          >
+                            {busy && busy !== "pair" ? (
+                              <span className="spinner-ring" aria-hidden="true" />
+                            ) : (
+                              <DotsIcon />
+                            )}
+                          </button>
+
+                          {menuOpen && (
+                            <div
+                              role="menu"
+                              className="surface-modal absolute top-[40px] right-0 z-[150] w-[212px] rounded-[11px] p-1.5 text-[13px]"
                             >
-                              {busy === "pair" ? "Opening…" : "Open web app"}
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={Boolean(busy)}
-                              onClick={() => {
-                                if (pairing) {
-                                  setPairingMap((prev) => ({
-                                    ...prev,
-                                    [server.handle]: undefined,
-                                  }));
-                                } else {
-                                  void handleServerAction(server.handle, "pair");
-                                }
-                              }}
-                              className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px] disabled:opacity-60"
-                            >
-                              {pairing ? "Hide QR" : "Phone QR"}
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={Boolean(busy)}
-                              onClick={() => void handleServerAction(server.handle, "metrics")}
-                              className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px] disabled:opacity-60"
-                            >
-                              {busy === "metrics" ? "Checking…" : "Metrics"}
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={Boolean(busy)}
-                              onClick={() =>
-                                void handleServerAction(
-                                  server.handle,
-                                  isSleeping ? "start" : "suspend",
-                                )
-                              }
-                              className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px] disabled:opacity-60"
-                            >
-                              {busy === "start"
-                                ? "Starting…"
-                                : busy === "suspend"
-                                  ? "Suspending…"
-                                  : isSleeping
-                                    ? "Start"
-                                    : "Suspend"}
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={Boolean(busy)}
-                              onClick={() => {
-                                setInviteFormOpen((prev) => ({
-                                  ...prev,
-                                  [server.handle]: !prev[server.handle],
-                                }));
-                                setInviteDraftMap((prev) =>
-                                  prev[server.handle] !== undefined
-                                    ? prev
-                                    : {
-                                        ...prev,
-                                        [server.handle]: server.ownerEmail ?? data.account.email,
-                                      },
-                                );
-                              }}
-                              className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px] disabled:opacity-60"
-                            >
-                              Invite
-                            </button>
-
-                            <span
-                              aria-hidden="true"
-                              className="mx-0.5 hidden h-4 w-[1px] bg-[var(--border-subtle)] sm:inline-block"
-                            />
-
-                            {(
-                              [
-                                { id: "health", label: "Health" },
-                                { id: "restart", label: "Restart T3" },
-                                { id: "update", label: "Update T3" },
-                                { id: "rollback", label: "Rewind" },
-                              ] as const
-                            ).map((btn) => (
                               <button
-                                key={btn.id}
                                 type="button"
-                                disabled={Boolean(busy)}
-                                onClick={() => void handleServerAction(server.handle, btn.id)}
-                                className="btn-ghost cursor-pointer rounded-[8px] px-2.5 py-1.5 text-[13px] disabled:opacity-60"
+                                role="menuitem"
+                                onClick={() => {
+                                  setOpenMenuHandle(null);
+                                  toggleServerDrawer(server, "metrics");
+                                }}
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink-primary)]"
                               >
-                                {busy === btn.id ? "Working…" : btn.label}
+                                <ActivityIcon />
+                                <span>Inspect live metrics</span>
                               </button>
-                            ))}
 
-                            <button
-                              type="button"
-                              disabled={Boolean(busy)}
-                              onClick={() =>
-                                setConfirmDeleteHandle(isConfirmingDelete ? null : server.handle)
-                              }
-                              className="btn-ghost ml-auto cursor-pointer rounded-[8px] px-2.5 py-1.5 text-[13px] disabled:opacity-60"
-                              style={{ color: "var(--danger)" }}
-                            >
-                              Spin down
-                            </button>
-                          </div>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() =>
+                                  void handleServerAction(
+                                    server.handle,
+                                    isSleeping ? "start" : "suspend",
+                                  )
+                                }
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink-primary)]"
+                              >
+                                {isSleeping ? <PlayIcon /> : <PauseIcon />}
+                                <span>{isSleeping ? "Wake server" : "Pause server"}</span>
+                              </button>
 
-                          {isConfirmingDelete && (
-                            <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] bg-[var(--surface-recessed)] p-3.5">
-                              <p className="text-[13px] text-[var(--ink-secondary)]">
-                                Permanently delete{" "}
-                                <span className="font-mono text-[var(--ink-primary)]">
-                                  {server.handle}.turbostart.dev
-                                </span>{" "}
-                                and its disk? Remaining monthly Stripe time is automatically
-                                prorated back as account credit.
-                              </p>
-                              <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => void handleServerAction(server.handle, "health")}
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink-primary)]"
+                              >
+                                <HeartPulseIcon />
+                                <span>Check health</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => void handleServerAction(server.handle, "restart")}
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink-primary)]"
+                              >
+                                <RefreshIcon />
+                                <span>Restart T3 Code</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => void handleServerAction(server.handle, "update")}
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink-primary)]"
+                              >
+                                <DownloadIcon />
+                                <span>Update T3 Code</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => void handleServerAction(server.handle, "rollback")}
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink-primary)]"
+                              >
+                                <RewindIcon />
+                                <span>Rewind disk</span>
+                              </button>
+
+                              <div className="hairline-t my-1.5" />
+
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setOpenMenuHandle(null);
+                                  setSpinDownTarget(server);
+                                }}
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 py-2 text-left"
+                                style={{ color: "var(--danger)" }}
+                              >
+                                <TrashIcon />
+                                <span>Spin down…</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Inline action feedback */}
+                    {notice && (
+                      <div className="px-4 pb-3 sm:px-5">
+                        <p
+                          role="status"
+                          className="pl-4 font-mono text-[12px] tabular-nums"
+                          style={{ color: notice.ok ? "var(--signal)" : "var(--danger)" }}
+                        >
+                          {notice.text}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Expandable QR drawer */}
+                    {drawer === "qr" && (
+                      <div className="px-4 pb-4 sm:px-5">
+                        <div className="flex flex-col gap-5 rounded-[10px] bg-[var(--surface-recessed)] p-4 sm:flex-row sm:items-center">
+                          {pairing ? (
+                            <>
+                              <QrCode value={pairing.pairUrl} size={136} />
+                              <div className="min-w-0 flex-1 space-y-2">
+                                <p className="text-[14px] font-medium text-[var(--ink-primary)]">
+                                  Pair with the official T3&nbsp;Code app
+                                </p>
+                                <p className="text-[13px] text-[var(--ink-secondary)]">
+                                  One-time link valid for 30 minutes. Scan with your phone camera or
+                                  tap below.
+                                </p>
+                                <div className="flex flex-wrap gap-2 pt-0.5">
+                                  <a
+                                    href={pairing.mobileAppLink}
+                                    className="btn-primary inline-flex items-center rounded-[8px] px-3 py-1.5 text-[13px] no-underline"
+                                  >
+                                    Open mobile app
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      copyText(`pair-${server.handle}`, pairing.pairUrl)
+                                    }
+                                    className="btn-secondary cursor-pointer rounded-[8px] px-3 py-1.5 text-[13px]"
+                                  >
+                                    {copiedKey === `pair-${server.handle}`
+                                      ? "Copied link"
+                                      : "Copy pair link"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busy)}
+                                    onClick={() => void handleServerAction(server.handle, "pair")}
+                                    className="btn-ghost cursor-pointer rounded-[8px] px-2.5 py-1.5 text-[13px]"
+                                  >
+                                    Refresh QR
+                                  </button>
+                                </div>
+                              </div>
+                            </>
+                          ) : (
+                            <div className="flex items-center gap-2.5 py-3 text-[13px] text-[var(--ink-secondary)]">
+                              <span className="spinner-ring" aria-hidden="true" />
+                              <span>Minting a fresh pairing code…</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Expandable Send / Share drawer */}
+                    {drawer === "send" && (
+                      <div className="px-4 pb-4 sm:px-5">
+                        <div className="rounded-[10px] bg-[var(--surface-recessed)] p-4">
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleServerAction(server.handle, "invite", {
+                                recipientEmail:
+                                  sendEmailDraft[server.handle]?.trim() || server.ownerEmail,
+                                transferOwnership: Boolean(sendTransferDraft[server.handle]),
+                              });
+                            }}
+                            className="space-y-3"
+                          >
+                            <div className="flex flex-wrap items-end gap-2.5">
+                              <div className="min-w-[220px] flex-1">
+                                <label
+                                  htmlFor={`send-email-${server.handle}`}
+                                  className="block text-[12px] font-medium text-[var(--ink-primary)]"
+                                >
+                                  Send access link to a user
+                                </label>
+                                <input
+                                  id={`send-email-${server.handle}`}
+                                  type="email"
+                                  value={sendEmailDraft[server.handle] ?? ""}
+                                  onChange={(e) =>
+                                    setSendEmailDraft((prev) => ({
+                                      ...prev,
+                                      [server.handle]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="teammate@company.com"
+                                  className="field-input mt-1 w-full rounded-[8px] bg-[var(--surface-elevated)] px-3 py-1.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
+                                />
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={Boolean(busy)}
+                                className="btn-primary h-[36px] cursor-pointer rounded-[8px] px-3.5 text-[13px] disabled:opacity-60"
+                              >
+                                {busy === "invite"
+                                  ? "Creating…"
+                                  : data.emailDeliveryConfigured
+                                    ? "Send invite"
+                                    : "Create invite link"}
+                              </button>
+                            </div>
+
+                            {otherMembers.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] text-[var(--ink-muted)]">Team:</span>
+                                {otherMembers.map((m) => (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setSendEmailDraft((prev) => ({
+                                        ...prev,
+                                        [server.handle]: m.email,
+                                      }))
+                                    }
+                                    className="btn-ghost cursor-pointer rounded-[6px] bg-[var(--surface-elevated)] px-2 py-0.5 font-mono text-[11px]"
+                                  >
+                                    {m.email}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            {isTeamAdmin && (
+                              <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[var(--ink-secondary)]">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(sendTransferDraft[server.handle])}
+                                  onChange={(e) =>
+                                    setSendTransferDraft((prev) => ({
+                                      ...prev,
+                                      [server.handle]: e.target.checked,
+                                    }))
+                                  }
+                                  className="h-3.5 w-3.5 rounded accent-[var(--ink-primary)]"
+                                />
+                                <span>Assign server ownership to this person</span>
+                              </label>
+                            )}
+                          </form>
+
+                          {invite && (
+                            <div className="hairline-t mt-3.5 pt-3.5">
+                              <pre className="overflow-x-auto whitespace-pre-wrap rounded-[8px] bg-[var(--surface-elevated)] p-3 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]">
+                                {invite.shareText}
+                              </pre>
+                              <div className="mt-2.5 flex items-center gap-2">
                                 <button
                                   type="button"
-                                  disabled={Boolean(busy)}
-                                  onClick={() => void handleSpinDown(server.handle)}
-                                  className="cursor-pointer rounded-[8px] px-3 py-1.5 text-[13px] font-medium text-white disabled:opacity-60"
-                                  style={{ backgroundColor: "var(--danger)" }}
+                                  onClick={() =>
+                                    copyText(`share-${server.handle}`, invite.shareText)
+                                  }
+                                  className="btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-[12px]"
                                 >
-                                  {busy === "delete" ? "Spinning down…" : "Confirm spin down"}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={Boolean(busy)}
-                                  onClick={() => setConfirmDeleteHandle(null)}
-                                  className="btn-ghost cursor-pointer rounded-[8px] px-2.5 py-1.5 text-[13px]"
-                                >
-                                  Cancel
+                                  {copiedKey === `share-${server.handle}` ? (
+                                    <>
+                                      <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <CopyIcon className="h-3 w-3" />
+                                      <span>Copy handoff message</span>
+                                    </>
+                                  )}
                                 </button>
                               </div>
                             </div>
                           )}
+                        </div>
+                      </div>
+                    )}
 
-                          {isInviteOpen && (
-                            <div className="mt-3.5 rounded-[10px] bg-[var(--surface-recessed)] p-4">
-                              <form
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  void handleServerAction(server.handle, "invite", {
-                                    recipientEmail:
-                                      inviteDraftMap[server.handle]?.trim() || server.ownerEmail,
-                                  });
-                                }}
-                                className="flex flex-wrap items-end gap-2.5"
-                              >
-                                <div className="min-w-[220px] flex-1">
-                                  <label
-                                    htmlFor={`invite-email-${server.handle}`}
-                                    className="block text-[12px] font-medium text-[var(--ink-primary)]"
-                                  >
-                                    Send teammate onboarding link
-                                  </label>
-                                  <input
-                                    id={`invite-email-${server.handle}`}
-                                    type="email"
-                                    value={inviteDraftMap[server.handle] ?? ""}
-                                    onChange={(e) =>
-                                      setInviteDraftMap((prev) => ({
-                                        ...prev,
-                                        [server.handle]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder="teammate@company.com"
-                                    className="field-input mt-1 w-full rounded-[8px] bg-[var(--surface-elevated)] px-3 py-1.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
-                                  />
-                                </div>
-                                <button
-                                  type="submit"
-                                  disabled={Boolean(busy)}
-                                  className="btn-primary h-[36px] cursor-pointer rounded-[8px] px-3.5 text-[13px] disabled:opacity-60"
-                                >
-                                  {busy === "invite"
-                                    ? "Generating…"
-                                    : data.emailDeliveryConfigured
-                                      ? "Email & copy invite"
-                                      : "Generate invite"}
-                                </button>
-                              </form>
-
-                              {inviteResult && (
-                                <div className="mt-3">
-                                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-[8px] bg-[var(--surface-elevated)] p-3 font-mono text-[11px] text-[var(--ink-secondary)]">
-                                    {inviteResult.shareText}
-                                  </pre>
-                                  <div className="mt-2 flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        copyText(`invite-${server.handle}`, inviteResult.shareText)
-                                      }
-                                      className="btn-secondary cursor-pointer rounded-[7px] px-2.5 py-1 text-[12px]"
-                                    >
-                                      {copiedKey === `invite-${server.handle}`
-                                        ? "Copied invite"
-                                        : "Copy invite message"}
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {notice && (
-                            <p
-                              role="status"
-                              className="mt-3.5 font-mono text-[12px] tabular-nums"
-                              style={{ color: notice.ok ? "var(--signal)" : "var(--danger)" }}
-                            >
-                              {notice.text}
-                            </p>
-                          )}
-
-                          {metrics && (
-                            <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-[10px] bg-[var(--surface-recessed)] p-3.5 text-[12px] sm:grid-cols-4">
+                    {/* Expandable Live Metrics drawer (customer-safe operational stats only) */}
+                    {drawer === "metrics" && (
+                      <div className="px-4 pb-4 sm:px-5">
+                        <div className="rounded-[10px] bg-[var(--surface-recessed)] p-4">
+                          {metrics ? (
+                            <div className="grid grid-cols-2 gap-3 text-[12px] sm:grid-cols-4">
                               <div>
                                 <div className="text-[var(--ink-muted)]">CPU / Load</div>
                                 <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
@@ -1011,7 +1347,7 @@ export function DashboardPage({
                                 </div>
                               </div>
                               <div>
-                                <div className="text-[var(--ink-muted)]">Memory (T3 RSS)</div>
+                                <div className="text-[var(--ink-muted)]">Memory (T3)</div>
                                 <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
                                   {metrics.memUsedMb}/{metrics.memTotalMb} MB ({metrics.t3RssMb} MB)
                                 </div>
@@ -1024,84 +1360,680 @@ export function DashboardPage({
                                 </div>
                               </div>
                               <div>
-                                <div className="text-[var(--ink-muted)]">Uptime / State</div>
+                                <div className="text-[var(--ink-muted)]">Uptime</div>
                                 <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
                                   {formatUptime(metrics.uptimeSeconds)}
-                                  {metrics.spriteStatus ? ` · ${metrics.spriteStatus}` : ""}
                                 </div>
                               </div>
-                              {metrics.usage && (
-                                <>
-                                  <div className="hairline-t col-span-2 flex flex-wrap items-center justify-between gap-2 pt-2.5 font-mono text-[11px] tabular-nums text-[var(--ink-secondary)] sm:col-span-4">
-                                    <span>
-                                      MTD Fly usage: {metrics.usage.cpuSeconds} CPU-s ·{" "}
-                                      {metrics.usage.ramGbHours} GB-hr RAM ·{" "}
-                                      {metrics.usage.storageGbAvg} GB disk
-                                    </span>
-                                    <span className="flex items-center gap-2.5 font-medium text-[var(--ink-primary)]">
-                                      <span>
-                                        COGS ${metrics.usage.estimatedMonthlyUsd.toFixed(2)}
-                                      </span>
-                                      {typeof metrics.usage.marginPercentAtNineUsd === "number" && (
-                                        <span
-                                          style={{
-                                            color:
-                                              metrics.usage.marginPercentAtNineUsd >= 50
-                                                ? "var(--signal)"
-                                                : "var(--danger)",
-                                          }}
-                                        >
-                                          {metrics.usage.marginPercentAtNineUsd}% margin at $9/mo
-                                        </span>
-                                      )}
-                                    </span>
-                                  </div>
-                                  {metrics.usage.series24h &&
-                                    metrics.usage.series24h.length > 0 && (
-                                      <UsageChart24h series={metrics.usage.series24h} />
-                                    )}
-                                </>
-                              )}
-                            </div>
-                          )}
 
-                          {pairing && (
-                            <div className="mt-4 flex flex-col gap-5 rounded-[10px] bg-[var(--surface-recessed)] p-4 sm:flex-row sm:items-center">
-                              <QrCode value={pairing.pairUrl} size={148} />
-                              <div className="min-w-0 flex-1 space-y-2.5">
-                                <p className="text-[14px] font-medium text-[var(--ink-primary)]">
-                                  Scan with the official T3&nbsp;Code app
-                                </p>
-                                <p className="text-[13px] text-[var(--ink-secondary)]">
-                                  One-time link valid for 30 minutes. Pairs this device directly
-                                  with your server.
-                                </p>
-                                <div className="flex flex-wrap gap-2">
-                                  <a
-                                    href={pairing.mobileAppLink}
-                                    className="btn-primary inline-flex items-center rounded-[8px] px-3 py-1.5 text-[13px] no-underline"
-                                  >
-                                    Open mobile app
-                                  </a>
-                                  <a
-                                    href={pairing.pairUrl}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="btn-secondary inline-flex items-center rounded-[8px] px-3 py-1.5 text-[13px] no-underline"
-                                  >
-                                    Open web app
-                                  </a>
-                                </div>
+                              {metrics.usage?.series24h && metrics.usage.series24h.length > 0 && (
+                                <ActivityBars24h series={metrics.usage.series24h} />
+                              )}
+
+                              <div className="col-span-2 flex justify-end sm:col-span-4">
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busy)}
+                                  onClick={() => void handleServerAction(server.handle, "metrics")}
+                                  className="btn-ghost inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] px-2 py-1 text-[12px]"
+                                >
+                                  <RefreshIcon className="h-3 w-3" />
+                                  <span>{busy === "metrics" ? "Refreshing…" : "Refresh"}</span>
+                                </button>
                               </div>
                             </div>
+                          ) : (
+                            <div className="flex items-center gap-2.5 py-2 text-[13px] text-[var(--ink-secondary)]">
+                              <span className="spinner-ring" aria-hidden="true" />
+                              <span>Checking live server metrics…</span>
+                            </div>
                           )}
-                        </>
-                      )}
-                    </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
-              })
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TEAM VIEW */}
+      {activeTab === "team" && (
+        <div className="mt-5 space-y-5">
+          {/* Self-serve provisioning policy */}
+          <div className="surface-card flex flex-col justify-between gap-4 rounded-[14px] p-5 sm:flex-row sm:items-center">
+            <div className="max-w-[54ch]">
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Allow teammates to spin up their own servers
+              </h2>
+              <p className="mt-1 text-[13px] leading-[1.5] text-[var(--ink-secondary)]">
+                {activeTeam.membersCanProvision
+                  ? "Anyone on this team can sign in and spin up their own isolated T3 Code server under this team's billing."
+                  : "Only owners and admins can spin up new servers and send them to teammates."}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={activeTeam.membersCanProvision}
+              disabled={!isTeamAdmin || policyBusy}
+              onClick={() => void handleToggleSelfServe()}
+              className={`relative inline-flex h-[24px] w-[42px] shrink-0 items-center rounded-full transition-[background-color] duration-150 ${
+                isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-55"
+              }`}
+              style={{
+                backgroundColor: activeTeam.membersCanProvision
+                  ? "var(--signal)"
+                  : "var(--border-strong)",
+              }}
+            >
+              <span
+                className="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform duration-150"
+                style={{
+                  transform: activeTeam.membersCanProvision
+                    ? "translateX(21px)"
+                    : "translateX(3px)",
+                }}
+              />
+            </button>
+          </div>
+
+          {/* Add teammate + Members list */}
+          <div className="surface-card rounded-[14px]">
+            {isTeamAdmin && (
+              <div className="hairline-b p-4 sm:px-5">
+                <form
+                  onSubmit={(e) => void handleAddMember(e)}
+                  className="flex flex-wrap items-end gap-2.5"
+                >
+                  <div className="min-w-[210px] flex-1">
+                    <label
+                      htmlFor="add-member-email"
+                      className="block text-[12px] font-medium text-[var(--ink-primary)]"
+                    >
+                      Add teammate to {activeTeam.name}
+                    </label>
+                    <input
+                      id="add-member-email"
+                      type="email"
+                      value={memberEmailInput}
+                      onChange={(e) => setMemberEmailInput(e.target.value)}
+                      placeholder="josh@company.com"
+                      className="field-input mt-1 w-full rounded-[8px] bg-[var(--surface-recessed)] px-3 py-1.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="add-member-role"
+                      className="block text-[12px] font-medium text-[var(--ink-primary)]"
+                    >
+                      Role
+                    </label>
+                    <select
+                      id="add-member-role"
+                      value={memberRoleInput}
+                      onChange={(e) => setMemberRoleInput(e.target.value as "member" | "admin")}
+                      className="field-input mt-1 h-[36px] rounded-[8px] bg-[var(--surface-recessed)] px-2.5 text-[13px] text-[var(--ink-primary)]"
+                    >
+                      <option value="member">Member</option>
+                      <option value="admin">Admin</option>
+                    </select>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={memberBusy}
+                    className="btn-primary h-[36px] cursor-pointer rounded-[8px] px-3.5 text-[13px] disabled:opacity-60"
+                  >
+                    {memberBusy ? "Adding…" : "Add member"}
+                  </button>
+                </form>
+
+                {memberInviteShare && (
+                  <div className="mt-3 rounded-[9px] bg-[var(--surface-recessed)] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[12.5px] text-[var(--ink-primary)]">
+                        Added <span className="font-mono">{memberInviteShare.email}</span>
+                        {memberInviteShare.emailed
+                          ? " and emailed sign-in instructions."
+                          : ". Share the sign-in note below or spin up a server for them."}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => copyText("team-invite-share", memberInviteShare.shareText)}
+                          className="btn-secondary cursor-pointer rounded-[7px] px-2.5 py-1 text-[12px]"
+                        >
+                          {copiedKey === "team-invite-share" ? "Copied" : "Copy invite"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openNewServerModal({
+                              mode: "teammate",
+                              email: memberInviteShare.email,
+                            })
+                          }
+                          className="btn-primary cursor-pointer rounded-[7px] px-2.5 py-1 text-[12px]"
+                        >
+                          Spin up server for them
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
+
+            {activeTeam.members.map((member, idx) => {
+              const isSelf = member.email === data.account.email;
+              const canManageMember = isTeamAdmin && member.role !== "owner" && !isSelf;
+              const memberMenuOpen = openMemberMenuId === member.id;
+
+              return (
+                <div
+                  key={member.id}
+                  className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5 ${
+                    idx > 0 ? "hairline-t" : ""
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="truncate font-mono text-[13px] text-[var(--ink-primary)]">
+                      {member.email}
+                    </span>
+                    {isSelf && (
+                      <span className="rounded-[5px] bg-[var(--surface-recessed)] px-1.5 py-0.5 text-[11px] text-[var(--ink-muted)]">
+                        You
+                      </span>
+                    )}
+                    <span className="rounded-[5px] bg-[var(--surface-recessed)] px-2 py-0.5 text-[11px] capitalize text-[var(--ink-secondary)]">
+                      {member.role}
+                    </span>
+                  </div>
+
+                  <div data-menu-root className="relative flex items-center gap-2">
+                    <span className="font-mono text-[12px] tabular-nums text-[var(--ink-muted)]">
+                      {member.serverCount} {member.serverCount === 1 ? "server" : "servers"}
+                    </span>
+
+                    {isTeamAdmin && !isSelf && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openNewServerModal({ mode: "teammate", email: member.email })
+                        }
+                        title={`Spin up a server for ${member.email}`}
+                        className="btn-ghost inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-[7px] px-2 text-[12px]"
+                      >
+                        <PlusIcon className="h-3 w-3" />
+                        <span>Server</span>
+                      </button>
+                    )}
+
+                    {canManageMember && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenMemberMenuId((prev) => (prev === member.id ? null : member.id))
+                          }
+                          aria-label={`Manage ${member.email}`}
+                          className="btn-ghost flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-[7px]"
+                        >
+                          <DotsIcon className="h-3.5 w-3.5" />
+                        </button>
+
+                        {memberMenuOpen && (
+                          <div
+                            role="menu"
+                            className="surface-modal absolute top-[36px] right-0 z-[150] w-[176px] rounded-[10px] p-1 text-[13px]"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() =>
+                                void handleChangeMemberRole(
+                                  member,
+                                  member.role === "admin" ? "member" : "admin",
+                                )
+                              }
+                              className="btn-ghost flex w-full cursor-pointer items-center rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                            >
+                              {member.role === "admin" ? "Change to member" : "Make admin"}
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => void handleRemoveMember(member)}
+                              className="btn-ghost flex w-full cursor-pointer items-center rounded-[7px] px-2.5 py-1.5 text-left"
+                              style={{ color: "var(--danger)" }}
+                            >
+                              Remove from team
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: NEW SERVER */}
+      {newServerOpen && (
+        <div
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          style={{ zIndex: "var(--z-modal)" }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNewServerOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-server-modal-title"
+            className="modal-panel surface-modal w-full max-w-[460px] rounded-[16px] p-6"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="new-server-modal-title"
+                  className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+                >
+                  {handoff ? "Server provisioning" : "Spin up a T3 Code server"}
+                </h2>
+                <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                  {handoff
+                    ? `Ready in ~8 seconds for ${handoff.assigneeEmail}.`
+                    : `In ${activeTeam.name} · $9/mo per server.`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewServerOpen(false)}
+                aria-label="Close modal"
+                className="btn-ghost flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px]"
+              >
+                <CloseIcon />
+              </button>
+            </div>
+
+            {handoff ? (
+              <div className="mt-5 space-y-4">
+                <p className="text-[13px] leading-[1.55] text-[var(--ink-secondary)]">
+                  {handoff.emailed
+                    ? "We will email setup instructions as soon as it boots. You can also copy the message below right now."
+                    : "Send this message to your teammate so they can pair their phone or browser:"}
+                </p>
+                {handoff.prorationDetail && (
+                  <p className="font-mono text-[12px] text-[var(--ink-muted)]">
+                    {handoff.prorationDetail}
+                  </p>
+                )}
+                <pre className="overflow-x-auto whitespace-pre-wrap rounded-[10px] bg-[var(--surface-recessed)] p-3.5 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]">
+                  {handoff.shareText}
+                </pre>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => copyText("modal-handoff", handoff.shareText)}
+                    className="btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] px-3.5 py-2 text-[13px]"
+                  >
+                    {copiedKey === "modal-handoff" ? (
+                      <>
+                        <CheckIcon className="h-3.5 w-3.5" />
+                        <span>Copied invite</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon className="h-3.5 w-3.5" />
+                        <span>Copy invite message</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewServerOpen(false);
+                      onOpenOnboarding({
+                        id: handoff.onboardingId,
+                        token: handoff.accessToken,
+                      });
+                    }}
+                    className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px]"
+                  >
+                    View setup
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => void handleCreateServer(e)}
+                className="mt-5 space-y-4"
+                noValidate
+              >
+                {isTeamAdmin && (
+                  <div
+                    role="tablist"
+                    aria-label="Provisioning target"
+                    className="grid grid-cols-2 gap-1 rounded-[10px] bg-[var(--surface-recessed)] p-[3px]"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={newServerMode === "self"}
+                      onClick={() => setNewServerMode("self")}
+                      className={`cursor-pointer rounded-[7px] py-1.5 text-[13px] font-medium ${
+                        newServerMode === "self"
+                          ? "tab-active"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      For myself
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={newServerMode === "teammate"}
+                      onClick={() => setNewServerMode("teammate")}
+                      className={`cursor-pointer rounded-[7px] py-1.5 text-[13px] font-medium ${
+                        newServerMode === "teammate"
+                          ? "tab-active"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      Send to a teammate
+                    </button>
+                  </div>
+                )}
+
+                {newServerMode === "teammate" && (
+                  <div>
+                    <label
+                      htmlFor="modal-assignee-email"
+                      className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                    >
+                      Teammate email
+                    </label>
+                    <input
+                      id="modal-assignee-email"
+                      type="email"
+                      autoFocus
+                      value={newAssigneeEmail}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewAssigneeEmail(val);
+                        if (!handleEditedManually) {
+                          setNewHandle(suggestHandleFromEmail(val));
+                        }
+                        if (serverCreateError) setServerCreateError(null);
+                      }}
+                      placeholder="josh@company.com"
+                      className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                    />
+                    {otherMembers.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {otherMembers.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setNewAssigneeEmail(m.email);
+                              if (!handleEditedManually) {
+                                setNewHandle(suggestHandleFromEmail(m.email));
+                              }
+                            }}
+                            className="btn-ghost cursor-pointer rounded-[6px] bg-[var(--surface-recessed)] px-2 py-0.5 font-mono text-[11px]"
+                          >
+                            {m.email}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="modal-new-handle"
+                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                  >
+                    Server address
+                  </label>
+                  <label
+                    htmlFor="modal-new-handle"
+                    className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-recessed)] px-3"
+                  >
+                    <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                      https://
+                    </span>
+                    <input
+                      id="modal-new-handle"
+                      type="text"
+                      autoFocus={newServerMode === "self"}
+                      value={newHandle}
+                      onChange={(e) => {
+                        setNewHandle(e.target.value);
+                        setHandleEditedManually(e.target.value.trim().length > 0);
+                        if (serverCreateError) setServerCreateError(null);
+                      }}
+                      spellCheck={false}
+                      autoComplete="off"
+                      placeholder={newServerMode === "teammate" ? "josh" : "ops-box"}
+                      className="min-w-0 flex-1 bg-transparent py-2 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                    />
+                    <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                      .turbostart.dev
+                    </span>
+                  </label>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="modal-new-promo"
+                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                  >
+                    {data.checkoutEnabled || activeTeam.hasStripeSubscription
+                      ? "Invite code (optional)"
+                      : "Invite code"}
+                  </label>
+                  <input
+                    id="modal-new-promo"
+                    type="text"
+                    value={newPromo}
+                    onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
+                    spellCheck={false}
+                    autoComplete="off"
+                    placeholder="CLUTCHD-FOUNDER"
+                    className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                  />
+                </div>
+
+                {serverCreateError && (
+                  <p role="alert" className="text-[13px]" style={{ color: "var(--danger)" }}>
+                    ! {serverCreateError}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <span className="text-[12px] text-[var(--ink-muted)]">
+                    {activeTeam.hasStripeSubscription
+                      ? "Prorated onto your team subscription."
+                      : "Cancel or spin down anytime."}
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={serverCreateBusy}
+                    className="btn-primary h-[40px] cursor-pointer rounded-[10px] px-4 text-[14px] disabled:opacity-60"
+                  >
+                    {serverCreateBusy
+                      ? "Starting…"
+                      : newServerMode === "teammate"
+                        ? "Spin up & send"
+                        : "Spin up server"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: NEW TEAM */}
+      {newTeamOpen && (
+        <div
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          style={{ zIndex: "var(--z-modal)" }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNewTeamOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-team-modal-title"
+            className="modal-panel surface-modal w-full max-w-[420px] rounded-[16px] p-6"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="new-team-modal-title"
+                  className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+                >
+                  Create a team
+                </h2>
+                <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                  Isolate servers, teammates, and billing under one workspace.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewTeamOpen(false)}
+                aria-label="Close modal"
+                className="btn-ghost flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px]"
+              >
+                <CloseIcon />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCreateTeam(e)} className="mt-5 space-y-4" noValidate>
+              <div>
+                <label
+                  htmlFor="modal-new-team-name"
+                  className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                >
+                  Team name
+                </label>
+                <input
+                  id="modal-new-team-name"
+                  type="text"
+                  autoFocus
+                  value={newTeamName}
+                  onChange={(e) => {
+                    setNewTeamName(e.target.value);
+                    if (teamError) setTeamError(null);
+                  }}
+                  placeholder="City Mechanical"
+                  className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-[10px] bg-[var(--surface-recessed)] p-3 text-[13px]">
+                <input
+                  type="checkbox"
+                  checked={newTeamSelfServe}
+                  onChange={(e) => setNewTeamSelfServe(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded accent-[var(--ink-primary)]"
+                />
+                <span>
+                  <span className="block font-medium text-[var(--ink-primary)]">
+                    Let teammates spin up their own servers
+                  </span>
+                  <span className="block text-[12px] text-[var(--ink-muted)]">
+                    You can change this anytime in Team settings.
+                  </span>
+                </span>
+              </label>
+
+              {teamError && (
+                <p role="alert" className="text-[13px]" style={{ color: "var(--danger)" }}>
+                  ! {teamError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setNewTeamOpen(false)}
+                  className="btn-ghost h-[38px] cursor-pointer rounded-[9px] px-3 text-[13px]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={teamBusy}
+                  className="btn-primary h-[38px] cursor-pointer rounded-[9px] px-4 text-[13px] disabled:opacity-60"
+                >
+                  {teamBusy ? "Creating…" : "Create team"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRM SPIN DOWN */}
+      {spinDownTarget && (
+        <div
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          style={{ zIndex: "var(--z-modal)" }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSpinDownTarget(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="spindown-modal-title"
+            className="modal-panel surface-modal w-full max-w-[420px] rounded-[16px] p-6"
+          >
+            <h2
+              id="spindown-modal-title"
+              className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+            >
+              Spin down {spinDownTarget.handle}.turbostart.dev?
+            </h2>
+            <p className="mt-2 text-[13.5px] leading-[1.55] text-[var(--ink-secondary)]">
+              This permanently deletes the server and its disk. Any unused time left in your billing
+              cycle is automatically prorated back as Stripe account credit.
+            </p>
+            <div className="mt-6 flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setSpinDownTarget(null)}
+                className="btn-secondary h-[38px] cursor-pointer rounded-[9px] px-3.5 text-[13px]"
+              >
+                Keep server
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(busyMap[spinDownTarget.handle])}
+                onClick={() => void handleConfirmSpinDown()}
+                className="h-[38px] cursor-pointer rounded-[9px] px-4 text-[13px] font-medium text-white disabled:opacity-60"
+                style={{ backgroundColor: "var(--danger)" }}
+              >
+                {busyMap[spinDownTarget.handle] === "delete"
+                  ? "Spinning down…"
+                  : "Spin down server"}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -22,6 +22,7 @@ export const organizations = sqliteTable(
       .notNull()
       .default("starter"),
     defaultSkillsRepo: text("default_skills_repo"),
+    membersCanProvision: integer("members_can_provision").notNull().default(1),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },

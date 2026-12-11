@@ -12,17 +12,21 @@ export interface Sprites2UsageBucketPoint {
   readonly start: string;
   readonly cpuSeconds: number;
   readonly ramGbHours: number;
-  readonly estUsd: number;
 }
 
 export interface Sprites2UsageSummary {
   readonly cpuSeconds: number;
   readonly ramGbHours: number;
   readonly storageGbAvg: number;
-  readonly estimatedMonthlyUsd: number;
-  readonly marginPercentAtNineUsd: number;
   readonly partial: boolean;
   readonly series24h?: ReadonlyArray<Sprites2UsageBucketPoint>;
+}
+
+export interface Sprites2ListItem {
+  readonly name: string;
+  readonly status: "running" | "suspended" | "cold";
+  readonly maxCpus: number;
+  readonly maxRamGb: number;
 }
 
 export interface SpriteLiveMetrics {
@@ -155,6 +159,42 @@ export class Sprites2Client {
     }
     const raw = (await res.json()) as Parameters<typeof normalizeSpritePayload>[0];
     return normalizeSpritePayload(raw);
+  }
+
+  /** Lists all Sprites in the org with real-time state & machine sizing without waking sleeping VMs. */
+  async listSprites(): Promise<ReadonlyArray<Sprites2ListItem>> {
+    const res = await this.#request("/sprites");
+    if (!res.ok) return [];
+    const payload = (await res.json()) as {
+      readonly data?: ReadonlyArray<{
+        readonly name?: string;
+        readonly status?: string;
+        readonly config?: { readonly max_cpus?: number; readonly max_ram_gb?: number };
+      }>;
+    };
+    return (payload.data ?? [])
+      .filter(
+        (
+          item,
+        ): item is {
+          readonly name: string;
+          readonly status?: string;
+          readonly config?: { readonly max_cpus?: number; readonly max_ram_gb?: number };
+        } => typeof item.name === "string" && item.name.length > 0,
+      )
+      .map((item) => ({
+        name: item.name,
+        status:
+          item.status === "running"
+            ? "running"
+            : item.status === "suspended" ||
+                item.status === "warm" ||
+                item.status === "warm_stopped"
+              ? "suspended"
+              : "cold",
+        maxCpus: item.config?.max_cpus ?? 8,
+        maxRamGb: item.config?.max_ram_gb ?? 4,
+      }));
   }
 
   async ensureSprite(
@@ -505,55 +545,27 @@ export class Sprites2Client {
     const payload = (await monthRes.json()) as RawUsagePayload;
     const GiB = 1024 ** 3;
 
-    const bucketCost = (b: RawUsageBucket) => {
-      const cpuSec = b.cpu_time_sec ?? 0;
-      const ramGbHr = (b.reserved_memory_byte_sec ?? 0) / (GiB * 3600);
-      const hotGbHr = (b.hot_storage_byte_sec ?? 0) / (GiB * 3600);
-      const coldGbHr = (b.storage_byte_sec ?? 0) / (GiB * 3600);
-      return {
-        cpuSec,
-        ramGbHr,
-        usd:
-          (cpuSec / 3600) * 0.0385 + ramGbHr * 0.021875 + hotGbHr * 0.000683 + coldGbHr * 0.000027,
-      };
-    };
-
     let cpuSeconds = 0;
     let memByteSec = 0;
-    let hotStorageByteSec = 0;
     let coldStorageByteSec = 0;
     for (const bucket of payload.usage ?? []) {
       cpuSeconds += bucket.cpu_time_sec ?? 0;
       memByteSec += bucket.reserved_memory_byte_sec ?? 0;
-      hotStorageByteSec += bucket.hot_storage_byte_sec ?? 0;
       coldStorageByteSec += bucket.storage_byte_sec ?? 0;
     }
     const ramGbHours = memByteSec / (GiB * 3600);
     const elapsedSec = Math.max(1, (now.getTime() - monthStart.getTime()) / 1000);
     const storageGbAvg = coldStorageByteSec / (GiB * elapsedSec);
-    const hotGbHours = hotStorageByteSec / (GiB * 3600);
-    const coldGbHours = coldStorageByteSec / (GiB * 3600);
-    const estimatedMonthlyUsd =
-      (cpuSeconds / 3600) * 0.0385 +
-      ramGbHours * 0.021875 +
-      hotGbHours * 0.000683 +
-      coldGbHours * 0.000027;
-    // Net revenue on $9/mo after Stripe (2.9% + $0.30) is $8.44.
-    const marginPercentAtNineUsd = Math.round(((8.44 - estimatedMonthlyUsd) / 8.44) * 100);
 
     let series24h: Sprites2UsageBucketPoint[] | undefined;
     if (seriesRes?.ok) {
       const seriesPayload = (await seriesRes.json().catch(() => null)) as RawUsagePayload | null;
       if (seriesPayload?.usage) {
-        series24h = seriesPayload.usage.map((b) => {
-          const calc = bucketCost(b);
-          return {
-            start: b.start ?? "",
-            cpuSeconds: Math.round(calc.cpuSec * 10) / 10,
-            ramGbHours: Math.round(calc.ramGbHr * 1000) / 1000,
-            estUsd: Math.round(calc.usd * 10000) / 10000,
-          };
-        });
+        series24h = seriesPayload.usage.map((b) => ({
+          start: b.start ?? "",
+          cpuSeconds: Math.round((b.cpu_time_sec ?? 0) * 10) / 10,
+          ramGbHours: Math.round(((b.reserved_memory_byte_sec ?? 0) / (GiB * 3600)) * 1000) / 1000,
+        }));
       }
     }
 
@@ -561,8 +573,6 @@ export class Sprites2Client {
       cpuSeconds: Math.round(cpuSeconds * 10) / 10,
       ramGbHours: Math.round(ramGbHours * 100) / 100,
       storageGbAvg: Math.round(storageGbAvg * 100) / 100,
-      estimatedMonthlyUsd: Math.round(estimatedMonthlyUsd * 100) / 100,
-      marginPercentAtNineUsd,
       partial: Boolean(payload.partial),
       ...(series24h ? { series24h } : {}),
     };

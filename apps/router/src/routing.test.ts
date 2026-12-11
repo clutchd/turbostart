@@ -357,6 +357,7 @@ describe("control API auth & routes", () => {
       "0002_onboarding.sql",
       "0003_warm_pool.sql",
       "0004_accounts_and_sprites2.sql",
+      "0005_team_permissions.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -561,6 +562,7 @@ describe("control API auth & routes", () => {
       "0002_onboarding.sql",
       "0003_warm_pool.sql",
       "0004_accounts_and_sprites2.sql",
+      "0005_team_permissions.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -703,5 +705,74 @@ describe("control API auth & routes", () => {
     expect(deletedKvKeys).toContain("route:alex-box");
     const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alex-box'").get();
     expect(remaining).toBeNull();
+
+    // Team provisioning policy: disabling self-serve blocks regular members from spinning up servers.
+    const policyOff = await handleControlRequest(
+      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/settings`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ membersCanProvision: false }),
+      }),
+      deps,
+    );
+    expect(policyOff.status).toBe(200);
+
+    const { code: alexCode } = await createLoginCodeRecord(d1, "alex@citymech.com");
+    const alexVerify = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/verify-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({ email: "alex@citymech.com", code: alexCode }),
+      }),
+      deps,
+    );
+    const alexCookie = alexVerify.headers.get("set-cookie")!.split(";")[0]!;
+
+    const blockedMemberProvision = await handleControlRequest(
+      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: alexCookie,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ handle: "alex-self", promoCode: "TEAM-COMP" }),
+      }),
+      deps,
+    );
+    expect(blockedMemberProvision.status).toBe(403);
+
+    // Re-enabling self-serve lets the member spin up their own server.
+    const policyOn = await handleControlRequest(
+      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/settings`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ membersCanProvision: true }),
+      }),
+      deps,
+    );
+    expect(policyOn.status).toBe(200);
+
+    const allowedMemberProvision = await handleControlRequest(
+      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: alexCookie,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ handle: "alex-self", promoCode: "TEAM-COMP" }),
+      }),
+      deps,
+    );
+    expect(allowedMemberProvision.status).toBe(201);
   });
 });

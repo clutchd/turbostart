@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   buildClearSessionCookie,
   buildSessionCookie,
+  buildTeamInviteMessage,
   buildTeammateShareMessage,
   createLoginCodeRecord,
   ensureAccountForEmail,
@@ -11,6 +12,7 @@ import {
   resolveAuthenticatedAccount,
   revokeAccountSession,
   sendLoginCodeEmail,
+  sendTeamMemberInviteEmail,
   sendTeammateOnboardingEmail,
   verifyLoginCode,
 } from "./auth.ts";
@@ -51,6 +53,25 @@ const VerifyCodePayload = Schema.Struct({
 const CreateTeamPayload = Schema.Struct({
   name: Schema.String,
   slug: Schema.optional(Schema.String),
+  membersCanProvision: Schema.optional(Schema.Boolean),
+});
+
+const UpdateTeamSettingsPayload = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  membersCanProvision: Schema.optional(Schema.Boolean),
+});
+
+const AddTeamMemberPayload = Schema.Struct({
+  email: Schema.String,
+  role: Schema.optional(Schema.Literals(["admin", "member"])),
+});
+
+const UpdateTeamMemberPayload = Schema.Struct({
+  role: Schema.Literals(["admin", "member"]),
+});
+
+const UpdateServerPayload = Schema.Struct({
+  ownerEmail: Schema.String,
 });
 
 const CreateTeamServerPayload = Schema.Struct({
@@ -74,6 +95,7 @@ const ServerActionPayload = Schema.Struct({
     "invite",
   ]),
   recipientEmail: Schema.optional(Schema.String),
+  transferOwnership: Schema.optional(Schema.Boolean),
 });
 
 const BillingPortalPayload = Schema.Struct({
@@ -157,6 +179,15 @@ interface TeamRow {
   readonly stripe_customer_id: string | null;
   readonly stripe_subscription_id: string | null;
   readonly subscription_status: string;
+  readonly members_can_provision: number;
+  readonly created_at: string;
+}
+
+interface MemberDbRow {
+  readonly id: string;
+  readonly org_id: string;
+  readonly email: string;
+  readonly role: "owner" | "admin" | "member";
   readonly created_at: string;
 }
 
@@ -184,7 +215,7 @@ async function loadTeamsForEmail(
   const normalized = normalizeEmail(email);
   const rows = await db
     .prepare(
-      `SELECT DISTINCT o.id, o.slug, o.name, o.kind, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status, o.created_at
+      `SELECT DISTINCT o.id, o.slug, o.name, o.kind, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status, o.members_can_provision, o.created_at
        FROM organizations o
        LEFT JOIN members m ON m.org_id = o.id
        WHERE lower(o.owner_email) = ? OR lower(m.email) = ?
@@ -193,6 +224,20 @@ async function loadTeamsForEmail(
     .bind(normalized, normalized)
     .all<TeamRow>();
   return rows.results ?? [];
+}
+
+async function resolveCallerRole(
+  db: cf.D1Database,
+  team: TeamRow,
+  email: string,
+): Promise<"owner" | "admin" | "member"> {
+  const normalized = normalizeEmail(email);
+  if (normalizeEmail(team.owner_email) === normalized) return "owner";
+  const member = await db
+    .prepare("SELECT role FROM members WHERE org_id = ? AND lower(email) = ? LIMIT 1")
+    .bind(team.id, normalized)
+    .first<{ readonly role: "owner" | "admin" | "member" }>();
+  return member?.role ?? "member";
 }
 
 async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<TeamRow> {
@@ -235,6 +280,7 @@ async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<Team
     stripe_customer_id: null,
     stripe_subscription_id: null,
     subscription_status: "inactive",
+    members_can_provision: 1,
     created_at: now,
   };
 }
@@ -282,7 +328,7 @@ async function canDeleteInstance(
 
   const team = await db
     .prepare(
-      `SELECT id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, created_at
+      `SELECT id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, members_can_provision, created_at
        FROM organizations WHERE id = ?`,
     )
     .bind(instance.org_id)
@@ -385,11 +431,17 @@ export async function handleDashboardRequest(
     }
 
     await ensureDefaultTeam(deps.db, account.email);
-    const teams = await loadTeamsForEmail(deps.db, account.email);
+    const [teams, liveSprites] = await Promise.all([
+      loadTeamsForEmail(deps.db, account.email),
+      deps.sprites2ApiToken
+        ? new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
 
     const hydratedTeams = await Promise.all(
       teams.map(async (team) => {
-        const [instances, pendingForTeam] = await Promise.all([
+        const [instances, pendingForTeam, memberRows] = await Promise.all([
           deps.db
             .prepare(
               "SELECT * FROM instances WHERE org_id = ? AND status != 'deleted' ORDER BY created_at DESC",
@@ -404,33 +456,102 @@ export async function handleDashboardRequest(
             )
             .bind(team.slug)
             .all<OnboardingSessionRow>(),
+          deps.db
+            .prepare("SELECT * FROM members WHERE org_id = ? ORDER BY created_at ASC")
+            .bind(team.id)
+            .all<MemberDbRow>(),
         ]);
 
-        const instanceHandles = new Set((instances.results ?? []).map((i) => i.handle));
+        const instList = instances.results ?? [];
+        const instanceHandles = new Set(instList.map((i) => i.handle));
         const teamPending = (pendingForTeam.results ?? []).filter(
           (s) => !instanceHandles.has(s.handle),
         );
+
+        const serverCountByEmail = new Map<string, number>();
+        for (const inst of instList) {
+          const key = normalizeEmail(inst.owner_email);
+          serverCountByEmail.set(key, (serverCountByEmail.get(key) ?? 0) + 1);
+        }
+
+        const normalizedOwner = normalizeEmail(team.owner_email);
+        const rawMembers = memberRows.results ?? [];
+        const seenEmails = new Set<string>();
+        const members = [
+          ...(rawMembers.some((m) => normalizeEmail(m.email) === normalizedOwner)
+            ? []
+            : [
+                {
+                  id: `owner-${team.id}`,
+                  email: normalizedOwner,
+                  role: "owner" as const,
+                  serverCount: serverCountByEmail.get(normalizedOwner) ?? 0,
+                  createdAt: team.created_at,
+                },
+              ]),
+          ...rawMembers
+            .filter((m) => {
+              const key = normalizeEmail(m.email);
+              if (seenEmails.has(key)) return false;
+              seenEmails.add(key);
+              return true;
+            })
+            .map((m) => {
+              const key = normalizeEmail(m.email);
+              return {
+                id: m.id,
+                email: key,
+                role: key === normalizedOwner ? ("owner" as const) : m.role,
+                serverCount: serverCountByEmail.get(key) ?? 0,
+                createdAt: m.created_at,
+              };
+            }),
+        ];
+
+        const callerRole =
+          normalizeEmail(account.email) === normalizedOwner
+            ? ("owner" as const)
+            : (members.find((m) => m.email === normalizeEmail(account.email))?.role ?? "member");
+        const membersCanProvision = Boolean(team.members_can_provision);
+        const canProvision =
+          callerRole === "owner" || callerRole === "admin" || membersCanProvision;
 
         return {
           id: team.id,
           slug: team.slug,
           name: team.name,
+          role: callerRole,
+          membersCanProvision,
+          canProvision,
           subscriptionStatus: team.subscription_status,
           hasStripeCustomer: Boolean(team.stripe_customer_id),
           hasStripeSubscription: Boolean(team.stripe_subscription_id),
+          members,
           servers: [
-            ...(instances.results ?? []).map((inst) => ({
-              id: inst.id,
-              handle: inst.handle,
-              displayName: inst.display_name,
-              ownerEmail: inst.owner_email,
-              publicUrl: inst.public_url,
-              spriteName: inst.sprite_name,
-              status: inst.status,
-              t3Version: inst.t3_version,
-              baselineCheckpointId: inst.last_checkpoint_id,
-              createdAt: inst.created_at,
-            })),
+            ...instList.map((inst) => {
+              const live = liveSpriteMap.get(inst.sprite_name);
+              const status = live
+                ? live.status === "running"
+                  ? "running"
+                  : "sleeping"
+                : inst.status;
+              return {
+                id: inst.id,
+                handle: inst.handle,
+                displayName: inst.display_name,
+                ownerEmail: inst.owner_email,
+                publicUrl: inst.public_url,
+                spriteName: inst.sprite_name,
+                status,
+                specs: {
+                  cpus: live?.maxCpus ?? 8,
+                  ramGb: live?.maxRamGb ?? 4,
+                },
+                t3Version: inst.t3_version,
+                baselineCheckpointId: inst.last_checkpoint_id,
+                createdAt: inst.created_at,
+              };
+            }),
             ...teamPending.map((sess) => ({
               id: sess.id,
               handle: sess.handle,
@@ -439,6 +560,7 @@ export async function handleDashboardRequest(
               publicUrl: `https://${sess.handle}.${deps.baseDomain}`,
               spriteName: sess.sprite_name,
               status: sess.status === "failed" ? "error" : "provisioning",
+              specs: { cpus: 8, ramGb: 4 },
               t3Version: sess.t3_version,
               baselineCheckpointId: sess.baseline_checkpoint_id,
               onboardingId: sess.id,
@@ -492,13 +614,14 @@ export async function handleDashboardRequest(
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const membersCanProvision = parsed.data.membersCanProvision !== false;
     await deps.db
       .prepare(
         `INSERT INTO organizations
-          (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
-         VALUES (?, ?, ?, 'business', ?, 'active', NULL, 'starter', ?, ?)`,
+          (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, members_can_provision, created_at, updated_at)
+         VALUES (?, ?, ?, 'business', ?, 'active', NULL, 'starter', ?, ?, ?)`,
       )
-      .bind(id, finalSlug, name, account.email, now, now)
+      .bind(id, finalSlug, name, account.email, membersCanProvision ? 1 : 0, now, now)
       .run();
 
     await deps.db
@@ -517,14 +640,243 @@ export async function handleDashboardRequest(
           id,
           slug: finalSlug,
           name,
+          role: "owner",
+          membersCanProvision,
+          canProvision: true,
           subscriptionStatus: "active",
           hasStripeCustomer: false,
           hasStripeSubscription: false,
+          members: [
+            {
+              id: crypto.randomUUID(),
+              email: account.email,
+              role: "owner",
+              serverCount: 0,
+              createdAt: now,
+            },
+          ],
           servers: [],
         },
       },
       201,
     );
+  }
+
+  // --- Team settings & member management ---
+  const teamSettingsMatch = /^\/api\/teams\/([^/]+)\/settings$/.exec(pathname);
+  if (teamSettingsMatch && request.method === "PATCH") {
+    const account = await resolveAuthenticatedAccount(request, deps.db);
+    if (!account) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
+    }
+
+    const teamSlug = decodeURIComponent(teamSettingsMatch[1] ?? "");
+    const teams = await loadTeamsForEmail(deps.db, account.email);
+    const team = teams.find((t) => t.slug === teamSlug);
+    if (!team) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
+    }
+
+    const role = await resolveCallerRole(deps.db, team, account.email);
+    if (role !== "owner" && role !== "admin") {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Only team owners and admins can change team settings." },
+        403,
+      );
+    }
+
+    const parsed = await parseJson(request, UpdateTeamSettingsPayload);
+    if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
+
+    const nextName = parsed.data.name?.trim() || team.name;
+    if (nextName.length < 2 || nextName.length > 48) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Team name must be between 2 and 48 characters." },
+        400,
+      );
+    }
+    const nextMembersCanProvision =
+      parsed.data.membersCanProvision !== undefined
+        ? parsed.data.membersCanProvision
+        : Boolean(team.members_can_provision);
+
+    await deps.db
+      .prepare(
+        "UPDATE organizations SET name = ?, members_can_provision = ?, updated_at = ? WHERE id = ?",
+      )
+      .bind(nextName, nextMembersCanProvision ? 1 : 0, new Date().toISOString(), team.id)
+      .run();
+
+    return jsonWithCors(request, deps.baseDomain, {
+      ok: true,
+      name: nextName,
+      membersCanProvision: nextMembersCanProvision,
+    });
+  }
+
+  const teamMembersMatch = /^\/api\/teams\/([^/]+)\/members$/.exec(pathname);
+  if (teamMembersMatch && request.method === "POST") {
+    const account = await resolveAuthenticatedAccount(request, deps.db);
+    if (!account) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
+    }
+
+    const teamSlug = decodeURIComponent(teamMembersMatch[1] ?? "");
+    const teams = await loadTeamsForEmail(deps.db, account.email);
+    const team = teams.find((t) => t.slug === teamSlug);
+    if (!team) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
+    }
+
+    const callerRole = await resolveCallerRole(deps.db, team, account.email);
+    if (callerRole !== "owner" && callerRole !== "admin") {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Only team owners and admins can add members." },
+        403,
+      );
+    }
+
+    const parsed = await parseJson(request, AddTeamMemberPayload);
+    if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
+
+    const email = normalizeEmail(parsed.data.email);
+    if (!email.includes("@") || !email.includes(".")) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Enter a valid email address." }, 400);
+    }
+
+    const nextRole = parsed.data.role ?? "member";
+    const now = new Date().toISOString();
+    await ensureAccountForEmail(deps.db, email);
+
+    const existing = await deps.db
+      .prepare("SELECT * FROM members WHERE org_id = ? AND lower(email) = ? LIMIT 1")
+      .bind(team.id, email)
+      .first<MemberDbRow>();
+
+    let memberId = existing?.id ?? crypto.randomUUID();
+    if (existing) {
+      if (existing.role !== "owner") {
+        await deps.db
+          .prepare("UPDATE members SET role = ? WHERE id = ?")
+          .bind(nextRole, existing.id)
+          .run();
+      }
+    } else {
+      await deps.db
+        .prepare("INSERT INTO members (id, org_id, email, role, created_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(memberId, team.id, email, nextRole, now)
+        .run();
+    }
+
+    const membersCanProvision = Boolean(team.members_can_provision);
+    const shareText = buildTeamInviteMessage({
+      teamName: team.name,
+      membersCanProvision,
+      baseDomain: deps.baseDomain,
+    });
+
+    let emailed = false;
+    if (deps.resendApiKey?.trim() && email !== account.email) {
+      await sendTeamMemberInviteEmail({
+        resendApiKey: deps.resendApiKey,
+        toEmail: email,
+        invitedByEmail: account.email,
+        teamName: team.name,
+        membersCanProvision,
+        baseDomain: deps.baseDomain,
+      }).catch(() => undefined);
+      emailed = true;
+    }
+
+    return jsonWithCors(
+      request,
+      deps.baseDomain,
+      {
+        ok: true,
+        member: {
+          id: memberId,
+          email,
+          role: existing?.role === "owner" ? "owner" : nextRole,
+          serverCount: 0,
+          createdAt: existing?.created_at ?? now,
+        },
+        emailed,
+        shareText,
+      },
+      201,
+    );
+  }
+
+  const teamMemberItemMatch = /^\/api\/teams\/([^/]+)\/members\/([^/]+)$/.exec(pathname);
+  if (teamMemberItemMatch && (request.method === "PATCH" || request.method === "DELETE")) {
+    const account = await resolveAuthenticatedAccount(request, deps.db);
+    if (!account) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
+    }
+
+    const teamSlug = decodeURIComponent(teamMemberItemMatch[1] ?? "");
+    const memberId = decodeURIComponent(teamMemberItemMatch[2] ?? "");
+    const teams = await loadTeamsForEmail(deps.db, account.email);
+    const team = teams.find((t) => t.slug === teamSlug);
+    if (!team) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
+    }
+
+    const callerRole = await resolveCallerRole(deps.db, team, account.email);
+    if (callerRole !== "owner" && callerRole !== "admin") {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Only team owners and admins can manage members." },
+        403,
+      );
+    }
+
+    const target = await deps.db
+      .prepare("SELECT * FROM members WHERE id = ? AND org_id = ? LIMIT 1")
+      .bind(memberId, team.id)
+      .first<MemberDbRow>();
+    if (!target) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Member not found." }, 404);
+    }
+    if (
+      normalizeEmail(target.email) === normalizeEmail(team.owner_email) ||
+      target.role === "owner"
+    ) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Team owner cannot be modified or removed." },
+        400,
+      );
+    }
+
+    if (request.method === "DELETE") {
+      await deps.db.prepare("DELETE FROM members WHERE id = ?").bind(target.id).run();
+      return jsonWithCors(request, deps.baseDomain, {
+        ok: true,
+        deleted: true,
+        memberId: target.id,
+      });
+    }
+
+    const parsed = await parseJson(request, UpdateTeamMemberPayload);
+    if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
+    await deps.db
+      .prepare("UPDATE members SET role = ? WHERE id = ?")
+      .bind(parsed.data.role, target.id)
+      .run();
+    return jsonWithCors(request, deps.baseDomain, {
+      ok: true,
+      memberId: target.id,
+      role: parsed.data.role,
+    });
   }
 
   const teamServerMatch = /^\/api\/teams\/([^/]+)\/servers$/.exec(pathname);
@@ -539,6 +891,20 @@ export async function handleDashboardRequest(
     const team = teams.find((t) => t.slug === teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
+    }
+
+    const callerRole = await resolveCallerRole(deps.db, team, account.email);
+    const isTeamAdmin = callerRole === "owner" || callerRole === "admin";
+    if (!isTeamAdmin && !team.members_can_provision) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        {
+          error:
+            "Your team admin manages server provisioning. Ask an admin to spin up a server for you.",
+        },
+        403,
+      );
     }
 
     const parsed = await parseJson(request, CreateTeamServerPayload);
@@ -570,6 +936,14 @@ export async function handleDashboardRequest(
         deps.baseDomain,
         { error: "Enter a valid teammate email address." },
         400,
+      );
+    }
+    if (!isTeamAdmin && targetOwnerEmail !== account.email) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Only team owners and admins can spin up servers for other teammates." },
+        403,
       );
     }
 
@@ -946,7 +1320,7 @@ export async function handleDashboardRequest(
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
           status: "sleeping",
-          message: "Suspended to $0 compute. Disk is preserved and wakes on next request.",
+          message: "Server paused. Your disk is preserved and wakes automatically on next connect.",
           latencyMs: Date.now() - startedAt,
         });
       }
@@ -973,6 +1347,35 @@ export async function handleDashboardRequest(
             )
             .bind(crypto.randomUUID(), instance.org_id, recipientEmail, nowIso)
             .run();
+        }
+
+        let transferred = false;
+        if (
+          parsed.data.transferOwnership &&
+          rawRecipient &&
+          recipientEmail !== instance.owner_email
+        ) {
+          const teamForServer = await deps.db
+            .prepare(
+              `SELECT id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, members_can_provision, created_at
+               FROM organizations WHERE id = ?`,
+            )
+            .bind(instance.org_id)
+            .first<TeamRow>();
+          const callerRole = teamForServer
+            ? await resolveCallerRole(deps.db, teamForServer, account.email)
+            : "member";
+          if (
+            callerRole === "owner" ||
+            callerRole === "admin" ||
+            normalizeEmail(instance.owner_email) === account.email
+          ) {
+            await deps.db
+              .prepare("UPDATE instances SET owner_email = ?, updated_at = ? WHERE id = ?")
+              .bind(recipientEmail, nowIso, instance.id)
+              .run();
+            transferred = true;
+          }
         }
 
         const execRes = await sprites.exec({
@@ -1029,11 +1432,11 @@ export async function handleDashboardRequest(
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
           message: emailed
-            ? `Emailed setup instructions and a 30-minute pair link to ${recipientEmail}.`
-            : `Generated a 30-minute invite link for ${recipientEmail}. Copy and send it below.`,
+            ? `${transferred ? "Assigned server and emailed" : "Emailed"} setup link to ${recipientEmail}.`
+            : `${transferred ? `Assigned server to ${recipientEmail} and generated` : "Generated"} a 30-minute invite link.`,
           latencyMs: Date.now() - startedAt,
           pairing: { pairUrl, mobileAppLink, expiresAt: data.expiresAt },
-          invite: { recipientEmail, emailed, shareText },
+          invite: { recipientEmail, emailed, transferred, shareText },
         });
       }
 
@@ -1061,6 +1464,52 @@ export async function handleDashboardRequest(
         500,
       );
     }
+  }
+
+  const serverItemMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);
+  if (serverItemMatch && request.method === "PATCH") {
+    const account = await resolveAuthenticatedAccount(request, deps.db);
+    if (!account) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
+    }
+
+    const handle = normalizeHandle(decodeURIComponent(serverItemMatch[1] ?? ""));
+    const target = await canDeleteInstance(deps.db, account.email, handle);
+    if (!target) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Server not found or you do not have permission to reassign it." },
+        404,
+      );
+    }
+
+    const parsed = await parseJson(request, UpdateServerPayload);
+    if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
+
+    const nextOwner = normalizeEmail(parsed.data.ownerEmail);
+    if (!nextOwner.includes("@") || !nextOwner.includes(".")) {
+      return jsonWithCors(request, deps.baseDomain, { error: "Enter a valid email address." }, 400);
+    }
+
+    const now = new Date().toISOString();
+    await ensureAccountForEmail(deps.db, nextOwner);
+    await deps.db
+      .prepare(
+        "INSERT OR IGNORE INTO members (id, org_id, email, role, created_at) VALUES (?, ?, ?, 'member', ?)",
+      )
+      .bind(crypto.randomUUID(), target.team.id, nextOwner, now)
+      .run();
+    await deps.db
+      .prepare("UPDATE instances SET owner_email = ?, updated_at = ? WHERE id = ?")
+      .bind(nextOwner, now, target.instance.id)
+      .run();
+
+    return jsonWithCors(request, deps.baseDomain, {
+      ok: true,
+      handle: target.instance.handle,
+      ownerEmail: nextOwner,
+    });
   }
 
   const serverDeleteMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);

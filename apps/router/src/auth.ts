@@ -386,3 +386,66 @@ export async function sendTeammateOnboardingEmail(input: {
     throw new Error(`Resend onboarding delivery failed (${res.status}): ${body.slice(0, 200)}`);
   }
 }
+
+export function buildTeamInviteMessage(input: {
+  readonly teamName: string;
+  readonly membersCanProvision: boolean;
+  readonly baseDomain: string;
+}): string {
+  const loginUrl = `https://${input.baseDomain}/login`;
+  return [
+    `You've been added to the ${input.teamName} team on turbostart.`,
+    input.membersCanProvision
+      ? "Sign in with your email to access team servers or spin up your own T3 Code server anytime:"
+      : "Sign in with your email to access T3 Code servers assigned to you:",
+    loginUrl,
+  ].join("\n");
+}
+
+export async function sendTeamMemberInviteEmail(input: {
+  readonly resendApiKey: string;
+  readonly toEmail: string;
+  readonly invitedByEmail: string;
+  readonly teamName: string;
+  readonly membersCanProvision: boolean;
+  readonly baseDomain: string;
+}): Promise<void> {
+  const loginUrl = `https://${input.baseDomain}/login`;
+  const text = buildTeamInviteMessage({
+    teamName: input.teamName,
+    membersCanProvision: input.membersCanProvision,
+    baseDomain: input.baseDomain,
+  });
+
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${input.resendApiKey.trim()}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      from: `turbostart <onboarding@${input.baseDomain}>`,
+      to: [input.toEmail],
+      subject: `${input.invitedByEmail} added you to ${input.teamName} on turbostart`,
+      text,
+      html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
+  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
+  <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">You're on the ${input.teamName} team.</h2>
+  <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
+    <strong>${input.invitedByEmail}</strong> added you to <strong>${input.teamName}</strong>. ${
+      input.membersCanProvision
+        ? "You can sign in now to spin up your own private T3 Code server under the team."
+        : "Sign in anytime to access the T3 Code servers assigned to you."
+    }
+  </p>
+  <p style="margin:0 0 18px;">
+    <a href="${loginUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:9px;">Sign in to dashboard</a>
+  </p>
+</div>`,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Resend team invite failed (${res.status}): ${body.slice(0, 200)}`);
+  }
+}

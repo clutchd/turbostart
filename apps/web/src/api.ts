@@ -33,7 +33,6 @@ export interface ServerUsagePoint {
   readonly start: string;
   readonly cpuSeconds: number;
   readonly ramGbHours: number;
-  readonly estUsd: number;
 }
 
 export interface ServerMetrics {
@@ -52,8 +51,6 @@ export interface ServerMetrics {
     readonly cpuSeconds: number;
     readonly ramGbHours: number;
     readonly storageGbAvg: number;
-    readonly estimatedMonthlyUsd: number;
-    readonly marginPercentAtNineUsd?: number;
     readonly partial: boolean;
     readonly series24h?: ReadonlyArray<ServerUsagePoint>;
   };
@@ -67,6 +64,10 @@ export interface DashboardServer {
   readonly publicUrl: string;
   readonly spriteName: string | null;
   readonly status: string;
+  readonly specs?: {
+    readonly cpus: number;
+    readonly ramGb: number;
+  };
   readonly t3Version: string | null;
   readonly baselineCheckpointId: string | null;
   readonly onboardingId?: string;
@@ -74,13 +75,25 @@ export interface DashboardServer {
   readonly createdAt: string;
 }
 
+export interface DashboardMember {
+  readonly id: string;
+  readonly email: string;
+  readonly role: "owner" | "admin" | "member";
+  readonly serverCount: number;
+  readonly createdAt: string;
+}
+
 export interface DashboardTeam {
   readonly id: string;
   readonly slug: string;
   readonly name: string;
+  readonly role: "owner" | "admin" | "member";
+  readonly membersCanProvision: boolean;
+  readonly canProvision: boolean;
   readonly subscriptionStatus: string;
   readonly hasStripeCustomer: boolean;
   readonly hasStripeSubscription?: boolean;
+  readonly members: ReadonlyArray<DashboardMember>;
   readonly servers: ReadonlyArray<DashboardServer>;
 }
 
@@ -315,12 +328,20 @@ export async function fetchDashboard(): Promise<DashboardPayload> {
   return payload as DashboardPayload;
 }
 
-export async function createTeam(name: string): Promise<DashboardTeam> {
+export async function createTeam(
+  name: string,
+  options?: { readonly membersCanProvision?: boolean },
+): Promise<DashboardTeam> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({
+      name,
+      ...(options?.membersCanProvision !== undefined
+        ? { membersCanProvision: options.membersCanProvision }
+        : {}),
+    }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
     readonly team?: DashboardTeam;
@@ -330,6 +351,94 @@ export async function createTeam(name: string): Promise<DashboardTeam> {
     throw new Error(payload.error ?? `Could not create team (${res.status}).`);
   }
   return payload.team;
+}
+
+export async function updateTeamSettings(
+  teamSlug: string,
+  input: { readonly name?: string; readonly membersCanProvision?: boolean },
+): Promise<{ readonly name: string; readonly membersCanProvision: boolean }> {
+  const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/settings`, {
+    method: "PATCH",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly name?: string;
+    readonly membersCanProvision?: boolean;
+    readonly error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not update team settings (${res.status}).`);
+  }
+  return {
+    name: payload.name ?? "",
+    membersCanProvision: Boolean(payload.membersCanProvision),
+  };
+}
+
+export async function addTeamMember(
+  teamSlug: string,
+  input: { readonly email: string; readonly role?: "admin" | "member" },
+): Promise<{
+  readonly member: DashboardMember;
+  readonly emailed: boolean;
+  readonly shareText: string;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/members`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly member?: DashboardMember;
+    readonly emailed?: boolean;
+    readonly shareText?: string;
+    readonly error?: string;
+  };
+  if (!res.ok || !payload.member) {
+    throw new Error(payload.error ?? `Could not add member (${res.status}).`);
+  }
+  return {
+    member: payload.member,
+    emailed: Boolean(payload.emailed),
+    shareText: payload.shareText ?? "",
+  };
+}
+
+export async function updateTeamMemberRole(
+  teamSlug: string,
+  memberId: string,
+  role: "admin" | "member",
+): Promise<void> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ role }),
+    },
+  );
+  const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not update member role (${res.status}).`);
+  }
+}
+
+export async function removeTeamMember(teamSlug: string, memberId: string): Promise<void> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "DELETE",
+      credentials: "include",
+    },
+  );
+  const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not remove member (${res.status}).`);
+  }
 }
 
 export async function createTeamServer(
@@ -363,7 +472,7 @@ export async function createTeamServer(
 export async function runServerAction(
   handle: string,
   action: DashboardServerAction,
-  extra?: { readonly recipientEmail?: string },
+  extra?: { readonly recipientEmail?: string; readonly transferOwnership?: boolean },
 ): Promise<{
   readonly ok: boolean;
   readonly message: string;
@@ -377,6 +486,7 @@ export async function runServerAction(
   readonly invite?: {
     readonly recipientEmail: string;
     readonly emailed: boolean;
+    readonly transferred?: boolean;
     readonly shareText: string;
   };
   readonly metrics?: ServerMetrics;
@@ -389,6 +499,7 @@ export async function runServerAction(
     body: JSON.stringify({
       action,
       ...(extra?.recipientEmail ? { recipientEmail: extra.recipientEmail } : {}),
+      ...(extra?.transferOwnership ? { transferOwnership: true } : {}),
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
@@ -404,6 +515,7 @@ export async function runServerAction(
     readonly invite?: {
       readonly recipientEmail: string;
       readonly emailed: boolean;
+      readonly transferred?: boolean;
       readonly shareText: string;
     };
     readonly metrics?: ServerMetrics;
