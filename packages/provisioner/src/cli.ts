@@ -4,6 +4,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import QRCode from "qrcode";
 import {
+  createPromoCode,
+  getPoolStatus,
+  listPromoCodes,
+  runSignupBenchmark,
+  warmPoolSprites,
+} from "./ops.ts";
+import {
   createPairing,
   createSnapshot,
   healthCheck,
@@ -29,11 +36,15 @@ Usage:
   bun run turbostart snapshots  --handle <slug>
   bun run turbostart rollback   --handle <slug> --checkpoint <id>
   bun run turbostart teardown   --handle <slug>
+  bun run turbostart pool       <status|warm> [--count 2] [--stage prod]
+  bun run turbostart promo      <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--stage prod]
+  bun run turbostart bench      [--stage prod] [--max-ms 10000] [--keep]
 
 Options:
   --org <slug>            Organization slug (defaults to handle; use a business org for multi-VM)
   --tier <tier>           Machine tier: starter | standard | pro (default: starter)
   --domain <domain>       Base domain (default: TURBOSTART_DOMAIN or turbostart.dev)
+  --stage <stage>         Target stage for pool/promo/bench (default: prod)
   --skills-repo <url>     Optional Git URL with organization AGENTS.md and .agents/skills/
   --install-executor      Install Bun + Executor CLI on the Sprite
   --connect               Also request a T3 Connect code for --email
@@ -61,8 +72,9 @@ async function main() {
     return;
   }
 
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
     args: rest,
+    allowPositionals: true,
     options: {
       handle: { type: "string" },
       name: { type: "string" },
@@ -70,6 +82,14 @@ async function main() {
       org: { type: "string" },
       tier: { type: "string" },
       domain: { type: "string" },
+      stage: { type: "string", default: "prod" },
+      count: { type: "string" },
+      code: { type: "string" },
+      "percent-off": { type: "string" },
+      "max-redemptions": { type: "string" },
+      note: { type: "string" },
+      "max-ms": { type: "string" },
+      keep: { type: "boolean", default: false },
       "skills-repo": { type: "string" },
       "install-executor": { type: "boolean", default: false },
       connect: { type: "boolean", default: false },
@@ -83,6 +103,62 @@ async function main() {
     },
     strict: true,
   });
+
+  if (command === "pool") {
+    const sub = positionals[0] ?? "status";
+    if (sub === "status") {
+      console.log(JSON.stringify(await getPoolStatus(values.stage), null, 2));
+      return;
+    }
+    if (sub === "warm") {
+      const count = Math.max(1, Math.min(5, Number.parseInt(values.count ?? "2", 10) || 2));
+      const created = await warmPoolSprites({ stage: values.stage, count });
+      console.log(JSON.stringify({ stage: values.stage, created }, null, 2));
+      return;
+    }
+    console.error(`Unknown pool subcommand: ${sub}`);
+    process.exit(1);
+  }
+
+  if (command === "promo") {
+    const sub = positionals[0] ?? "list";
+    if (sub === "list") {
+      console.log(JSON.stringify(await listPromoCodes(values.stage), null, 2));
+      return;
+    }
+    if (sub === "create") {
+      if (!values.code) {
+        console.error("promo create requires --code <CODE>");
+        process.exit(1);
+      }
+      const percentOff = Number.parseInt(values["percent-off"] ?? "100", 10);
+      const maxRedemptions = values["max-redemptions"]
+        ? Number.parseInt(values["max-redemptions"], 10)
+        : 1;
+      const saved = await createPromoCode({
+        stage: values.stage,
+        code: values.code,
+        percentOff,
+        maxRedemptions,
+        note: values.note ?? null,
+      });
+      console.log(JSON.stringify(saved, null, 2));
+      return;
+    }
+    console.error(`Unknown promo subcommand: ${sub}`);
+    process.exit(1);
+  }
+
+  if (command === "bench") {
+    const report = await runSignupBenchmark({ stage: values.stage, keep: values.keep });
+    console.log(JSON.stringify(report, null, 2));
+    const maxMs = values["max-ms"] ? Number.parseInt(values["max-ms"], 10) : undefined;
+    if (maxMs && report.timingsMs.ready > maxMs) {
+      console.error(`Benchmark exceeded --max-ms=${maxMs}: ready in ${report.timingsMs.ready}ms`);
+      process.exit(1);
+    }
+    return;
+  }
 
   const handle = values.handle;
   if (!handle) {
@@ -122,7 +198,7 @@ async function main() {
         return;
       }
 
-      const qr = await QRCode.toString(result.pairing.mobileAppLink, {
+      const qr = await QRCode.toString(result.pairing.pairUrl, {
         type: "terminal",
         small: true,
       });
@@ -158,7 +234,7 @@ async function main() {
         console.log(JSON.stringify(result, null, 2));
         return;
       }
-      const qr = await QRCode.toString(result.pairing.mobileAppLink, {
+      const qr = await QRCode.toString(result.pairing.pairUrl, {
         type: "terminal",
         small: true,
       });

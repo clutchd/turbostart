@@ -306,7 +306,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                   Point the official T3 Code app at your server’s QR code. Nothing to configure.
                 </p>
                 <div className="inline-flex max-w-full items-center rounded-[6px] bg-[var(--surface-recessed)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-secondary)]">
-                  <span className="truncate">t3code://pair?host={host}</span>
+                  <span className="truncate">https://{host}/pair</span>
                 </div>
               </div>
             </div>

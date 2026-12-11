@@ -15,12 +15,14 @@ import {
 import * as Schema from "effect/Schema";
 import {
   type OnboardingSessionRow,
-  advanceOnboardingSession,
   createStripeCheckoutSession,
+  runFullProvisioning,
   runOnboardingAction,
   toPublicOnboardingView,
   verifyStripeCheckoutPaid,
 } from "./onboarding.ts";
+import { WorkerSpritesClient } from "./sprites-worker.ts";
+import { TARGET_WARM_POOL_SIZE, type WarmSpriteRow, createWarmStandbySprite } from "./warm-pool.ts";
 
 export interface ControlPlaneDeps {
   readonly kv: cf.KVNamespace;
@@ -33,6 +35,7 @@ export interface ControlPlaneDeps {
   readonly flyOrg?: string;
   readonly stage: string;
   readonly baseDomain: string;
+  readonly scheduleBackground?: (task: Promise<unknown>) => void;
 }
 
 const CreateOrgPayload = Schema.Struct({
@@ -493,6 +496,19 @@ export const handleControlRequest = async (
         .run();
 
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(onboardingId)}&token=${encodeURIComponent(accessToken)}`;
+      if (deps.scheduleBackground && deps.flyApiToken) {
+        deps.scheduleBackground(
+          runFullProvisioning(onboardingId, {
+            kv: deps.kv,
+            db: deps.db,
+            baseDomain: deps.baseDomain,
+            flyApiToken: deps.flyApiToken,
+            flyOrg: deps.flyOrg ?? "turbostart",
+            stripeApiKey: deps.stripeApiKey,
+            stripePriceId: deps.stripePriceId,
+          }),
+        );
+      }
       return json({ mode: "comp", onboardingId, accessToken, onboardingUrl }, 201, true);
     }
 
@@ -575,16 +591,20 @@ export const handleControlRequest = async (
       return json({ error: "Onboarding session not found." }, 404, true);
     }
 
+    let shouldKickoff = false;
     if (session.status === "awaiting_payment" && deps.stripeApiKey) {
       const checkSessionId = stripeSessionId ?? session.stripe_session_id ?? undefined;
       if (checkSessionId && (await verifyStripeCheckoutPaid(deps.stripeApiKey, checkSessionId))) {
         const now = new Date().toISOString();
-        await deps.db
+        const claimed = await deps.db
           .prepare(
-            "UPDATE onboarding_sessions SET status = 'creating_sprite', stripe_session_id = ?, updated_at = ? WHERE id = ?",
+            "UPDATE onboarding_sessions SET status = 'creating_sprite', stripe_session_id = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
           )
           .bind(checkSessionId, now, session.id)
           .run();
+        if ((claimed.meta?.changes ?? 0) > 0) {
+          shouldKickoff = true;
+        }
         session =
           (await deps.db
             .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
@@ -593,21 +613,40 @@ export const handleControlRequest = async (
       }
     }
 
-    const advanced = await advanceOnboardingSession(session, {
-      kv: deps.kv,
-      db: deps.db,
-      baseDomain: deps.baseDomain,
-      flyApiToken: deps.flyApiToken,
-      flyOrg: deps.flyOrg ?? "turbostart",
-      stripeApiKey: deps.stripeApiKey,
-      stripePriceId: deps.stripePriceId,
-    });
+    // If background setup has not updated in >35s while still in-progress, safely resume once.
+    const inProgress =
+      session.status === "creating_sprite" ||
+      session.status === "bootstrapping" ||
+      session.status === "starting_t3";
+    const staleMs = Date.now() - Date.parse(session.updated_at);
+    if (!shouldKickoff && inProgress && staleMs > 35_000) {
+      const touch = await deps.db
+        .prepare("UPDATE onboarding_sessions SET updated_at = ? WHERE id = ? AND updated_at = ?")
+        .bind(new Date().toISOString(), session.id, session.updated_at)
+        .run();
+      if ((touch.meta?.changes ?? 0) > 0) {
+        shouldKickoff = true;
+      }
+    }
 
-    return json(
-      { session: toPublicOnboardingView(advanced.session, deps.baseDomain, advanced.logTail) },
-      200,
-      true,
-    );
+    if (shouldKickoff && deps.flyApiToken) {
+      const onboardingDeps = {
+        kv: deps.kv,
+        db: deps.db,
+        baseDomain: deps.baseDomain,
+        flyApiToken: deps.flyApiToken,
+        flyOrg: deps.flyOrg ?? "turbostart",
+        stripeApiKey: deps.stripeApiKey,
+        stripePriceId: deps.stripePriceId,
+      };
+      if (deps.scheduleBackground) {
+        deps.scheduleBackground(runFullProvisioning(session.id, onboardingDeps));
+      } else {
+        session = await runFullProvisioning(session.id, onboardingDeps);
+      }
+    }
+
+    return json({ session: toPublicOnboardingView(session, deps.baseDomain) }, 200, true);
   }
 
   const onboardingActionMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)\/actions$/.exec(
@@ -627,15 +666,20 @@ export const handleControlRequest = async (
     }
 
     try {
-      const result = await runOnboardingAction(session, parsed.value.action, {
-        kv: deps.kv,
-        db: deps.db,
-        baseDomain: deps.baseDomain,
-        flyApiToken: deps.flyApiToken,
-        flyOrg: deps.flyOrg ?? "turbostart",
-        stripeApiKey: deps.stripeApiKey,
-        stripePriceId: deps.stripePriceId,
-      });
+      const result = await runOnboardingAction(
+        session,
+        parsed.value.action,
+        {
+          kv: deps.kv,
+          db: deps.db,
+          baseDomain: deps.baseDomain,
+          flyApiToken: deps.flyApiToken,
+          flyOrg: deps.flyOrg ?? "turbostart",
+          stripeApiKey: deps.stripeApiKey,
+          stripePriceId: deps.stripePriceId,
+        },
+        deps.scheduleBackground,
+      );
       return json(
         {
           ok: result.ok,
@@ -696,12 +740,25 @@ export const handleControlRequest = async (
       nextStatus = "active";
       const onboardingId = obj?.metadata?.onboardingId;
       if (onboardingId) {
-        await deps.db
+        const claimed = await deps.db
           .prepare(
             "UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
           )
           .bind(now, onboardingId)
           .run();
+        if ((claimed.meta?.changes ?? 0) > 0 && deps.scheduleBackground && deps.flyApiToken) {
+          deps.scheduleBackground(
+            runFullProvisioning(onboardingId, {
+              kv: deps.kv,
+              db: deps.db,
+              baseDomain: deps.baseDomain,
+              flyApiToken: deps.flyApiToken,
+              flyOrg: deps.flyOrg ?? "turbostart",
+              stripeApiKey: deps.stripeApiKey,
+              stripePriceId: deps.stripePriceId,
+            }),
+          );
+        }
       }
     } else if (
       event.type === "customer.subscription.created" ||
@@ -801,6 +858,72 @@ export const handleControlRequest = async (
       .bind(code)
       .first<PromoCodeRow>();
     return json({ promoCode: saved }, 201);
+  }
+
+  // --- Admin warm pool management ---
+  if (pathname === "/api/pool" && method === "GET") {
+    const rows = await deps.db
+      .prepare("SELECT * FROM warm_sprites ORDER BY created_at DESC LIMIT 50")
+      .all<WarmSpriteRow>();
+    const spritesList = rows.results ?? [];
+    const readyCount = spritesList.filter((s) => s.status === "ready").length;
+    return json({ readyCount, targetSize: TARGET_WARM_POOL_SIZE, sprites: spritesList });
+  }
+
+  if (pathname === "/api/pool/warm" && method === "POST") {
+    if (!deps.flyApiToken) {
+      return json({ error: "FLY_API_TOKEN is not configured on this worker." }, 503);
+    }
+    let count = 1;
+    try {
+      const body = (await request.json()) as { readonly count?: number };
+      if (typeof body.count === "number" && Number.isFinite(body.count)) {
+        count = Math.max(1, Math.min(5, Math.round(body.count)));
+      }
+    } catch {
+      // default count = 1
+    }
+
+    const created: WarmSpriteRow[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const row = await createWarmStandbySprite({
+        db: deps.db,
+        flyApiToken: deps.flyApiToken,
+        flyOrg: deps.flyOrg ?? "turbostart",
+      });
+      created.push(row);
+    }
+    return json({ created, count: created.length }, 201);
+  }
+
+  // --- Admin full handle teardown (Sprite + KV + D1 + onboarding records) ---
+  const adminTeardownMatch = /^\/api\/instances\/([a-z0-9-]+)\/teardown$/.exec(pathname);
+  if (adminTeardownMatch && method === "DELETE") {
+    const handle = normalizeHandle(adminTeardownMatch[1]!);
+    const instance = await deps.db
+      .prepare("SELECT sprite_name FROM instances WHERE handle = ?")
+      .bind(handle)
+      .first<{ sprite_name: string }>();
+    const session = await deps.db
+      .prepare(
+        "SELECT sprite_name FROM onboarding_sessions WHERE handle = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .bind(handle)
+      .first<{ sprite_name: string | null }>();
+
+    const spriteName = instance?.sprite_name ?? session?.sprite_name ?? spriteNameForHandle(handle);
+
+    if (deps.flyApiToken) {
+      const sprites = new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart");
+      await sprites.deleteSprite(spriteName).catch(() => undefined);
+    }
+    await deps.kv.delete(routeKeyForHandle(handle));
+    await deps.db.prepare("DELETE FROM instances WHERE handle = ?").bind(handle).run();
+    await deps.db.prepare("DELETE FROM onboarding_sessions WHERE handle = ?").bind(handle).run();
+    await deps.db.prepare("DELETE FROM organizations WHERE slug = ?").bind(handle).run();
+    await deps.db.prepare("DELETE FROM warm_sprites WHERE sprite_name = ?").bind(spriteName).run();
+
+    return json({ tornDown: true, handle, spriteName });
   }
 
   // --- Organizations ---

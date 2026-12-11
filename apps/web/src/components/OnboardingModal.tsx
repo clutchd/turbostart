@@ -35,6 +35,7 @@ export function OnboardingModal({
   const [emailError, setEmailError] = useState<string | null>(null);
   const [showPromoField, setShowPromoField] = useState(!checkoutEnabled);
   const [promoCode, setPromoCode] = useState("");
+  const [promoError, setPromoError] = useState<string | null>(null);
   const [teamSize, setTeamSize] = useState("10");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -101,7 +102,15 @@ export function OnboardingModal({
   if (!open) return null;
 
   const check = validateHandle(handleInput);
-  const handleError = handleTouched ? (!check.ok ? check.reason : availabilityError) : null;
+  const formattedHandleError =
+    handleInput.trim().length === 0
+      ? "Choose a server address to continue."
+      : !check.ok
+        ? check.reason.includes("reserved")
+          ? check.reason
+          : "Use 3 to 32 lowercase letters, numbers, or hyphens."
+        : availabilityError;
+  const handleError = handleTouched ? formattedHandleError : null;
   const cleanHandle = check.ok ? check.handle : "clutchd";
   const hasPromoCode = promoCode.trim().length > 0;
 
@@ -164,8 +173,13 @@ export function OnboardingModal({
     }
 
     const nextEmailError = validateEmailValue(email, true);
+    const nextPromoError =
+      !checkoutEnabled && promoCode.trim().length === 0
+        ? "Enter your invite code to spin up a server during private beta."
+        : null;
     setEmailError(nextEmailError);
-    if (!check.ok || nextEmailError) return;
+    setPromoError(nextPromoError);
+    if (!check.ok || nextEmailError || nextPromoError) return;
 
     setSubmitting(true);
     try {
@@ -229,8 +243,8 @@ export function OnboardingModal({
               <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
                 {plan === "personal"
                   ? checkoutEnabled
-                    ? "Pick your address and email. Your private T3 Code server spins up right after checkout."
-                    : "Private beta. Enter an invite code to spin up your T3 Code server."
+                    ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
+                    : "Private beta. Enter an invite code to start your T3\u00A0Code server."
                   : "Tell us how many servers your company needs and we will set up your org."}
               </p>
             </div>
@@ -299,9 +313,8 @@ export function OnboardingModal({
               </label>
               <label
                 htmlFor="modal-handle"
-                className={`mt-1.5 flex cursor-text items-center rounded-[10px] border bg-[var(--surface-recessed)] px-3 transition-[border-color] duration-150 focus-within:border-[var(--ink-primary)] ${
-                  handleError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
-                }`}
+                data-invalid={handleError ? "true" : undefined}
+                className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-recessed)] px-3"
               >
                 <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
                   https://
@@ -322,7 +335,7 @@ export function OnboardingModal({
                   data-1p-ignore=""
                   placeholder="clutchd"
                   aria-invalid={handleError !== null}
-                  className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] pointer-fine:text-[14px]"
+                  className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                 />
                 <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
                   .turbostart.dev
@@ -331,10 +344,12 @@ export function OnboardingModal({
               {handleError && (
                 <p
                   role="alert"
-                  className="mt-1.5 flex items-center gap-1.5 text-[13px]"
+                  className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
                   style={{ color: "var(--danger)" }}
                 >
-                  <span aria-hidden="true">!</span>
+                  <span aria-hidden="true" className="font-semibold">
+                    !
+                  </span>
                   <span>{handleError}</span>
                 </p>
               )}
@@ -360,17 +375,17 @@ export function OnboardingModal({
                 onBlur={() => setEmailError(validateEmailValue(email, plan === "personal"))}
                 placeholder="you@domain.com"
                 aria-invalid={emailError !== null}
-                className={`mt-1.5 w-full rounded-[10px] border bg-[var(--surface-recessed)] px-3 py-2.5 text-base text-[var(--ink-primary)] transition-[border-color] duration-150 outline-none placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)] pointer-fine:text-[14px] ${
-                  emailError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
-                }`}
+                className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
               />
               {emailError && (
                 <p
                   role="alert"
-                  className="mt-1.5 flex items-center gap-1.5 text-[13px]"
+                  className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
                   style={{ color: "var(--danger)" }}
                 >
-                  <span aria-hidden="true">!</span>
+                  <span aria-hidden="true" className="font-semibold">
+                    !
+                  </span>
                   <span>{emailError}</span>
                 </p>
               )}
@@ -398,14 +413,30 @@ export function OnboardingModal({
                       id="modal-promo"
                       type="text"
                       value={promoCode}
-                      onChange={(e) => setPromoCode(e.target.value.toUpperCase())}
+                      onChange={(e) => {
+                        setPromoCode(e.target.value.toUpperCase());
+                        if (promoError) setPromoError(null);
+                      }}
                       spellCheck={false}
                       autoComplete="off"
                       data-lpignore="true"
                       data-1p-ignore=""
+                      aria-invalid={promoError !== null}
                       placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
-                      className="mt-1.5 w-full rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base text-[var(--ink-primary)] transition-[border-color] duration-150 outline-none placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)] pointer-fine:text-[14px]"
+                      className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                     />
+                    {promoError && (
+                      <p
+                        role="alert"
+                        className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        <span aria-hidden="true" className="font-semibold">
+                          !
+                        </span>
+                        <span>{promoError}</span>
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -426,7 +457,7 @@ export function OnboardingModal({
                   max={1000}
                   value={teamSize}
                   onChange={(e) => setTeamSize(e.target.value)}
-                  className="mt-1.5 w-full rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base tabular-nums text-[var(--ink-primary)] transition-[border-color] duration-150 outline-none focus:border-[var(--ink-primary)] pointer-fine:text-[14px]"
+                  className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base tabular-nums text-[var(--ink-primary)] pointer-fine:text-[14px]"
                 />
               </div>
             )}
@@ -444,8 +475,8 @@ export function OnboardingModal({
 
             <button
               type="submit"
-              disabled={submitting || (plan === "personal" && !checkoutEnabled && !hasPromoCode)}
-              className="btn-primary w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px] disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={submitting}
+              className="btn-primary w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {submitting
                 ? hasPromoCode
@@ -454,7 +485,9 @@ export function OnboardingModal({
                 : plan === "business"
                   ? "Request team setup"
                   : hasPromoCode || !checkoutEnabled
-                    ? `Spin up ${cleanHandle}.turbostart.dev`
+                    ? check.ok
+                      ? `Spin up ${check.handle}.turbostart.dev`
+                      : "Spin up server"
                     : "Continue to checkout"}
             </button>
 

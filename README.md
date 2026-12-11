@@ -49,6 +49,21 @@ bun run turbostart pair       --handle clutchd
 bun run turbostart teardown   --handle clutchd
 ```
 
+## Operations CLI (warm pool, invite codes, latency benchmark)
+
+```bash
+# Inspect and pre-warm standby Fly Sprites ($0 idle compute, ~3-5s customer signup)
+bun run turbostart pool status --stage prod
+bun run turbostart pool warm --count 2 --stage prod
+
+# Create or list invite / promo codes in D1
+bun run turbostart promo create --code EARLY-ACCESS --percent-off 100 --max-redemptions 10 --stage prod
+bun run turbostart promo list --stage prod
+
+# End-to-end signup -> ready -> live HTTPS 200 benchmark (auto-cleans up by default)
+bun run turbostart bench --stage prod --max-ms 10000
+```
+
 ## License
 
 MIT. See [LICENSE](./LICENSE).

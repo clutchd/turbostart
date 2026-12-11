@@ -3,7 +3,6 @@ import { type TenantRouteRecord, routeKeyForHandle, spriteNameForHandle } from "
 import {
   DEFAULT_AGENTS_MD,
   REMOTE_DONE_PATH,
-  REMOTE_ERR_PATH,
   REMOTE_LOG_PATH,
   REMOTE_SETUP_PATH,
   REMOTE_WRAPPER_PATH,
@@ -17,6 +16,7 @@ import {
   shellQuote,
 } from "./blueprint.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
+import { claimWarmSprite, replenishWarmPoolIfNeeded } from "./warm-pool.ts";
 
 export type OnboardingStatus =
   | "awaiting_payment"
@@ -74,6 +74,7 @@ export interface PublicOnboardingView {
   } | null;
   readonly errorDetail: string | null;
   readonly logTail?: string;
+  readonly createdAt: string;
   readonly updatedAt: string;
 }
 
@@ -100,6 +101,7 @@ export function toPublicOnboardingView(
         : null,
     errorDetail: row.error_detail,
     ...(logTail ? { logTail } : {}),
+    createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
@@ -144,11 +146,12 @@ async function mintPairingOnSprite(
   readonly mobileAppLink: string;
   readonly expiresAt: string;
 }> {
+  // Use plain `bash -c` (non-login) so `.bashrc` never emits warnings to stderr.
   const execResult = await sprites.exec({
     name: spriteName,
     cmd: [
       "bash",
-      "-lc",
+      "-c",
       `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(publicUrl)} --ttl 30m --label ${shellQuote("turbostart onboarding")} --json`,
     ],
   });
@@ -157,7 +160,13 @@ async function mintPairingOnSprite(
       `t3 auth pairing create failed (${execResult.exitCode}): ${(execResult.stderr || execResult.stdout).slice(0, 300)}`,
     );
   }
-  const parsed = JSON.parse(execResult.stdout.trim()) as {
+  const rawJson = execResult.stdout.trim();
+  if (!rawJson) {
+    throw new Error(
+      `t3 auth pairing create returned empty output (stderr: ${execResult.stderr.slice(0, 200)})`,
+    );
+  }
+  const parsed = JSON.parse(rawJson) as {
     readonly credential?: string;
     readonly pairUrl?: string;
     readonly expiresAt?: string;
@@ -170,261 +179,354 @@ async function mintPairingOnSprite(
   return { pairUrl, mobileAppLink, expiresAt: parsed.expiresAt };
 }
 
-/**
- * Advances a single onboarding session by at most ONE fast (<3s) step so
- * Cloudflare Workers never hit wall-clock limits during T3 installation.
- */
-export async function advanceOnboardingSession(
-  initial: OnboardingSessionRow,
+async function personalizeAndMintOnWarmSprite(
+  sprites: WorkerSpritesClient,
+  input: {
+    readonly spriteName: string;
+    readonly displayName: string;
+    readonly ownerEmail: string;
+    readonly publicUrl: string;
+  },
+): Promise<{
+  readonly pairUrl: string;
+  readonly mobileAppLink: string;
+  readonly expiresAt: string;
+}> {
+  // Single round-trip personalization + pairing mint on a pre-warmed Sprite (~1-2s total).
+  const script = [
+    'export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"',
+    `git -C "$HOME/workspace" config user.name ${shellQuote(input.displayName)} || true`,
+    `git -C "$HOME/workspace" config user.email ${shellQuote(input.ownerEmail)} || true`,
+    `printf '# %s\\n\\nYour managed T3 Code cloud workspace is ready.\\nURL: %s\\n' ${shellQuote(input.displayName)} ${shellQuote(input.publicUrl)} > "$HOME/workspace/README.md"`,
+    `t3 environment name ${shellQuote(input.displayName)} >/dev/null 2>&1 || true`,
+    `t3 auth pairing create --base-url ${shellQuote(input.publicUrl)} --ttl 30m --label ${shellQuote("turbostart onboarding")} --json`,
+  ].join("; ");
+
+  const execResult = await sprites.exec({
+    name: input.spriteName,
+    cmd: ["bash", "-c", script],
+  });
+  if (execResult.exitCode !== 0) {
+    throw new Error(
+      `Warm Sprite personalize+pair failed (${execResult.exitCode}): ${(execResult.stderr || execResult.stdout).slice(0, 300)}`,
+    );
+  }
+  const rawJson = execResult.stdout.trim();
+  if (!rawJson) {
+    throw new Error(
+      `Warm Sprite pairing returned empty output (stderr: ${execResult.stderr.slice(0, 200)})`,
+    );
+  }
+  const parsed = JSON.parse(rawJson) as {
+    readonly credential?: string;
+    readonly pairUrl?: string;
+    readonly expiresAt?: string;
+  };
+  if (!parsed.credential || !parsed.expiresAt) {
+    throw new Error("Warm Sprite pairing returned unexpected output");
+  }
+  const pairUrl = parsed.pairUrl ?? buildDirectPairUrl(input.publicUrl, parsed.credential);
+  const mobileAppLink = buildMobileAppPairLink(pairUrl);
+  return { pairUrl, mobileAppLink, expiresAt: parsed.expiresAt };
+}
+
+async function persistReadyInstance(
   deps: OnboardingDeps,
-): Promise<{ readonly session: OnboardingSessionRow; readonly logTail?: string }> {
-  if (
-    initial.status === "ready" ||
-    initial.status === "failed" ||
-    initial.status === "awaiting_payment"
-  ) {
-    return { session: initial };
+  initial: OnboardingSessionRow,
+  ready: {
+    readonly spriteName: string;
+    readonly spriteUrl: string;
+    readonly publicUrl: string;
+    readonly checkpointId: string;
+    readonly t3Version: string;
+    readonly pairing: {
+      readonly pairUrl: string;
+      readonly mobileAppLink: string;
+      readonly expiresAt: string;
+    };
+  },
+): Promise<OnboardingSessionRow> {
+  const now = new Date().toISOString();
+  await deps.db
+    .prepare(
+      `INSERT INTO organizations
+        (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', ?, 'starter', ?, ?)
+       ON CONFLICT(slug) DO UPDATE SET
+        subscription_status = 'active',
+        updated_at = excluded.updated_at`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      initial.org_slug,
+      initial.display_name,
+      initial.plan === "business" ? "business" : "personal",
+      initial.owner_email,
+      initial.plan === "business" ? null : 1,
+      now,
+      now,
+    )
+    .run();
+
+  const orgRow = await deps.db
+    .prepare("SELECT id FROM organizations WHERE slug = ?")
+    .bind(initial.org_slug)
+    .first<{ id: string }>();
+
+  if (orgRow) {
+    await deps.db
+      .prepare(
+        `INSERT INTO instances
+          (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'fly-sprite', 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
+         ON CONFLICT(handle) DO UPDATE SET
+          sprite_name = excluded.sprite_name,
+          sprite_url = excluded.sprite_url,
+          status = 'running',
+          last_checkpoint_id = excluded.last_checkpoint_id,
+          t3_version = excluded.t3_version,
+          updated_at = excluded.updated_at`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        orgRow.id,
+        initial.owner_email,
+        initial.handle,
+        initial.display_name,
+        ready.spriteName,
+        ready.spriteUrl,
+        ready.publicUrl,
+        ready.checkpointId,
+        ready.t3Version,
+        now,
+        now,
+      )
+      .run();
+  }
+
+  const routeRecord: TenantRouteRecord = {
+    handle: initial.handle,
+    orgSlug: initial.org_slug,
+    spriteName: ready.spriteName,
+    spriteUrl: ready.spriteUrl,
+    status: "active",
+    updatedAt: now,
+  };
+  await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
+
+  await deps.db
+    .prepare(
+      `UPDATE onboarding_sessions
+       SET status = 'ready',
+           sprite_name = ?,
+           sprite_url = ?,
+           baseline_checkpoint_id = ?,
+           t3_version = ?,
+           pair_url = ?,
+           mobile_app_link = ?,
+           pair_expires_at = ?,
+           error_detail = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      ready.spriteName,
+      ready.spriteUrl,
+      ready.checkpointId,
+      ready.t3Version,
+      ready.pairing.pairUrl,
+      ready.pairing.mobileAppLink,
+      ready.pairing.expiresAt,
+      now,
+      initial.id,
+    )
+    .run();
+
+  return reloadSession(deps.db, initial.id);
+}
+
+/**
+ * Runs the entire Fly Sprite provisioning flow end-to-end inside Cloudflare's
+ * background `waitUntil` context so setup finishes even if the user closes
+ * their browser tab immediately. Claims a pre-warmed standby Sprite when
+ * available (~2-3s total), falling back to cold provisioning (~15s).
+ */
+export async function runFullProvisioning(
+  sessionId: string,
+  deps: OnboardingDeps,
+): Promise<OnboardingSessionRow> {
+  const initial = await reloadSession(deps.db, sessionId);
+  if (initial.status === "ready" || initial.status === "awaiting_payment") {
+    return initial;
   }
 
   const sprites = getSpritesClient(deps);
   const publicUrl = `https://${initial.handle}.${deps.baseDomain}`;
-  const spriteName = initial.sprite_name ?? spriteNameForHandle(initial.handle);
 
   try {
-    if (initial.status === "creating_sprite") {
-      const sprite = await sprites.ensureSprite(spriteName, [
-        "managed-by=turbostart",
-        `turbostart.org=${initial.org_slug}`,
-        `turbostart.handle=${initial.handle}`,
-        "turbostart.tier=starter",
-      ]);
-
-      const wrapper = buildBootstrapWrapper({
-        displayName: initial.display_name,
-        publicUrl,
-        ownerEmail: initial.owner_email,
-      });
-
-      await Promise.all([
-        sprites.writeFile({
-          name: sprite.name,
-          path: REMOTE_SETUP_PATH,
-          content: T3_SETUP_SCRIPT,
-          mode: "0755",
-        }),
-        sprites.writeFile({
-          name: sprite.name,
-          path: REMOTE_WRAPPER_PATH,
-          content: wrapper,
-          mode: "0755",
-        }),
-        sprites.writeFile({
-          name: sprite.name,
-          path: "/home/sprite/workspace/AGENTS.md",
-          content: DEFAULT_AGENTS_MD,
-          mode: "0644",
-        }),
-      ]);
-
-      // Launch bootstrap detached so this Worker poll returns immediately.
-      await sprites.exec({
-        name: sprite.name,
-        cmd: [
-          "bash",
-          "-lc",
-          `nohup bash ${REMOTE_WRAPPER_PATH} >/dev/null 2>&1 </dev/null & echo started`,
-        ],
-      });
-
-      const now = new Date().toISOString();
-      await deps.db
-        .prepare(
-          "UPDATE onboarding_sessions SET status = 'bootstrapping', sprite_name = ?, sprite_url = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
-        )
-        .bind(sprite.name, sprite.url, now, initial.id)
-        .run();
-
-      return { session: await reloadSession(deps.db, initial.id) };
-    }
-
-    if (initial.status === "bootstrapping") {
-      const [doneText, errText, logText] = await Promise.all([
-        sprites.readFile(spriteName, REMOTE_DONE_PATH).catch(() => undefined),
-        sprites.readFile(spriteName, REMOTE_ERR_PATH).catch(() => undefined),
-        sprites.readFile(spriteName, REMOTE_LOG_PATH).catch(() => undefined),
-      ]);
-
-      const logTail = logText ? logText.trim().split("\n").slice(-8).join("\n") : undefined;
-
-      if (errText !== undefined) {
-        const failed = await markFailed(
-          deps.db,
-          initial.id,
-          logTail || errText.trim() || "T3 Code installation failed inside the Sprite.",
-        );
-        return { session: failed, logTail };
-      }
-
-      if (doneText === undefined) {
-        return { session: initial, logTail };
-      }
-
-      const t3Version = doneText.trim() || "t3";
-      await sprites.putService({
-        name: spriteName,
-        serviceName: T3_SERVICE_NAME,
-        cmd: "bash",
-        args: [
-          "-lc",
-          `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
-        ],
-        dir: "/home/sprite/workspace",
-        httpPort: T3_SERVICE_PORT,
-      });
-
-      const now = new Date().toISOString();
-      await deps.db
-        .prepare(
-          "UPDATE onboarding_sessions SET status = 'starting_t3', t3_version = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(t3Version, now, initial.id)
-        .run();
-
-      return { session: await reloadSession(deps.db, initial.id), logTail };
-    }
-
-    if (initial.status === "starting_t3") {
-      const probe = await sprites.exec({
-        name: spriteName,
-        cmd: [
-          "bash",
-          "-lc",
-          `curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
-        ],
-      });
-      if (probe.exitCode !== 0) {
-        return { session: initial };
-      }
-
-      const spriteUrl = initial.sprite_url ?? (await sprites.getSprite(spriteName))?.url ?? "";
-      if (!spriteUrl) {
-        throw new Error(`Could not resolve Fly Sprite URL for ${spriteName}`);
-      }
-
-      const checkpoint = await sprites.createCheckpoint(
-        spriteName,
-        `baseline (${initial.t3_version ?? "t3"})`,
-      );
-      const pairing = await mintPairingOnSprite(sprites, spriteName, publicUrl);
-
-      const now = new Date().toISOString();
-      const orgId = crypto.randomUUID();
-      await deps.db
-        .prepare(
-          `INSERT INTO organizations
-            (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'active', ?, 'starter', ?, ?)
-           ON CONFLICT(slug) DO UPDATE SET
-            subscription_status = 'active',
-            updated_at = excluded.updated_at`,
-        )
-        .bind(
-          orgId,
-          initial.org_slug,
-          initial.display_name,
-          initial.plan === "business" ? "business" : "personal",
-          initial.owner_email,
-          initial.plan === "business" ? null : 1,
-          now,
-          now,
-        )
-        .run();
-
-      const orgRow = await deps.db
-        .prepare("SELECT id FROM organizations WHERE slug = ?")
-        .bind(initial.org_slug)
-        .first<{ id: string }>();
-
-      if (orgRow) {
+    // Fast path: claim an already-bootstrapped standby Sprite from the warm pool (~2-3s).
+    if (!initial.sprite_name) {
+      const warm = await claimWarmSprite(deps.db, initial.handle, "t3code");
+      if (warm) {
         await deps.db
           .prepare(
-            `INSERT INTO instances
-              (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'fly-sprite', 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
-             ON CONFLICT(handle) DO UPDATE SET
-              sprite_name = excluded.sprite_name,
-              sprite_url = excluded.sprite_url,
-              status = 'running',
-              last_checkpoint_id = excluded.last_checkpoint_id,
-              t3_version = excluded.t3_version,
-              updated_at = excluded.updated_at`,
+            "UPDATE onboarding_sessions SET status = 'starting_t3', sprite_name = ?, sprite_url = ?, t3_version = ?, baseline_checkpoint_id = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
           )
           .bind(
-            crypto.randomUUID(),
-            orgRow.id,
-            initial.owner_email,
-            initial.handle,
-            initial.display_name,
-            spriteName,
-            spriteUrl,
-            publicUrl,
-            checkpoint.id,
-            initial.t3_version ?? "t3",
-            now,
-            now,
+            warm.sprite_name,
+            warm.sprite_url,
+            warm.t3_version,
+            warm.baseline_checkpoint_id,
+            new Date().toISOString(),
+            sessionId,
           )
           .run();
+
+        const pairing = await personalizeAndMintOnWarmSprite(sprites, {
+          spriteName: warm.sprite_name,
+          displayName: initial.display_name,
+          ownerEmail: initial.owner_email,
+          publicUrl,
+        });
+
+        const readySession = await persistReadyInstance(deps, initial, {
+          spriteName: warm.sprite_name,
+          spriteUrl: warm.sprite_url,
+          publicUrl,
+          checkpointId: warm.baseline_checkpoint_id,
+          t3Version: warm.t3_version,
+          pairing,
+        });
+
+        // Replenish the standby pool in the tail of the same waitUntil after the user is ready.
+        if (deps.flyApiToken) {
+          await replenishWarmPoolIfNeeded({
+            db: deps.db,
+            flyApiToken: deps.flyApiToken,
+            flyOrg: deps.flyOrg,
+          }).catch(() => undefined);
+        }
+
+        return readySession;
       }
-
-      const routeRecord: TenantRouteRecord = {
-        handle: initial.handle,
-        orgSlug: initial.org_slug,
-        spriteName,
-        spriteUrl,
-        status: "active",
-        updatedAt: now,
-      };
-      await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
-
-      await deps.db
-        .prepare(
-          `UPDATE onboarding_sessions
-           SET status = 'ready',
-               sprite_url = ?,
-               baseline_checkpoint_id = ?,
-               pair_url = ?,
-               mobile_app_link = ?,
-               pair_expires_at = ?,
-               error_detail = NULL,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .bind(
-          spriteUrl,
-          checkpoint.id,
-          pairing.pairUrl,
-          pairing.mobileAppLink,
-          pairing.expiresAt,
-          now,
-          initial.id,
-        )
-        .run();
-
-      return { session: await reloadSession(deps.db, initial.id) };
     }
+
+    const spriteName = initial.sprite_name ?? spriteNameForHandle(initial.handle);
+
+    // Cold fallback path: create a fresh Sprite, install official t3, snapshot, and pair.
+    const sprite = await sprites.ensureSprite(spriteName, [
+      "managed-by=turbostart",
+      `turbostart.org=${initial.org_slug}`,
+      `turbostart.handle=${initial.handle}`,
+      "turbostart.tier=starter",
+    ]);
+
+    const wrapper = buildBootstrapWrapper({
+      displayName: initial.display_name,
+      publicUrl,
+      ownerEmail: initial.owner_email,
+    });
+
+    await Promise.all([
+      sprites.writeFile({
+        name: sprite.name,
+        path: REMOTE_SETUP_PATH,
+        content: T3_SETUP_SCRIPT,
+        mode: "0755",
+      }),
+      sprites.writeFile({
+        name: sprite.name,
+        path: REMOTE_WRAPPER_PATH,
+        content: wrapper,
+        mode: "0755",
+      }),
+      sprites.writeFile({
+        name: sprite.name,
+        path: "/home/sprite/workspace/AGENTS.md",
+        content: DEFAULT_AGENTS_MD,
+        mode: "0644",
+      }),
+    ]);
+
+    await deps.db
+      .prepare(
+        "UPDATE onboarding_sessions SET status = 'bootstrapping', sprite_name = ?, sprite_url = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
+      )
+      .bind(sprite.name, sprite.url, new Date().toISOString(), sessionId)
+      .run();
+
+    const bootstrapRes = await sprites.exec({
+      name: sprite.name,
+      cmd: ["bash", REMOTE_WRAPPER_PATH],
+    });
+    if (bootstrapRes.exitCode !== 0) {
+      const log = await sprites.readFile(sprite.name, REMOTE_LOG_PATH).catch(() => undefined);
+      const detail =
+        log?.trim().split("\n").slice(-8).join("\n") ||
+        bootstrapRes.stderr ||
+        bootstrapRes.stdout ||
+        `Bootstrap exited with code ${bootstrapRes.exitCode}`;
+      return markFailed(deps.db, sessionId, detail);
+    }
+
+    const doneText = await sprites.readFile(sprite.name, REMOTE_DONE_PATH).catch(() => undefined);
+    const t3Version = doneText?.trim() || "t3";
+
+    await deps.db
+      .prepare(
+        "UPDATE onboarding_sessions SET status = 'starting_t3', t3_version = ?, updated_at = ? WHERE id = ?",
+      )
+      .bind(t3Version, new Date().toISOString(), sessionId)
+      .run();
+
+    await sprites.putService({
+      name: sprite.name,
+      serviceName: T3_SERVICE_NAME,
+      cmd: "bash",
+      args: [
+        "-c",
+        `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
+      ],
+      dir: "/home/sprite/workspace",
+      httpPort: T3_SERVICE_PORT,
+    });
+
+    const healthWait = await sprites.exec({
+      name: sprite.name,
+      cmd: [
+        "bash",
+        "-c",
+        `for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.5; done; exit 1`,
+      ],
+    });
+    if (healthWait.exitCode !== 0) {
+      return markFailed(deps.db, sessionId, "T3 Code service did not become healthy on port 3773.");
+    }
+
+    const [checkpoint, pairing] = await Promise.all([
+      sprites.createCheckpoint(sprite.name, `baseline (${t3Version})`),
+      mintPairingOnSprite(sprites, sprite.name, publicUrl),
+    ]);
+
+    return persistReadyInstance(deps, initial, {
+      spriteName: sprite.name,
+      spriteUrl: sprite.url,
+      publicUrl,
+      checkpointId: checkpoint.id,
+      t3Version,
+      pairing,
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    const failed = await markFailed(deps.db, initial.id, detail);
-    return { session: failed };
+    return markFailed(deps.db, sessionId, detail);
   }
-
-  return { session: initial };
 }
 
 export async function runOnboardingAction(
   session: OnboardingSessionRow,
   action: "health" | "restart" | "update" | "rollback" | "pair" | "retry",
   deps: OnboardingDeps,
+  scheduleBackground?: (task: Promise<unknown>) => void,
 ): Promise<{
   readonly ok: boolean;
   readonly message: string;
@@ -445,9 +547,21 @@ export async function runOnboardingAction(
       .bind(now, session.id)
       .run();
     const refreshed = await reloadSession(deps.db, session.id);
+    if (scheduleBackground) {
+      scheduleBackground(runFullProvisioning(session.id, deps));
+    } else {
+      const done = await runFullProvisioning(session.id, deps);
+      return {
+        ok: done.status === "ready",
+        message:
+          done.status === "ready" ? "Server is ready." : (done.error_detail ?? "Retry failed."),
+        latencyMs: Date.now() - startedAt,
+        session: done,
+      };
+    }
     return {
       ok: true,
-      message: "Retrying server setup.",
+      message: "Retrying server setup in the background.",
       latencyMs: Date.now() - startedAt,
       session: refreshed,
     };
@@ -475,7 +589,7 @@ export async function runOnboardingAction(
       name: spriteName,
       cmd: [
         "bash",
-        "-lc",
+        "-c",
         `curl -fsS --max-time 3 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
       ],
     });
@@ -507,7 +621,7 @@ export async function runOnboardingAction(
       name: spriteName,
       cmd: [
         "bash",
-        "-lc",
+        "-c",
         'export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 update --yes && t3 --version',
       ],
     });

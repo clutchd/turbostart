@@ -37,7 +37,7 @@ export function App() {
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
-  const [rawHandle, setRawHandle] = useState("clutchd");
+  const [rawHandle, setRawHandle] = useState("");
   const [handleTouched, setHandleTouched] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<"checking" | "online" | "offline">("checking");
   const [checkoutEnabled, setCheckoutEnabled] = useState(false);
@@ -152,10 +152,12 @@ export function App() {
 
   const handleCheck = validateHandle(rawHandle);
   const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
-  const previewHandle = handleCheck.ok ? handleCheck.handle : "clutchd";
+  const previewHandle =
+    rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "clutchd";
+  const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";
 
   return (
-    <div className="min-h-screen bg-[var(--surface-canvas)] text-[var(--ink-primary)]">
+    <div className="flex min-h-dvh flex-col bg-[var(--surface-canvas)] text-[var(--ink-primary)]">
       <a href="#main-content" className="skip-link">
         Skip to content
       </a>
@@ -247,7 +249,7 @@ export function App() {
         </div>
       </header>
 
-      <main id="main-content" className="mx-auto max-w-[920px] px-5 sm:px-8">
+      <main id="main-content" className="mx-auto w-full max-w-[920px] flex-1 px-5 sm:px-8">
         {onboardingRoute !== null ? (
           <OnboardingPage
             id={onboardingRoute.id}
@@ -284,61 +286,66 @@ export function App() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    setHandleTouched(true);
-                    if (!handleCheck.ok) return;
+                    if (rawHandle.trim().length > 0) {
+                      setHandleTouched(true);
+                      if (!handleCheck.ok) return;
+                    }
                     setModalState({ open: true, instant: false, plan: "personal" });
                   }}
                   className="mt-8"
                   noValidate
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="hero-handle"
-                      className="block text-[13px] font-medium text-[var(--ink-secondary)]"
-                    >
-                      Your address
-                    </label>
-                    <span className="hidden items-center gap-1.5 text-[12px] text-[var(--ink-muted)] pointer-fine:inline-flex">
-                      <kbd className="kbd">/</kbd>
-                      <span>to edit</span>
-                    </span>
-                  </div>
+                  <div className="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-end">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="hero-handle"
+                          className="block text-[13px] font-medium text-[var(--ink-secondary)]"
+                        >
+                          Your address
+                        </label>
+                        <span className="hidden items-center gap-1.5 text-[12px] text-[var(--ink-muted)] sm:pointer-fine:inline-flex">
+                          <kbd className="kbd">/</kbd>
+                          <span>to edit</span>
+                        </span>
+                      </div>
 
-                  <div className="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-stretch">
-                    <label
-                      htmlFor="hero-handle"
-                      className={`flex flex-1 cursor-text items-center rounded-[10px] border bg-[var(--surface-elevated)] px-3.5 transition-[border-color] duration-150 focus-within:border-[var(--ink-primary)] ${
-                        showHandleError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
-                      }`}
-                    >
-                      <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
-                        https://
-                      </span>
-                      <input
-                        ref={heroInputRef}
-                        id="hero-handle"
-                        type="text"
-                        value={rawHandle}
-                        onChange={(e) => setRawHandle(e.target.value)}
-                        onBlur={() => setHandleTouched(true)}
-                        spellCheck={false}
-                        autoComplete="off"
-                        data-lpignore="true"
-                        data-1p-ignore=""
-                        placeholder="clutchd"
-                        aria-invalid={showHandleError}
-                        className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] pointer-fine:text-[14px]"
-                      />
-                      <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
-                        .turbostart.dev
-                      </span>
-                    </label>
+                      <label
+                        htmlFor="hero-handle"
+                        data-invalid={showHandleError ? "true" : undefined}
+                        className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-elevated)] px-3.5"
+                      >
+                        <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
+                          https://
+                        </span>
+                        <input
+                          ref={heroInputRef}
+                          id="hero-handle"
+                          type="text"
+                          value={rawHandle}
+                          onChange={(e) => setRawHandle(e.target.value)}
+                          onBlur={() => {
+                            if (rawHandle.trim().length > 0) setHandleTouched(true);
+                          }}
+                          spellCheck={false}
+                          autoComplete="off"
+                          data-lpignore="true"
+                          data-1p-ignore=""
+                          placeholder="clutchd"
+                          aria-invalid={showHandleError}
+                          className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                        />
+                        <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
+                          .turbostart.dev
+                        </span>
+                      </label>
+                    </div>
 
                     <button
                       ref={heroSubmitRef}
                       type="submit"
                       title="Start hosting (G)"
-                      className="btn-primary cursor-pointer whitespace-nowrap rounded-[10px] px-5 py-2.5 text-[15px]"
+                      className="btn-primary h-[46px] cursor-pointer whitespace-nowrap rounded-[10px] px-5 text-[15px]"
                     >
                       Start hosting
                     </button>
@@ -467,7 +474,7 @@ export function App() {
 
                 <div
                   id="teams"
-                  className="flex flex-col justify-between rounded-[14px] bg-[var(--surface-recessed)] p-6 sm:p-7"
+                  className="surface-recessed-card flex flex-col justify-between rounded-[14px] p-6 sm:p-7"
                 >
                   <div>
                     <div className="flex items-baseline justify-between gap-3">
@@ -500,7 +507,7 @@ export function App() {
               </div>
 
               <p className="mt-6 text-[13px] text-[var(--ink-muted)]">
-                Hosted T3 Code today. More self-hosted tools made easy down the road.
+                Hosted T3&nbsp;Code today. OpenCode and more headless agent tools next.
               </p>
             </section>
           </>
@@ -587,11 +594,11 @@ export function App() {
       </footer>
 
       <OnboardingModal
-        key={`${modalState.open}-${modalState.plan}-${previewHandle}-${checkoutEnabled}`}
+        key={`${modalState.open}-${modalState.plan}-${typedHandle}-${checkoutEnabled}`}
         open={modalState.open}
         instant={modalState.instant}
         checkoutEnabled={checkoutEnabled}
-        initialHandle={previewHandle}
+        initialHandle={typedHandle}
         initialPlan={modalState.plan}
         onClose={closeModal}
         onCompProvisionStarted={openOnboarding}

@@ -36,7 +36,7 @@ function normalizeFlyAuthHeader(rawToken: string): string {
   return `Bearer ${trimmed}`;
 }
 
-function parseSpritesExecFrames(bytes: Uint8Array): WorkerExecResult | undefined {
+export function parseSpritesExecFrames(bytes: Uint8Array): WorkerExecResult | undefined {
   if (bytes.length === 0) return { stdout: "", stderr: "", exitCode: 0 };
   if ((bytes[0] ?? 255) > 3) return undefined;
 
@@ -47,18 +47,37 @@ function parseSpritesExecFrames(bytes: Uint8Array): WorkerExecResult | undefined
     end -= 2;
   }
 
-  let stdout = "";
-  let stderr = "";
-  if (end > 1) {
-    const channel = bytes[0];
-    const decoded = new TextDecoder().decode(bytes.subarray(1, end));
-    if (channel === 2) {
-      stderr = decoded;
-    } else {
-      stdout = decoded;
+  // Fly Sprites streams interleaved [channelByte, ...utf8Bytes] chunks where
+  // 1 = stdout and 2 = stderr. Split on channel control bytes (0x01 / 0x02).
+  const decoder = new TextDecoder();
+  const stdoutParts: string[] = [];
+  const stderrParts: string[] = [];
+  let currentChannel: number = bytes[0] ?? 1;
+  let segStart = 1;
+
+  for (let i = 1; i < end; i += 1) {
+    const b = bytes[i];
+    if (b === 1 || b === 2) {
+      if (i > segStart) {
+        const text = decoder.decode(bytes.subarray(segStart, i));
+        if (currentChannel === 2) stderrParts.push(text);
+        else stdoutParts.push(text);
+      }
+      currentChannel = b;
+      segStart = i + 1;
     }
   }
-  return { stdout, stderr, exitCode };
+  if (end > segStart) {
+    const text = decoder.decode(bytes.subarray(segStart, end));
+    if (currentChannel === 2) stderrParts.push(text);
+    else stdoutParts.push(text);
+  }
+
+  return {
+    stdout: stdoutParts.join(""),
+    stderr: stderrParts.join(""),
+    exitCode,
+  };
 }
 
 export class WorkerSpritesClient {
@@ -170,6 +189,17 @@ export class WorkerSpritesClient {
       status: raw.status,
       labels: raw.labels ?? [],
     };
+  }
+
+  async deleteSprite(name: string): Promise<void> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    });
+    if (res.status === 404) return;
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`deleteSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
   }
 
   async writeFile(input: {
@@ -330,7 +360,8 @@ export class WorkerSpritesClient {
     }
     await res.text().catch(() => undefined);
     const listed = await this.listCheckpoints(name);
-    const latest = listed.at(-1);
+    // Fly Sprites returns checkpoints newest-first, starting with "Current".
+    const latest = listed.find((c) => c.id !== "Current") ?? listed[0];
     return latest ?? { id: "v1", comment };
   }
 

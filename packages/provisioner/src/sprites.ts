@@ -218,7 +218,7 @@ export const SpritesClientLive: Layer.Layer<SpritesClient> = Layer.sync(SpritesC
         Effect.gen(function* () {
           yield* sprites.createCheckpoint({ name, comment });
           const listed = yield* sprites.listCheckpoints({ name });
-          const latest = listed.at(-1);
+          const latest = listed.find((item) => item.id !== "Current") ?? listed[0];
           return {
             id: latest?.id ?? "v1",
             comment: latest?.comment ?? comment,

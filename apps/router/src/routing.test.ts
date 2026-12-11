@@ -5,6 +5,8 @@ import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
 import { buildUpstreamRequest, classifyHost } from "./routing.ts";
+import { parseSpritesExecFrames } from "./sprites-worker.ts";
+import { claimWarmSprite } from "./warm-pool.ts";
 
 describe("edge host classification & proxying", () => {
   test("routes customer subdomains to tenant and reserves control hosts", () => {
@@ -236,5 +238,63 @@ describe("control API auth & routes", () => {
       deps,
     );
     expect(secondSignup.status).toBe(400);
+  });
+
+  test("parses interleaved Fly Sprites stderr and stdout binary frames cleanly", () => {
+    const encoder = new TextEncoder();
+    const stderrBytes = encoder.encode("warning: bashrc\n");
+    const stdoutBytes = encoder.encode('{"ok":true}');
+    const payload = new Uint8Array(1 + stderrBytes.length + 1 + stdoutBytes.length + 2);
+    let offset = 0;
+    payload[offset++] = 2;
+    payload.set(stderrBytes, offset);
+    offset += stderrBytes.length;
+    payload[offset++] = 1;
+    payload.set(stdoutBytes, offset);
+    offset += stdoutBytes.length;
+    payload[offset++] = 3;
+    payload[offset++] = 0;
+
+    expect(parseSpritesExecFrames(payload)).toEqual({
+      stdout: '{"ok":true}',
+      stderr: "warning: bashrc\n",
+      exitCode: 0,
+    });
+  });
+
+  test("atomically claims a standby warm Sprite once and returns null when empty", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    sqlite.exec(readFileSync(resolve(migrationsDir, "0003_warm_pool.sql"), "utf8"));
+    sqlite.exec(
+      `INSERT INTO warm_sprites (sprite_name, package, sprite_url, t3_version, baseline_checkpoint_id, status, created_at)
+       VALUES ('ts-pool-aaaa', 't3code', 'https://ts-pool-aaaa.sprites.app', 't3 v0.1.15', 'v2', 'ready', '2026-12-11T00:00:00Z')`,
+    );
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return {
+          ...makeBound([]),
+          bind: (...args: unknown[]) => makeBound(args),
+        };
+      },
+    } as unknown as cf.D1Database;
+
+    const first = await claimWarmSprite(d1, "alice");
+    expect(first?.sprite_name).toBe("ts-pool-aaaa");
+    expect(first?.status).toBe("claimed");
+
+    const second = await claimWarmSprite(d1, "bob");
+    expect(second).toBeNull();
   });
 });

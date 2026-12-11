@@ -97,6 +97,9 @@ export const layer = Router.make(
               flyOrg,
               stage,
               baseDomain,
+              scheduleBackground: (task) => {
+                execCtx.raw.waitUntil(task.catch(() => undefined));
+              },
             }),
           );
           return toEffectResponse(response);

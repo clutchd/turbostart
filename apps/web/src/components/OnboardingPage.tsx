@@ -21,11 +21,28 @@ interface OnboardingPageProps {
 const PROGRESS_STEPS: ReadonlyArray<{
   readonly key: OnboardingStatus;
   readonly label: string;
+  readonly detail: string;
 }> = [
-  { key: "creating_sprite", label: "Create private server" },
-  { key: "bootstrapping", label: "Install official T3 Code" },
-  { key: "starting_t3", label: "Start service and baseline snapshot" },
-  { key: "ready", label: "Ready to connect" },
+  {
+    key: "creating_sprite",
+    label: "Create private server",
+    detail: "Allocating an isolated Fly Sprite with persistent storage",
+  },
+  {
+    key: "bootstrapping",
+    label: "Install official T3 Code",
+    detail: "Downloading upstream t3 and initializing your workspace",
+  },
+  {
+    key: "starting_t3",
+    label: "Start service and recovery snapshot",
+    detail: "Booting T3 Code, verifying health, and saving your baseline snapshot",
+  },
+  {
+    key: "ready",
+    label: "Ready to connect",
+    detail: "Minting your pairing QR code and routing your custom link",
+  },
 ];
 
 const STEP_RANK: Record<OnboardingStatus, number> = {
@@ -34,12 +51,27 @@ const STEP_RANK: Record<OnboardingStatus, number> = {
   bootstrapping: 1,
   starting_t3: 2,
   ready: 3,
-  failed: 1,
+  failed: -1,
 };
+
+function inferCompletedBeforeFailure(session: OnboardingView): number {
+  if (session.baselineCheckpointId) return 3;
+  if (session.t3Version) return 2;
+  if (session.spriteName) return 1;
+  return 0;
+}
+
+function formatElapsed(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
 
 export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: OnboardingPageProps) {
   const [session, setSession] = useState<OnboardingView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pollTrigger, setPollTrigger] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [copiedKey, setCopiedKey] = useState<"url" | "pair" | null>(null);
   const [busyAction, setBusyAction] = useState<RecoveryAction | null>(null);
   const [actionNotice, setActionNotice] = useState<{
@@ -66,10 +98,10 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
     async function loop() {
       const next = await pollOnce();
       if (!active) return;
-      if (next && next.status !== "ready" && next.status !== "failed") {
+      if (!next || (next.status !== "ready" && next.status !== "failed")) {
         timer = window.setTimeout(() => {
           void loop();
-        }, 2000);
+        }, 800);
       }
     }
 
@@ -78,7 +110,19 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
       active = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [pollOnce]);
+  }, [pollOnce, pollTrigger]);
+
+  const isProvisioning =
+    session !== null && session.status !== "ready" && session.status !== "failed";
+
+  useEffect(() => {
+    if (!isProvisioning) return;
+    const startMs = Date.now();
+    const interval = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startMs) / 1000));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [isProvisioning]);
 
   useEffect(() => {
     if (!copiedKey) return;
@@ -102,9 +146,8 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
       setSession(result.session);
       setActionNotice({ ok: result.ok, text: result.message });
       if (action === "retry") {
-        window.setTimeout(() => {
-          void pollOnce();
-        }, 400);
+        setElapsedSec(0);
+        setPollTrigger((n) => n + 1);
       }
     } catch (error) {
       setActionNotice({
@@ -116,10 +159,20 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
     }
   }
 
-  const currentRank = session ? STEP_RANK[session.status] : 0;
+  const currentRank = session
+    ? session.status === "failed"
+      ? inferCompletedBeforeFailure(session)
+      : STEP_RANK[session.status]
+    : 0;
+  const progressFraction =
+    session?.status === "ready"
+      ? 1
+      : session?.status === "failed"
+        ? Math.max(0.25, currentRank / PROGRESS_STEPS.length)
+        : Math.min(0.92, (currentRank + 0.5) / PROGRESS_STEPS.length);
 
   return (
-    <section className="pt-12 pb-16 sm:pt-16">
+    <section className="pt-10 pb-14 sm:pt-14">
       <div className="flex items-center justify-between gap-4">
         <button
           type="button"
@@ -133,8 +186,17 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
         )}
       </div>
 
+      {!session && !loadError && (
+        <div className="surface-card mt-8 flex items-center gap-3 rounded-[14px] p-6">
+          <span className="spinner-ring shrink-0" aria-hidden="true" />
+          <span className="text-[14px] text-[var(--ink-secondary)]">
+            Loading your server status…
+          </span>
+        </div>
+      )}
+
       {loadError && !session && (
-        <div className="surface-card mt-8 rounded-[14px] p-6">
+        <div className="surface-card mt-8 rounded-[14px] p-6 sm:p-8">
           <h1 className="text-[22px] font-semibold text-[var(--ink-primary)]">
             Could not open this setup link.
           </h1>
@@ -143,68 +205,101 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
       )}
 
       {session && session.status !== "ready" && (
-        <div className="surface-card mt-8 rounded-[16px] p-[6px]">
-          <div className="rounded-[10px] bg-[var(--surface-elevated)] p-6 sm:p-8">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h1 className="text-[24px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)] sm:text-[28px]">
-                {session.status === "failed"
-                  ? "Server setup ran into an error."
-                  : session.status === "awaiting_payment"
-                    ? "Confirming checkout…"
-                    : `Setting up ${session.handle}.turbostart.dev…`}
-              </h1>
-              {session.spriteName && (
-                <span className="font-mono text-[12px] text-[var(--ink-muted)]">
-                  {session.spriteName}
-                </span>
-              )}
+        <div className="surface-card mt-8 overflow-hidden rounded-[14px]">
+          {/* GPU-composited progress bar across top edge */}
+          <div className="h-[2px] w-full bg-[var(--surface-recessed)]">
+            <div
+              className="progress-bar-fill h-full w-full"
+              style={{
+                transform: `scaleX(${progressFraction})`,
+                backgroundColor:
+                  session.status === "failed" ? "var(--danger)" : "var(--ink-primary)",
+              }}
+            />
+          </div>
+
+          <div className="p-6 sm:p-8">
+            <div className="flex flex-wrap items-baseline justify-between gap-3">
+              <div className="flex items-center gap-3">
+                {isProvisioning && <span className="spinner-ring shrink-0" aria-hidden="true" />}
+                <h1 className="text-[22px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)] sm:text-[26px]">
+                  {session.status === "failed"
+                    ? "Server setup ran into an error."
+                    : session.status === "awaiting_payment"
+                      ? "Confirming checkout…"
+                      : `Setting up ${session.handle}.turbostart.dev`}
+                </h1>
+              </div>
+
+              <div className="flex items-center gap-3 font-mono text-[12px] text-[var(--ink-muted)]">
+                {session.spriteName && <span>{session.spriteName}</span>}
+                {isProvisioning && (
+                  <span className="tabular-nums">{formatElapsed(elapsedSec)}</span>
+                )}
+              </div>
             </div>
 
-            <p className="mt-2 max-w-[56ch] text-[15px] text-[var(--ink-secondary)]">
+            <p className="mt-2.5 max-w-[56ch] text-[15px] text-[var(--ink-secondary)]">
               {session.status === "failed"
-                ? "Nothing was lost. Review the error below and retry."
-                : "This usually takes 20 to 40 seconds. Keep this tab open and your pairing QR code will appear as soon as T3 Code answers healthy."}
+                ? "Nothing was lost. Retry below and setup picks up cleanly from where it stopped."
+                : "Usually ready in a few seconds. You can close this tab and come back anytime. Setup keeps running in the background."}
             </p>
 
-            <ol className="mt-7 space-y-3">
+            <ol className="mt-7 space-y-4">
               {PROGRESS_STEPS.map((step, index) => {
-                const done = session.status !== "failed" && currentRank > index;
-                const active = session.status !== "failed" && currentRank === index;
+                const done = currentRank > index;
+                const failedHere = session.status === "failed" && currentRank === index;
+                const active = isProvisioning && currentRank === index;
                 return (
-                  <li key={step.key} className="flex items-center gap-3 text-[14px]">
+                  <li key={step.key} className="flex items-start gap-3.5 text-[14px]">
                     <span
-                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px]"
+                      className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px]"
                       style={{
                         backgroundColor: done
                           ? "var(--signal-tint)"
-                          : active
-                            ? "var(--surface-recessed)"
+                          : failedHere
+                            ? "color-mix(in oklch, var(--danger) 16%, transparent)"
                             : "transparent",
-                        color: done ? "var(--signal)" : "var(--ink-muted)",
-                        boxShadow: done ? "none" : "inset 0 0 0 1px var(--border-strong)",
+                        color: done
+                          ? "var(--signal)"
+                          : failedHere
+                            ? "var(--danger)"
+                            : "var(--ink-muted)",
+                        boxShadow:
+                          done || active || failedHere
+                            ? "none"
+                            : "inset 0 0 0 1px var(--border-strong)",
                       }}
                     >
-                      {done ? "✓" : index + 1}
+                      {done ? (
+                        "✓"
+                      ) : active ? (
+                        <span className="spinner-ring" aria-hidden="true" />
+                      ) : failedHere ? (
+                        "!"
+                      ) : (
+                        index + 1
+                      )}
                     </span>
-                    <span
-                      className={
-                        done || active
-                          ? "font-medium text-[var(--ink-primary)]"
-                          : "text-[var(--ink-muted)]"
-                      }
-                    >
-                      {step.label}
-                    </span>
+
+                    <div className="min-w-0">
+                      <div
+                        className={
+                          done || active || failedHere
+                            ? "font-medium text-[var(--ink-primary)]"
+                            : "text-[var(--ink-muted)]"
+                        }
+                      >
+                        {step.label}
+                      </div>
+                      {active && (
+                        <p className="mt-0.5 text-[13px] text-[var(--ink-muted)]">{step.detail}</p>
+                      )}
+                    </div>
                   </li>
                 );
               })}
             </ol>
-
-            {session.logTail && session.status === "bootstrapping" && (
-              <pre className="mt-6 overflow-x-auto rounded-[8px] bg-[var(--surface-recessed)] p-3.5 font-mono text-[12px] leading-[1.5] text-[var(--ink-secondary)]">
-                {session.logTail}
-              </pre>
-            )}
 
             {session.status === "failed" && (
               <div className="mt-6 space-y-4">
@@ -221,7 +316,7 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void runAction("retry")}
-                  className="btn-primary cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px]"
+                  className="btn-primary cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px] disabled:opacity-60"
                 >
                   {busyAction === "retry" ? "Retrying…" : "Retry setup"}
                 </button>
@@ -287,7 +382,7 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
                           href={session.pairing.mobileAppLink}
                           className="btn-primary inline-flex items-center rounded-[10px] px-4 py-2.5 text-[14px] no-underline"
                         >
-                          Open in T3 Code app
+                          Open mobile app
                         </a>
                         <a
                           href={session.pairing.pairUrl}
@@ -295,7 +390,7 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
                           rel="noreferrer"
                           className="btn-secondary inline-flex items-center rounded-[10px] px-4 py-2.5 text-[14px] no-underline"
                         >
-                          Open in browser
+                          Open web app
                         </a>
                         <button
                           type="button"
@@ -338,7 +433,6 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
             </div>
           </div>
 
-          {/* Live Self-Service Recovery Controls */}
           <div className="surface-card rounded-[14px] p-6">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
