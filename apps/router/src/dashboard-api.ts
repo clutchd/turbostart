@@ -26,6 +26,7 @@ import {
   getActiveSpritesClient,
   runFullProvisioning,
 } from "./onboarding.ts";
+import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
 
 export interface DashboardDeps extends OnboardingDeps {
@@ -147,6 +148,7 @@ interface InstanceDbRow {
   readonly org_id: string;
   readonly handle: string;
   readonly display_name: string;
+  readonly provider: string;
   readonly sprite_name: string;
   readonly sprite_url: string;
   readonly public_url: string;
@@ -643,7 +645,10 @@ export async function handleDashboardRequest(
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
     const startedAt = Date.now();
-    const sprites = getActiveSpritesClient(deps);
+    const sprites =
+      instance.provider === "fly-sprite" && deps.flyApiToken
+        ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg)
+        : getActiveSpritesClient(deps);
 
     try {
       if (parsed.data.action === "pair") {

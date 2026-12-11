@@ -312,6 +312,28 @@ export async function mintCliLoginCode(input: { readonly email: string; readonly
   return { stage: input.stage, email, code, expiresAt };
 }
 
+async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {
+  const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
+  if (s2Token) {
+    await fetch(`https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`, {
+      method: "DELETE",
+      headers: {
+        authorization: `Bearer ${s2Token}`,
+        "Sprites-Api-Beta": "2026-12-01",
+      },
+    }).catch(() => undefined);
+  }
+  if (process.env.FLY_API_TOKEN?.trim()) {
+    await Effect.runPromise(
+      SpritesClient.pipe(
+        Effect.flatMap((c) => c.deleteSprite(spriteName)),
+        Effect.provide(SpritesClientLive),
+        Effect.ignore,
+      ),
+    );
+  }
+}
+
 /**
  * Completely deprovisions a handle across Fly.io Sprites, Cloudflare KV, and D1.
  * Looks up every Sprite attached to the handle (including warm-pool sprites).
@@ -353,12 +375,7 @@ export async function deprovisionHandle(input: {
   );
 
   for (const spriteName of spriteNames) {
-    await Effect.runPromise(
-      SpritesClient.pipe(
-        Effect.flatMap((c) => c.deleteSprite(spriteName)),
-        Effect.provide(SpritesClientLive),
-      ),
-    );
+    await deleteSpriteAnyBackend(spriteName);
   }
 
   await deleteKvKey(env, routeKeyForHandle(handle));
@@ -527,13 +544,7 @@ export async function runSignupBenchmark(input: {
   } finally {
     if (!input.keep) {
       if (spriteName) {
-        await Effect.runPromise(
-          SpritesClient.pipe(
-            Effect.flatMap((c) => c.deleteSprite(spriteName!)),
-            Effect.provide(SpritesClientLive),
-            Effect.ignore,
-          ),
-        );
+        await deleteSpriteAnyBackend(spriteName);
       }
       await deleteKvKey(env, routeKeyForHandle(handle)).catch(() => undefined);
       await queryD1(env, "DELETE FROM instances WHERE handle = ?", [handle]).catch(() => undefined);

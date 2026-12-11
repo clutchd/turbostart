@@ -152,7 +152,7 @@ export async function ensureGoldenSprites2Checkpoint(
   const goldenName = `ts-golden-${pkg}`;
   const sprite = await sprites2.ensureSprite(
     goldenName,
-    ["managed-by=turbostart", "turbostart.role=golden", `turbostart.package=${pkg}`],
+    ["turbostart", "role-golden", `pkg-${pkg}`],
     { publicUrl: false, maxCpus: 8, maxRamGb: 4, idleTimeoutMs: 300_000 },
   );
 
@@ -185,7 +185,11 @@ export async function ensureGoldenSprites2Checkpoint(
 
   const boot = await sprites2.exec({
     name: sprite.name,
-    cmd: ["bash", REMOTE_WRAPPER_PATH],
+    cmd: [
+      "bash",
+      "-c",
+      `sudo chown -R sprite:sprite /home/sprite/.turbostart /home/sprite/workspace 2>/dev/null || true; bash ${REMOTE_WRAPPER_PATH}`,
+    ],
   });
   if (boot.exitCode !== 0) {
     throw new Error(
@@ -360,6 +364,7 @@ async function persistReadyInstance(
     readonly spriteName: string;
     readonly spriteUrl: string;
     readonly publicUrl: string;
+    readonly provider?: "fly-sprite" | "fly-sprite-v2";
     readonly checkpointId: string;
     readonly t3Version: string;
     readonly pairing: {
@@ -410,8 +415,9 @@ async function persistReadyInstance(
       .prepare(
         `INSERT INTO instances
           (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'fly-sprite', 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
          ON CONFLICT(handle) DO UPDATE SET
+          provider = excluded.provider,
           sprite_name = excluded.sprite_name,
           sprite_url = excluded.sprite_url,
           status = 'running',
@@ -425,6 +431,7 @@ async function persistReadyInstance(
         initial.owner_email,
         initial.handle,
         initial.display_name,
+        ready.provider ?? "fly-sprite",
         ready.spriteName,
         ready.spriteUrl,
         ready.publicUrl,
@@ -508,10 +515,10 @@ export async function runFullProvisioning(
           checkpointId: golden.checkpointId,
           newSpriteName: targetName,
           labels: [
-            "managed-by=turbostart",
-            `turbostart.org=${initial.org_slug}`,
-            `turbostart.handle=${initial.handle}`,
-            "turbostart.tier=starter",
+            "turbostart",
+            `org-${initial.org_slug}`,
+            `handle-${initial.handle}`,
+            "tier-starter",
           ],
           publicUrl: true,
         }));
@@ -537,16 +544,37 @@ export async function runFullProvisioning(
         publicUrl,
       });
 
-      const baseline = await sprites.createCheckpoint(forked.name, `baseline (${golden.version})`);
-
-      return persistReadyInstance(deps, initial, {
+      const readySession = await persistReadyInstance(deps, initial, {
         spriteName: forked.name,
         spriteUrl: forked.url,
         publicUrl,
-        checkpointId: baseline.id,
+        provider: "fly-sprite-v2",
+        checkpointId: "v1",
         t3Version: golden.version,
         pairing,
       });
+
+      // Capture the user's personalized baseline checkpoint right after marking them ready.
+      const baseline = await sprites
+        .createCheckpoint(forked.name, `baseline (${golden.version})`)
+        .catch(() => undefined);
+      if (baseline) {
+        const now = new Date().toISOString();
+        await Promise.all([
+          deps.db
+            .prepare("UPDATE instances SET last_checkpoint_id = ?, updated_at = ? WHERE handle = ?")
+            .bind(baseline.id, now, initial.handle)
+            .run(),
+          deps.db
+            .prepare(
+              "UPDATE onboarding_sessions SET baseline_checkpoint_id = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(baseline.id, now, initial.id)
+            .run(),
+        ]);
+      }
+
+      return readySession;
     }
 
     // Sprites 1 fast path: claim an already-bootstrapped standby Sprite from the warm pool (~2-3s).

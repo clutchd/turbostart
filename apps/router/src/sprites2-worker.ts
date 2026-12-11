@@ -97,6 +97,22 @@ function normalizeSpritePayload(raw: {
   };
 }
 
+function sanitizeSprites2Labels(labels: ReadonlyArray<string>): string[] {
+  return Array.from(
+    new Set(
+      labels
+        .map((label) =>
+          label
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 48),
+        )
+        .filter((l) => l.length > 0),
+    ),
+  );
+}
+
 /**
  * Pure Web `fetch` client for Fly.io Sprites 2 (`Sprites-Api-Beta: 2026-12-01`).
  * Supports instant checkpoint forking (up to 10,000 forks per golden checkpoint),
@@ -150,7 +166,7 @@ export class Sprites2Client {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name,
-        labels: [...labels],
+        labels: sanitizeSprites2Labels(labels),
         url_settings: { auth: options?.publicUrl ? "public" : "sprite" },
         config: {
           max_cpus: options?.maxCpus ?? 8,
@@ -197,7 +213,7 @@ export class Sprites2Client {
       body: JSON.stringify({
         id: input.checkpointId,
         new_sprite_name: input.newSpriteName,
-        labels: [...input.labels],
+        labels: sanitizeSprites2Labels(input.labels),
         url_settings: { auth: input.publicUrl ? "public" : "sprite" },
       }),
     });

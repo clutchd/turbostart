@@ -11,8 +11,8 @@ Every line of our edge proxy, provisioning script, and control plane is open so 
 ## Stack
 
 - **Infrastructure as Code:** [Alchemy v2](https://alchemy.run) (`alchemy.run.ts`) managing Cloudflare DNS (`*.turbostart.dev`), Worker routes, KV edge routing, D1 control-plane database + SQL migrations, and optional Stripe Product/Price/Webhook resources.
-- **Customer Compute:** [Fly.io Sprites](https://sprites.dev). Isolated persistent Linux sandboxes that hibernate to `$0` when idle, wake in ~300ms on HTTP/WebSocket traffic, and support 300ms copy-on-write disk checkpoints for instant rollback.
-- **Edge Routing & Control Plane:** Cloudflare Worker (`apps/router`) proxying `https://<handle>.turbostart.dev` (HTTP + WebSockets) straight to each customer's Fly Sprite, with an organization-first D1 schema supporting both individual subscribers (1 VM) and business organizations (20–1,000+ managed VMs).
+- **Customer Compute:** [Fly.io Sprites 2](https://docs.fly.io/sprites/sprites-2/overview). Isolated persistent Linux sandboxes forked from a golden checkpoint (up to 10,000 forks per package), `auto_idle: "suspend"` hibernation to `$0` compute when idle, 300ms copy-on-write disk checkpoints for instant rollback, and per-Sprite usage metering.
+- **Edge Routing, Accounts & Control Plane:** Cloudflare Worker (`apps/router`) proxying `https://<handle>.turbostart.dev` (HTTP + WebSockets) with an edge wake-protection gate that blocks unauthenticated scanners without waking sleeping VMs, paired with D1 + Drizzle for passwordless email accounts, isolated teams, and self-service metrics/recovery.
 
 ## Quickstart
 
@@ -65,6 +65,9 @@ bun run turbostart bench --stage prod --max-ms 10000
 
 # Completely wipe a handle across Fly Sprites, KV, and D1
 bun run turbostart deprovision --handle clutchd --stage prod
+
+# Mint a 6-digit passwordless login code for /dashboard directly from D1
+bun run turbostart auth code --email william@clutchd.com --stage prod
 
 # Open Drizzle Studio against live Cloudflare D1 (prod or staging)
 bun run db:studio
