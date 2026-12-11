@@ -6,4 +6,4 @@ Drop this folder into a private repo (e.g., `github.com/city-mechanical/agent-sk
 
 - Keep explanations concise and plain-English — avoid unnecessary terminal jargon unless asked.
 - Save all work inside `~/workspace` so T3 Code checkpoints can undo changes cleanly.
-- When building a web preview, serve it on `0.0.0.0:8000` so the user can open it immediately from their phone.
+- Before risky system or dependency changes, remind the user they can take a TurboStart snapshot so rolling back takes under a second.
