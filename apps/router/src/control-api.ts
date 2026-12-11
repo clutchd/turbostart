@@ -13,7 +13,7 @@ import {
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
-import { buildSessionCookie, createAccountSession } from "./auth.ts";
+import { normalizeEmail, resolveAuthenticatedAccount } from "./auth.ts";
 import { corsHeadersForRequest, handleDashboardRequest } from "./dashboard-api.ts";
 import {
   type OnboardingSessionRow,
@@ -451,9 +451,36 @@ export const handleControlRequest = async (
       return json({ error: handleCheck.reason }, 400, true);
     }
 
-    const email = parsed.value.email.trim();
+    const email = normalizeEmail(parsed.value.email);
     if (!email.includes("@") || !email.includes(".")) {
       return json({ error: "Enter a valid email address." }, 400, true);
+    }
+
+    // Security: never let an unauthenticated signup attach to an email that already
+    // owns an account or server. Existing accounts must sign in first to add servers.
+    const authedAccount = await resolveAuthenticatedAccount(request, deps.db);
+    if (!authedAccount || authedAccount.email !== email) {
+      const [existingAccount, existingOrg, existingOwnedInstance] = await Promise.all([
+        deps.db.prepare("SELECT id FROM accounts WHERE lower(email) = ?").bind(email).first(),
+        deps.db
+          .prepare("SELECT id FROM organizations WHERE lower(owner_email) = ?")
+          .bind(email)
+          .first(),
+        deps.db
+          .prepare("SELECT id FROM instances WHERE lower(owner_email) = ? AND status != 'deleted'")
+          .bind(email)
+          .first(),
+      ]);
+      if (existingAccount || existingOrg || existingOwnedInstance) {
+        return json(
+          {
+            error:
+              "An account for this email already exists. Sign in to your dashboard to add another server.",
+          },
+          409,
+          true,
+        );
+      }
     }
 
     const existingRoute = await deps.kv.get(routeKeyForHandle(handleCheck.handle));
@@ -551,22 +578,9 @@ export const handleControlRequest = async (
           }),
         );
       }
-      // Auto-sign the user into their turbostart account so /dashboard works immediately.
-      const accountSession = await createAccountSession(deps.db, email).catch(() => null);
-      return new Response(
-        JSON.stringify({ mode: "comp", onboardingId, accessToken, onboardingUrl }),
-        {
-          status: 201,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-            ...corsHeadersForRequest(request, deps.baseDomain),
-            ...(accountSession
-              ? { "set-cookie": buildSessionCookie(request, accountSession.token, deps.baseDomain) }
-              : {}),
-          },
-        },
-      );
+      // Never mint a dashboard session cookie without verified email ownership.
+      // The onboarding token grants scoped access to this single new server setup only.
+      return json({ mode: "comp", onboardingId, accessToken, onboardingUrl }, 201, true);
     }
 
     // Path B: Stripe Checkout (supports Stripe promotion codes like early-bird discounts).
@@ -704,32 +718,7 @@ export const handleControlRequest = async (
       }
     }
 
-    const extraHeaders: Record<string, string> = {};
-    if (shouldKickoff) {
-      const acctSession = await createAccountSession(deps.db, session.owner_email).catch(
-        () => null,
-      );
-      if (acctSession) {
-        extraHeaders["set-cookie"] = buildSessionCookie(
-          request,
-          acctSession.token,
-          deps.baseDomain,
-        );
-      }
-    }
-
-    return new Response(
-      JSON.stringify({ session: toPublicOnboardingView(session, deps.baseDomain) }),
-      {
-        status: 200,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          ...corsHeadersForRequest(request, deps.baseDomain),
-          ...extraHeaders,
-        },
-      },
-    );
+    return json({ session: toPublicOnboardingView(session, deps.baseDomain) }, 200, true);
   }
 
   const onboardingActionMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)\/actions$/.exec(

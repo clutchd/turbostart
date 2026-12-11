@@ -562,6 +562,9 @@ export async function runSignupBenchmark(input: {
         );
       }
       await queryD1(env, "DELETE FROM promo_codes WHERE code = ?", [code]).catch(() => undefined);
+      await queryD1(env, "DELETE FROM accounts WHERE email = ?", [
+        `bench-${suffix}@turbostart.dev`,
+      ]).catch(() => undefined);
     }
   }
 }

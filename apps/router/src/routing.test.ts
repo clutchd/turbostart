@@ -169,6 +169,7 @@ describe("control API auth & routes", () => {
     const migrationsDir = resolve(import.meta.dir, "../../../migrations");
     sqlite.exec(readFileSync(resolve(migrationsDir, "0001_initial.sql"), "utf8"));
     sqlite.exec(readFileSync(resolve(migrationsDir, "0002_onboarding.sql"), "utf8"));
+    sqlite.exec(readFileSync(resolve(migrationsDir, "0004_accounts_and_sprites2.sql"), "utf8"));
 
     const d1 = {
       prepare: (sql: string) => {
@@ -455,5 +456,41 @@ describe("control API auth & routes", () => {
     ).json()) as { readonly teams: ReadonlyArray<{ readonly name: string }> };
     expect(dashAfter.teams.length).toBe(2);
     expect(dashAfter.teams.some((t) => t.name === "City Mechanical")).toBe(true);
+
+    // Security regression: unauthenticated signup must NEVER issue a session cookie or attach to an existing email.
+    sqlite.exec(
+      `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, created_at)
+       VALUES ('TEST-SEC', 100, 5, 0, '2026-12-11T00:00:00Z')`,
+    );
+
+    const hijackAttempt = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/public/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({
+          handle: "evil-box",
+          email: "william@clutchd.com",
+          promoCode: "TEST-SEC",
+        }),
+      }),
+      deps,
+    );
+    expect(hijackAttempt.status).toBe(409);
+    expect(hijackAttempt.headers.get("set-cookie")).toBeNull();
+
+    const freshSignup = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/public/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({
+          handle: "brand-new",
+          email: "brandnew@example.com",
+          promoCode: "TEST-SEC",
+        }),
+      }),
+      deps,
+    );
+    expect(freshSignup.status).toBe(201);
+    expect(freshSignup.headers.get("set-cookie")).toBeNull();
   });
 });
