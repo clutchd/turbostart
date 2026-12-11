@@ -218,14 +218,10 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
   const activeRecovery = RECOVERY_ACTIONS[recoveryState.activeKey];
 
   return (
-    <div className="surface-card overflow-hidden">
+    <div className="surface-sharp">
       <div className="hairline-b flex flex-wrap items-center justify-between gap-2 bg-[var(--surface-recessed)]/55 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span
-            className="h-2 w-2 shrink-0 rounded-full"
-            style={{ backgroundColor: "var(--signal)" }}
-            aria-hidden="true"
-          />
+          <span className="badge badge-success">Online</span>
           <span className="truncate font-mono text-[13px] font-medium text-[var(--ink-primary)]">
             {url}
           </span>
@@ -235,7 +231,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
             onClick={handleCopyUrl}
             aria-label={copied ? "Copied server address" : "Copy server address (C)"}
             title="Copy address (C)"
-            className="btn-ghost relative shrink-0 cursor-pointer px-2 py-1 font-mono text-[12px] before:absolute before:-inset-2"
+            className="btn-ghost relative shrink-0 cursor-pointer px-2 py-0.5 font-mono text-xs before:absolute before:-inset-2"
           >
             {copied ? <span style={{ color: "var(--signal)" }}>Copied</span> : <span>Copy</span>}
           </button>
@@ -261,10 +257,10 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 aria-selected={selected}
                 title={`${tab.label} (${tab.keyHint})`}
                 onClick={() => setActiveTab(tab.id)}
-                className={`cursor-pointer whitespace-nowrap rounded-[var(--r-micro)] px-2.5 py-1 text-[12.5px] font-medium ${
+                className={`h-7 cursor-pointer whitespace-nowrap px-2.5 text-xs font-medium ${
                   selected
                     ? "tab-active"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                 }`}
               >
                 {tab.label}
@@ -295,13 +291,13 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
               </div>
 
               <div className="min-w-0 space-y-2">
-                <p className="text-[15px] font-medium text-[var(--ink-primary)]">
+                <p className="font-display text-base text-[var(--ink-primary)]">
                   Open the app and scan once.
                 </p>
-                <p className="text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
                   Point the official T3 Code app at your server’s QR code. Nothing to configure.
                 </p>
-                <div className="surface-well inline-flex max-w-full items-center px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-secondary)]">
+                <div className="surface-well inline-flex max-w-full items-center px-2.5 py-1.5 font-mono text-xs text-[var(--ink-secondary)]">
                   <span className="truncate">https://{host}/pair</span>
                 </div>
               </div>
@@ -311,10 +307,10 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           {activeTab === "recover" && (
             <div className="flex h-full flex-col justify-between gap-4">
               <div className="space-y-1.5">
-                <p className="text-[15px] font-medium text-[var(--ink-primary)]">
+                <p className="font-display text-base text-[var(--ink-primary)]">
                   Fix it yourself in one click.
                 </p>
-                <p className="text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
                   If something hangs or breaks, restart T3 Code, pull an update, or rewind your
                   disk.
                 </p>
@@ -333,8 +329,8 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                       type="button"
                       title={`${action.label} (${action.keyHint})`}
                       onClick={() => runRecoveryDemo(key)}
-                      className={`btn-secondary h-8 cursor-pointer px-3 text-[13px] ${
-                        isCurrent ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]"
+                      className={`h-8 cursor-pointer px-3 text-xs ${
+                        isCurrent ? "btn-primary" : "btn-secondary"
                       }`}
                     >
                       {action.label}
@@ -345,7 +341,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
 
               <div
                 aria-live="polite"
-                className="surface-well flex items-center justify-between gap-3 px-3 py-2 font-mono text-[12px]"
+                className="surface-well flex items-center justify-between gap-3 px-3 py-2 font-mono text-xs"
               >
                 <span className="truncate text-[var(--ink-secondary)]">
                   $ turbostart {activeRecovery.command} --handle {handle}
@@ -369,10 +365,10 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           {activeTab === "logins" && (
             <div className="space-y-3.5">
               <div>
-                <p className="text-[15px] font-medium text-[var(--ink-primary)]">
+                <p className="font-display text-base text-[var(--ink-primary)]">
                   Bring your own AI accounts.
                 </p>
-                <p className="mt-1 text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                <p className="mt-1 text-sm leading-relaxed text-[var(--ink-secondary)]">
                   Sign in directly on your server. No API markup, and your credentials stay on your
                   box.
                 </p>
@@ -382,10 +378,10 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 {PROVIDERS.map((provider) => (
                   <li
                     key={provider.name}
-                    className="flex items-baseline justify-between gap-3 py-2 text-[13px]"
+                    className="flex items-baseline justify-between gap-3 py-2 text-xs"
                   >
                     <span className="font-medium text-[var(--ink-primary)]">{provider.name}</span>
-                    <span className="text-[var(--ink-muted)]">{provider.plan}</span>
+                    <span className="font-mono text-[var(--ink-muted)]">{provider.plan}</span>
                   </li>
                 ))}
               </ul>
@@ -393,39 +389,33 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           )}
         </div>
 
-        <dl className="hairline-t flex flex-col justify-between bg-[var(--surface-recessed)]/35 p-5 text-[13px] sm:p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
+        <dl className="hairline-t flex flex-col justify-between bg-[var(--surface-recessed)]/40 p-5 sm:p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
           <div className="space-y-3">
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="text-[var(--ink-muted)]">Server</dt>
-              <dd className="truncate font-mono text-[12px] text-[var(--ink-primary)]">
-                {spriteName}
-              </dd>
+              <dt className="tui-label">Server</dt>
+              <dd className="truncate font-mono text-xs text-[var(--ink-primary)]">{spriteName}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="text-[var(--ink-muted)]">App</dt>
-              <dd className="text-[var(--ink-primary)]">Official T3 Code</dd>
+              <dt className="tui-label">App</dt>
+              <dd className="text-xs font-medium text-[var(--ink-primary)]">Official T3 Code</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="text-[var(--ink-muted)]">Wake</dt>
-              <dd className="font-mono text-[12px] tabular-nums text-[var(--ink-primary)]">
-                ~300 ms
-              </dd>
+              <dt className="tui-label">Wake</dt>
+              <dd className="font-mono text-xs tabular-nums text-[var(--ink-primary)]">~300 ms</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="text-[var(--ink-muted)]">Rollback</dt>
-              <dd className="font-mono text-[12px] tabular-nums text-[var(--ink-primary)]">
-                300 ms
-              </dd>
+              <dt className="tui-label">Rollback</dt>
+              <dd className="font-mono text-xs tabular-nums text-[var(--ink-primary)]">300 ms</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="text-[var(--ink-muted)]">Storage</dt>
-              <dd className="text-[var(--ink-primary)]">Private disk</dd>
+              <dt className="tui-label">Storage</dt>
+              <dd className="text-xs font-medium text-[var(--ink-primary)]">Private disk</dd>
             </div>
           </div>
 
-          <div className="hairline-t mt-4 flex items-center justify-between pt-3 text-[12px] text-[var(--ink-muted)]">
-            <span>Updates</span>
-            <span className="text-[var(--ink-primary)]">Self-managed</span>
+          <div className="hairline-t mt-4 flex items-center justify-between pt-3">
+            <span className="tui-label">Updates</span>
+            <span className="font-mono text-xs text-[var(--ink-primary)]">Self-managed</span>
           </div>
         </dl>
       </div>

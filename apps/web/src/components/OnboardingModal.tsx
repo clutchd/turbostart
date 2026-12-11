@@ -175,7 +175,7 @@ export function OnboardingModal({
 
   return (
     <div
-      className={`modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px] ${
+      className={`modal-backdrop fixed inset-0 flex items-center justify-center bg-black/40 p-4 ${
         instant ? "modal-instant" : ""
       }`}
       style={{ zIndex: "var(--z-modal)" }}
@@ -199,13 +199,10 @@ export function OnboardingModal({
       >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h2
-              id="onboarding-title"
-              className="text-[17px] leading-[1.25] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
-            >
+            <h2 id="onboarding-title" className="font-display text-lg text-[var(--ink-primary)]">
               Start your server
             </h2>
-            <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+            <p className="mt-1 text-xs text-[var(--ink-secondary)]">
               {checkoutEnabled
                 ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
                 : "Private beta. Enter an invite code to start your T3\u00A0Code server."}
@@ -217,7 +214,7 @@ export function OnboardingModal({
             onClick={onClose}
             aria-label="Close dialog (Escape)"
             title="Close (Esc)"
-            className="btn-ghost relative -mt-0.5 -mr-1 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center before:absolute before:-inset-1.5"
+            className="btn-ghost relative -mt-1 -mr-1 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center before:absolute before:-inset-1.5"
           >
             <CloseIcon />
           </button>
@@ -225,18 +222,15 @@ export function OnboardingModal({
 
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4" noValidate>
           <div>
-            <label
-              htmlFor="modal-handle"
-              className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-            >
+            <label htmlFor="modal-handle" className="tui-label block">
               Server address
             </label>
             <label
               htmlFor="modal-handle"
               data-invalid={handleError ? "true" : undefined}
-              className="input-shell mt-1.5 flex h-9 cursor-text items-center bg-[var(--surface-canvas)] px-3"
+              className="input-shell mt-1.5 flex h-9 cursor-text items-center px-3"
             >
-              <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+              <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
                 https://
               </span>
               <input
@@ -255,17 +249,17 @@ export function OnboardingModal({
                 data-1p-ignore=""
                 placeholder="clutchd"
                 aria-invalid={handleError !== null}
-                className="min-w-0 flex-1 bg-transparent font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
               />
-              <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+              <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
                 .turbostart.dev
               </span>
             </label>
             {handleError && (
               <p
                 role="alert"
-                className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-[1.4]"
-                style={{ color: "var(--danger)" }}
+                className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
+                style={{ color: "var(--danger-fg)" }}
               >
                 <span aria-hidden="true" className="font-semibold">
                   !
@@ -276,10 +270,7 @@ export function OnboardingModal({
           </div>
 
           <div>
-            <label
-              htmlFor="modal-email"
-              className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-            >
+            <label htmlFor="modal-email" className="tui-label block">
               Email
             </label>
             <input
@@ -295,13 +286,13 @@ export function OnboardingModal({
               onBlur={() => setEmailError(validateEmailValue(email))}
               placeholder="you@domain.com"
               aria-invalid={emailError !== null}
-              className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+              className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
             />
             {emailError && (
               <p
                 role="alert"
-                className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-[1.4]"
-                style={{ color: "var(--danger)" }}
+                className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
+                style={{ color: "var(--danger-fg)" }}
               >
                 <span aria-hidden="true" className="font-semibold">
                   !
@@ -316,16 +307,13 @@ export function OnboardingModal({
               <button
                 type="button"
                 onClick={() => setShowPromoField(true)}
-                className="cursor-pointer text-[12.5px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                className="cursor-pointer text-xs text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
               >
                 Have an invite code?
               </button>
             ) : (
               <div>
-                <label
-                  htmlFor="modal-promo"
-                  className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-                >
+                <label htmlFor="modal-promo" className="tui-label block">
                   Invite code
                 </label>
                 <input
@@ -342,13 +330,13 @@ export function OnboardingModal({
                   data-1p-ignore=""
                   aria-invalid={promoError !== null}
                   placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
-                  className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                  className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
                 />
                 {promoError && (
                   <p
                     role="alert"
-                    className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-[1.4]"
-                    style={{ color: "var(--danger)" }}
+                    className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
+                    style={{ color: "var(--danger-fg)" }}
                   >
                     <span aria-hidden="true" className="font-semibold">
                       !
@@ -363,8 +351,8 @@ export function OnboardingModal({
           {submitError && (
             <p
               role="alert"
-              className="surface-well flex items-start gap-2 px-3 py-2 text-[12.5px]"
-              style={{ color: "var(--danger)" }}
+              className="surface-well flex items-start gap-2 px-3 py-2 text-xs"
+              style={{ color: "var(--danger-fg)" }}
             >
               <span aria-hidden="true">!</span>
               <span>{submitError}</span>
@@ -374,20 +362,16 @@ export function OnboardingModal({
           <button
             type="submit"
             disabled={submitting}
-            className="btn-primary h-9 w-full cursor-pointer px-4 text-[13.5px] disabled:cursor-not-allowed disabled:opacity-60"
+            className="btn-primary h-9 w-full cursor-pointer px-4 text-xs disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {submitting
-              ? hasPromoCode
-                ? "Starting your server…"
-                : "Opening checkout…"
-              : hasPromoCode || !checkoutEnabled
-                ? check.ok
-                  ? `Spin up ${check.handle}.turbostart.dev`
-                  : "Spin up server"
-                : "Continue to checkout"}
+            {hasPromoCode || !checkoutEnabled
+              ? check.ok
+                ? `Spin up ${check.handle}.turbostart.dev`
+                : "Spin up server"
+              : "Continue to checkout"}
           </button>
 
-          <div className="hairline-t flex items-center justify-between pt-3.5 text-[12.5px] text-[var(--ink-muted)]">
+          <div className="hairline-t flex items-center justify-between pt-3.5 text-xs text-[var(--ink-muted)]">
             <span>Official T3 Code app</span>
             <div className="flex items-center gap-4">
               <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">

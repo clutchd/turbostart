@@ -1,6 +1,13 @@
 import { validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type AccountInfo, fetchCurrentAccount, getApiBaseUrl, isCanaryHost } from "./api.ts";
+import {
+  type AccountInfo,
+  fetchCurrentAccount,
+  getApiBaseUrl,
+  isCanaryHost,
+  prefetchDashboard,
+  readCachedAccount,
+} from "./api.ts";
 import { DashboardPage } from "./components/DashboardPage.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
 import { TurbostartMark } from "./components/Mark.tsx";
@@ -58,14 +65,14 @@ export function App() {
     document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
   const [route, setRoute] = useState<AppRoute>(() => readAppRoute());
-  const [account, setAccount] = useState<AccountInfo | null>(null);
+  const [account, setAccount] = useState<AccountInfo | null>(() => readCachedAccount());
   const [emailDeliveryConfigured, setEmailDeliveryConfigured] = useState(false);
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
   const [rawHandle, setRawHandle] = useState("");
   const [handleTouched, setHandleTouched] = useState(false);
-  const [edgeStatus, setEdgeStatus] = useState<"checking" | "online" | "offline">("checking");
+  const [edgeStatus, setEdgeStatus] = useState<"unknown" | "online" | "offline">("unknown");
   const [checkoutEnabled, setCheckoutEnabled] = useState(false);
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
@@ -91,6 +98,9 @@ export function App() {
         if (active) {
           setAccount(res.account);
           setEmailDeliveryConfigured(res.emailDeliveryConfigured);
+          if (res.account) {
+            prefetchDashboard();
+          }
         }
       })
       .catch(() => undefined);
@@ -234,10 +244,10 @@ export function App() {
       </a>
 
       <header
-        className="hairline-b sticky top-0 bg-[var(--surface-canvas)]/92 backdrop-blur-md"
+        className="hairline-b sticky top-0 bg-[var(--surface-header)]"
         style={{ zIndex: "var(--z-sticky)" }}
       >
-        <div className="mx-auto flex h-14 max-w-[940px] items-center justify-between px-5 sm:px-8">
+        <div className="mx-auto flex h-14 max-w-[1040px] items-center justify-between px-5 sm:px-8">
           <div className="flex items-center gap-2.5">
             <a
               href="/"
@@ -250,19 +260,20 @@ export function App() {
               className="flex items-center gap-2.5 text-[var(--ink-primary)] no-underline"
             >
               <TurbostartMark className="h-[18px] w-[18px]" />
-              <span className="font-mono text-[14px] font-medium tracking-[-0.02em]">
-                turbostart
-              </span>
+              <span className="font-mono text-sm font-medium tracking-[-0.02em]">turbostart</span>
             </a>
-            {canary && <span className="badge-micro uppercase tracking-[0.04em]">canary</span>}
+            {canary && <span className="badge badge-warning">Canary</span>}
           </div>
 
           <div className="flex items-center gap-3 sm:gap-4">
             {route.kind === "home" && (
-              <nav aria-label="Primary" className="hidden items-center gap-5 text-[13.5px] sm:flex">
+              <nav
+                aria-label="Primary"
+                className="hidden items-center gap-5 font-mono text-xs uppercase tracking-wider sm:flex"
+              >
                 <a
                   href="#pricing"
-                  className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                 >
                   Pricing
                 </a>
@@ -270,7 +281,7 @@ export function App() {
                   href={GITHUB_URL}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                 >
                   GitHub
                 </a>
@@ -280,12 +291,18 @@ export function App() {
             {route.kind !== "dashboard" && (
               <a
                 href={account ? "/dashboard" : "/login"}
+                onMouseEnter={() => {
+                  if (account) prefetchDashboard();
+                }}
+                onFocus={() => {
+                  if (account) prefetchDashboard();
+                }}
                 onClick={(e) => {
                   e.preventDefault();
                   if (account) goDashboard();
                   else goLogin();
                 }}
-                className="btn-secondary inline-flex h-8 items-center px-3 text-[13px] no-underline"
+                className="btn-secondary inline-flex h-8 items-center px-3 text-xs no-underline"
               >
                 {account ? "Dashboard" : "Sign in"}
               </a>
@@ -299,7 +316,7 @@ export function App() {
                 theme === "dark" ? "Switch to light theme (T)" : "Switch to dark theme (T)"
               }
               title="Toggle theme (T)"
-              className="btn-ghost relative flex h-8 w-8 cursor-pointer items-center justify-center before:absolute before:-inset-1"
+              className="btn-secondary relative flex h-8 w-8 cursor-pointer items-center justify-center before:absolute before:-inset-1"
             >
               {theme === "dark" ? (
                 <svg
@@ -333,7 +350,7 @@ export function App() {
         </div>
       </header>
 
-      <main id="main-content" className="mx-auto w-full max-w-[940px] flex-1 px-5 sm:px-8">
+      <main id="main-content" className="mx-auto w-full max-w-[1040px] flex-1 px-5 sm:px-8">
         {route.kind === "onboarding" ? (
           <OnboardingPage
             id={route.id}
@@ -390,11 +407,11 @@ export function App() {
 
             <section className="pt-14 pb-10 sm:pt-20 sm:pb-14">
               <div className="max-w-[580px]">
-                <h1 className="text-[36px] leading-[1.08] font-semibold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-[48px]">
+                <h1 className="font-display text-[36px] leading-[1.06] text-[var(--ink-primary)] sm:text-[46px]">
                   T3 Code, hosted for you.
                 </h1>
 
-                <p className="mt-4 max-w-[50ch] text-[16px] leading-[1.55] text-[var(--ink-secondary)] sm:text-[17px]">
+                <p className="mt-4 max-w-[50ch] text-[15px] leading-relaxed text-[var(--ink-secondary)] sm:text-[16px]">
                   We run your private T3 Code server in the cloud. Scan one QR code in the official
                   app, sign in with your own AI accounts, and go.
                 </p>
@@ -414,13 +431,10 @@ export function App() {
                   <div className="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-end">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="hero-handle"
-                          className="block text-[13px] font-medium text-[var(--ink-secondary)]"
-                        >
+                        <label htmlFor="hero-handle" className="tui-label block">
                           Your address
                         </label>
-                        <span className="hidden items-center gap-1.5 text-[12px] text-[var(--ink-muted)] sm:pointer-fine:inline-flex">
+                        <span className="hidden items-center gap-1.5 text-xs text-[var(--ink-muted)] sm:pointer-fine:inline-flex">
                           <kbd className="kbd">/</kbd>
                           <span>to edit</span>
                         </span>
@@ -429,9 +443,9 @@ export function App() {
                       <label
                         htmlFor="hero-handle"
                         data-invalid={showHandleError ? "true" : undefined}
-                        className="input-shell mt-1.5 flex h-11 cursor-text items-center bg-[var(--surface-elevated)] px-3.5"
+                        className="input-shell mt-1.5 flex h-10 cursor-text items-center px-3"
                       >
-                        <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
+                        <span className="select-none font-mono text-sm text-[var(--ink-muted)]">
                           https://
                         </span>
                         <input
@@ -449,9 +463,9 @@ export function App() {
                           data-1p-ignore=""
                           placeholder="clutchd"
                           aria-invalid={showHandleError}
-                          className="min-w-0 flex-1 bg-transparent font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                          className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
                         />
-                        <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
+                        <span className="select-none font-mono text-sm text-[var(--ink-muted)]">
                           .turbostart.dev
                         </span>
                       </label>
@@ -461,7 +475,7 @@ export function App() {
                       ref={heroSubmitRef}
                       type="submit"
                       title="Start hosting (G)"
-                      className="btn-primary h-11 cursor-pointer whitespace-nowrap px-5 text-[14px]"
+                      className="btn-primary h-10 cursor-pointer whitespace-nowrap px-5 text-sm"
                     >
                       Start hosting
                     </button>
@@ -538,25 +552,25 @@ export function App() {
 
             <section id="pricing" className="hairline-t py-12 sm:py-16">
               <div className="max-w-[540px]">
-                <h2 className="text-[28px] leading-[1.18] font-semibold tracking-[-0.025em] text-[var(--ink-primary)] sm:text-[32px]">
+                <h2 className="font-display text-2xl leading-tight text-[var(--ink-primary)] sm:text-3xl">
                   Simple pricing.
                 </h2>
-                <p className="mt-2 text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-                  One price per server, no token markup. Start solo or spin up teams with isolated
-                  servers per team whenever you need them.
+                <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                  One price per server, no token markup. Start solo or spin up workspaces with
+                  isolated servers per team whenever you need them.
                 </p>
               </div>
 
-              <div className="surface-card mt-8 grid overflow-hidden md:grid-cols-[0.95fr_1.05fr]">
+              <div className="surface-sharp mt-8 grid md:grid-cols-[0.95fr_1.05fr]">
                 <div className="p-6 sm:p-8">
                   <div className="flex items-baseline gap-1.5">
-                    <span className="text-[40px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
+                    <span className="font-display text-[40px] leading-none tabular-nums text-[var(--ink-primary)]">
                       $9
                     </span>
-                    <span className="text-[14px] text-[var(--ink-muted)]">/mo per server</span>
+                    <span className="tui-label">/mo per server</span>
                   </div>
 
-                  <p className="mt-3 max-w-[34ch] text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                  <p className="mt-3 max-w-[34ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
                     Cancel anytime. Add extra servers or create separate teams under the same
                     account with no plan upgrade.
                   </p>
@@ -564,29 +578,29 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setModalState({ open: true, instant: false })}
-                    className="btn-primary mt-6 h-10 w-full cursor-pointer px-4 text-[14px] sm:w-auto sm:px-5"
+                    className="btn-primary mt-6 h-10 w-full cursor-pointer px-4 text-sm sm:w-auto sm:px-5"
                   >
                     Reserve {previewHandle}.turbostart.dev
                   </button>
                 </div>
 
-                <ul className="hairline-t flex flex-col justify-center space-y-2.5 bg-[var(--surface-recessed)]/35 p-6 text-[14px] text-[var(--ink-secondary)] sm:p-8 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
+                <ul className="hairline-t flex flex-col justify-center space-y-2.5 bg-[var(--surface-recessed)]/40 p-6 text-sm text-[var(--ink-secondary)] sm:p-8 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
                   <li>
                     Your own{" "}
-                    <span className="font-mono text-[13px] text-[var(--ink-primary)]">
+                    <span className="font-mono text-xs text-[var(--ink-primary)]">
                       {previewHandle}.turbostart.dev
                     </span>{" "}
                     address
                   </li>
                   <li>Official T3&nbsp;Code iOS, Android, and desktop apps</li>
-                  <li>Spin up teams anytime with isolated VMs per team</li>
+                  <li>Spin up workspaces anytime with isolated VMs per team</li>
                   <li>Persistent disk with 300 ms rollback</li>
                   <li>One-click restart and self-managed updates</li>
                 </ul>
               </div>
 
-              <p className="mt-6 text-[13px] text-[var(--ink-muted)]">
-                Hosted T3&nbsp;Code today. OpenCode and more headless agent tools next.
+              <p className="tui-label mt-6">
+                Hosted T3 Code today · OpenCode and more headless agent tools next
               </p>
             </section>
           </>
@@ -597,33 +611,19 @@ export function App() {
         className="hairline-t mt-6"
         style={{ paddingBottom: "max(2rem, env(safe-area-inset-bottom))" }}
       >
-        <div className="mx-auto max-w-[940px] px-5 pt-8 sm:px-8">
+        <div className="mx-auto max-w-[1040px] px-5 pt-8 sm:px-8">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-            <div className="flex flex-wrap items-center gap-2.5 text-[13px] text-[var(--ink-secondary)]">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
               <TurbostartMark className="h-4 w-4" />
               <span className="font-mono font-medium text-[var(--ink-primary)]">turbostart</span>
               <span className="text-[var(--ink-muted)]">by Clutchd, LLC</span>
-              <span aria-hidden="true" className="text-[var(--border-strong)]">
-                ·
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-[var(--ink-muted)]">
+              {edgeStatus !== "unknown" && (
                 <span
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{
-                    backgroundColor:
-                      edgeStatus === "online"
-                        ? "var(--signal)"
-                        : edgeStatus === "offline"
-                          ? "var(--danger)"
-                          : "var(--ink-muted)",
-                  }}
-                />
-                {edgeStatus === "online"
-                  ? "All systems online"
-                  : edgeStatus === "offline"
-                    ? "Status unavailable"
-                    : "Checking status…"}
-              </span>
+                  className={`badge ${edgeStatus === "online" ? "badge-success" : "badge-error"}`}
+                >
+                  {edgeStatus === "online" ? "All systems online" : "Status unavailable"}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-5 text-[13px]">

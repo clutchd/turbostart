@@ -15,11 +15,13 @@ import {
   fetchDashboard,
   logoutAccount,
   openBillingPortal,
+  readCachedDashboard,
   removeTeamMember,
   runServerAction,
   spinDownServer,
   updateTeamMemberRole,
   updateTeamSettings,
+  writeCachedDashboard,
 } from "../api.ts";
 import { isEditableTarget } from "../keyboard.ts";
 import {
@@ -119,24 +121,44 @@ function suggestHandleFromEmail(email: string): string {
   return cleaned.length >= 3 ? cleaned.slice(0, 24) : "";
 }
 
+function ServerStatusBadge({ status }: { readonly status: string }) {
+  if (status === "running") {
+    return <span className="badge badge-success">Running</span>;
+  }
+  if (status === "sleeping") {
+    return <span className="badge">Sleeping</span>;
+  }
+  if (status === "error") {
+    return <span className="badge badge-error">Error</span>;
+  }
+  return <span className="badge badge-warning">Provisioning</span>;
+}
+
+function MemberRoleBadge({ role }: { readonly role: DashboardMember["role"] }) {
+  const tone = role === "owner" ? "badge-success" : role === "admin" ? "badge-info" : "";
+  return <span className={`badge ${tone}`}>{role}</span>;
+}
+
 function ActivityBars24h({ series }: { readonly series: ReadonlyArray<ServerUsagePoint> }) {
   if (series.length === 0) return null;
   const maxCpu = Math.max(1, ...series.map((p) => p.cpuSeconds));
   const totalCpu = series.reduce((acc, p) => acc + p.cpuSeconds, 0);
   const width = 480;
-  const height = 44;
+  const height = 40;
   const gap = 3;
   const barWidth = Math.max(4, (width - gap * (series.length - 1)) / series.length);
 
   return (
     <div className="hairline-t col-span-2 pt-3 sm:col-span-4">
-      <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
-        <span>24h compute activity</span>
-        <span>{totalCpu.toFixed(1)} CPU-s</span>
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span className="tui-label">24h compute activity</span>
+        <span className="font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
+          {totalCpu.toFixed(1)} CPU-s
+        </span>
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="h-[44px] w-full overflow-visible"
+        className="h-[40px] w-full overflow-visible"
         role="img"
         aria-label="24-hour compute activity"
       >
@@ -155,9 +177,9 @@ function ActivityBars24h({ series }: { readonly series: ReadonlyArray<ServerUsag
               y={y}
               width={barWidth}
               height={barHeight}
-              rx={2}
+              rx={0}
               fill={point.cpuSeconds > 0 ? "var(--signal)" : "var(--border-subtle)"}
-              fillOpacity={point.cpuSeconds > 0 ? 0.85 : 0.65}
+              fillOpacity={point.cpuSeconds > 0 ? 0.9 : 0.7}
             >
               <title>{`${labelTime}: ${point.cpuSeconds} CPU-s`}</title>
             </rect>
@@ -173,9 +195,13 @@ export function DashboardPage({
   onSignedOut,
   onOpenOnboarding,
 }: DashboardPageProps) {
-  const [data, setData] = useState<DashboardPayload | null>(null);
+  // Hydrate synchronously from session cache so dashboard renders at 0ms with zero loading flash.
+  const [data, setData] = useState<DashboardPayload | null>(() => readCachedDashboard());
+  const [showColdLoading, setShowColdLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedTeamSlug, setSelectedTeamSlug] = useState<string>("");
+  const [selectedTeamSlug, setSelectedTeamSlug] = useState<string>(
+    () => readCachedDashboard()?.teams[0]?.slug ?? "",
+  );
   const [activeTab, setActiveTab] = useState<"servers" | "team">("servers");
   const [banner, setBanner] = useState<{ readonly ok: boolean; readonly text: string } | null>(
     null,
@@ -202,9 +228,7 @@ export function DashboardPage({
 
   const [spinDownTarget, setSpinDownTarget] = useState<DashboardServer | null>(null);
   const [deleteTeamOpen, setDeleteTeamOpen] = useState(false);
-  const [deleteTeamBusy, setDeleteTeamBusy] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
-  const [renameBusy, setRenameBusy] = useState(false);
 
   // Per-server row state
   const [openMenuHandle, setOpenMenuHandle] = useState<string | null>(null);
@@ -236,10 +260,18 @@ export function DashboardPage({
     readonly shareText: string;
   } | null>(null);
   const [openMemberMenuId, setOpenMemberMenuId] = useState<string | null>(null);
-  const [policyBusy, setPolicyBusy] = useState(false);
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const handledConnectParamRef = useRef<string | null>(null);
+
+  const updateDashboard = useCallback((updater: (prev: DashboardPayload) => DashboardPayload) => {
+    setData((prev) => {
+      if (!prev) return prev;
+      const next = updater(prev);
+      writeCachedDashboard(next);
+      return next;
+    });
+  }, []);
 
   const reload = useCallback(async () => {
     try {
@@ -262,6 +294,13 @@ export function DashboardPage({
     void reload();
   }, [reload]);
 
+  // Only reveal subtle text indicator on cold cache if network exceeds 180ms.
+  useEffect(() => {
+    if (data || loadError) return;
+    const timer = window.setTimeout(() => setShowColdLoading(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [data, loadError]);
+
   // Handle return from Stripe Checkout (?checkout=success&session_id=... or ?canceled=1).
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -270,7 +309,7 @@ export function DashboardPage({
     const canceled = params.get("canceled");
     if (checkout === "success" && sessionId) {
       window.history.replaceState({}, "", "/dashboard");
-      setBanner({ ok: true, text: "Payment confirmed. Spinning up your servers…" });
+      setBanner({ ok: true, text: "Payment confirmed. Spinning up your servers." });
       void completeCheckout(sessionId)
         .then(async (res) => {
           if (res.teamSlug) setSelectedTeamSlug(res.teamSlug);
@@ -297,7 +336,7 @@ export function DashboardPage({
 
   useEffect(() => {
     if (!copiedKey) return;
-    const t = window.setTimeout(() => setCopiedKey(null), 1500);
+    const t = window.setTimeout(() => setCopiedKey(null), 1400);
     return () => window.clearTimeout(t);
   }, [copiedKey]);
 
@@ -427,9 +466,13 @@ export function DashboardPage({
       const created = await createTeam(trimmed, { membersCanProvision: newTeamSelfServe });
       setNewTeamName("");
       setNewTeamOpen(false);
-      await reload();
+      updateDashboard((prev) => ({
+        ...prev,
+        teams: [...prev.teams, created],
+      }));
       setSelectedTeamSlug(created.slug);
       setActiveTab("servers");
+      void reload();
     } catch (err) {
       setTeamError(err instanceof Error ? err.message : "Could not create team.");
     } finally {
@@ -503,7 +546,7 @@ export function DashboardPage({
           shareText: res.shareText,
           prorationDetail: res.proration?.detail,
         });
-        await reload();
+        void reload();
         return;
       }
 
@@ -511,9 +554,9 @@ export function DashboardPage({
       if (prepared.length > 1) {
         setBanner({
           ok: true,
-          text: `Provisioning ${prepared.length} servers (${prepared.map((p) => p.handle).join(", ")}). They will appear live in ~8 seconds.`,
+          text: `Provisioning ${prepared.length} servers (${prepared.map((p) => p.handle).join(", ")}).`,
         });
-        await reload();
+        void reload();
         return;
       }
       onOpenOnboarding({ id: res.onboardingId, token: res.accessToken });
@@ -537,6 +580,19 @@ export function DashboardPage({
     setOpenMenuHandle(null);
     setBusyMap((prev) => ({ ...prev, [handle]: action }));
     setRowNotice((prev) => ({ ...prev, [handle]: undefined }));
+
+    // Optimistic state flip for pause / wake / ownership transfer so UI reacts immediately.
+    if (action === "start" || action === "suspend") {
+      const nextStatus = action === "start" ? "running" : "sleeping";
+      updateDashboard((prev) => ({
+        ...prev,
+        teams: prev.teams.map((t) => ({
+          ...t,
+          servers: t.servers.map((s) => (s.handle === handle ? { ...s, status: nextStatus } : s)),
+        })),
+      }));
+    }
+
     try {
       const result = await runServerAction(handle, action, {
         recipientEmail: options?.recipientEmail,
@@ -557,18 +613,33 @@ export function DashboardPage({
       }
       if (result.invite) {
         setInviteMap((prev) => ({ ...prev, [handle]: result.invite }));
+        if (result.invite.transferred) {
+          const nextOwner = result.invite.recipientEmail;
+          updateDashboard((prev) => ({
+            ...prev,
+            teams: prev.teams.map((t) => ({
+              ...t,
+              servers: t.servers.map((s) =>
+                s.handle === handle ? { ...s, ownerEmail: nextOwner } : s,
+              ),
+            })),
+          }));
+        }
       }
       if (result.metrics) {
         setMetricsMap((prev) => ({ ...prev, [handle]: result.metrics }));
       }
       if (result.t3Version || result.status || result.invite?.transferred) {
-        await reload();
+        void reload();
       }
     } catch (err) {
       setRowNotice((prev) => ({
         ...prev,
         [handle]: { ok: false, text: err instanceof Error ? err.message : "Action failed." },
       }));
+      if (action === "start" || action === "suspend") {
+        void reload();
+      }
     } finally {
       setBusyMap((prev) => ({ ...prev, [handle]: undefined }));
     }
@@ -622,103 +693,104 @@ export function DashboardPage({
 
   async function handleConfirmSpinDown() {
     if (!spinDownTarget) return;
-    const handle = spinDownTarget.handle;
+    const target = spinDownTarget;
+    const handle = target.handle;
     if (busyMap[handle]) return;
+
+    // Close modal & remove row optimistically so spin-down feels instant.
+    setSpinDownTarget(null);
     setBusyMap((prev) => ({ ...prev, [handle]: "delete" }));
+    updateDashboard((prev) => ({
+      ...prev,
+      teams: prev.teams.map((t) => ({
+        ...t,
+        servers: t.servers.filter((s) => s.handle !== handle),
+      })),
+    }));
+
     try {
       const result = await spinDownServer(handle);
-      setSpinDownTarget(null);
       setBanner({
         ok: true,
         text: `Spun down ${result.handle}.turbostart.dev. ${result.proration.detail}`,
       });
-      await reload();
+      void reload();
     } catch (err) {
       setBanner({
         ok: false,
         text: err instanceof Error ? err.message : "Could not spin down server.",
       });
-      setSpinDownTarget(null);
+      void reload();
     } finally {
       setBusyMap((prev) => ({ ...prev, [handle]: undefined }));
     }
   }
 
   async function handleSetProvisioningPolicy(nextValue: boolean) {
-    if (!activeTeam || !isTeamAdmin || policyBusy || activeTeam.membersCanProvision === nextValue) {
+    if (!activeTeam || !isTeamAdmin || activeTeam.membersCanProvision === nextValue) {
       return;
     }
-    setPolicyBusy(true);
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            teams: prev.teams.map((t) =>
-              t.slug === activeTeam.slug
-                ? { ...t, membersCanProvision: nextValue, canProvision: true }
-                : t,
-            ),
-          }
-        : prev,
-    );
+    const slug = activeTeam.slug;
+    updateDashboard((prev) => ({
+      ...prev,
+      teams: prev.teams.map((t) =>
+        t.slug === slug ? { ...t, membersCanProvision: nextValue, canProvision: true } : t,
+      ),
+    }));
     try {
-      await updateTeamSettings(activeTeam.slug, { membersCanProvision: nextValue });
-      setBanner({
-        ok: true,
-        text: nextValue
-          ? "Updated policy: team members can now spin up their own servers."
-          : "Updated policy: only owners and admins can spin up new servers.",
-      });
+      await updateTeamSettings(slug, { membersCanProvision: nextValue });
     } catch (err) {
       setBanner({
         ok: false,
         text: err instanceof Error ? err.message : "Could not update team policy.",
       });
-      await reload();
-    } finally {
-      setPolicyBusy(false);
+      void reload();
     }
   }
 
   async function handleRenameTeam(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!activeTeam || !isTeamAdmin || renameBusy) return;
+    if (!activeTeam || !isTeamAdmin) return;
     const trimmed = renameDraft.trim();
     if (trimmed.length < 2 || trimmed === activeTeam.name) return;
-    setRenameBusy(true);
+    const slug = activeTeam.slug;
+    updateDashboard((prev) => ({
+      ...prev,
+      teams: prev.teams.map((t) => (t.slug === slug ? { ...t, name: trimmed } : t)),
+    }));
     try {
-      await updateTeamSettings(activeTeam.slug, { name: trimmed });
-      setBanner({ ok: true, text: `Renamed team to ${trimmed}.` });
-      await reload();
+      await updateTeamSettings(slug, { name: trimmed });
+      setBanner({ ok: true, text: `Renamed workspace to ${trimmed}.` });
     } catch (err) {
       setBanner({
         ok: false,
-        text: err instanceof Error ? err.message : "Could not rename team.",
+        text: err instanceof Error ? err.message : "Could not rename workspace.",
       });
-    } finally {
-      setRenameBusy(false);
+      void reload();
     }
   }
 
   async function handleConfirmDeleteTeam() {
-    if (!activeTeam || !isTeamOwner || deleteTeamBusy) return;
-    setDeleteTeamBusy(true);
+    if (!activeTeam || !isTeamOwner) return;
+    const deletedSlug = activeTeam.slug;
+    const deletedName = activeTeam.name;
+    setDeleteTeamOpen(false);
+    setActiveTab("servers");
+    updateDashboard((prev) => {
+      const remaining = prev.teams.filter((t) => t.slug !== deletedSlug);
+      setSelectedTeamSlug(remaining[0]?.slug ?? "");
+      return { ...prev, teams: remaining };
+    });
     try {
-      const deletedName = activeTeam.name;
-      await deleteTeam(activeTeam.slug);
-      setDeleteTeamOpen(false);
-      setActiveTab("servers");
-      setSelectedTeamSlug("");
-      setBanner({ ok: true, text: `Deleted team "${deletedName}".` });
-      await reload();
+      await deleteTeam(deletedSlug);
+      setBanner({ ok: true, text: `Deleted workspace "${deletedName}".` });
+      void reload();
     } catch (err) {
-      setDeleteTeamOpen(false);
       setBanner({
         ok: false,
-        text: err instanceof Error ? err.message : "Could not delete team.",
+        text: err instanceof Error ? err.message : "Could not delete workspace.",
       });
-    } finally {
-      setDeleteTeamBusy(false);
+      void reload();
     }
   }
 
@@ -741,7 +813,20 @@ export function DashboardPage({
         emailError: res.emailError,
         shareText: res.shareText,
       });
-      await reload();
+      updateDashboard((prev) => ({
+        ...prev,
+        teams: prev.teams.map((t) =>
+          t.slug === activeTeam.slug
+            ? {
+                ...t,
+                members: t.members.some((m) => m.email === res.member.email)
+                  ? t.members.map((m) => (m.email === res.member.email ? res.member : m))
+                  : [...t.members, res.member],
+              }
+            : t,
+        ),
+      }));
+      void reload();
     } catch (err) {
       setBanner({
         ok: false,
@@ -755,30 +840,47 @@ export function DashboardPage({
   async function handleChangeMemberRole(member: DashboardMember, nextRole: "admin" | "member") {
     if (!activeTeam) return;
     setOpenMemberMenuId(null);
+    const slug = activeTeam.slug;
+    updateDashboard((prev) => ({
+      ...prev,
+      teams: prev.teams.map((t) =>
+        t.slug === slug
+          ? {
+              ...t,
+              members: t.members.map((m) => (m.id === member.id ? { ...m, role: nextRole } : m)),
+            }
+          : t,
+      ),
+    }));
     try {
-      await updateTeamMemberRole(activeTeam.slug, member.id, nextRole);
-      setBanner({ ok: true, text: `Updated ${member.email} to ${nextRole}.` });
-      await reload();
+      await updateTeamMemberRole(slug, member.id, nextRole);
     } catch (err) {
       setBanner({
         ok: false,
         text: err instanceof Error ? err.message : "Could not update member role.",
       });
+      void reload();
     }
   }
 
   async function handleRemoveMember(member: DashboardMember) {
     if (!activeTeam) return;
     setOpenMemberMenuId(null);
+    const slug = activeTeam.slug;
+    updateDashboard((prev) => ({
+      ...prev,
+      teams: prev.teams.map((t) =>
+        t.slug === slug ? { ...t, members: t.members.filter((m) => m.id !== member.id) } : t,
+      ),
+    }));
     try {
-      await removeTeamMember(activeTeam.slug, member.id);
-      setBanner({ ok: true, text: `Removed ${member.email} from ${activeTeam.name}.` });
-      await reload();
+      await removeTeamMember(slug, member.id);
     } catch (err) {
       setBanner({
         ok: false,
         text: err instanceof Error ? err.message : "Could not remove member.",
       });
+      void reload();
     }
   }
 
@@ -805,24 +907,27 @@ export function DashboardPage({
   }
 
   if (!data && !loadError) {
+    if (!showColdLoading) return null;
     return (
-      <section className="pt-10 pb-16 sm:pt-12">
-        <div className="surface-card flex h-[72px] items-center gap-3 px-6">
-          <span className="spinner-ring shrink-0" aria-hidden="true" />
-          <span className="text-[14px] text-[var(--ink-secondary)]">Loading workspace…</span>
-        </div>
+      <section className="flex min-h-[40vh] items-center justify-center py-16">
+        <p aria-live="polite" className="tui-label inline-flex items-center">
+          Loading workspace
+          <span aria-hidden="true" className="inline-block w-[3ch] text-left">
+            <span className="loading-dots-text" />
+          </span>
+        </p>
       </section>
     );
   }
 
   if (loadError || !data || !activeTeam) {
     return (
-      <section className="pt-10 pb-16 sm:pt-12">
+      <section className="py-12">
         <div className="surface-card p-6">
-          <h1 className="text-[19px] font-semibold text-[var(--ink-primary)]">
-            Could not load dashboard.
+          <h1 className="font-display text-xl text-[var(--ink-primary)]">
+            Could not load dashboard
           </h1>
-          <p className="mt-2 text-[14px] text-[var(--ink-secondary)]">
+          <p className="mt-2 text-sm text-[var(--ink-secondary)]">
             {loadError ?? "No workspace found."}
           </p>
         </div>
@@ -836,13 +941,13 @@ export function DashboardPage({
   const otherMembers = activeTeam.members.filter((m) => m.email !== data.account.email);
 
   return (
-    <section ref={menuContainerRef} className="pt-8 pb-16 sm:pt-10">
-      {/* Workspace switcher & account strip */}
+    <section ref={menuContainerRef} className="pt-7 pb-16 sm:pt-8">
+      {/* Top workspace switcher + account strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
-            aria-label="Teams"
+            aria-label="Workspaces"
             className="segmented inline-flex flex-wrap items-center gap-0.5"
           >
             {data.teams.map((team) => {
@@ -858,10 +963,10 @@ export function DashboardPage({
                     setBanner(null);
                     setMemberInviteShare(null);
                   }}
-                  className={`h-7 cursor-pointer rounded-[var(--r-micro)] px-2.5 text-[13px] font-medium transition-[color,background-color] duration-150 ${
+                  className={`h-7 cursor-pointer px-2.5 text-[13px] font-medium ${
                     selected
                       ? "tab-active"
-                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
                   {team.name}
@@ -882,87 +987,61 @@ export function DashboardPage({
               setNewTeamOpen(true);
             }}
             aria-label="Create new team"
-            title="New team"
+            title="New workspace"
             className="btn-secondary flex h-8 w-8 cursor-pointer items-center justify-center"
           >
             <PlusIcon />
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <span className="hidden font-mono text-[12px] text-[var(--ink-muted)] sm:inline">
+        <div className="flex items-center gap-2">
+          <span className="hidden font-mono text-xs text-[var(--ink-muted)] sm:inline">
             {data.account.email}
           </span>
           <button
             type="button"
             disabled={billingBusy}
             onClick={() => void handleBillingPortal()}
-            className="btn-ghost inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-[13px] disabled:opacity-60"
+            className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs disabled:opacity-60"
           >
-            <CreditCardIcon />
-            <span>{billingBusy ? "Opening…" : "Billing"}</span>
+            <CreditCardIcon className="h-3.5 w-3.5" />
+            <span>Billing</span>
           </button>
           <button
             type="button"
             onClick={() => void handleSignOut()}
             aria-label="Sign out"
             title="Sign out"
-            className="btn-ghost flex h-8 w-8 cursor-pointer items-center justify-center"
+            className="btn-secondary flex h-8 w-8 cursor-pointer items-center justify-center"
           >
-            <LogOutIcon />
+            <LogOutIcon className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Team header + single primary CTA */}
+      {/* Formbro-style page header: Manrope bold H1 + Geist Mono uppercase subheading */}
       <div className="mt-7 flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-[24px] leading-[1.15] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
+          <h1 className="font-display text-2xl leading-tight text-[var(--ink-primary)]">
             {activeTeam.name}
           </h1>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] tabular-nums text-[var(--ink-secondary)]">
-            <span>
+          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            <p className="tui-label tabular-nums">
               {activeTeam.servers.length === 0
-                ? "No servers yet"
-                : `${activeTeam.servers.length} ${activeTeam.servers.length === 1 ? "server" : "servers"}`}
-            </span>
-            {activeTeam.servers.length > 0 && (
-              <>
-                <span aria-hidden="true" className="text-[var(--border-strong)]">
-                  ·
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{
-                      backgroundColor: runningCount > 0 ? "var(--signal)" : "var(--ink-muted)",
-                    }}
-                  />
-                  {runningCount} running
-                  {sleepingCount > 0 ? `, ${sleepingCount} sleeping` : ""}
-                </span>
-                <span aria-hidden="true" className="text-[var(--border-strong)]">
-                  ·
-                </span>
-                <span className="font-mono text-[12px] text-[var(--ink-muted)]">
-                  ${monthlyTotal}/mo
-                </span>
-              </>
-            )}
-            <span aria-hidden="true" className="text-[var(--border-strong)]">
-              ·
-            </span>
+                ? "0 servers"
+                : `${activeTeam.servers.length} ${activeTeam.servers.length === 1 ? "server" : "servers"} · ${runningCount} running${sleepingCount > 0 ? ` · ${sleepingCount} sleeping` : ""} · $${monthlyTotal}/mo`}
+            </p>
             {isTeamAdmin ? (
               <button
                 type="button"
                 onClick={() => setActiveTab("team")}
                 title="Change team provisioning policy"
-                className="badge-micro cursor-pointer transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                className="chip-interactive !py-0 !text-[10px] font-mono uppercase tracking-wider"
               >
                 {activeTeam.membersCanProvision ? "Members self-serve" : "Admin-provisioned"}
               </button>
             ) : (
-              <span className="text-[var(--ink-muted)]">
+              <span className="badge">
                 {activeTeam.membersCanProvision ? "Members self-serve" : "Admin-provisioned"}
               </span>
             )}
@@ -973,85 +1052,80 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => openNewServerModal()}
-            className="btn-primary inline-flex h-9 cursor-pointer items-center gap-2 px-3.5 text-[13px]"
+            className="btn-primary inline-flex h-9 cursor-pointer items-center gap-2 px-3.5 text-sm"
           >
             <PlusIcon />
             <span>New server</span>
-            <kbd className="hidden rounded-[var(--r-micro)] bg-white/15 px-1.5 py-0.5 font-mono text-[10px] leading-none pointer-fine:inline-block">
+            <kbd className="hidden border border-white/25 bg-white/10 px-1 font-mono text-[10px] leading-4 pointer-fine:inline-block">
               N
             </kbd>
           </button>
         ) : (
-          <span className="surface-well px-3 py-1.5 text-[12px] text-[var(--ink-muted)]">
-            Ask a team admin to spin up a server
-          </span>
+          <span className="badge">Ask a team admin to spin up a server</span>
         )}
       </div>
 
-      {/* Sub-navigation: Servers / Team */}
-      <div className="hairline-b mt-6 flex items-center gap-5">
+      {/* Sub-navigation: Servers / Team & settings */}
+      <div className="hairline-b mt-6 flex items-center gap-6">
         <button
           type="button"
           onClick={() => setActiveTab("servers")}
-          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-[13px] font-medium transition-[color,border-color] duration-150 ${
+          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-xs font-mono uppercase tracking-wider ${
             activeTab === "servers"
-              ? "border-[var(--ink-primary)] text-[var(--ink-primary)]"
+              ? "border-[var(--ink-primary)] text-[var(--ink-primary)] font-medium"
               : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
           }`}
         >
           <ServerIcon className="h-3.5 w-3.5" />
           <span>Servers</span>
-          <span className="font-mono text-[11px] tabular-nums opacity-65">
-            {activeTeam.servers.length}
-          </span>
+          <span className="tabular-nums opacity-60">{activeTeam.servers.length}</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab("team")}
-          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-[13px] font-medium transition-[color,border-color] duration-150 ${
+          className={`relative -mb-px inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-xs font-mono uppercase tracking-wider ${
             activeTab === "team"
-              ? "border-[var(--ink-primary)] text-[var(--ink-primary)]"
+              ? "border-[var(--ink-primary)] text-[var(--ink-primary)] font-medium"
               : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
           }`}
         >
           <UsersIcon className="h-3.5 w-3.5" />
           <span>Team &amp; settings</span>
-          <span className="font-mono text-[11px] tabular-nums opacity-65">
-            {activeTeam.members.length}
-          </span>
+          <span className="tabular-nums opacity-60">{activeTeam.members.length}</span>
         </button>
       </div>
 
       {banner && (
         <div
           role="status"
-          className="surface-well mt-4 flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]"
-          style={{ color: banner.ok ? "var(--ink-primary)" : "var(--danger)" }}
+          className="surface-well mt-4 flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
+          style={{ color: banner.ok ? "var(--ink-primary)" : "var(--danger-fg)" }}
         >
           <span>{banner.text}</span>
           <button
             type="button"
             onClick={() => setBanner(null)}
             aria-label="Dismiss message"
-            className="btn-ghost flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center"
+            className="btn-ghost flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center"
           >
             <CloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
 
-      {/* SERVERS VIEW */}
+      {/* SERVERS VIEW: Formbro sharp bordered stacked list */}
       {activeTab === "servers" && (
-        <div className="mt-5">
+        <div className="mt-6">
           {activeTeam.servers.length === 0 ? (
-            <div className="surface-card flex flex-col items-center justify-center px-6 py-12 text-center">
-              <p className="text-[15px] font-medium text-[var(--ink-primary)]">
-                No servers in {activeTeam.name} yet.
-              </p>
-              <p className="mt-1.5 max-w-[42ch] text-[13px] text-[var(--ink-secondary)]">
+            <div className="surface-sharp flex flex-col items-center justify-center px-6 py-14 text-center">
+              <div className="icon-box-dashed h-9 w-9">
+                <ServerIcon className="h-4 w-4" />
+              </div>
+              <p className="tui-label mt-3 text-[var(--ink-primary)]">No servers yet</p>
+              <p className="mt-1 max-w-[42ch] text-xs text-[var(--ink-muted)]">
                 {activeTeam.canProvision
-                  ? "Spin up an isolated T3 Code server for yourself or send one directly to a teammate in under 10 seconds."
+                  ? "Spin up an isolated T3 Code server for yourself or send one directly to a teammate."
                   : "When a team admin assigns a server to you, it will appear right here."}
               </p>
               {activeTeam.canProvision && (
@@ -1059,7 +1133,7 @@ export function DashboardPage({
                   <button
                     type="button"
                     onClick={() => openNewServerModal({ mode: "self" })}
-                    className="btn-primary inline-flex h-9 cursor-pointer items-center gap-1.5 px-3.5 text-[13px]"
+                    className="btn-primary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs"
                   >
                     <PlusIcon />
                     <span>Spin up a server</span>
@@ -1068,7 +1142,7 @@ export function DashboardPage({
                     <button
                       type="button"
                       onClick={() => openNewServerModal({ mode: "teammate" })}
-                      className="btn-secondary inline-flex h-9 cursor-pointer items-center gap-1.5 px-3.5 text-[13px]"
+                      className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs"
                     >
                       <SendIcon className="h-3.5 w-3.5" />
                       <span>Send to a teammate</span>
@@ -1078,15 +1152,8 @@ export function DashboardPage({
               )}
             </div>
           ) : (
-            <div className="surface-card">
-              {/* Crisp column header */}
-              <div className="hairline-b hidden grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)_auto] items-center gap-4 rounded-t-[var(--r-panel)] bg-[var(--surface-recessed)]/55 px-5 py-2 font-mono text-[11px] uppercase tracking-[0.04em] text-[var(--ink-muted)] md:grid">
-                <span>Server</span>
-                <span>Assigned to</span>
-                <span className="text-right">Actions</span>
-              </div>
-
-              {activeTeam.servers.map((server, idx) => {
+            <div>
+              {activeTeam.servers.map((server) => {
                 const busy = busyMap[server.handle];
                 const notice = rowNotice[server.handle];
                 const drawer = drawerByHandle[server.handle];
@@ -1105,99 +1172,85 @@ export function DashboardPage({
                   assignedEmail.toLowerCase() === data.account.email.toLowerCase();
 
                 return (
-                  <div key={server.id} className={idx > 0 ? "hairline-t" : ""}>
-                    <div className="grid grid-cols-1 gap-3 px-4 py-3.5 sm:px-5 md:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)_auto] md:items-center md:gap-4">
-                      {/* Column 1: status, address, specs */}
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span
-                            title={
-                              isRunning
-                                ? "Running"
-                                : isSleeping
-                                  ? "Sleeping (auto-wakes on connect)"
-                                  : server.status
-                            }
-                            className="inline-block h-2 w-2 shrink-0 rounded-full"
-                            style={{
-                              backgroundColor: isRunning
-                                ? "var(--signal)"
-                                : server.status === "error"
-                                  ? "var(--danger)"
-                                  : "transparent",
-                              boxShadow:
-                                !isRunning && server.status !== "error"
-                                  ? "inset 0 0 0 1.5px var(--ink-muted)"
-                                  : undefined,
-                            }}
-                          />
-                          <span className="truncate font-mono text-[13.5px] font-medium text-[var(--ink-primary)]">
-                            {server.handle}.turbostart.dev
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => copyText(`url-${server.handle}`, server.publicUrl)}
-                            aria-label={`Copy ${server.publicUrl}`}
-                            title="Copy URL"
-                            className="btn-ghost flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)]"
-                          >
-                            {copiedKey === `url-${server.handle}` ? (
-                              <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
-                            ) : (
-                              <CopyIcon className="h-3 w-3" />
-                            )}
-                          </button>
+                  <div
+                    key={server.id}
+                    className="border border-b-0 border-[var(--border-subtle)] bg-[var(--surface-elevated)] last:border-b"
+                  >
+                    <div className="grid grid-cols-1 gap-4 px-5 py-4 md:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)_minmax(7rem,0.5fr)_auto] md:items-center">
+                      {/* Identity: sharp square icon box + handle + sharp status badge */}
+                      <div className="flex min-w-0 items-center gap-3">
+                        <div className="icon-box h-9 w-9 shrink-0">
+                          <ServerIcon className="h-4 w-4" />
                         </div>
-
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4 text-[12px] tabular-nums text-[var(--ink-muted)]">
-                          {isLive ? (
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate font-mono text-sm font-medium text-[var(--ink-primary)]">
+                              {server.handle}.turbostart.dev
+                            </span>
+                            <ServerStatusBadge status={server.status} />
                             <button
                               type="button"
-                              onClick={() => toggleServerDrawer(server, "metrics")}
-                              className="cursor-pointer bg-transparent p-0 text-left text-[12px] text-[var(--ink-muted)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                              onClick={() => copyText(`url-${server.handle}`, server.publicUrl)}
+                              aria-label={`Copy ${server.publicUrl}`}
+                              title="Copy URL"
+                              className="btn-ghost flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center"
                             >
-                              {isRunning ? "Running" : "Sleeping"} · {specsLabel}
-                              {server.t3Version ? ` · ${server.t3Version}` : ""}
+                              {copiedKey === `url-${server.handle}` ? (
+                                <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
+                              ) : (
+                                <CopyIcon className="h-3 w-3" />
+                              )}
                             </button>
-                          ) : (
-                            <span>
-                              {server.status === "error" ? "Setup failed" : "Provisioning…"} ·{" "}
-                              {specsLabel}
-                            </span>
-                          )}
+                          </div>
+                          <p className="mt-0.5 truncate font-mono text-xs text-[var(--ink-muted)]">
+                            {server.t3Version ?? "official t3"}
+                          </p>
                         </div>
                       </div>
 
-                      {/* Column 2: Assigned user (always visible, clickable for admins to reassign/send) */}
-                      <div className="flex min-w-0 items-center gap-1.5 pl-4 md:pl-0">
-                        <span className="text-[11.5px] text-[var(--ink-muted)] md:hidden">
-                          Assigned:
-                        </span>
-                        {isLive && isTeamAdmin ? (
+                      {/* Metric 1: Assigned to (always visible!) */}
+                      <div className="min-w-0">
+                        <p className="tui-label">Assigned to</p>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          {isLive && isTeamAdmin ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleServerDrawer(server, "send")}
+                              title="Reassign or email sign-in link"
+                              className="truncate cursor-pointer bg-transparent p-0 font-mono text-xs font-medium text-[var(--ink-primary)] underline-offset-4 hover:underline"
+                            >
+                              {assignedEmail}
+                            </button>
+                          ) : (
+                            <span className="truncate font-mono text-xs font-medium text-[var(--ink-primary)]">
+                              {assignedEmail}
+                            </span>
+                          )}
+                          {isAssignedToMe && <span className="badge">You</span>}
+                        </div>
+                      </div>
+
+                      {/* Metric 2: Compute specs (click to inspect live metrics) */}
+                      <div className="min-w-0">
+                        <p className="tui-label">Compute</p>
+                        {isLive ? (
                           <button
                             type="button"
-                            onClick={() => toggleServerDrawer(server, "send")}
-                            title="Reassign or email invite"
-                            className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1.5 py-0.5 text-left transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+                            onClick={() => toggleServerDrawer(server, "metrics")}
+                            className="mt-1 block truncate cursor-pointer bg-transparent p-0 font-mono text-xs font-medium tabular-nums text-[var(--ink-primary)] underline-offset-4 hover:underline"
                           >
-                            <span className="truncate font-mono text-[12.5px] text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)]">
-                              {assignedEmail}
-                            </span>
-                            {isAssignedToMe && <span className="badge-micro shrink-0">you</span>}
+                            {specsLabel}
                           </button>
                         ) : (
-                          <span className="inline-flex max-w-full items-center gap-1.5">
-                            <span className="truncate font-mono text-[12.5px] text-[var(--ink-secondary)]">
-                              {assignedEmail}
-                            </span>
-                            {isAssignedToMe && <span className="badge-micro shrink-0">you</span>}
-                          </span>
+                          <p className="mt-1 truncate font-mono text-xs tabular-nums text-[var(--ink-muted)]">
+                            {specsLabel}
+                          </p>
                         )}
                       </div>
 
-                      {/* Column 3: clean 4-control action cluster */}
+                      {/* Actions */}
                       {!isLive && server.onboardingId && server.onboardingToken ? (
-                        <div className="flex items-center justify-end gap-2 pl-4 md:pl-0">
+                        <div className="flex items-center justify-start md:justify-end">
                           <button
                             type="button"
                             onClick={() =>
@@ -1206,7 +1259,7 @@ export function DashboardPage({
                                 token: server.onboardingToken!,
                               })
                             }
-                            className="btn-primary h-8 cursor-pointer px-3 text-[13px]"
+                            className="btn-primary h-8 cursor-pointer px-3 text-xs"
                           >
                             View setup
                           </button>
@@ -1214,31 +1267,30 @@ export function DashboardPage({
                       ) : (
                         <div
                           data-menu-root
-                          className="relative flex items-center justify-start gap-1.5 pl-4 md:justify-end md:pl-0"
+                          className="relative flex items-center justify-start gap-1.5 md:justify-end"
                         >
                           <button
                             type="button"
-                            disabled={Boolean(busy)}
+                            disabled={busy === "pair"}
                             onClick={() =>
                               void handleServerAction(server.handle, "pair", {
                                 openWebAfterPair: true,
                               })
                             }
-                            className="btn-primary inline-flex h-8 cursor-pointer items-center gap-1.5 pr-2.5 pl-3 text-[13px] disabled:opacity-60"
+                            className="btn-primary inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-xs disabled:opacity-60"
                           >
-                            <span>{busy === "pair" ? "Opening…" : "Open"}</span>
+                            <span>Open</span>
                             <ArrowUpRightIcon />
                           </button>
 
                           <button
                             type="button"
-                            disabled={Boolean(busy)}
                             onClick={() => toggleServerDrawer(server, "qr")}
                             aria-label="Pair phone QR code"
                             aria-expanded={drawer === "qr"}
                             title="Phone QR"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center disabled:opacity-60 ${
-                              drawer === "qr" ? "tab-active" : "btn-ghost"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center ${
+                              drawer === "qr" ? "btn-primary" : "btn-secondary"
                             }`}
                           >
                             <QrIcon />
@@ -1246,13 +1298,12 @@ export function DashboardPage({
 
                           <button
                             type="button"
-                            disabled={Boolean(busy)}
                             onClick={() => toggleServerDrawer(server, "send")}
                             aria-label="Send or reassign server"
                             aria-expanded={drawer === "send"}
-                            title="Send / assign"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center disabled:opacity-60 ${
-                              drawer === "send" ? "tab-active" : "btn-ghost"
+                            title="Send / reassign"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center ${
+                              drawer === "send" ? "btn-primary" : "btn-secondary"
                             }`}
                           >
                             <SendIcon />
@@ -1260,7 +1311,6 @@ export function DashboardPage({
 
                           <button
                             type="button"
-                            disabled={Boolean(busy)}
                             onClick={() =>
                               setOpenMenuHandle((prev) =>
                                 prev === server.handle ? null : server.handle,
@@ -1269,21 +1319,17 @@ export function DashboardPage({
                             aria-label="More server actions"
                             aria-expanded={menuOpen}
                             title="More actions"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center disabled:opacity-60 ${
-                              menuOpen ? "tab-active" : "btn-ghost"
+                            className={`flex h-8 w-8 cursor-pointer items-center justify-center ${
+                              menuOpen ? "btn-primary" : "btn-secondary"
                             }`}
                           >
-                            {busy && busy !== "pair" ? (
-                              <span className="spinner-ring" aria-hidden="true" />
-                            ) : (
-                              <DotsIcon />
-                            )}
+                            <DotsIcon />
                           </button>
 
                           {menuOpen && (
                             <div
                               role="menu"
-                              className="surface-menu absolute top-[38px] right-0 z-[150] w-[208px] p-1 text-[13px]"
+                              className="surface-menu absolute top-[36px] right-0 z-[150] w-[204px] p-1 text-xs"
                             >
                               <button
                                 type="button"
@@ -1292,7 +1338,7 @@ export function DashboardPage({
                                   setOpenMenuHandle(null);
                                   toggleServerDrawer(server, "metrics");
                                 }}
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
                               >
                                 <ActivityIcon />
                                 <span>Inspect live metrics</span>
@@ -1307,7 +1353,7 @@ export function DashboardPage({
                                     isSleeping ? "start" : "suspend",
                                   )
                                 }
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
                               >
                                 {isSleeping ? <PlayIcon /> : <PauseIcon />}
                                 <span>{isSleeping ? "Wake server" : "Pause server"}</span>
@@ -1317,7 +1363,7 @@ export function DashboardPage({
                                 type="button"
                                 role="menuitem"
                                 onClick={() => void handleServerAction(server.handle, "health")}
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
                               >
                                 <HeartPulseIcon />
                                 <span>Check health</span>
@@ -1327,7 +1373,7 @@ export function DashboardPage({
                                 type="button"
                                 role="menuitem"
                                 onClick={() => void handleServerAction(server.handle, "restart")}
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
                               >
                                 <RefreshIcon />
                                 <span>Restart T3 Code</span>
@@ -1337,7 +1383,7 @@ export function DashboardPage({
                                 type="button"
                                 role="menuitem"
                                 onClick={() => void handleServerAction(server.handle, "update")}
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
                               >
                                 <DownloadIcon />
                                 <span>Update T3 Code</span>
@@ -1347,7 +1393,7 @@ export function DashboardPage({
                                 type="button"
                                 role="menuitem"
                                 onClick={() => void handleServerAction(server.handle, "rollback")}
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
                               >
                                 <RewindIcon />
                                 <span>Rewind disk</span>
@@ -1362,7 +1408,7 @@ export function DashboardPage({
                                   setOpenMenuHandle(null);
                                   setSpinDownTarget(server);
                                 }}
-                                className="btn-ghost flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-micro)] px-2.5 py-1.5 text-left"
+                                className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left"
                                 style={{ color: "var(--danger)" }}
                               >
                                 <TrashIcon />
@@ -1374,47 +1420,47 @@ export function DashboardPage({
                       )}
                     </div>
 
-                    {/* Inline action feedback */}
+                    {/* Inline status notice */}
                     {notice && (
-                      <div className="px-4 pb-3 sm:px-5">
+                      <div className="hairline-t bg-[var(--surface-recessed)]/50 px-5 py-2">
                         <p
                           role="status"
-                          className="pl-4 font-mono text-[12px] tabular-nums"
-                          style={{ color: notice.ok ? "var(--signal)" : "var(--danger)" }}
+                          className="font-mono text-xs tabular-nums"
+                          style={{ color: notice.ok ? "var(--signal-fg)" : "var(--danger-fg)" }}
                         >
                           {notice.text}
                         </p>
                       </div>
                     )}
 
-                    {/* Expandable QR / Connect drawer */}
+                    {/* Sharp inline QR / Connect drawer */}
                     {drawer === "qr" && (
-                      <div className="px-4 pb-4 sm:px-5">
-                        <div className="surface-well flex flex-col gap-5 p-4 sm:flex-row sm:items-center">
+                      <div className="hairline-t bg-[var(--surface-recessed)]/60 px-5 py-4">
+                        <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
                           {pairing ? (
                             <>
-                              <QrCode value={pairing.pairUrl} size={136} />
+                              <QrCode value={pairing.pairUrl} size={132} />
                               <div className="min-w-0 flex-1 space-y-2">
-                                <p className="text-[14px] font-medium text-[var(--ink-primary)]">
-                                  Pair with the official T3&nbsp;Code app
+                                <p className="tui-label text-[var(--ink-primary)]">
+                                  Pair with official T3 Code
                                 </p>
-                                <p className="text-[13px] text-[var(--ink-secondary)]">
+                                <p className="text-xs text-[var(--ink-secondary)]">
                                   One-time link valid for 30 minutes. Open in your browser, tap for
                                   mobile, or scan with your phone camera.
                                 </p>
-                                <div className="flex flex-wrap gap-2 pt-0.5">
+                                <div className="flex flex-wrap gap-2 pt-1">
                                   <a
                                     href={pairing.pairUrl}
                                     target="_blank"
                                     rel="noreferrer"
-                                    className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-[13px] no-underline"
+                                    className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs no-underline"
                                   >
                                     <span>Open web app</span>
                                     <ArrowUpRightIcon />
                                   </a>
                                   <a
                                     href={pairing.mobileAppLink}
-                                    className="btn-secondary inline-flex h-8 items-center px-3 text-[13px] no-underline"
+                                    className="btn-secondary inline-flex h-8 items-center px-3 text-xs no-underline"
                                   >
                                     Open mobile app
                                   </a>
@@ -1423,7 +1469,7 @@ export function DashboardPage({
                                     onClick={() =>
                                       copyText(`pair-${server.handle}`, pairing.pairUrl)
                                     }
-                                    className="btn-secondary h-8 cursor-pointer px-3 text-[13px]"
+                                    className="btn-secondary h-8 cursor-pointer px-3 text-xs"
                                   >
                                     {copiedKey === `pair-${server.handle}`
                                       ? "Copied link"
@@ -1431,9 +1477,9 @@ export function DashboardPage({
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={Boolean(busy)}
+                                    disabled={busy === "pair"}
                                     onClick={() => void handleServerAction(server.handle, "pair")}
-                                    className="btn-ghost h-8 cursor-pointer px-2.5 text-[13px]"
+                                    className="btn-ghost h-8 cursor-pointer px-2.5 text-xs"
                                   >
                                     Refresh QR
                                   </button>
@@ -1441,202 +1487,192 @@ export function DashboardPage({
                               </div>
                             </>
                           ) : (
-                            <div className="flex items-center gap-2.5 py-3 text-[13px] text-[var(--ink-secondary)]">
-                              <span className="spinner-ring" aria-hidden="true" />
-                              <span>Minting a fresh pairing code…</span>
-                            </div>
+                            <p className="tui-label py-2">
+                              Preparing pairing code
+                              <span aria-hidden="true" className="inline-block w-[3ch] text-left">
+                                <span className="loading-dots-text" />
+                              </span>
+                            </p>
                           )}
                         </div>
                       </div>
                     )}
 
-                    {/* Expandable Send / Reassign drawer */}
+                    {/* Sharp inline Send / Reassign drawer */}
                     {drawer === "send" && (
-                      <div className="px-4 pb-4 sm:px-5">
-                        <div className="surface-well p-4">
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void handleServerAction(server.handle, "invite", {
-                                recipientEmail:
-                                  sendEmailDraft[server.handle]?.trim() || server.ownerEmail,
-                                transferOwnership: Boolean(sendTransferDraft[server.handle]),
-                              });
-                            }}
-                            className="space-y-3"
-                          >
-                            <div className="flex flex-wrap items-end gap-2.5">
-                              <div className="min-w-[220px] flex-1">
-                                <label
-                                  htmlFor={`send-email-${server.handle}`}
-                                  className="block text-[12px] font-medium text-[var(--ink-primary)]"
-                                >
-                                  Send sign-in link or reassign server
-                                </label>
-                                <input
-                                  id={`send-email-${server.handle}`}
-                                  type="email"
-                                  {...NO_AUTOFILL}
-                                  value={sendEmailDraft[server.handle] ?? ""}
-                                  onChange={(e) =>
-                                    setSendEmailDraft((prev) => ({
-                                      ...prev,
-                                      [server.handle]: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="teammate@company.com"
-                                  className="field-input mt-1 h-9 w-full bg-[var(--surface-elevated)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
-                                />
-                              </div>
-
-                              <button
-                                type="submit"
-                                disabled={Boolean(busy)}
-                                className="btn-primary h-9 cursor-pointer px-3.5 text-[13px] disabled:opacity-60"
+                      <div className="hairline-t bg-[var(--surface-recessed)]/60 px-5 py-4">
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleServerAction(server.handle, "invite", {
+                              recipientEmail:
+                                sendEmailDraft[server.handle]?.trim() || server.ownerEmail,
+                              transferOwnership: Boolean(sendTransferDraft[server.handle]),
+                            });
+                          }}
+                          className="space-y-3"
+                        >
+                          <div className="flex flex-wrap items-end gap-2.5">
+                            <div className="min-w-[220px] flex-1">
+                              <label
+                                htmlFor={`send-email-${server.handle}`}
+                                className="tui-label block"
                               >
-                                {busy === "invite"
-                                  ? "Sending…"
-                                  : data.emailDeliveryConfigured
-                                    ? "Send invite"
-                                    : "Create invite link"}
-                              </button>
+                                Send sign-in link or reassign server
+                              </label>
+                              <input
+                                id={`send-email-${server.handle}`}
+                                type="email"
+                                {...NO_AUTOFILL}
+                                value={sendEmailDraft[server.handle] ?? ""}
+                                onChange={(e) =>
+                                  setSendEmailDraft((prev) => ({
+                                    ...prev,
+                                    [server.handle]: e.target.value,
+                                  }))
+                                }
+                                placeholder="teammate@company.com"
+                                className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                              />
                             </div>
 
-                            {otherMembers.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[11px] text-[var(--ink-muted)]">Team:</span>
-                                {otherMembers.map((m) => (
-                                  <button
-                                    key={m.id}
-                                    type="button"
-                                    onClick={() =>
-                                      setSendEmailDraft((prev) => ({
-                                        ...prev,
-                                        [server.handle]: m.email,
-                                      }))
-                                    }
-                                    className="badge-micro cursor-pointer bg-[var(--surface-elevated)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
-                                  >
-                                    {m.email}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
+                            <button
+                              type="submit"
+                              disabled={busy === "invite"}
+                              className="btn-primary h-9 cursor-pointer px-3.5 text-xs disabled:opacity-60"
+                            >
+                              {data.emailDeliveryConfigured ? "Send invite" : "Create invite link"}
+                            </button>
+                          </div>
 
-                            {isTeamAdmin && (
-                              <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[var(--ink-secondary)]">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(sendTransferDraft[server.handle])}
-                                  onChange={(e) =>
-                                    setSendTransferDraft((prev) => ({
-                                      ...prev,
-                                      [server.handle]: e.target.checked,
-                                    }))
-                                  }
-                                  className="h-3.5 w-3.5 accent-[var(--ink-primary)]"
-                                />
-                                <span>Assign server ownership to this person</span>
-                              </label>
-                            )}
-                          </form>
-
-                          {invite && (
-                            <div className="hairline-t mt-3.5 pt-3.5">
-                              {invite.emailError && (
-                                <p
-                                  role="alert"
-                                  className="mb-2.5 text-[12px]"
-                                  style={{ color: "var(--danger)" }}
-                                >
-                                  Email failed: {invite.emailError}. Copy the invite message below
-                                  instead.
-                                </p>
-                              )}
-                              <pre className="overflow-x-auto whitespace-pre-wrap rounded-[var(--r-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]">
-                                {invite.shareText}
-                              </pre>
-                              <div className="mt-2.5 flex items-center gap-2">
+                          {otherMembers.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="tui-label">Team:</span>
+                              {otherMembers.map((m) => (
                                 <button
+                                  key={m.id}
                                   type="button"
                                   onClick={() =>
-                                    copyText(`share-${server.handle}`, invite.shareText)
+                                    setSendEmailDraft((prev) => ({
+                                      ...prev,
+                                      [server.handle]: m.email,
+                                    }))
                                   }
-                                  className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-[12px]"
+                                  className="chip-interactive"
                                 >
-                                  {copiedKey === `share-${server.handle}` ? (
-                                    <>
-                                      <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
-                                      <span>Copied</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <CopyIcon className="h-3 w-3" />
-                                      <span>Copy handoff message</span>
-                                    </>
-                                  )}
+                                  {m.email}
                                 </button>
-                              </div>
+                              ))}
                             </div>
                           )}
-                        </div>
+
+                          {isTeamAdmin && (
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(sendTransferDraft[server.handle])}
+                                onChange={(e) =>
+                                  setSendTransferDraft((prev) => ({
+                                    ...prev,
+                                    [server.handle]: e.target.checked,
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 accent-[var(--ink-primary)]"
+                              />
+                              <span>Assign server ownership to this person</span>
+                            </label>
+                          )}
+                        </form>
+
+                        {invite && (
+                          <div className="hairline-t mt-3.5 pt-3.5">
+                            {invite.emailError && (
+                              <p
+                                role="alert"
+                                className="mb-2.5 text-xs"
+                                style={{ color: "var(--danger-fg)" }}
+                              >
+                                Email failed: {invite.emailError}. Copy the invite message below
+                                instead.
+                              </p>
+                            )}
+                            <pre className="surface-sharp overflow-x-auto whitespace-pre-wrap p-3 font-mono text-xs leading-relaxed text-[var(--ink-secondary)]">
+                              {invite.shareText}
+                            </pre>
+                            <div className="mt-2.5 flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => copyText(`share-${server.handle}`, invite.shareText)}
+                                className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs"
+                              >
+                                {copiedKey === `share-${server.handle}` ? (
+                                  <>
+                                    <CheckIcon className="h-3 w-3 text-[var(--signal)]" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CopyIcon className="h-3 w-3" />
+                                    <span>Copy handoff message</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
 
-                    {/* Expandable Live Metrics drawer (customer-safe operational stats only) */}
+                    {/* Sharp inline Live Metrics drawer: instant grid, zero spinner */}
                     {drawer === "metrics" && (
-                      <div className="px-4 pb-4 sm:px-5">
-                        <div className="surface-well p-4">
-                          {metrics ? (
-                            <div className="grid grid-cols-2 gap-3 text-[12px] sm:grid-cols-4">
-                              <div>
-                                <div className="text-[var(--ink-muted)]">CPU / Load</div>
-                                <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
-                                  {metrics.cpus} vCPU · {metrics.loadAvg.split(" ")[0] ?? "0"}
-                                </div>
-                              </div>
-                              <div>
-                                <div className="text-[var(--ink-muted)]">Memory (T3)</div>
-                                <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
-                                  {metrics.memUsedMb}/{metrics.memTotalMb} MB ({metrics.t3RssMb} MB)
-                                </div>
-                              </div>
-                              <div>
-                                <div className="text-[var(--ink-muted)]">Disk</div>
-                                <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
-                                  {metrics.diskUsed} / {metrics.diskTotal} (
-                                  {metrics.diskUsedPercent})
-                                </div>
-                              </div>
-                              <div>
-                                <div className="text-[var(--ink-muted)]">Uptime</div>
-                                <div className="mt-0.5 font-mono font-medium tabular-nums text-[var(--ink-primary)]">
-                                  {formatUptime(metrics.uptimeSeconds)}
-                                </div>
-                              </div>
-
-                              {metrics.usage?.series24h && metrics.usage.series24h.length > 0 && (
-                                <ActivityBars24h series={metrics.usage.series24h} />
-                              )}
-
-                              <div className="col-span-2 flex justify-end sm:col-span-4">
-                                <button
-                                  type="button"
-                                  disabled={Boolean(busy)}
-                                  onClick={() => void handleServerAction(server.handle, "metrics")}
-                                  className="btn-ghost inline-flex h-7 cursor-pointer items-center gap-1.5 px-2 text-[12px]"
-                                >
-                                  <RefreshIcon className="h-3 w-3" />
-                                  <span>{busy === "metrics" ? "Refreshing…" : "Refresh"}</span>
-                                </button>
-                              </div>
+                      <div className="hairline-t bg-[var(--surface-recessed)]/60 px-5 py-4">
+                        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                          <div>
+                            <div className="tui-label">CPU / Load</div>
+                            <div className="mt-1 font-mono text-xs font-medium tabular-nums text-[var(--ink-primary)]">
+                              {metrics
+                                ? `${metrics.cpus} vCPU · ${metrics.loadAvg.split(" ")[0] ?? "0"}`
+                                : "-"}
                             </div>
-                          ) : (
-                            <div className="flex items-center gap-2.5 py-2 text-[13px] text-[var(--ink-secondary)]">
-                              <span className="spinner-ring" aria-hidden="true" />
-                              <span>Checking live server metrics…</span>
+                          </div>
+                          <div>
+                            <div className="tui-label">Memory (T3)</div>
+                            <div className="mt-1 font-mono text-xs font-medium tabular-nums text-[var(--ink-primary)]">
+                              {metrics
+                                ? `${metrics.memUsedMb}/${metrics.memTotalMb} MB (${metrics.t3RssMb} MB)`
+                                : "-"}
                             </div>
+                          </div>
+                          <div>
+                            <div className="tui-label">Disk</div>
+                            <div className="mt-1 font-mono text-xs font-medium tabular-nums text-[var(--ink-primary)]">
+                              {metrics
+                                ? `${metrics.diskUsed} / ${metrics.diskTotal} (${metrics.diskUsedPercent})`
+                                : "-"}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="tui-label">Uptime</div>
+                            <div className="mt-1 font-mono text-xs font-medium tabular-nums text-[var(--ink-primary)]">
+                              {metrics ? formatUptime(metrics.uptimeSeconds) : "-"}
+                            </div>
+                          </div>
+
+                          {metrics?.usage?.series24h && metrics.usage.series24h.length > 0 && (
+                            <ActivityBars24h series={metrics.usage.series24h} />
                           )}
+
+                          <div className="col-span-2 flex justify-end sm:col-span-4">
+                            <button
+                              type="button"
+                              disabled={busy === "metrics"}
+                              onClick={() => void handleServerAction(server.handle, "metrics")}
+                              className="btn-secondary inline-flex h-7 cursor-pointer items-center gap-1.5 px-2.5 text-xs disabled:opacity-60"
+                            >
+                              <RefreshIcon className="h-3 w-3" />
+                              <span>Refresh</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -1648,342 +1684,340 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* TEAM & SETTINGS VIEW */}
+      {/* TEAM & SETTINGS VIEW: Formbro settings layout */}
       {activeTab === "team" && (
-        <div className="mt-5 space-y-5">
-          {/* Provisioning policy selector */}
-          <div className="surface-card flex flex-col justify-between gap-4 p-5 sm:flex-row sm:items-center">
-            <div className="max-w-[50ch]">
-              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
-                Server provisioning mode
-              </h2>
-              <p className="mt-1 text-[13px] leading-[1.5] text-[var(--ink-secondary)]">
-                {activeTeam.membersCanProvision
-                  ? "Members can sign in and spin up their own T3 Code servers under this team's billing."
-                  : "Only owners and admins can spin up new servers and send them to teammates."}
-              </p>
-            </div>
+        <div className="mt-6 space-y-6">
+          {/* Provisioning policy */}
+          <div>
+            <p className="tui-label mb-2.5">Provisioning policy</p>
+            <div className="surface-card flex flex-col justify-between gap-4 p-5 sm:flex-row sm:items-center">
+              <div className="max-w-[52ch]">
+                <h2 className="font-display text-base text-[var(--ink-primary)]">
+                  Server provisioning mode
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                  {activeTeam.membersCanProvision
+                    ? "Members can sign in and spin up their own T3 Code servers under this workspace's billing."
+                    : "Only owners and admins can spin up new servers and assign them to teammates."}
+                </p>
+              </div>
 
-            <div
-              role="radiogroup"
-              aria-label="Server provisioning mode"
-              className="segmented inline-grid shrink-0 grid-cols-2 gap-0.5"
-            >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={!activeTeam.membersCanProvision}
-                disabled={!isTeamAdmin || policyBusy}
-                onClick={() => void handleSetProvisioningPolicy(false)}
-                className={`h-7 rounded-[var(--r-micro)] px-3 text-[12.5px] font-medium whitespace-nowrap transition-[color,background-color] duration-150 ${
-                  !activeTeam.membersCanProvision
-                    ? "tab-active"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+              <div
+                role="radiogroup"
+                aria-label="Server provisioning mode"
+                className="segmented inline-grid shrink-0 grid-cols-2 gap-0.5"
               >
-                Admin-provisioned
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={activeTeam.membersCanProvision}
-                disabled={!isTeamAdmin || policyBusy}
-                onClick={() => void handleSetProvisioningPolicy(true)}
-                className={`h-7 rounded-[var(--r-micro)] px-3 text-[12.5px] font-medium whitespace-nowrap transition-[color,background-color] duration-150 ${
-                  activeTeam.membersCanProvision
-                    ? "tab-active"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
-              >
-                Members self-serve
-              </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!activeTeam.membersCanProvision}
+                  disabled={!isTeamAdmin}
+                  onClick={() => void handleSetProvisioningPolicy(false)}
+                  className={`h-7 px-3 text-xs font-medium whitespace-nowrap ${
+                    !activeTeam.membersCanProvision
+                      ? "tab-active"
+                      : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+                >
+                  Admin-provisioned
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={activeTeam.membersCanProvision}
+                  disabled={!isTeamAdmin}
+                  onClick={() => void handleSetProvisioningPolicy(true)}
+                  className={`h-7 px-3 text-xs font-medium whitespace-nowrap ${
+                    activeTeam.membersCanProvision
+                      ? "tab-active"
+                      : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+                >
+                  Members self-serve
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Add teammate + Members list (with exact assigned servers per member) */}
-          <div className="surface-card">
-            {isTeamAdmin && (
-              <div className="hairline-b p-4 sm:px-5">
-                <form
-                  onSubmit={(e) => void handleAddMember(e)}
-                  className="flex flex-wrap items-end gap-2.5"
-                >
-                  <div className="min-w-[210px] flex-1">
-                    <label
-                      htmlFor="add-member-email"
-                      className="block text-[12px] font-medium text-[var(--ink-primary)]"
-                    >
-                      Add teammate to {activeTeam.name}
-                    </label>
-                    <input
-                      id="add-member-email"
-                      type="email"
-                      {...NO_AUTOFILL}
-                      value={memberEmailInput}
-                      onChange={(e) => setMemberEmailInput(e.target.value)}
-                      placeholder="alex@acme.com"
-                      className="field-input mt-1 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="add-member-role"
-                      className="block text-[12px] font-medium text-[var(--ink-primary)]"
-                    >
-                      Role
-                    </label>
-                    <select
-                      id="add-member-role"
-                      value={memberRoleInput}
-                      onChange={(e) => setMemberRoleInput(e.target.value as "member" | "admin")}
-                      className="field-input mt-1 h-9 bg-[var(--surface-canvas)] px-2.5 text-[13px] text-[var(--ink-primary)]"
-                    >
-                      <option value="member">Member</option>
-                      <option value="admin">Admin</option>
-                    </select>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={memberBusy}
-                    className="btn-primary h-9 cursor-pointer px-3.5 text-[13px] disabled:opacity-60"
+          {/* Members + exact assigned servers */}
+          <div>
+            <p className="tui-label mb-2.5">Members - {activeTeam.members.length}</p>
+            <div className="surface-card">
+              {isTeamAdmin && (
+                <div className="hairline-b p-5">
+                  <form
+                    onSubmit={(e) => void handleAddMember(e)}
+                    className="flex flex-wrap items-end gap-2.5"
                   >
-                    {memberBusy ? "Adding…" : "Add member"}
-                  </button>
-                </form>
+                    <div className="min-w-[210px] flex-1">
+                      <label htmlFor="add-member-email" className="tui-label block">
+                        Invite teammate
+                      </label>
+                      <input
+                        id="add-member-email"
+                        type="email"
+                        {...NO_AUTOFILL}
+                        value={memberEmailInput}
+                        onChange={(e) => setMemberEmailInput(e.target.value)}
+                        placeholder="alex@acme.com"
+                        className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                      />
+                    </div>
 
-                {memberInviteShare && (
-                  <div className="surface-well mt-3 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span
-                        className="text-[12.5px]"
-                        style={{
-                          color: memberInviteShare.emailError
-                            ? "var(--danger)"
-                            : "var(--ink-primary)",
-                        }}
+                    <div>
+                      <label htmlFor="add-member-role" className="tui-label block">
+                        Role
+                      </label>
+                      <select
+                        id="add-member-role"
+                        value={memberRoleInput}
+                        onChange={(e) => setMemberRoleInput(e.target.value as "member" | "admin")}
+                        className="field-input mt-1.5 h-9 px-2.5 text-sm text-[var(--ink-primary)]"
                       >
-                        Added <span className="font-mono">{memberInviteShare.email}</span>
-                        {memberInviteShare.emailed
-                          ? " and emailed sign-in instructions."
-                          : memberInviteShare.emailError
-                            ? `, but email failed (${memberInviteShare.emailError}). Copy the invite below.`
-                            : ". Share the sign-in note below or spin up a server for them."}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => copyText("team-invite-share", memberInviteShare.shareText)}
-                          className="btn-secondary h-7 cursor-pointer px-2.5 text-[12px]"
+                        <option value="member">Member</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={memberBusy}
+                      className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
+                    >
+                      Add member
+                    </button>
+                  </form>
+
+                  {memberInviteShare && (
+                    <div className="surface-well mt-3.5 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className="text-xs"
+                          style={{
+                            color: memberInviteShare.emailError
+                              ? "var(--danger-fg)"
+                              : "var(--ink-primary)",
+                          }}
                         >
-                          {copiedKey === "team-invite-share" ? "Copied" : "Copy invite"}
-                        </button>
+                          Added <span className="font-mono">{memberInviteShare.email}</span>
+                          {memberInviteShare.emailed
+                            ? " and emailed sign-in instructions."
+                            : memberInviteShare.emailError
+                              ? `, but email failed (${memberInviteShare.emailError}). Copy the invite below.`
+                              : ". Share the sign-in note below or spin up a server for them."}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyText("team-invite-share", memberInviteShare.shareText)
+                            }
+                            className="btn-secondary h-7 cursor-pointer px-2.5 text-xs"
+                          >
+                            {copiedKey === "team-invite-share" ? "Copied" : "Copy invite"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openNewServerModal({
+                                mode: "teammate",
+                                email: memberInviteShare.email,
+                              })
+                            }
+                            className="btn-primary h-7 cursor-pointer px-2.5 text-xs"
+                          >
+                            Spin up server
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeTeam.members.map((member, idx) => {
+                const isSelf = member.email === data.account.email;
+                const canManageMember = isTeamAdmin && member.role !== "owner" && !isSelf;
+                const memberMenuOpen = openMemberMenuId === member.id;
+                const assignedServers = activeTeam.servers.filter(
+                  (s) => (s.ownerEmail ?? "").toLowerCase() === member.email.toLowerCase(),
+                );
+
+                return (
+                  <div
+                    key={member.id}
+                    className={`flex flex-wrap items-start justify-between gap-3 px-5 py-4 ${
+                      idx > 0 ? "hairline-t" : ""
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate font-mono text-sm font-medium text-[var(--ink-primary)]">
+                          {member.email}
+                        </span>
+                        {isSelf && <span className="badge">You</span>}
+                        <MemberRoleBadge role={member.role} />
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {assignedServers.length > 0 ? (
+                          assignedServers.map((srv) => (
+                            <button
+                              key={srv.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveTab("servers");
+                                setDrawerByHandle((prev) => ({ ...prev, [srv.handle]: "send" }));
+                              }}
+                              title={`Inspect ${srv.handle}.turbostart.dev`}
+                              className="chip-interactive"
+                            >
+                              <span
+                                className="h-1.5 w-1.5 shrink-0"
+                                style={{
+                                  backgroundColor:
+                                    srv.status === "running"
+                                      ? "var(--signal)"
+                                      : srv.status === "error"
+                                        ? "var(--danger)"
+                                        : "var(--ink-muted)",
+                                }}
+                              />
+                              <span>{srv.handle}.turbostart.dev</span>
+                            </button>
+                          ))
+                        ) : (
+                          <span className="tui-label">No servers assigned</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div data-menu-root className="relative flex shrink-0 items-center gap-1.5">
+                      {isTeamAdmin && (
                         <button
                           type="button"
                           onClick={() =>
                             openNewServerModal({
-                              mode: "teammate",
-                              email: memberInviteShare.email,
+                              mode: isSelf ? "self" : "teammate",
+                              email: isSelf ? "" : member.email,
                             })
                           }
-                          className="btn-primary h-7 cursor-pointer px-2.5 text-[12px]"
+                          title={`Spin up a server for ${member.email}`}
+                          className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1 px-2.5 text-xs"
                         >
-                          Spin up server for them
+                          <PlusIcon className="h-3 w-3" />
+                          <span>Server</span>
                         </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+                      )}
 
-            {activeTeam.members.map((member, idx) => {
-              const isSelf = member.email === data.account.email;
-              const canManageMember = isTeamAdmin && member.role !== "owner" && !isSelf;
-              const memberMenuOpen = openMemberMenuId === member.id;
-              const assignedServers = activeTeam.servers.filter(
-                (s) => (s.ownerEmail ?? "").toLowerCase() === member.email.toLowerCase(),
-              );
-
-              return (
-                <div
-                  key={member.id}
-                  className={`flex flex-wrap items-start justify-between gap-3 px-4 py-3.5 sm:px-5 ${
-                    idx > 0 ? "hairline-t" : ""
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate font-mono text-[13px] font-medium text-[var(--ink-primary)]">
-                        {member.email}
-                      </span>
-                      {isSelf && <span className="badge-micro">you</span>}
-                      <span className="badge-micro capitalize">{member.role}</span>
-                    </div>
-
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      {assignedServers.length > 0 ? (
-                        assignedServers.map((srv) => (
+                      {canManageMember && (
+                        <>
                           <button
-                            key={srv.id}
                             type="button"
-                            onClick={() => {
-                              setActiveTab("servers");
-                              setDrawerByHandle((prev) => ({ ...prev, [srv.handle]: "send" }));
-                            }}
-                            title={`Inspect ${srv.handle}.turbostart.dev`}
-                            className="badge-micro cursor-pointer transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                            onClick={() =>
+                              setOpenMemberMenuId((prev) => (prev === member.id ? null : member.id))
+                            }
+                            aria-label={`Manage ${member.email}`}
+                            className="btn-secondary flex h-8 w-8 cursor-pointer items-center justify-center"
                           >
-                            <span
-                              className="h-1.5 w-1.5 rounded-full"
-                              style={{
-                                backgroundColor:
-                                  srv.status === "running"
-                                    ? "var(--signal)"
-                                    : srv.status === "error"
-                                      ? "var(--danger)"
-                                      : "var(--ink-muted)",
-                              }}
-                            />
-                            <span>{srv.handle}.turbostart.dev</span>
+                            <DotsIcon className="h-3.5 w-3.5" />
                           </button>
-                        ))
-                      ) : (
-                        <span className="text-[12px] text-[var(--ink-muted)]">
-                          No servers assigned
-                        </span>
+
+                          {memberMenuOpen && (
+                            <div
+                              role="menu"
+                              className="surface-menu absolute top-[36px] right-0 z-[150] w-[176px] p-1 text-xs"
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() =>
+                                  void handleChangeMemberRole(
+                                    member,
+                                    member.role === "admin" ? "member" : "admin",
+                                  )
+                                }
+                                className="btn-ghost flex w-full cursor-pointer items-center px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                              >
+                                {member.role === "admin" ? "Change to member" : "Make admin"}
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => void handleRemoveMember(member)}
+                                className="btn-ghost flex w-full cursor-pointer items-center px-2.5 py-1.5 text-left"
+                                style={{ color: "var(--danger)" }}
+                              >
+                                Remove from team
+                              </button>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
-
-                  <div data-menu-root className="relative flex shrink-0 items-center gap-1.5">
-                    {isTeamAdmin && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openNewServerModal({
-                            mode: isSelf ? "self" : "teammate",
-                            email: isSelf ? "" : member.email,
-                          })
-                        }
-                        title={`Spin up a server for ${member.email}`}
-                        className="btn-ghost inline-flex h-8 cursor-pointer items-center gap-1 px-2 text-[12px]"
-                      >
-                        <PlusIcon className="h-3 w-3" />
-                        <span>Server</span>
-                      </button>
-                    )}
-
-                    {canManageMember && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setOpenMemberMenuId((prev) => (prev === member.id ? null : member.id))
-                          }
-                          aria-label={`Manage ${member.email}`}
-                          className="btn-ghost flex h-8 w-8 cursor-pointer items-center justify-center"
-                        >
-                          <DotsIcon className="h-3.5 w-3.5" />
-                        </button>
-
-                        {memberMenuOpen && (
-                          <div
-                            role="menu"
-                            className="surface-menu absolute top-[36px] right-0 z-[150] w-[176px] p-1 text-[13px]"
-                          >
-                            <button
-                              type="button"
-                              role="menuitem"
-                              onClick={() =>
-                                void handleChangeMemberRole(
-                                  member,
-                                  member.role === "admin" ? "member" : "admin",
-                                )
-                              }
-                              className="btn-ghost flex w-full cursor-pointer items-center rounded-[var(--r-micro)] px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
-                            >
-                              {member.role === "admin" ? "Change to member" : "Make admin"}
-                            </button>
-                            <button
-                              type="button"
-                              role="menuitem"
-                              onClick={() => void handleRemoveMember(member)}
-                              className="btn-ghost flex w-full cursor-pointer items-center rounded-[var(--r-micro)] px-2.5 py-1.5 text-left"
-                              style={{ color: "var(--danger)" }}
-                            >
-                              Remove from team
-                            </button>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
 
-          {/* Team rename & Danger zone */}
+          {/* Workspace rename & Danger zone */}
           {isTeamAdmin && (
-            <div className="surface-card space-y-5 p-5">
-              <form
-                onSubmit={(e) => void handleRenameTeam(e)}
-                className="flex flex-wrap items-end gap-2.5"
-              >
-                <div className="min-w-[220px] flex-1">
-                  <label
-                    htmlFor="rename-team-input"
-                    className="block text-[12px] font-medium text-[var(--ink-primary)]"
-                  >
-                    Team name
-                  </label>
-                  <input
-                    id="rename-team-input"
-                    type="text"
-                    {...NO_AUTOFILL}
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    placeholder="Acme Inc"
-                    className="field-input mt-1 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={
-                    renameBusy ||
-                    renameDraft.trim().length < 2 ||
-                    renameDraft.trim() === activeTeam.name
-                  }
-                  className="btn-secondary h-9 cursor-pointer px-3.5 text-[13px] disabled:opacity-50"
+            <div className="space-y-4">
+              <p className="tui-label">Workspace settings</p>
+              <div className="surface-card p-5">
+                <form
+                  onSubmit={(e) => void handleRenameTeam(e)}
+                  className="flex flex-wrap items-end gap-2.5"
                 >
-                  {renameBusy ? "Saving…" : "Save name"}
-                </button>
-              </form>
+                  <div className="min-w-[220px] flex-1">
+                    <label htmlFor="rename-team-input" className="tui-label block">
+                      Workspace name
+                    </label>
+                    <input
+                      id="rename-team-input"
+                      type="text"
+                      {...NO_AUTOFILL}
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      placeholder="Acme Inc"
+                      className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={
+                      renameDraft.trim().length < 2 || renameDraft.trim() === activeTeam.name
+                    }
+                    className="btn-secondary h-9 cursor-pointer px-3.5 text-xs disabled:opacity-45"
+                  >
+                    Save name
+                  </button>
+                </form>
+              </div>
 
               {isTeamOwner && (
-                <div className="hairline-t flex flex-wrap items-center justify-between gap-3 pt-4">
+                <div
+                  className="surface-card flex flex-wrap items-center justify-between gap-4 p-5"
+                  style={{ borderColor: "var(--danger-border)" }}
+                >
                   <div>
-                    <h3 className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
-                      Delete team
-                    </h3>
-                    <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                    <p className="tui-label text-[var(--ink-primary)]">Delete workspace</p>
+                    <p className="mt-1 text-xs text-[var(--ink-secondary)]">
                       {data.teams.length <= 1
                         ? "You need at least one workspace on your account."
                         : activeTeam.servers.length > 0
-                          ? `Spin down all ${activeTeam.servers.length} active ${activeTeam.servers.length === 1 ? "server" : "servers"} before deleting this team.`
-                          : "Permanently remove this team and its member list."}
+                          ? `Spin down all ${activeTeam.servers.length} active ${activeTeam.servers.length === 1 ? "server" : "servers"} before deleting this workspace.`
+                          : "Permanently remove this workspace and its member list."}
                     </p>
                   </div>
                   <button
                     type="button"
                     disabled={data.teams.length <= 1 || activeTeam.servers.length > 0}
                     onClick={() => setDeleteTeamOpen(true)}
-                    className="btn-secondary h-8 cursor-pointer px-3 text-[13px] disabled:cursor-not-allowed disabled:opacity-45"
-                    style={{ color: "var(--danger)" }}
+                    className="btn-danger h-8 cursor-pointer px-3 text-xs disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Delete team…
+                    Delete workspace
                   </button>
                 </div>
               )}
@@ -1995,7 +2029,7 @@ export function DashboardPage({
       {/* MODAL: NEW SERVER (1 OR MULTIPLE WITH PAYMENT GATE) */}
       {newServerOpen && (
         <div
-          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/40 p-4"
           style={{ zIndex: "var(--z-modal)" }}
           onClick={(e) => {
             if (e.target === e.currentTarget) setNewServerOpen(false);
@@ -2011,16 +2045,16 @@ export function DashboardPage({
               <div>
                 <h2
                   id="new-server-modal-title"
-                  className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+                  className="font-display text-lg text-[var(--ink-primary)]"
                 >
                   {handoff
                     ? `Provisioning ${handoff.count === 1 ? "server" : `${handoff.count} servers`}`
                     : "Spin up T3 Code servers"}
                 </h2>
-                <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                <p className="tui-label mt-1">
                   {handoff
-                    ? `Ready in ~8 seconds for ${handoff.assigneeEmail}.`
-                    : `In ${activeTeam.name} · $9/mo per server.`}
+                    ? `Ready in ~8 seconds for ${handoff.assigneeEmail}`
+                    : `${activeTeam.name} · $9/mo per server`}
                 </p>
               </div>
               <button
@@ -2028,7 +2062,7 @@ export function DashboardPage({
                 onClick={() => setNewServerOpen(false)}
                 aria-label="Close modal (Escape)"
                 title="Close (Esc)"
-                className="btn-ghost -mt-0.5 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
+                className="btn-ghost -mt-1 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
               >
                 <CloseIcon />
               </button>
@@ -2036,24 +2070,24 @@ export function DashboardPage({
 
             {handoff ? (
               <div className="mt-5 space-y-4">
-                <p className="text-[13px] leading-[1.55] text-[var(--ink-secondary)]">
+                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
                   {handoff.emailed
                     ? "We will email sign-in instructions as soon as provisioning completes. You can also copy the handoff message below."
                     : "Send this message to your teammate so they can pair their phone or browser:"}
                 </p>
                 {handoff.prorationDetail && (
-                  <p className="font-mono text-[12px] text-[var(--ink-muted)]">
+                  <p className="font-mono text-xs text-[var(--ink-muted)]">
                     {handoff.prorationDetail}
                   </p>
                 )}
-                <pre className="surface-well max-h-[220px] overflow-auto whitespace-pre-wrap p-3.5 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]">
+                <pre className="surface-well max-h-[220px] overflow-auto whitespace-pre-wrap p-3.5 font-mono text-xs leading-relaxed text-[var(--ink-secondary)]">
                   {handoff.shareText}
                 </pre>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
                     onClick={() => copyText("modal-handoff", handoff.shareText)}
-                    className="btn-primary inline-flex h-9 cursor-pointer items-center gap-1.5 px-3.5 text-[13px]"
+                    className="btn-primary inline-flex h-9 cursor-pointer items-center gap-1.5 px-3.5 text-xs"
                   >
                     {copiedKey === "modal-handoff" ? (
                       <>
@@ -2077,7 +2111,7 @@ export function DashboardPage({
                           token: handoff.accessToken,
                         });
                       }}
-                      className="btn-secondary h-9 cursor-pointer px-3.5 text-[13px]"
+                      className="btn-secondary h-9 cursor-pointer px-3.5 text-xs"
                     >
                       View setup
                     </button>
@@ -2085,7 +2119,7 @@ export function DashboardPage({
                     <button
                       type="button"
                       onClick={() => setNewServerOpen(false)}
-                      className="btn-secondary h-9 cursor-pointer px-3.5 text-[13px]"
+                      className="btn-secondary h-9 cursor-pointer px-3.5 text-xs"
                     >
                       Done
                     </button>
@@ -2109,10 +2143,10 @@ export function DashboardPage({
                       role="tab"
                       aria-selected={newServerMode === "self"}
                       onClick={() => setNewServerMode("self")}
-                      className={`h-7 cursor-pointer rounded-[var(--r-micro)] text-[13px] font-medium ${
+                      className={`h-7 cursor-pointer text-xs font-medium ${
                         newServerMode === "self"
                           ? "tab-active"
-                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                       }`}
                     >
                       For myself
@@ -2122,10 +2156,10 @@ export function DashboardPage({
                       role="tab"
                       aria-selected={newServerMode === "teammate"}
                       onClick={() => setNewServerMode("teammate")}
-                      className={`h-7 cursor-pointer rounded-[var(--r-micro)] text-[13px] font-medium ${
+                      className={`h-7 cursor-pointer text-xs font-medium ${
                         newServerMode === "teammate"
                           ? "tab-active"
-                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          : "rounded-[3px] border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                       }`}
                     >
                       Send to teammates
@@ -2141,16 +2175,14 @@ export function DashboardPage({
                     >
                       {serverDrafts.length > 1 && (
                         <div className="mb-2 flex items-center justify-between">
-                          <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                            Server #{idx + 1}
-                          </span>
+                          <span className="tui-label">Server #{idx + 1}</span>
                           <button
                             type="button"
                             onClick={() =>
                               setServerDrafts((prev) => prev.filter((item) => item.id !== row.id))
                             }
                             aria-label={`Remove server ${idx + 1}`}
-                            className="btn-ghost flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)]"
+                            className="btn-ghost flex h-6 w-6 cursor-pointer items-center justify-center"
                           >
                             <CloseIcon className="h-3 w-3" />
                           </button>
@@ -2159,10 +2191,7 @@ export function DashboardPage({
 
                       {newServerMode === "teammate" && (
                         <div className="mb-2.5">
-                          <label
-                            htmlFor={`modal-assignee-${row.id}`}
-                            className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-                          >
+                          <label htmlFor={`modal-assignee-${row.id}`} className="tui-label block">
                             Teammate email
                           </label>
                           <input
@@ -2189,7 +2218,7 @@ export function DashboardPage({
                               if (serverCreateError) setServerCreateError(null);
                             }}
                             placeholder="alex@acme.com"
-                            className="field-input mt-1 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                            className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
                           />
                           {idx === 0 && otherMembers.length > 0 && (
                             <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -2212,7 +2241,7 @@ export function DashboardPage({
                                       ),
                                     )
                                   }
-                                  className="badge-micro cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                                  className="chip-interactive"
                                 >
                                   {m.email}
                                 </button>
@@ -2223,17 +2252,14 @@ export function DashboardPage({
                       )}
 
                       <div>
-                        <label
-                          htmlFor={`modal-handle-${row.id}`}
-                          className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-                        >
+                        <label htmlFor={`modal-handle-${row.id}`} className="tui-label block">
                           Server address
                         </label>
                         <label
                           htmlFor={`modal-handle-${row.id}`}
-                          className="input-shell mt-1 flex h-9 cursor-text items-center bg-[var(--surface-canvas)] px-3"
+                          className="input-shell mt-1.5 flex h-9 cursor-text items-center px-3"
                         >
-                          <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                          <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
                             https://
                           </span>
                           <input
@@ -2259,9 +2285,9 @@ export function DashboardPage({
                               if (serverCreateError) setServerCreateError(null);
                             }}
                             placeholder={newServerMode === "teammate" ? "alex" : "ops-box"}
-                            className="min-w-0 flex-1 bg-transparent font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                            className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
                           />
-                          <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                          <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
                             .turbostart.dev
                           </span>
                         </label>
@@ -2273,7 +2299,7 @@ export function DashboardPage({
                     <button
                       type="button"
                       onClick={() => setServerDrafts((prev) => [...prev, makeDraftRow()])}
-                      className="btn-ghost inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-[12.5px]"
+                      className="btn-secondary inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-xs"
                     >
                       <PlusIcon className="h-3.5 w-3.5" />
                       <span>Add another server</span>
@@ -2282,10 +2308,7 @@ export function DashboardPage({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="modal-new-promo"
-                    className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-                  >
+                  <label htmlFor="modal-new-promo" className="tui-label block">
                     {data.checkoutEnabled || activeTeam.hasStripeSubscription
                       ? "Invite code (optional)"
                       : "Invite code"}
@@ -2302,43 +2325,41 @@ export function DashboardPage({
                         ? "Optional 100% off code"
                         : "Enter invite code"
                     }
-                    className="field-input mt-1 h-9 w-full bg-[var(--surface-canvas)] px-3 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                    className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
                   />
                 </div>
 
                 {serverCreateError && (
-                  <p role="alert" className="text-[13px]" style={{ color: "var(--danger)" }}>
+                  <p role="alert" className="text-xs" style={{ color: "var(--danger-fg)" }}>
                     ! {serverCreateError}
                   </p>
                 )}
 
                 <div className="hairline-t flex flex-wrap items-center justify-between gap-3 pt-4">
                   <div className="tabular-nums">
-                    <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                    <div className="text-xs font-medium text-[var(--ink-primary)]">
                       {newPromo.trim().length > 0
                         ? `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · invite code`
                         : `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · $${serverDrafts.length * 9}/mo`}
                     </div>
-                    <div className="text-[11.5px] text-[var(--ink-muted)]">
+                    <div className="text-[11px] text-[var(--ink-muted)]">
                       {newPromo.trim().length > 0
                         ? "Requires 1 code redemption per server."
                         : activeTeam.hasStripeSubscription
-                          ? "Prorated onto your team card on file."
+                          ? "Prorated onto your workspace card on file."
                           : "Paid via Stripe Checkout before provisioning."}
                     </div>
                   </div>
                   <button
                     type="submit"
                     disabled={serverCreateBusy}
-                    className="btn-primary h-9 cursor-pointer px-4 text-[13.5px] disabled:opacity-60"
+                    className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
                   >
-                    {serverCreateBusy
-                      ? "Processing…"
-                      : newPromo.trim().length > 0
-                        ? "Redeem & spin up"
-                        : activeTeam.hasStripeSubscription
-                          ? `Confirm $${serverDrafts.length * 9}/mo & spin up`
-                          : `Checkout · $${serverDrafts.length * 9}/mo`}
+                    {newPromo.trim().length > 0
+                      ? "Redeem & spin up"
+                      : activeTeam.hasStripeSubscription
+                        ? `Confirm $${serverDrafts.length * 9}/mo & spin up`
+                        : `Checkout · $${serverDrafts.length * 9}/mo`}
                   </button>
                 </div>
               </form>
@@ -2347,10 +2368,10 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* MODAL: NEW TEAM */}
+      {/* MODAL: NEW WORKSPACE */}
       {newTeamOpen && (
         <div
-          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/40 p-4"
           style={{ zIndex: "var(--z-modal)" }}
           onClick={(e) => {
             if (e.target === e.currentTarget) setNewTeamOpen(false);
@@ -2366,11 +2387,11 @@ export function DashboardPage({
               <div>
                 <h2
                   id="new-team-modal-title"
-                  className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+                  className="font-display text-lg text-[var(--ink-primary)]"
                 >
-                  Create a team
+                  Create workspace
                 </h2>
-                <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                <p className="mt-1 text-xs text-[var(--ink-secondary)]">
                   Isolate servers, teammates, and billing under one workspace.
                 </p>
               </div>
@@ -2379,7 +2400,7 @@ export function DashboardPage({
                 onClick={() => setNewTeamOpen(false)}
                 aria-label="Close modal (Escape)"
                 title="Close (Esc)"
-                className="btn-ghost -mt-0.5 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
+                className="btn-ghost -mt-1 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
               >
                 <CloseIcon />
               </button>
@@ -2387,11 +2408,8 @@ export function DashboardPage({
 
             <form onSubmit={(e) => void handleCreateTeam(e)} className="mt-5 space-y-4" noValidate>
               <div>
-                <label
-                  htmlFor="modal-new-team-label"
-                  className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-                >
-                  Team name
+                <label htmlFor="modal-new-team-label" className="tui-label block">
+                  Workspace name
                 </label>
                 <input
                   id="modal-new-team-label"
@@ -2405,29 +2423,29 @@ export function DashboardPage({
                     if (teamError) setTeamError(null);
                   }}
                   placeholder="Acme Inc"
-                  className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                  className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
                 />
               </div>
 
-              <label className="surface-well flex cursor-pointer items-start gap-2.5 p-3 text-[13px]">
+              <label className="surface-well flex cursor-pointer items-start gap-2.5 p-3 text-xs">
                 <input
                   type="checkbox"
                   checked={newTeamSelfServe}
                   onChange={(e) => setNewTeamSelfServe(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-[var(--ink-primary)]"
+                  className="mt-0.5 h-3.5 w-3.5 accent-[var(--ink-primary)]"
                 />
                 <span>
                   <span className="block font-medium text-[var(--ink-primary)]">
                     Let teammates spin up their own servers
                   </span>
-                  <span className="block text-[12px] text-[var(--ink-muted)]">
-                    You can switch between Admin-provisioned and Self-serve anytime.
+                  <span className="block text-[11px] text-[var(--ink-muted)]">
+                    Switch between Admin-provisioned and Self-serve anytime.
                   </span>
                 </span>
               </label>
 
               {teamError && (
-                <p role="alert" className="text-[13px]" style={{ color: "var(--danger)" }}>
+                <p role="alert" className="text-xs" style={{ color: "var(--danger-fg)" }}>
                   ! {teamError}
                 </p>
               )}
@@ -2436,16 +2454,16 @@ export function DashboardPage({
                 <button
                   type="button"
                   onClick={() => setNewTeamOpen(false)}
-                  className="btn-ghost h-9 cursor-pointer px-3 text-[13px]"
+                  className="btn-secondary h-9 cursor-pointer px-3 text-xs"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={teamBusy}
-                  className="btn-primary h-9 cursor-pointer px-4 text-[13px] disabled:opacity-60"
+                  className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
                 >
-                  {teamBusy ? "Creating…" : "Create team"}
+                  Create workspace
                 </button>
               </div>
             </form>
@@ -2453,10 +2471,10 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* MODAL: CONFIRM DELETE TEAM */}
+      {/* MODAL: CONFIRM DELETE WORKSPACE */}
       {deleteTeamOpen && (
         <div
-          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/40 p-4"
           style={{ zIndex: "var(--z-modal)" }}
           onClick={(e) => {
             if (e.target === e.currentTarget) setDeleteTeamOpen(false);
@@ -2471,7 +2489,7 @@ export function DashboardPage({
             <div className="flex items-start justify-between gap-3">
               <h2
                 id="delete-team-modal-title"
-                className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+                className="font-display text-lg text-[var(--ink-primary)]"
               >
                 Delete {activeTeam.name}?
               </h2>
@@ -2480,31 +2498,29 @@ export function DashboardPage({
                 onClick={() => setDeleteTeamOpen(false)}
                 aria-label="Close modal (Escape)"
                 title="Close (Esc)"
-                className="btn-ghost -mt-0.5 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
+                className="btn-ghost -mt-1 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
               >
                 <CloseIcon />
               </button>
             </div>
-            <p className="mt-2 text-[13.5px] leading-[1.55] text-[var(--ink-secondary)]">
-              This permanently removes the team workspace and all member memberships. This cannot be
+            <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+              This permanently removes the workspace and all member memberships. This cannot be
               undone.
             </p>
-            <div className="mt-6 flex items-center justify-between gap-3">
+            <div className="mt-6 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setDeleteTeamOpen(false)}
-                className="btn-secondary h-9 cursor-pointer px-3.5 text-[13px]"
+                className="btn-secondary h-9 cursor-pointer px-3.5 text-xs"
               >
-                Keep team
+                Cancel
               </button>
               <button
                 type="button"
-                disabled={deleteTeamBusy}
                 onClick={() => void handleConfirmDeleteTeam()}
-                className="h-9 cursor-pointer rounded-[var(--r-control)] px-4 text-[13px] font-medium text-white disabled:opacity-60"
-                style={{ backgroundColor: "var(--danger)" }}
+                className="btn-danger h-9 cursor-pointer px-4 text-xs"
               >
-                {deleteTeamBusy ? "Deleting…" : "Delete team"}
+                Delete workspace
               </button>
             </div>
           </div>
@@ -2514,7 +2530,7 @@ export function DashboardPage({
       {/* MODAL: CONFIRM SPIN DOWN */}
       {spinDownTarget && (
         <div
-          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/40 p-4"
           style={{ zIndex: "var(--z-modal)" }}
           onClick={(e) => {
             if (e.target === e.currentTarget) setSpinDownTarget(null);
@@ -2529,7 +2545,7 @@ export function DashboardPage({
             <div className="flex items-start justify-between gap-3">
               <h2
                 id="spindown-modal-title"
-                className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+                className="font-display text-lg text-[var(--ink-primary)]"
               >
                 Spin down {spinDownTarget.handle}.turbostart.dev?
               </h2>
@@ -2538,33 +2554,29 @@ export function DashboardPage({
                 onClick={() => setSpinDownTarget(null)}
                 aria-label="Close modal (Escape)"
                 title="Close (Esc)"
-                className="btn-ghost -mt-0.5 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
+                className="btn-ghost -mt-1 -mr-1 flex h-8 w-8 cursor-pointer items-center justify-center"
               >
                 <CloseIcon />
               </button>
             </div>
-            <p className="mt-2 text-[13.5px] leading-[1.55] text-[var(--ink-secondary)]">
+            <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
               This permanently deletes the server and its disk. Any unused time left in your billing
               cycle is automatically prorated back as Stripe account credit.
             </p>
-            <div className="mt-6 flex items-center justify-between gap-3">
+            <div className="mt-6 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setSpinDownTarget(null)}
-                className="btn-secondary h-9 cursor-pointer px-3.5 text-[13px]"
+                className="btn-secondary h-9 cursor-pointer px-3.5 text-xs"
               >
-                Keep server
+                Cancel
               </button>
               <button
                 type="button"
-                disabled={Boolean(busyMap[spinDownTarget.handle])}
                 onClick={() => void handleConfirmSpinDown()}
-                className="h-9 cursor-pointer rounded-[var(--r-control)] px-4 text-[13px] font-medium text-white disabled:opacity-60"
-                style={{ backgroundColor: "var(--danger)" }}
+                className="btn-danger h-9 cursor-pointer px-4 text-xs"
               >
-                {busyMap[spinDownTarget.handle] === "delete"
-                  ? "Spinning down…"
-                  : "Spin down server"}
+                Spin down server
               </button>
             </div>
           </div>

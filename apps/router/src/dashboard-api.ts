@@ -484,11 +484,15 @@ export async function handleDashboardRequest(
     }
 
     await ensureDefaultTeam(deps.db, account.email);
+    const listSpritesWithTimeout = deps.sprites2ApiToken
+      ? Promise.race([
+          new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
+          new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+        ])
+      : Promise.resolve([]);
     const [teams, liveSprites] = await Promise.all([
       loadTeamsForEmail(deps.db, account.email),
-      deps.sprites2ApiToken
-        ? new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => [])
-        : Promise.resolve([]),
+      listSpritesWithTimeout,
     ]);
     const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
 

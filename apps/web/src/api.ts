@@ -146,6 +146,63 @@ export function isCanaryHost(): boolean {
   return host === "canary.turbostart.dev" || host.includes("turbostart-web-staging");
 }
 
+function dashboardCacheKey(): string {
+  return `turbostart:dashboard:v1:${getApiBaseUrl()}`;
+}
+
+function accountCacheKey(): string {
+  return `turbostart:account:v1:${getApiBaseUrl()}`;
+}
+
+export function readCachedDashboard(): DashboardPayload | null {
+  try {
+    const raw = window.sessionStorage.getItem(dashboardCacheKey());
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DashboardPayload>;
+    if (!parsed.account || !Array.isArray(parsed.teams)) return null;
+    return parsed as DashboardPayload;
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedDashboard(payload: DashboardPayload): void {
+  try {
+    window.sessionStorage.setItem(dashboardCacheKey(), JSON.stringify(payload));
+    window.sessionStorage.setItem(accountCacheKey(), JSON.stringify(payload.account));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function clearCachedDashboard(): void {
+  try {
+    window.sessionStorage.removeItem(dashboardCacheKey());
+    window.sessionStorage.removeItem(accountCacheKey());
+  } catch {
+    // Ignore
+  }
+}
+
+export function readCachedAccount(): AccountInfo | null {
+  try {
+    const raw = window.sessionStorage.getItem(accountCacheKey());
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AccountInfo>;
+    if (!parsed.id || !parsed.email) return null;
+    return parsed as AccountInfo;
+  } catch {
+    return null;
+  }
+}
+
+let inFlightDashboard: Promise<DashboardPayload> | null = null;
+
+export function prefetchDashboard(): void {
+  if (inFlightDashboard) return;
+  void fetchDashboard().catch(() => undefined);
+}
+
 export async function checkHandleAvailability(handle: string): Promise<{
   readonly available: boolean;
   readonly handle: string;
@@ -274,10 +331,20 @@ export async function fetchCurrentAccount(): Promise<{
 }> {
   const res = await fetch(`${getApiBaseUrl()}/api/auth/me`, { credentials: "include" });
   if (!res.ok) return { account: null, emailDeliveryConfigured: false };
-  return (await res.json()) as {
+  const data = (await res.json()) as {
     readonly account: AccountInfo | null;
     readonly emailDeliveryConfigured: boolean;
   };
+  try {
+    if (data.account) {
+      window.sessionStorage.setItem(accountCacheKey(), JSON.stringify(data.account));
+    } else {
+      clearCachedDashboard();
+    }
+  } catch {
+    // Ignore
+  }
+  return data;
 }
 
 export async function requestEmailLoginCode(
@@ -317,6 +384,7 @@ export async function verifyEmailLoginCode(email: string, code: string): Promise
 }
 
 export async function logoutAccount(): Promise<void> {
+  clearCachedDashboard();
   await fetch(`${getApiBaseUrl()}/api/auth/logout`, {
     method: "POST",
     credentials: "include",
@@ -324,17 +392,32 @@ export async function logoutAccount(): Promise<void> {
 }
 
 export async function fetchDashboard(): Promise<DashboardPayload> {
-  const res = await fetch(`${getApiBaseUrl()}/api/dashboard`, { credentials: "include" });
-  const payload = (await res.json().catch(() => ({}))) as Partial<DashboardPayload> & {
-    readonly error?: string;
-  };
-  if (res.status === 401) {
-    throw new Error("UNAUTHENTICATED");
+  if (inFlightDashboard) return inFlightDashboard;
+  const req = (async () => {
+    const res = await fetch(`${getApiBaseUrl()}/api/dashboard`, { credentials: "include" });
+    const payload = (await res.json().catch(() => ({}))) as Partial<DashboardPayload> & {
+      readonly error?: string;
+    };
+    if (res.status === 401) {
+      clearCachedDashboard();
+      throw new Error("UNAUTHENTICATED");
+    }
+    if (!res.ok || !payload.account || !payload.teams) {
+      throw new Error(payload.error ?? `Could not load dashboard (${res.status}).`);
+    }
+    const result = payload as DashboardPayload;
+    writeCachedDashboard(result);
+    return result;
+  })();
+
+  inFlightDashboard = req;
+  try {
+    return await req;
+  } finally {
+    if (inFlightDashboard === req) {
+      inFlightDashboard = null;
+    }
   }
-  if (!res.ok || !payload.account || !payload.teams) {
-    throw new Error(payload.error ?? `Could not load dashboard (${res.status}).`);
-  }
-  return payload as DashboardPayload;
 }
 
 export async function createTeam(

@@ -184,36 +184,37 @@ export function OnboardingPage({
         <button
           type="button"
           onClick={onBackHome}
-          className="btn-ghost h-8 cursor-pointer px-2.5 text-[13px]"
+          className="btn-secondary h-8 cursor-pointer px-2.5 text-xs"
         >
           ← Back
         </button>
         {session && (
-          <span className="font-mono text-[13px] text-[var(--ink-muted)]">{session.publicUrl}</span>
+          <span className="font-mono text-xs text-[var(--ink-muted)]">{session.publicUrl}</span>
         )}
       </div>
 
       {!session && !loadError && (
-        <div className="surface-card mt-6 flex items-center gap-3 p-6">
-          <span className="spinner-ring shrink-0" aria-hidden="true" />
-          <span className="text-[14px] text-[var(--ink-secondary)]">
-            Loading your server status…
-          </span>
+        <div className="flex min-h-[30vh] items-center justify-center py-12">
+          <p aria-live="polite" className="tui-label inline-flex items-center">
+            Loading server status
+            <span aria-hidden="true" className="inline-block w-[3ch] text-left">
+              <span className="loading-dots-text" />
+            </span>
+          </p>
         </div>
       )}
 
       {loadError && !session && (
         <div className="surface-card mt-6 p-6 sm:p-8">
-          <h1 className="text-[20px] font-semibold text-[var(--ink-primary)]">
-            Could not open this setup link.
+          <h1 className="font-display text-xl text-[var(--ink-primary)]">
+            Could not open this setup link
           </h1>
-          <p className="mt-2 text-[14px] text-[var(--ink-secondary)]">{loadError}</p>
+          <p className="mt-2 text-sm text-[var(--ink-secondary)]">{loadError}</p>
         </div>
       )}
 
       {session && session.status !== "ready" && (
-        <div className="surface-card mt-6 overflow-hidden">
-          {/* GPU-composited progress bar across top edge */}
+        <div className="surface-sharp mt-6 overflow-hidden">
           <div className="h-[2px] w-full bg-[var(--surface-recessed)]">
             <div
               className="progress-bar-fill h-full w-full"
@@ -227,18 +228,22 @@ export function OnboardingPage({
 
           <div className="p-6 sm:p-8">
             <div className="flex flex-wrap items-baseline justify-between gap-3">
-              <div className="flex items-center gap-3">
-                {isProvisioning && <span className="spinner-ring shrink-0" aria-hidden="true" />}
-                <h1 className="text-[22px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)] sm:text-[26px]">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="font-display text-2xl leading-tight text-[var(--ink-primary)]">
                   {session.status === "failed"
-                    ? "Server setup ran into an error."
+                    ? "Server setup ran into an error"
                     : session.status === "awaiting_payment"
-                      ? "Confirming checkout…"
+                      ? "Confirming checkout"
                       : `Setting up ${session.handle}.turbostart.dev`}
                 </h1>
+                {session.status === "failed" ? (
+                  <span className="badge badge-error">Failed</span>
+                ) : (
+                  <span className="badge badge-warning">Provisioning</span>
+                )}
               </div>
 
-              <div className="flex items-center gap-3 font-mono text-[12px] text-[var(--ink-muted)]">
+              <div className="flex items-center gap-3 font-mono text-xs text-[var(--ink-muted)]">
                 {session.spriteName && <span>{session.spriteName}</span>}
                 {isProvisioning && (
                   <span className="tabular-nums">{formatElapsed(elapsedSec)}</span>
@@ -246,7 +251,7 @@ export function OnboardingPage({
               </div>
             </div>
 
-            <p className="mt-2.5 max-w-[56ch] text-[15px] text-[var(--ink-secondary)]">
+            <p className="mt-2.5 max-w-[56ch] text-sm text-[var(--ink-secondary)]">
               {session.status === "failed"
                 ? "Nothing was lost. Retry below and setup picks up cleanly from where it stopped."
                 : "Usually ready in a few seconds. You can close this tab and come back anytime. Setup keeps running in the background."}
@@ -258,35 +263,34 @@ export function OnboardingPage({
                 const failedHere = session.status === "failed" && currentRank === index;
                 const active = isProvisioning && currentRank === index;
                 return (
-                  <li key={step.key} className="flex items-start gap-3.5 text-[14px]">
+                  <li key={step.key} className="flex items-start gap-3.5 text-sm">
                     <span
-                      className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px]"
+                      className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[11px]"
                       style={{
+                        borderColor: done
+                          ? "var(--signal-border)"
+                          : failedHere
+                            ? "var(--danger-border)"
+                            : active
+                              ? "var(--ink-primary)"
+                              : "var(--border-subtle)",
                         backgroundColor: done
-                          ? "var(--signal-tint)"
+                          ? "var(--signal-bg)"
                           : failedHere
-                            ? "color-mix(in oklch, var(--danger) 16%, transparent)"
-                            : "transparent",
+                            ? "var(--danger-bg)"
+                            : active
+                              ? "var(--btn-bg)"
+                              : "transparent",
                         color: done
-                          ? "var(--signal)"
+                          ? "var(--signal-fg)"
                           : failedHere
-                            ? "var(--danger)"
-                            : "var(--ink-muted)",
-                        boxShadow:
-                          done || active || failedHere
-                            ? "none"
-                            : "inset 0 0 0 1px var(--border-strong)",
+                            ? "var(--danger-fg)"
+                            : active
+                              ? "var(--btn-fg)"
+                              : "var(--ink-muted)",
                       }}
                     >
-                      {done ? (
-                        "✓"
-                      ) : active ? (
-                        <span className="spinner-ring" aria-hidden="true" />
-                      ) : failedHere ? (
-                        "!"
-                      ) : (
-                        index + 1
-                      )}
+                      {done ? "✓" : active ? "→" : failedHere ? "!" : index + 1}
                     </span>
 
                     <div className="min-w-0">
@@ -300,7 +304,9 @@ export function OnboardingPage({
                         {step.label}
                       </div>
                       {active && (
-                        <p className="mt-0.5 text-[13px] text-[var(--ink-muted)]">{step.detail}</p>
+                        <p className="mt-0.5 font-mono text-xs text-[var(--ink-muted)]">
+                          {step.detail}
+                        </p>
                       )}
                     </div>
                   </li>
@@ -313,8 +319,8 @@ export function OnboardingPage({
                 {session.errorDetail && (
                   <pre
                     role="alert"
-                    className="surface-well overflow-x-auto p-3.5 font-mono text-[12px] leading-[1.5]"
-                    style={{ color: "var(--danger)" }}
+                    className="surface-well overflow-x-auto p-3.5 font-mono text-xs leading-relaxed"
+                    style={{ color: "var(--danger-fg)" }}
                   >
                     {session.errorDetail}
                   </pre>
@@ -323,9 +329,9 @@ export function OnboardingPage({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void runAction("retry")}
-                  className="btn-primary h-9 cursor-pointer px-4 text-[13.5px] disabled:opacity-60"
+                  className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
                 >
-                  {busyAction === "retry" ? "Retrying…" : "Retry setup"}
+                  Retry setup
                 </button>
               </div>
             )}
@@ -334,21 +340,18 @@ export function OnboardingPage({
       )}
 
       {session && session.status === "ready" && (
-        <div className="mt-6 space-y-5">
-          <div className="surface-card overflow-hidden">
+        <div className="mt-6 space-y-6">
+          <div className="surface-sharp">
             <div className="hairline-b flex flex-wrap items-center justify-between gap-3 bg-[var(--surface-recessed)]/55 px-5 py-3">
               <div className="flex items-center gap-2.5">
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: "var(--signal)" }}
-                />
-                <span className="font-mono text-[13px] font-medium text-[var(--ink-primary)]">
+                <span className="badge badge-success">Live</span>
+                <span className="font-mono text-xs font-medium text-[var(--ink-primary)]">
                   {session.publicUrl}
                 </span>
                 <button
                   type="button"
                   onClick={() => copyValue(session.publicUrl, "url")}
-                  className="btn-ghost cursor-pointer px-2 py-1 font-mono text-[12px]"
+                  className="btn-ghost cursor-pointer px-2 py-0.5 font-mono text-xs"
                 >
                   {copiedKey === "url" ? (
                     <span style={{ color: "var(--signal)" }}>Copied</span>
@@ -358,26 +361,26 @@ export function OnboardingPage({
                 </button>
               </div>
 
-              <span className="font-mono text-[12px] text-[var(--ink-muted)]">
+              <span className="font-mono text-xs text-[var(--ink-muted)]">
                 {session.t3Version ?? "official t3"}
               </span>
             </div>
 
             <div className="grid md:grid-cols-[auto_1fr]">
-              <div className="flex flex-col items-center justify-center bg-[var(--surface-recessed)]/35 p-6">
+              <div className="flex flex-col items-center justify-center bg-[var(--surface-recessed)]/40 p-6">
                 {session.pairing ? (
                   <QrCode value={session.pairing.pairUrl} size={188} />
                 ) : (
-                  <p className="text-[13px] text-[var(--ink-muted)]">No pairing token yet.</p>
+                  <p className="tui-label">No pairing token yet</p>
                 )}
               </div>
 
               <div className="hairline-t flex flex-col justify-between p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
                 <div>
-                  <h1 className="text-[22px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                  <h1 className="font-display text-2xl leading-tight text-[var(--ink-primary)]">
                     Your server is live.
                   </h1>
-                  <p className="mt-2 max-w-[48ch] text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                  <p className="mt-2 max-w-[48ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
                     Scan this QR code with your phone camera or inside the official T3 Code app,
                     then sign in with your own Claude, Codex, or Gemini account.
                   </p>
@@ -387,7 +390,7 @@ export function OnboardingPage({
                       <>
                         <a
                           href={session.pairing.mobileAppLink}
-                          className="btn-primary inline-flex h-9 items-center px-3.5 text-[13.5px] no-underline"
+                          className="btn-primary inline-flex h-9 items-center px-3.5 text-xs no-underline"
                         >
                           Open mobile app
                         </a>
@@ -395,14 +398,14 @@ export function OnboardingPage({
                           href={session.pairing.pairUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="btn-secondary inline-flex h-9 items-center px-3.5 text-[13.5px] no-underline"
+                          className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs no-underline"
                         >
                           Open web app
                         </a>
                         <button
                           type="button"
                           onClick={() => copyValue(session.pairing!.pairUrl, "pair")}
-                          className="btn-secondary h-9 cursor-pointer px-3.5 text-[13.5px]"
+                          className="btn-secondary h-9 cursor-pointer px-3.5 text-xs"
                         >
                           {copiedKey === "pair" ? "Copied pair link" : "Copy pair link"}
                         </button>
@@ -411,7 +414,7 @@ export function OnboardingPage({
                   </div>
                 </div>
 
-                <div className="hairline-t mt-6 flex flex-wrap items-center justify-between gap-3 pt-4 text-[13px] text-[var(--ink-muted)]">
+                <div className="hairline-t mt-6 flex flex-wrap items-center justify-between gap-3 pt-4 text-xs text-[var(--ink-muted)]">
                   <div className="flex items-center gap-3.5">
                     <span>Get official app:</span>
                     <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
@@ -431,70 +434,66 @@ export function OnboardingPage({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void runAction("pair")}
-                    className="btn-ghost h-8 cursor-pointer px-2.5 text-[13px]"
+                    className="btn-secondary h-8 cursor-pointer px-2.5 text-xs disabled:opacity-60"
                   >
-                    {busyAction === "pair" ? "Minting…" : "New QR code"}
+                    New QR code
                   </button>
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="surface-card p-6">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <div>
-                <h2 className="text-[15px] font-semibold text-[var(--ink-primary)]">
-                  Server controls
-                </h2>
-                <p className="mt-1 text-[13.5px] text-[var(--ink-secondary)]">
+          <div>
+            <p className="tui-label mb-2.5">Server controls</p>
+            <div className="surface-card p-6">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <p className="text-sm text-[var(--ink-secondary)]">
                   Manage servers, teams, metrics, and billing anytime from your{" "}
                   <button
                     type="button"
                     onClick={onOpenDashboard}
-                    className="cursor-pointer text-[var(--ink-primary)] underline decoration-[var(--border-strong)] underline-offset-4"
+                    className="cursor-pointer font-medium text-[var(--ink-primary)] underline decoration-[var(--border-strong)] underline-offset-4"
                   >
                     turbostart dashboard
                   </button>
                   .
                 </p>
+                {session.baselineCheckpointId && (
+                  <span className="badge">Baseline: {session.baselineCheckpointId}</span>
+                )}
               </div>
-              {session.baselineCheckpointId && (
-                <span className="font-mono text-[12px] text-[var(--ink-muted)]">
-                  baseline: {session.baselineCheckpointId}
-                </span>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: "health", label: "Check health" },
+                    { id: "restart", label: "Restart T3" },
+                    { id: "update", label: "Update T3" },
+                    { id: "rollback", label: "Rewind to baseline" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void runAction(item.id)}
+                    className="btn-secondary h-8 cursor-pointer px-3 text-xs disabled:opacity-60"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {actionNotice && (
+                <p
+                  role="status"
+                  className="mt-4 font-mono text-xs tabular-nums"
+                  style={{ color: actionNotice.ok ? "var(--signal-fg)" : "var(--danger-fg)" }}
+                >
+                  {actionNotice.text}
+                </p>
               )}
             </div>
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              {(
-                [
-                  { id: "health", label: "Check health" },
-                  { id: "restart", label: "Restart T3" },
-                  { id: "update", label: "Update T3" },
-                  { id: "rollback", label: "Rewind to baseline" },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => void runAction(item.id)}
-                  className="btn-secondary h-8 cursor-pointer px-3 text-[13px] disabled:opacity-60"
-                >
-                  {busyAction === item.id ? "Working…" : item.label}
-                </button>
-              ))}
-            </div>
-
-            {actionNotice && (
-              <p
-                role="status"
-                className="mt-4 font-mono text-[13px] tabular-nums"
-                style={{ color: actionNotice.ok ? "var(--signal)" : "var(--danger)" }}
-              >
-                {actionNotice.text}
-              </p>
-            )}
           </div>
         </div>
       )}

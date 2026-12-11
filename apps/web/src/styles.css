@@ -3,125 +3,112 @@
 :root {
   color-scheme: light;
 
-  /* Strict 3-step architectural corner radius scale */
-  --r-panel: 8px;
-  --r-control: 6px;
-  --r-micro: 4px;
+  /* Formbro + OpenCode sharp geometry:
+     0px sharp for informational/tabular/structural elements;
+     tight crisp rounding ONLY for interactive controls & cards/dialogs. */
+  --r-sharp: 0px;
+  --r-control: 5px;
+  --r-card: 6px;
 
-  /* Perceptually even OKLCH neutral ramp (warm stone hue 95) */
-  --gray-1: oklch(0.985 0.002 95);
-  --gray-2: oklch(0.958 0.003 95);
-  --gray-3: oklch(0.93 0.004 95);
-  --gray-4: oklch(0.875 0.005 95);
-  --gray-9: oklch(0.45 0.007 95);
-  --gray-11: oklch(0.34 0.007 95);
-  --gray-12: oklch(0.155 0.005 95);
-
-  /* Semantic surfaces */
-  --surface-canvas: var(--gray-1);
+  /* Formbro-aligned neutral OKLCH palette with crisp solid borders */
+  --surface-canvas: oklch(0.995 0.002 260);
   --surface-elevated: oklch(1 0 0);
-  --surface-recessed: var(--gray-2);
-  --surface-hover: var(--gray-3);
+  --surface-recessed: oklch(0.96 0.002 260);
+  --surface-header: oklch(0.985 0.002 260);
+  --surface-hover: oklch(0.955 0.002 260);
 
-  --ink-primary: var(--gray-12);
-  --ink-secondary: var(--gray-11);
-  --ink-muted: var(--gray-9);
+  --ink-primary: oklch(0.15 0.0025 260);
+  --ink-secondary: oklch(0.34 0.0025 260);
+  --ink-muted: oklch(0.5 0.0025 260);
 
-  /* Crisp structural alpha borders */
-  --border-subtle: oklch(0.155 0.005 95 / 0.1);
-  --border-strong: oklch(0.155 0.005 95 / 0.18);
-  --border-hairline: 1px;
+  /* Strong, contrasting solid borders (zero fuzzy shadows) */
+  --border-subtle: oklch(0.85 0.002 260);
+  --border-strong: oklch(0.74 0.002 260);
 
   /* Primary control */
-  --btn-bg: var(--gray-12);
-  --btn-fg: oklch(0.99 0.002 95);
-  --btn-hover: color-mix(in oklch, var(--btn-bg) 86%, white);
+  --btn-bg: oklch(0.205 0.0025 260);
+  --btn-fg: oklch(0.985 0.002 260);
+  --btn-hover: oklch(0.28 0.0025 260);
 
-  /* Signal (online status only, never primary CTA) & danger */
-  --signal: oklch(0.54 0.15 152);
-  --signal-tint: oklch(0.95 0.028 152);
-  --danger: oklch(0.54 0.19 25);
+  /* Semantic status palette (matching Formbro status badges) */
+  --signal: oklch(0.47 0.14 148);
+  --signal-bg: oklch(0.95 0.04 148);
+  --signal-border: oklch(0.82 0.09 148);
+  --signal-fg: oklch(0.27 0.08 148);
 
-  /* Focus ring: strictly neutral */
-  --focus-ring: oklch(0.2 0.005 95);
-  --focus-halo: oklch(0.155 0.005 95 / 0.12);
+  --warning-bg: oklch(0.96 0.04 82);
+  --warning-border: oklch(0.84 0.09 82);
+  --warning-fg: oklch(0.35 0.08 75);
 
-  /* Architectural shadows: crisp 1px border + minimal contact shadow */
-  --elevation-panel:
-    0 1px 2px oklch(0.155 0.005 95 / 0.03), 0 4px 12px -4px oklch(0.155 0.005 95 / 0.04);
-  --elevation-control: 0 1px 1px oklch(0.155 0.005 95 / 0.04);
-  --elevation-tab: 0 1px 2px oklch(0.155 0.005 95 / 0.07);
-  --elevation-modal:
-    0 10px 28px -6px oklch(0.155 0.005 95 / 0.14), 0 24px 54px -16px oklch(0.155 0.005 95 / 0.16);
+  --info-bg: oklch(0.95 0.03 245);
+  --info-border: oklch(0.82 0.07 245);
+  --info-fg: oklch(0.32 0.09 245);
+
+  --danger: oklch(0.57 0.22 27);
+  --danger-bg: oklch(0.96 0.03 27);
+  --danger-border: oklch(0.84 0.08 27);
+  --danger-fg: oklch(0.35 0.14 27);
+
+  /* Focus ring: sharp neutral */
+  --focus-ring: oklch(0.74 0.002 260);
+  --focus-halo: oklch(0.15 0.0025 260 / 0.14);
 
   /* Z-index scale */
   --z-sticky: 100;
   --z-modal: 200;
 
-  /* Motion tokens */
-  --ease-out-expo: cubic-bezier(0.19, 1, 0.22, 1);
-  --ease-out-quad: cubic-bezier(0.25, 0.46, 0.45, 0.94);
-
-  /* Type stacks */
+  /* Formbro typography stacks */
+  --font-display:
+    "Manrope", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-sans:
-    "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-
-  /* Font weights */
-  --font-weight-normal: 400;
-  --font-weight-medium: 500;
-  --font-weight-semibold: 600;
-}
-
-@media (min-resolution: 2dppx) {
-  :root {
-    --border-hairline: 0.5px;
-  }
+    "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --gray-1: oklch(0.135 0.004 260);
-  --gray-2: oklch(0.17 0.005 260);
-  --gray-3: oklch(0.215 0.005 260);
-  --gray-4: oklch(0.28 0.006 260);
-  --gray-9: oklch(0.66 0.007 260);
-  --gray-11: oklch(0.8 0.006 260);
-  --gray-12: oklch(0.96 0.003 95);
+  --surface-canvas: oklch(0.145 0.0025 260);
+  --surface-elevated: oklch(0.17 0.0025 260);
+  --surface-recessed: oklch(0.205 0.0025 260);
+  --surface-header: oklch(0.165 0.003 260);
+  --surface-hover: oklch(0.22 0.0025 260);
 
-  --surface-canvas: var(--gray-1);
-  --surface-elevated: oklch(0.168 0.005 260);
-  --surface-recessed: oklch(0.115 0.004 260);
-  --surface-hover: var(--gray-3);
+  --ink-primary: oklch(0.985 0.002 260);
+  --ink-secondary: oklch(0.8 0.0025 260);
+  --ink-muted: oklch(0.6 0.0025 260);
 
-  --ink-primary: var(--gray-12);
-  --ink-secondary: var(--gray-11);
-  --ink-muted: var(--gray-9);
+  --border-subtle: oklch(0.34 0.0025 260);
+  --border-strong: oklch(0.46 0.0025 260);
 
-  --border-subtle: oklch(1 0 0 / 0.1);
-  --border-strong: oklch(1 0 0 / 0.18);
+  --btn-bg: oklch(0.92 0.0025 260);
+  --btn-fg: oklch(0.18 0.0025 260);
+  --btn-hover: oklch(0.84 0.0025 260);
 
-  --btn-bg: var(--gray-12);
-  --btn-fg: oklch(0.135 0.004 260);
-  --btn-hover: color-mix(in oklch, var(--btn-bg) 88%, black);
+  --signal: oklch(0.74 0.15 148);
+  --signal-bg: oklch(0.24 0.05 148);
+  --signal-border: oklch(0.45 0.1 148);
+  --signal-fg: oklch(0.86 0.08 148);
 
-  --signal: oklch(0.72 0.155 152);
-  --signal-tint: oklch(0.22 0.04 152);
-  --danger: oklch(0.71 0.17 25);
+  --warning-bg: oklch(0.25 0.05 80);
+  --warning-border: oklch(0.48 0.1 80);
+  --warning-fg: oklch(0.88 0.08 82);
 
-  --focus-ring: oklch(0.92 0.003 95);
-  --focus-halo: oklch(1 0 0 / 0.14);
+  --info-bg: oklch(0.24 0.05 245);
+  --info-border: oklch(0.45 0.1 245);
+  --info-fg: oklch(0.86 0.07 245);
 
-  --elevation-panel: none;
-  --elevation-control: none;
-  --elevation-tab: none;
-  --elevation-modal: 0 24px 64px -16px oklch(0 0 0 / 0.72);
+  --danger: oklch(0.66 0.21 27);
+  --danger-bg: oklch(0.24 0.06 27);
+  --danger-border: oklch(0.45 0.11 27);
+  --danger-fg: oklch(0.88 0.09 27);
+
+  --focus-ring: oklch(0.55 0.0025 260);
+  --focus-halo: oklch(1 0 0 / 0.16);
 }
 
 @layer base {
   html {
-    scroll-behavior: smooth;
     background-color: var(--surface-canvas);
     color: var(--ink-primary);
     font-family: var(--font-sans);
@@ -130,19 +117,13 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    html {
-      scroll-behavior: auto;
-    }
-  }
-
   body {
     margin: 0;
     min-height: 100dvh;
     background-color: var(--surface-canvas);
     color: var(--ink-primary);
-    font-size: 16px;
-    line-height: 1.55;
+    font-size: 14px;
+    line-height: 1.5;
   }
 
   [id] {
@@ -152,6 +133,7 @@
   h1,
   h2,
   h3 {
+    font-family: var(--font-display);
     text-wrap: balance;
   }
 
@@ -166,20 +148,30 @@
   }
 
   ::selection {
-    background-color: color-mix(in oklch, var(--ink-primary) 16%, transparent);
-    color: var(--ink-primary);
+    background-color: var(--btn-bg);
+    color: var(--btn-fg);
   }
 }
 
-html.theme-switching *,
-html.theme-switching *::before,
-html.theme-switching *::after {
-  transition: none !important;
-}
-
 @layer components {
+  .font-display {
+    font-family: var(--font-display);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+  }
+
   .font-mono {
     font-family: var(--font-mono);
+  }
+
+  /* Formbro TUI metadata label: Geist Mono, extra-small, uppercase, widely tracked */
+  .tui-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.35;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
   }
 
   .tabular-nums {
@@ -187,42 +179,131 @@ html.theme-switching *::after {
   }
 
   .hairline-b {
-    border-bottom: var(--border-hairline) solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .hairline-t {
-    border-top: var(--border-hairline) solid var(--border-subtle);
+    border-top: 1px solid var(--border-subtle);
   }
 
-  /* Architectural panels: one uniform 8px radius, crisp 1px border */
+  /* Top-level rounded containers (cards & modals): crisp solid border, zero drop shadow */
   .surface-card {
     background-color: var(--surface-elevated);
     border: 1px solid var(--border-subtle);
-    border-radius: var(--r-panel);
-    box-shadow: var(--elevation-panel);
+    border-radius: var(--r-card);
   }
 
   .surface-modal {
     background-color: var(--surface-elevated);
     border: 1px solid var(--border-strong);
-    border-radius: var(--r-panel);
-    box-shadow: var(--elevation-modal);
+    border-radius: var(--r-card);
   }
 
   .surface-menu {
     background-color: var(--surface-elevated);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border-subtle);
     border-radius: var(--r-control);
-    box-shadow: var(--elevation-modal);
+  }
+
+  /* Sharp informational/structural boxes (0px corners: drawers, code blocks, metrics wells, icon boxes) */
+  .surface-sharp {
+    background-color: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-sharp);
   }
 
   .surface-well {
     background-color: var(--surface-recessed);
     border: 1px solid var(--border-subtle);
-    border-radius: var(--r-control);
+    border-radius: var(--r-sharp);
   }
 
-  /* Segmented control track (6px) + active tab (4px, concentric with 2px padding) */
+  .icon-box {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-sharp);
+    background-color: var(--surface-canvas);
+    color: var(--ink-muted);
+  }
+
+  .icon-box-dashed {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-sharp);
+    color: var(--ink-muted);
+  }
+
+  /* Sharp status & metadata badges (NEVER rounded, per Formbro design rule) */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border-radius: var(--r-sharp);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--surface-recessed);
+    padding: 1px 6px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 16px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
+    user-select: none;
+    white-space: nowrap;
+  }
+
+  .badge-success {
+    border-color: var(--signal-border);
+    background-color: var(--signal-bg);
+    color: var(--signal-fg);
+  }
+
+  .badge-warning {
+    border-color: var(--warning-border);
+    background-color: var(--warning-bg);
+    color: var(--warning-fg);
+  }
+
+  .badge-info {
+    border-color: var(--info-border);
+    background-color: var(--info-bg);
+    color: var(--info-fg);
+  }
+
+  .badge-error {
+    border-color: var(--danger-border);
+    background-color: var(--danger-bg);
+    color: var(--danger-fg);
+  }
+
+  /* Interactive chip (clickable -> slightly rounded per Formbro rule) */
+  .chip-interactive {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--surface-canvas);
+    padding: 2px 8px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
+
+  .chip-interactive:hover {
+    background-color: var(--surface-hover);
+    border-color: var(--border-strong);
+    color: var(--ink-primary);
+  }
+
+  /* Segmented interactive control */
   .segmented {
     background-color: var(--surface-recessed);
     border: 1px solid var(--border-subtle);
@@ -233,19 +314,15 @@ html.theme-switching *::after {
   .tab-active {
     background-color: var(--surface-elevated);
     color: var(--ink-primary);
-    border-radius: var(--r-micro);
-    box-shadow:
-      0 0 0 1px var(--border-subtle),
-      var(--elevation-tab);
+    border-radius: 3px;
+    border: 1px solid var(--border-subtle);
   }
 
-  /* Compound input wrapper (https:// [input] .turbostart.dev): one clean outer focus ring */
+  /* Interactive inputs (rounded-md / 5px, crisp solid border, zero drop shadow) */
   .input-shell {
     border: 1px solid var(--border-strong);
     border-radius: var(--r-control);
-    transition:
-      border-color 140ms ease,
-      box-shadow 140ms ease;
+    background-color: var(--surface-elevated);
   }
 
   .input-shell:has(input:focus) {
@@ -262,14 +339,11 @@ html.theme-switching *::after {
     outline: none;
   }
 
-  /* Standalone text input & select */
   .field-input {
     border: 1px solid var(--border-strong);
     border-radius: var(--r-control);
+    background-color: var(--surface-elevated);
     outline: none;
-    transition:
-      border-color 140ms ease,
-      box-shadow 140ms ease;
   }
 
   .field-input:focus {
@@ -281,31 +355,18 @@ html.theme-switching *::after {
     border-color: var(--danger);
   }
 
-  .badge-micro {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    border-radius: var(--r-micro);
-    border: 1px solid var(--border-subtle);
-    background-color: var(--surface-recessed);
-    padding: 2px 6px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    line-height: 1.3;
-    color: var(--ink-secondary);
-  }
-
+  /* Sharp informational kbd key */
   .kbd {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 19px;
-    height: 19px;
-    padding-inline: 5px;
-    border-radius: var(--r-micro);
+    min-width: 18px;
+    height: 18px;
+    padding-inline: 4px;
+    border-radius: var(--r-sharp);
     border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 10px;
     line-height: 1;
     color: var(--ink-muted);
     background-color: var(--surface-recessed);
@@ -315,86 +376,63 @@ html.theme-switching *::after {
   .text-link {
     color: var(--ink-secondary);
     text-decoration-line: underline;
-    text-decoration-thickness: 0.09em;
-    text-underline-offset: 0.2em;
-    text-decoration-skip-ink: auto;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
     text-decoration-color: var(--border-strong);
-    transition:
-      color 140ms ease,
-      text-decoration-color 140ms ease;
   }
 
-  @media (hover: hover) and (pointer: fine) {
-    .text-link:hover {
-      color: var(--ink-primary);
-      text-decoration-color: var(--ink-primary);
-    }
+  .text-link:hover {
+    color: var(--ink-primary);
+    text-decoration-color: var(--ink-primary);
   }
 
+  /* Buttons: instant crisp response, zero lag */
   .btn-primary {
     border-radius: var(--r-control);
+    border: 1px solid var(--btn-bg);
     background-color: var(--btn-bg);
     color: var(--btn-fg);
-    font-weight: var(--font-weight-medium);
-    transition:
-      background-color 140ms ease,
-      transform 140ms var(--ease-out-quad);
+    font-weight: 500;
   }
 
-  @media (hover: hover) and (pointer: fine) {
-    .btn-primary:hover:not(:disabled) {
-      background-color: var(--btn-hover);
-    }
-  }
-
-  .btn-primary:active:not(:disabled),
-  .btn-primary[data-pressed="true"] {
-    transform: scale(0.98);
+  .btn-primary:hover:not(:disabled) {
+    background-color: var(--btn-hover);
+    border-color: var(--btn-hover);
   }
 
   .btn-secondary {
     border-radius: var(--r-control);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border-subtle);
     background-color: var(--surface-elevated);
     color: var(--ink-primary);
-    box-shadow: var(--elevation-control);
-    font-weight: var(--font-weight-medium);
-    transition:
-      background-color 140ms ease,
-      border-color 140ms ease,
-      transform 140ms var(--ease-out-quad);
+    font-weight: 500;
   }
 
-  @media (hover: hover) and (pointer: fine) {
-    .btn-secondary:hover:not(:disabled) {
-      background-color: var(--surface-hover);
-    }
-  }
-
-  .btn-secondary:active:not(:disabled),
-  .btn-secondary[data-pressed="true"] {
-    transform: scale(0.98);
+  .btn-secondary:hover:not(:disabled) {
+    background-color: var(--surface-hover);
+    border-color: var(--border-strong);
   }
 
   .btn-ghost {
     border-radius: var(--r-control);
     color: var(--ink-secondary);
-    transition:
-      color 140ms ease,
-      background-color 140ms ease,
-      transform 140ms var(--ease-out-quad);
   }
 
-  @media (hover: hover) and (pointer: fine) {
-    .btn-ghost:hover:not(:disabled) {
-      color: var(--ink-primary);
-      background-color: var(--surface-hover);
-    }
+  .btn-ghost:hover:not(:disabled) {
+    color: var(--ink-primary);
+    background-color: var(--surface-hover);
   }
 
-  .btn-ghost:active:not(:disabled),
-  .btn-ghost[data-pressed="true"] {
-    transform: scale(0.98);
+  .btn-danger {
+    border-radius: var(--r-control);
+    border: 1px solid var(--danger);
+    background-color: var(--danger);
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    filter: brightness(0.92);
   }
 
   .skip-link {
@@ -407,7 +445,7 @@ html.theme-switching *::after {
     background-color: var(--btn-bg);
     color: var(--btn-fg);
     font-size: 13px;
-    font-weight: var(--font-weight-medium);
+    font-weight: 500;
     text-decoration: none;
     transform: translateY(-200%);
   }
@@ -416,84 +454,49 @@ html.theme-switching *::after {
     transform: translateY(0);
   }
 
-  /* Modal entrance using CSS @starting-style; keyboard-opened skips motion */
+  /* Instantaneous modals (zero fade/scale lag, matching Formbro duration-0) */
   .modal-backdrop {
     opacity: 1;
-    transition: opacity 160ms ease-out;
   }
 
   .modal-panel {
     opacity: 1;
-    transform: scale(1) translateY(0);
-    transition:
-      opacity 180ms var(--ease-out-expo),
-      transform 200ms var(--ease-out-expo);
   }
 
-  .modal-backdrop.modal-instant,
-  .modal-backdrop.modal-instant .modal-panel {
-    transition: none;
-  }
-
-  @starting-style {
-    .modal-backdrop:not(.modal-instant) {
-      opacity: 0;
-    }
-    .modal-backdrop:not(.modal-instant) .modal-panel {
-      opacity: 0;
-      transform: scale(0.97) translateY(4px);
-    }
-  }
-
-  .spinner-ring {
-    width: 14px;
-    height: 14px;
-    border-radius: 9999px;
-    border: 1.75px solid var(--border-strong);
-    border-top-color: var(--ink-primary);
-    animation: ts-spin 680ms linear infinite;
+  /* Subtle text-only stepped ellipsis (Formbro pattern, zero circular spinners) */
+  .loading-dots-text::after {
+    content: ".";
+    animation: ts-loading-dots 0.8s steps(1, end) infinite;
   }
 
   .progress-bar-fill {
     transform-origin: left center;
-    transition: transform 350ms var(--ease-out-expo);
+    transition: transform 240ms ease-out;
   }
 }
 
-@keyframes ts-spin {
-  to {
-    transform: rotate(360deg);
+@keyframes ts-loading-dots {
+  0%,
+  24.99% {
+    content: ".";
+  }
+  25%,
+  49.99% {
+    content: "..";
+  }
+  50%,
+  100% {
+    content: "...";
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .btn-primary:active:not(:disabled),
-  .btn-primary[data-pressed="true"],
-  .btn-secondary:active:not(:disabled),
-  .btn-secondary[data-pressed="true"],
-  .btn-ghost:active:not(:disabled),
-  .btn-ghost[data-pressed="true"] {
-    transform: none;
-  }
-
-  .spinner-ring {
+  .loading-dots-text::after {
+    content: "...";
     animation: none;
-    border-color: var(--ink-primary);
   }
 
   .progress-bar-fill {
     transition: none;
-  }
-
-  .modal-panel {
-    transform: none;
-    transition: opacity 140ms ease;
-  }
-
-  @starting-style {
-    .modal-panel {
-      opacity: 0;
-      transform: none;
-    }
   }
 }

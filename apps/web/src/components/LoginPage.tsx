@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { type AccountInfo, requestEmailLoginCode, verifyEmailLoginCode } from "../api.ts";
+import {
+  type AccountInfo,
+  prefetchDashboard,
+  requestEmailLoginCode,
+  verifyEmailLoginCode,
+} from "../api.ts";
 
 interface LoginPageProps {
   readonly emailDeliveryConfigured: boolean;
@@ -62,6 +67,7 @@ export function LoginPage({
     setError(null);
     try {
       const account = await verifyEmailLoginCode(trimmedEmail, cleanedCode);
+      prefetchDashboard();
       onAuthenticated(account);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not verify code.");
@@ -75,26 +81,24 @@ export function LoginPage({
       <button
         type="button"
         onClick={onBackHome}
-        className="btn-ghost h-8 cursor-pointer px-2.5 text-[13px]"
+        className="btn-secondary h-8 cursor-pointer px-2.5 text-xs"
       >
         ← Back
       </button>
 
       <div className="surface-card mt-5 p-6">
-        <h1 className="text-[20px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-          Sign in to turbostart
-        </h1>
-        <p className="mt-1.5 text-[13.5px] leading-[1.5] text-[var(--ink-secondary)]">
+        <h1 className="font-display text-xl text-[var(--ink-primary)]">Sign in to turbostart</h1>
+        <p className="mt-1.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
           {step === "email"
-            ? "Passwordless sign-in. We email a one-time 6-digit code so you can reach all your servers and teams."
+            ? "Passwordless sign-in. We email a one-time 6-digit code so you can reach all your servers and workspaces."
             : "Enter the 6-digit code to open your dashboard."}
         </p>
 
         {notice && (
           <p
             role="status"
-            className="surface-well mt-4 px-3 py-2 text-[13px]"
-            style={{ color: "var(--signal)" }}
+            className="surface-well mt-4 px-3 py-2 font-mono text-xs"
+            style={{ color: "var(--signal-fg)" }}
           >
             {notice}
           </p>
@@ -103,10 +107,7 @@ export function LoginPage({
         {step === "email" ? (
           <form onSubmit={(e) => void handleRequestCode(e)} className="mt-5 space-y-4" noValidate>
             <div>
-              <label
-                htmlFor="login-email"
-                className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-              >
+              <label htmlFor="login-email" className="tui-label block">
                 Email
               </label>
               <input
@@ -119,15 +120,15 @@ export function LoginPage({
                   if (error) setError(null);
                 }}
                 placeholder="you@domain.com"
-                className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
               />
             </div>
 
             {error && (
               <p
                 role="alert"
-                className="flex items-start gap-1.5 text-[13px] leading-[1.4]"
-                style={{ color: "var(--danger)" }}
+                className="flex items-start gap-1.5 text-xs leading-snug"
+                style={{ color: "var(--danger-fg)" }}
               >
                 <span aria-hidden="true" className="font-semibold">
                   !
@@ -139,9 +140,9 @@ export function LoginPage({
             <button
               type="submit"
               disabled={busy}
-              className="btn-primary h-9 w-full cursor-pointer px-4 text-[13.5px] disabled:opacity-60"
+              className="btn-primary h-9 w-full cursor-pointer px-4 text-xs disabled:opacity-60"
             >
-              {busy ? "Sending code…" : "Send sign-in code"}
+              Send sign-in code
             </button>
 
             <div className="pt-1 text-center">
@@ -151,7 +152,7 @@ export function LoginPage({
                   setError(null);
                   setStep("code");
                 }}
-                className="cursor-pointer text-[12.5px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
+                className="cursor-pointer text-xs text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
               >
                 {emailDeliveryConfigured
                   ? "Already have a 6-digit code?"
@@ -162,10 +163,7 @@ export function LoginPage({
         ) : (
           <form onSubmit={(e) => void handleVerifyCode(e)} className="mt-5 space-y-4" noValidate>
             <div>
-              <label
-                htmlFor="verify-email"
-                className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-              >
+              <label htmlFor="verify-email" className="tui-label block">
                 Email
               </label>
               <input
@@ -178,15 +176,12 @@ export function LoginPage({
                   if (error) setError(null);
                 }}
                 placeholder="you@domain.com"
-                className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13.5px]"
+                className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
               />
             </div>
 
             <div>
-              <label
-                htmlFor="login-code"
-                className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
-              >
+              <label htmlFor="login-code" className="tui-label block">
                 6-digit code
               </label>
               <input
@@ -201,15 +196,15 @@ export function LoginPage({
                   if (error) setError(null);
                 }}
                 placeholder="123456"
-                className="field-input mt-1.5 h-9 w-full bg-[var(--surface-canvas)] px-3 font-mono text-base tracking-[0.2em] tabular-nums text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm tracking-[0.2em] tabular-nums text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
               />
             </div>
 
             {error && (
               <p
                 role="alert"
-                className="flex items-start gap-1.5 text-[13px] leading-[1.4]"
-                style={{ color: "var(--danger)" }}
+                className="flex items-start gap-1.5 text-xs leading-snug"
+                style={{ color: "var(--danger-fg)" }}
               >
                 <span aria-hidden="true" className="font-semibold">
                   !
@@ -221,12 +216,12 @@ export function LoginPage({
             <button
               type="submit"
               disabled={busy}
-              className="btn-primary h-9 w-full cursor-pointer px-4 text-[13.5px] disabled:opacity-60"
+              className="btn-primary h-9 w-full cursor-pointer px-4 text-xs disabled:opacity-60"
             >
-              {busy ? "Signing in…" : "Sign in"}
+              Sign in
             </button>
 
-            <div className="flex items-center justify-between pt-1 text-[12.5px]">
+            <div className="flex items-center justify-between pt-1 text-xs">
               <button
                 type="button"
                 onClick={() => {

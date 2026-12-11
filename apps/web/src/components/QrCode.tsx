@@ -27,13 +27,7 @@ export function QrCode({ value, size = 200 }: QrCodeProps) {
   }, [modules, dimension]);
 
   return (
-    <div
-      className="inline-block rounded-[var(--r-control)] bg-white p-2.5"
-      style={{
-        outline: "1px solid rgb(0 0 0 / 0.1)",
-        outlineOffset: "-1px",
-      }}
-    >
+    <div className="inline-block border border-[var(--border-subtle)] bg-white p-2.5">
       <svg
         width={size}
         height={size}
