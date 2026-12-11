@@ -11,7 +11,7 @@ Every line of our edge proxy, provisioning script, and control plane is open so 
 ## Stack
 
 - **Infrastructure as Code:** [Alchemy v2](https://alchemy.run) (`alchemy.run.ts`) managing Cloudflare DNS (`*.turbostart.dev`), Worker routes, KV edge routing, D1 control-plane database + SQL migrations, and optional Stripe Product/Price/Webhook resources.
-- **Customer Compute:** [Fly.io Sprites](https://sprites.dev) — isolated persistent Linux sandboxes that hibernate to `$0` when idle, wake in ~300ms on HTTP/WebSocket traffic, and support 300ms copy-on-write disk checkpoints for instant rollback.
+- **Customer Compute:** [Fly.io Sprites](https://sprites.dev). Isolated persistent Linux sandboxes that hibernate to `$0` when idle, wake in ~300ms on HTTP/WebSocket traffic, and support 300ms copy-on-write disk checkpoints for instant rollback.
 - **Edge Routing & Control Plane:** Cloudflare Worker (`apps/router`) proxying `https://<handle>.turbostart.dev` (HTTP + WebSockets) straight to each customer's Fly Sprite, with an organization-first D1 schema supporting both individual subscribers (1 VM) and business organizations (20–1,000+ managed VMs).
 
 ## Quickstart
@@ -29,26 +29,26 @@ bun run deploy -- --stage prod
 
 # Provision a hosted T3 Code instance (supports --dry-run)
 bun run turbostart provision \
-  --handle jake \
-  --name "Jake Ops" \
-  --email jake@citymechanical.com \
-  --org city-mechanical \
+  --handle clutchd \
+  --name "Clutchd" \
+  --email william@clutchd.com \
+  --org clutchd \
   --dry-run
 ```
 
 ## Self-service recovery & maintenance
 
 ```bash
-bun run turbostart health     --handle jake
-bun run turbostart restart    --handle jake
-bun run turbostart update     --handle jake
-bun run turbostart checkpoint --handle jake --comment "before risky change"
-bun run turbostart snapshots  --handle jake
-bun run turbostart rollback   --handle jake --checkpoint v1
-bun run turbostart pair       --handle jake
-bun run turbostart teardown   --handle jake
+bun run turbostart health     --handle clutchd
+bun run turbostart restart    --handle clutchd
+bun run turbostart update     --handle clutchd
+bun run turbostart checkpoint --handle clutchd --comment "before risky change"
+bun run turbostart snapshots  --handle clutchd
+bun run turbostart rollback   --handle clutchd --checkpoint v1
+bun run turbostart pair       --handle clutchd
+bun run turbostart teardown   --handle clutchd
 ```
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT. See [LICENSE](./LICENSE).

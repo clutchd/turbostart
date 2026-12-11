@@ -17,7 +17,7 @@ import {
 import { RouterClientDryRun, makeRouterClientLive } from "./router-client.ts";
 import { SpritesClientDryRun, SpritesClientLive } from "./sprites.ts";
 
-const USAGE = `turbostart CLI — Managed hosting & recovery for official T3 Code on Fly.io Sprites
+const USAGE = `turbostart CLI: Managed hosting & recovery for official T3 Code on Fly.io Sprites
 
 Usage:
   bun run turbostart provision  --handle <slug> --name <label> --email <addr> [options]

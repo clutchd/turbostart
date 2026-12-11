@@ -99,7 +99,7 @@ export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>)
     const suffix = production ? "" : ` (${stage})`;
 
     const product = yield* Stripe.Product("StarterProduct", {
-      name: `turbostart — Hosted T3 Code${suffix}`,
+      name: `turbostart Hosted T3 Code${suffix}`,
       description:
         "Unofficial managed cloud hosting for official T3 Code on Fly.io Sprites by Clutchd, LLC.",
       unitLabel: "server",
