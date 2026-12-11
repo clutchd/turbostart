@@ -9,11 +9,20 @@ import {
   readCachedAccount,
 } from "./api.ts";
 import { DashboardPage } from "./components/DashboardPage.tsx";
+import {
+  ArrowRightIcon,
+  ArrowUpRightIcon,
+  CheckIcon,
+  QrIcon,
+  ServerIcon,
+  UsersIcon,
+} from "./components/Icons.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
 import { TurbostartMark } from "./components/Mark.tsx";
 import { OnboardingModal } from "./components/OnboardingModal.tsx";
 import { OnboardingPage } from "./components/OnboardingPage.tsx";
 import { ServerPreview } from "./components/ServerPreview.tsx";
+import { ServerStack } from "./components/ServerStack.tsx";
 import { flashPressed, isEditableTarget } from "./keyboard.ts";
 
 const GITHUB_URL = "https://github.com/clutchd/turbostart";
@@ -135,14 +144,8 @@ export function App() {
     setTheme((prev) => {
       const next = prev === "dark" ? "light" : "dark";
       const root = document.documentElement;
-      root.classList.add("theme-switching");
       root.dataset.theme = next;
       localStorage.setItem("turbostart-theme", next);
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          root.classList.remove("theme-switching");
-        });
-      });
       return next;
     });
   }, []);
@@ -195,7 +198,7 @@ export function App() {
   );
 
   useEffect(() => {
-    if (modalState.open || route.kind !== "home") return;
+    if (modalState.open) return;
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
@@ -208,15 +211,16 @@ export function App() {
       if (isEditableTarget(e.target)) return;
 
       const key = e.key.toLowerCase();
+      if (key === "t" && !document.querySelector('dialog[open], [role="dialog"]')) {
+        toggleTheme();
+        flashPressed(themeButtonRef.current);
+        return;
+      }
+      if (route.kind !== "home") return;
       if (e.key === "/") {
         e.preventDefault();
         heroInputRef.current?.focus();
         heroInputRef.current?.select();
-        return;
-      }
-      if (key === "t") {
-        toggleTheme();
-        flashPressed(themeButtonRef.current);
         return;
       }
       if (key === "g") {
@@ -247,8 +251,8 @@ export function App() {
         className="hairline-b sticky top-0 bg-[var(--surface-header)]"
         style={{ zIndex: "var(--z-sticky)" }}
       >
-        <div className="mx-auto flex h-14 max-w-[1040px] items-center justify-between px-5 sm:px-8">
-          <div className="flex items-center gap-2.5">
+        <div className="page-width flex h-16 items-center justify-between">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
             <a
               href="/"
               onClick={(e) => {
@@ -257,19 +261,25 @@ export function App() {
                   goHome();
                 }
               }}
-              className="flex items-center gap-2.5 text-[var(--ink-primary)] no-underline"
+              className="flex items-center gap-2 text-[var(--ink-primary)] no-underline"
             >
-              <TurbostartMark className="h-[18px] w-[18px]" />
-              <span className="font-mono text-sm font-medium tracking-[-0.02em]">turbostart</span>
+              <TurbostartMark className="h-6 w-6" />
+              <span className="font-display text-[18px] leading-none whitespace-nowrap max-[360px]:text-base">
+                turbostart
+              </span>
             </a>
-            {canary && <span className="badge badge-warning">Canary</span>}
+            {canary && (
+              <span className="badge badge-warning max-[390px]:px-1 max-[390px]:text-[10px]">
+                Canary
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-4">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-4">
             {route.kind === "home" && (
               <nav
                 aria-label="Primary"
-                className="hidden items-center gap-5 font-mono text-xs uppercase tracking-wider sm:flex"
+                className="mr-2 hidden items-center gap-6 text-[13px] font-medium sm:flex"
               >
                 <a
                   href="#pricing"
@@ -302,7 +312,7 @@ export function App() {
                   if (account) goDashboard();
                   else goLogin();
                 }}
-                className="btn-secondary inline-flex h-8 items-center px-3 text-xs no-underline"
+                className="btn-secondary h-9 px-3 no-underline"
               >
                 {account ? "Dashboard" : "Sign in"}
               </a>
@@ -323,7 +333,7 @@ export function App() {
                   viewBox="0 0 18 18"
                   fill="none"
                   aria-hidden="true"
-                  className="h-[16px] w-[16px]"
+                  className="block h-4 w-4 shrink-0"
                   stroke="currentColor"
                   strokeWidth="1.5"
                   strokeLinecap="round"
@@ -336,7 +346,7 @@ export function App() {
                   viewBox="0 0 18 18"
                   fill="none"
                   aria-hidden="true"
-                  className="h-[16px] w-[16px]"
+                  className="block h-4 w-4 shrink-0"
                   stroke="currentColor"
                   strokeWidth="1.5"
                   strokeLinecap="round"
@@ -350,7 +360,7 @@ export function App() {
         </div>
       </header>
 
-      <main id="main-content" className="mx-auto w-full max-w-[1040px] flex-1 px-5 sm:px-8">
+      <main id="main-content" className="page-width flex-1">
         {route.kind === "onboarding" ? (
           <OnboardingPage
             id={route.id}
@@ -405,15 +415,16 @@ export function App() {
               </div>
             )}
 
-            <section className="pt-14 pb-10 sm:pt-20 sm:pb-14">
-              <div className="max-w-[580px]">
-                <h1 className="font-display text-[36px] leading-[1.06] text-[var(--ink-primary)] sm:text-[46px]">
-                  T3 Code, hosted for you.
+            <section className="grid items-center gap-6 pt-12 pb-10 md:grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] md:gap-2 md:py-16 lg:py-20">
+              <div className="min-w-0">
+                <h1 className="font-display text-[clamp(2.6rem,6vw,4.25rem)] leading-[1.04] tracking-[-.055em]">
+                  T3 Code,
+                  <br />
+                  hosted for you<span className="text-[var(--signal)]">.</span>
                 </h1>
-
-                <p className="mt-4 max-w-[50ch] text-[15px] leading-relaxed text-[var(--ink-secondary)] sm:text-[16px]">
-                  We run your private T3 Code server in the cloud. Scan one QR code in the official
-                  app, sign in with your own AI accounts, and go.
+                <p className="mt-5 max-w-[45ch] text-[16px] leading-[1.6] text-[var(--ink-secondary)] sm:text-[17px]">
+                  Get a private server for the official T3 Code app. Scan one QR code and sign in
+                  with your Claude, Codex, or Gemini account.
                 </p>
 
                 <form
@@ -425,14 +436,14 @@ export function App() {
                     }
                     setModalState({ open: true, instant: false });
                   }}
-                  className="mt-8"
+                  className="mt-8 max-w-[536px]"
                   noValidate
                 >
-                  <div className="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-end">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end md:flex-col md:items-stretch lg:flex-row lg:items-end">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="hero-handle" className="tui-label block">
-                          Your address
+                        <label htmlFor="hero-handle" className="field-label block">
+                          Server address
                         </label>
                         <span className="hidden items-center gap-1.5 text-xs text-[var(--ink-muted)] sm:pointer-fine:inline-flex">
                           <kbd className="kbd">/</kbd>
@@ -443,9 +454,9 @@ export function App() {
                       <label
                         htmlFor="hero-handle"
                         data-invalid={showHandleError ? "true" : undefined}
-                        className="input-shell mt-1.5 flex h-10 cursor-text items-center px-3"
+                        className="input-shell mt-2 flex h-11 cursor-text items-center px-3.5"
                       >
-                        <span className="select-none font-mono text-sm text-[var(--ink-muted)]">
+                        <span className="hidden select-none font-mono text-sm text-[var(--ink-muted)] min-[390px]:inline">
                           https://
                         </span>
                         <input
@@ -463,7 +474,7 @@ export function App() {
                           data-1p-ignore=""
                           placeholder="clutchd"
                           aria-invalid={showHandleError}
-                          className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                          className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] "
                         />
                         <span className="select-none font-mono text-sm text-[var(--ink-muted)]">
                           .turbostart.dev
@@ -475,13 +486,13 @@ export function App() {
                       ref={heroSubmitRef}
                       type="submit"
                       title="Start hosting (G)"
-                      className="btn-primary h-10 cursor-pointer whitespace-nowrap px-5 text-sm"
+                      className="btn-primary h-11 shrink-0 cursor-pointer gap-2.5 whitespace-nowrap px-4 text-sm"
                     >
-                      Start hosting
+                      Start hosting <ArrowRightIcon />
                     </button>
                   </div>
 
-                  <div className="mt-2.5 flex min-h-[22px] flex-wrap items-center justify-between gap-3 text-[13px]">
+                  <div className="mt-3 flex min-h-[22px] flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[13px]">
                     <div>
                       {showHandleError ? (
                         <span
@@ -494,134 +505,135 @@ export function App() {
                         </span>
                       ) : (
                         <span className="tabular-nums text-[var(--ink-muted)]">
-                          $9/month. Cancel anytime.
+                          $9/month per server. Cancel anytime.
                         </span>
                       )}
                     </div>
 
                     <div className="flex items-center gap-3.5 text-[var(--ink-muted)]">
-                      <span>Official app:</span>
-                      <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                        App Store
+                      <a
+                        href={IOS_APP_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-link inline-flex items-center gap-0.5"
+                      >
+                        App Store <ArrowUpRightIcon />
                       </a>
                       <a
                         href={ANDROID_APP_URL}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-link"
+                        className="text-link inline-flex items-center gap-0.5"
                       >
-                        Google Play
+                        Google Play <ArrowUpRightIcon />
                       </a>
                     </div>
                   </div>
                 </form>
               </div>
 
-              <div className="mt-10 sm:mt-12">
-                <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
+              <div className="hidden md:block">
+                <ServerStack />
               </div>
             </section>
 
-            <section className="hairline-t py-12 sm:py-16">
-              <div className="grid gap-8 sm:grid-cols-2 sm:gap-12">
-                <div>
-                  <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-                    The real T3 Code.
-                  </h2>
-                  <p className="mt-2 max-w-[44ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-                    We host the official open-source server and connect to the real mobile and
-                    desktop apps. Run updates whenever you want.
-                  </p>
-                </div>
+            <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
 
-                <div>
-                  <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-                    Private and open source.
-                  </h2>
-                  <p className="mt-2 max-w-[44ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-                    Your server runs on its own isolated disk. We monitor uptime only, never your
-                    prompts, code, or logins. Audit the whole stack on{" "}
-                    <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-link">
-                      GitHub
-                    </a>
-                    .
-                  </p>
-                </div>
-              </div>
-            </section>
-
-            <section id="pricing" className="hairline-t py-12 sm:py-16">
-              <div className="max-w-[540px]">
-                <h2 className="font-display text-2xl leading-tight text-[var(--ink-primary)] sm:text-3xl">
-                  Simple pricing.
-                </h2>
+            <section className="grid gap-8 py-14 sm:grid-cols-3 sm:gap-10 sm:py-20">
+              <div>
+                <QrIcon className="mb-4 h-5 w-5 text-[var(--ink-secondary)]" />
+                <h2 className="text-[17px] font-semibold">The official app</h2>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  One price per server, no token markup. Start solo or spin up workspaces with
-                  isolated servers per team whenever you need them.
+                  We run the unmodified T3 Code server. Connect from your phone or browser and
+                  update on your schedule.
                 </p>
               </div>
-
-              <div className="surface-sharp mt-8 grid md:grid-cols-[0.95fr_1.05fr]">
-                <div className="p-6 sm:p-8">
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="font-display text-[40px] leading-none tabular-nums text-[var(--ink-primary)]">
-                      $9
-                    </span>
-                    <span className="tui-label">/mo per server</span>
-                  </div>
-
-                  <p className="mt-3 max-w-[34ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
-                    Cancel anytime. Add extra servers or create separate teams under the same
-                    account with no plan upgrade.
-                  </p>
-
-                  <button
-                    type="button"
-                    onClick={() => setModalState({ open: true, instant: false })}
-                    className="btn-primary mt-6 h-10 w-full cursor-pointer px-4 text-sm sm:w-auto sm:px-5"
-                  >
-                    Reserve {previewHandle}.turbostart.dev
-                  </button>
-                </div>
-
-                <ul className="hairline-t flex flex-col justify-center space-y-2.5 bg-[var(--surface-recessed)]/40 p-6 text-sm text-[var(--ink-secondary)] sm:p-8 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
-                  <li>
-                    Your own{" "}
-                    <span className="font-mono text-xs text-[var(--ink-primary)]">
-                      {previewHandle}.turbostart.dev
-                    </span>{" "}
-                    address
-                  </li>
-                  <li>Official T3&nbsp;Code iOS, Android, and desktop apps</li>
-                  <li>Spin up workspaces anytime with isolated VMs per team</li>
-                  <li>Persistent disk with 300 ms rollback</li>
-                  <li>One-click restart and self-managed updates</li>
-                </ul>
+              <div>
+                <ServerIcon className="mb-4 h-5 w-5 text-[var(--ink-secondary)]" />
+                <h2 className="text-[17px] font-semibold">Private by default</h2>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                  Each server has its own disk. We monitor uptime without reading your prompts or
+                  code. See how it works on{" "}
+                  <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-link">
+                    GitHub
+                  </a>
+                  .
+                </p>
               </div>
+              <div>
+                <UsersIcon className="mb-4 h-5 w-5 text-[var(--ink-secondary)]" />
+                <h2 className="text-[17px] font-semibold">Room for your team</h2>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                  Invite teammates, assign servers, and manage billing in one place. Keep projects
+                  separate with workspaces.
+                </p>
+              </div>
+            </section>
 
-              <p className="tui-label mt-6">
-                Hosted T3 Code today · OpenCode and more headless agent tools next
-              </p>
+            <section
+              id="pricing"
+              className="hairline-t grid items-center gap-8 py-14 sm:grid-cols-2 sm:gap-12 sm:py-20"
+            >
+              <div>
+                <h2 className="tui-label">Pricing</h2>
+                <p className="mt-3 flex items-baseline gap-3 text-[var(--ink-secondary)]">
+                  <span className="font-display text-5xl leading-none text-[var(--ink-primary)]">
+                    $9
+                  </span>
+                  per server, per month
+                </p>
+                <p className="mt-4 text-sm text-[var(--ink-secondary)]">
+                  Use your own AI accounts. No token markup.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setModalState({ open: true, instant: false })}
+                  className="btn-primary mt-6 min-h-11 max-w-full cursor-pointer px-4 py-2 text-sm"
+                >
+                  <span>Reserve {previewHandle}.turbostart.dev</span>
+                  <ArrowRightIcon />
+                </button>
+              </div>
+              <div>
+                <ul className="space-y-3.5 text-sm text-[var(--ink-secondary)]">
+                  {[
+                    "Your own turbostart.dev address",
+                    "T3 Code on iOS, Android, and the web",
+                    "Persistent storage with snapshot recovery",
+                    "One-click restarts and updates",
+                    "Separate workspaces with no plan upgrade",
+                  ].map((item) => (
+                    <li key={item} className="flex items-center gap-3">
+                      <CheckIcon className="h-4 w-4 text-[var(--signal)]" />
+                      {item}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-6 text-xs text-[var(--ink-muted)]">
+                  OpenCode and more agent tools are coming next.
+                </p>
+              </div>
             </section>
           </>
         )}
       </main>
 
       <footer
-        className="hairline-t mt-6"
+        className="hairline-t mt-auto"
         style={{ paddingBottom: "max(2rem, env(safe-area-inset-bottom))" }}
       >
-        <div className="mx-auto max-w-[1040px] px-5 pt-8 sm:px-8">
+        <div className="page-width pt-6">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
             <div className="flex flex-wrap items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
               <TurbostartMark className="h-4 w-4" />
-              <span className="font-mono font-medium text-[var(--ink-primary)]">turbostart</span>
+              <span className="font-display text-sm text-[var(--ink-primary)]">turbostart</span>
               <span className="text-[var(--ink-muted)]">by Clutchd, LLC</span>
               {edgeStatus !== "unknown" && (
-                <span
-                  className={`badge ${edgeStatus === "online" ? "badge-success" : "badge-error"}`}
-                >
-                  {edgeStatus === "online" ? "All systems online" : "Status unavailable"}
+                <span className="inline-flex items-center gap-1.5 text-[var(--ink-muted)]">
+                  <span
+                    className={`h-1.5 w-1.5 ${edgeStatus === "online" ? "bg-[var(--signal)]" : "bg-[var(--danger)]"}`}
+                  />
+                  {edgeStatus === "online" ? "Systems online" : "Status unavailable"}
                 </span>
               )}
             </div>
@@ -664,10 +676,9 @@ export function App() {
             </div>
           )}
 
-          <p className="mt-5 max-w-[65ch] text-[12px] leading-[1.55] text-[var(--ink-muted)]">
-            Unofficial hosting notice: turbostart is an independent managed hosting service by
-            Clutchd, LLC for the MIT-licensed T3 Code project. It is not affiliated with, endorsed
-            by, or maintained by T3 Tools, Inc.
+          <p className="mt-4 max-w-[92ch] text-xs leading-[1.55] text-[var(--ink-muted)]">
+            turbostart is an independent hosting service for the MIT-licensed T3 Code project. It is
+            not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
           </p>
         </div>
       </footer>

@@ -198,3 +198,11 @@ export function ChevronDownIcon({ className = "h-3.5 w-3.5" }: IconProps) {
     </svg>
   );
 }
+
+export function ArrowRightIcon({ className = "h-4 w-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <path d="M2.5 8h11M9 3.5l4.5 4.5L9 12.5" />
+    </svg>
+  );
+}

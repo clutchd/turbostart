@@ -77,7 +77,7 @@ export function LoginPage({
   }
 
   return (
-    <section className="mx-auto max-w-[420px] pt-14 pb-16 sm:pt-20">
+    <section className="mx-auto max-w-[376px] pt-10 pb-16 sm:pt-[10vh]">
       <button
         type="button"
         onClick={onBackHome}
@@ -86,28 +86,28 @@ export function LoginPage({
         ← Back
       </button>
 
-      <div className="surface-card mt-5 p-6">
-        <h1 className="font-display text-xl text-[var(--ink-primary)]">Sign in to turbostart</h1>
-        <p className="mt-1.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
-          {step === "email"
-            ? "Passwordless sign-in. We email a one-time 6-digit code so you can reach all your servers and workspaces."
-            : "Enter the 6-digit code to open your dashboard."}
-        </p>
+      <div className="mt-6">
+        <h1 className="font-display text-[28px] leading-tight">
+          {step === "email" ? "Sign in to turbostart" : "Enter your sign-in code"}
+        </h1>
+        {!notice && (
+          <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+            {step === "email"
+              ? "We’ll send a six-digit code to the email address you use for your workspace."
+              : "Use the code for your email address to open your dashboard."}
+          </p>
+        )}
 
         {notice && (
-          <p
-            role="status"
-            className="surface-well mt-4 px-3 py-2 font-mono text-xs"
-            style={{ color: "var(--signal-fg)" }}
-          >
+          <p role="status" className="mt-3 text-[13px]" style={{ color: "var(--signal-fg)" }}>
             {notice}
           </p>
         )}
 
         {step === "email" ? (
-          <form onSubmit={(e) => void handleRequestCode(e)} className="mt-5 space-y-4" noValidate>
+          <form onSubmit={(e) => void handleRequestCode(e)} className="mt-7 space-y-5" noValidate>
             <div>
-              <label htmlFor="login-email" className="tui-label block">
+              <label htmlFor="login-email" className="field-label block">
                 Email
               </label>
               <input
@@ -120,7 +120,7 @@ export function LoginPage({
                   if (error) setError(null);
                 }}
                 placeholder="you@domain.com"
-                className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
               />
             </div>
 
@@ -140,7 +140,7 @@ export function LoginPage({
             <button
               type="submit"
               disabled={busy}
-              className="btn-primary h-9 w-full cursor-pointer px-4 text-xs disabled:opacity-60"
+              className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
               Send sign-in code
             </button>
@@ -152,7 +152,7 @@ export function LoginPage({
                   setError(null);
                   setStep("code");
                 }}
-                className="cursor-pointer text-xs text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
+                className="text-link cursor-pointer text-[13px]"
               >
                 {emailDeliveryConfigured
                   ? "Already have a 6-digit code?"
@@ -161,9 +161,9 @@ export function LoginPage({
             </div>
           </form>
         ) : (
-          <form onSubmit={(e) => void handleVerifyCode(e)} className="mt-5 space-y-4" noValidate>
+          <form onSubmit={(e) => void handleVerifyCode(e)} className="mt-7 space-y-5" noValidate>
             <div>
-              <label htmlFor="verify-email" className="tui-label block">
+              <label htmlFor="verify-email" className="field-label block">
                 Email
               </label>
               <input
@@ -176,17 +176,18 @@ export function LoginPage({
                   if (error) setError(null);
                 }}
                 placeholder="you@domain.com"
-                className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
               />
             </div>
 
             <div>
-              <label htmlFor="login-code" className="tui-label block">
+              <label htmlFor="login-code" className="field-label block">
                 6-digit code
               </label>
               <input
                 id="login-code"
                 type="text"
+                autoFocus
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 maxLength={6}
@@ -196,7 +197,7 @@ export function LoginPage({
                   if (error) setError(null);
                 }}
                 placeholder="123456"
-                className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm tracking-[0.2em] tabular-nums text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm tracking-[0.2em] tabular-nums text-[var(--ink-primary)]"
               />
             </div>
 
@@ -216,12 +217,12 @@ export function LoginPage({
             <button
               type="submit"
               disabled={busy}
-              className="btn-primary h-9 w-full cursor-pointer px-4 text-xs disabled:opacity-60"
+              className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
               Sign in
             </button>
 
-            <div className="flex items-center justify-between pt-1 text-xs">
+            <div className="flex items-center justify-center pt-1">
               <button
                 type="button"
                 onClick={() => {
@@ -229,7 +230,7 @@ export function LoginPage({
                   setError(null);
                   setNotice(null);
                 }}
-                className="cursor-pointer text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
+                className="text-link cursor-pointer text-[13px]"
               >
                 Use a different email
               </button>

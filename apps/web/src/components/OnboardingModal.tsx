@@ -142,7 +142,7 @@ export function OnboardingModal({
     const nextEmailError = validateEmailValue(email);
     const nextPromoError =
       !checkoutEnabled && promoCode.trim().length === 0
-        ? "Enter your invite code to spin up a server during private beta."
+        ? "An invite code is required during the private beta."
         : null;
     setEmailError(nextEmailError);
     setPromoError(nextPromoError);
@@ -195,17 +195,17 @@ export function OnboardingModal({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="modal-panel surface-modal w-full max-w-[448px] p-6 outline-none"
+        className="modal-panel surface-modal w-full max-w-[448px] outline-none"
       >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h2 id="onboarding-title" className="font-display text-lg text-[var(--ink-primary)]">
+            <h2 id="onboarding-title" className="font-display text-[var(--ink-primary)]">
               Start your server
             </h2>
-            <p className="mt-1 text-xs text-[var(--ink-secondary)]">
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
               {checkoutEnabled
-                ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
-                : "Private beta. Enter an invite code to start your T3\u00A0Code server."}
+                ? "Your private T3 Code server starts after checkout. Hosting is $9 a month. Cancel anytime."
+                : "Enter your invitation code to start a private T3 Code server during the beta."}
             </p>
           </div>
 
@@ -220,17 +220,17 @@ export function OnboardingModal({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4" noValidate>
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-5" noValidate>
           <div>
-            <label htmlFor="modal-handle" className="tui-label block">
+            <label htmlFor="modal-handle" className="field-label block">
               Server address
             </label>
             <label
               htmlFor="modal-handle"
               data-invalid={handleError ? "true" : undefined}
-              className="input-shell mt-1.5 flex h-9 cursor-text items-center px-3"
+              className="input-shell mt-1.5 flex h-10 cursor-text items-center px-3"
             >
-              <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
+              <span className="hidden select-none font-mono text-[13px] text-[var(--ink-muted)] min-[400px]:inline">
                 https://
               </span>
               <input
@@ -249,9 +249,9 @@ export function OnboardingModal({
                 data-1p-ignore=""
                 placeholder="clutchd"
                 aria-invalid={handleError !== null}
-                className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"
               />
-              <span className="select-none font-mono text-xs text-[var(--ink-muted)]">
+              <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
                 .turbostart.dev
               </span>
             </label>
@@ -270,7 +270,7 @@ export function OnboardingModal({
           </div>
 
           <div>
-            <label htmlFor="modal-email" className="tui-label block">
+            <label htmlFor="modal-email" className="field-label block">
               Email
             </label>
             <input
@@ -286,7 +286,7 @@ export function OnboardingModal({
               onBlur={() => setEmailError(validateEmailValue(email))}
               placeholder="you@domain.com"
               aria-invalid={emailError !== null}
-              className="field-input mt-1.5 h-9 w-full px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+              className="field-input mt-1.5 h-10 w-full px-3 text-sm text-[var(--ink-primary)]"
             />
             {emailError && (
               <p
@@ -307,13 +307,13 @@ export function OnboardingModal({
               <button
                 type="button"
                 onClick={() => setShowPromoField(true)}
-                className="cursor-pointer text-xs text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--ink-primary)]"
+                className="text-link cursor-pointer text-[13px]"
               >
                 Have an invite code?
               </button>
             ) : (
               <div>
-                <label htmlFor="modal-promo" className="tui-label block">
+                <label htmlFor="modal-promo" className="field-label block">
                   Invite code
                 </label>
                 <input
@@ -329,8 +329,8 @@ export function OnboardingModal({
                   data-lpignore="true"
                   data-1p-ignore=""
                   aria-invalid={promoError !== null}
-                  placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
-                  className="field-input mt-1.5 h-9 w-full px-3 font-mono text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60"
+                  placeholder={checkoutEnabled ? "Enter code (optional)" : "Enter invite code"}
+                  className="field-input mt-1.5 h-10 w-full px-3 font-mono text-sm text-[var(--ink-primary)]"
                 />
                 {promoError && (
                   <p
@@ -362,7 +362,7 @@ export function OnboardingModal({
           <button
             type="submit"
             disabled={submitting}
-            className="btn-primary h-9 w-full cursor-pointer px-4 text-xs disabled:cursor-not-allowed disabled:opacity-60"
+            className="btn-primary min-h-11 w-full cursor-pointer px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
           >
             {hasPromoCode || !checkoutEnabled
               ? check.ok
@@ -371,8 +371,8 @@ export function OnboardingModal({
               : "Continue to checkout"}
           </button>
 
-          <div className="hairline-t flex items-center justify-between pt-3.5 text-xs text-[var(--ink-muted)]">
-            <span>Official T3 Code app</span>
+          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-[var(--ink-muted)]">
+            <span>Get T3 Code</span>
             <div className="flex items-center gap-4">
               <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
                 App Store

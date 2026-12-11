@@ -6,6 +6,7 @@ import {
   fetchOnboardingStatus,
   triggerOnboardingAction,
 } from "../api.ts";
+import { CheckIcon, CopyIcon } from "./Icons.tsx";
 import { QrCode } from "./QrCode.tsx";
 
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
@@ -27,22 +28,22 @@ const PROGRESS_STEPS: ReadonlyArray<{
   {
     key: "creating_sprite",
     label: "Create private server",
-    detail: "Allocating an isolated Fly Sprite with persistent storage",
+    detail: "Setting up your private disk",
   },
   {
     key: "bootstrapping",
     label: "Install official T3 Code",
-    detail: "Downloading upstream t3 and initializing your workspace",
+    detail: "Downloading T3 Code and preparing your workspace",
   },
   {
     key: "starting_t3",
-    label: "Start service and recovery snapshot",
-    detail: "Booting T3 Code, verifying health, and saving your baseline snapshot",
+    label: "Start T3 Code and save a snapshot",
+    detail: "Checking server health and saving a recovery point",
   },
   {
     key: "ready",
     label: "Ready to connect",
-    detail: "Minting your pairing QR code and routing your custom link",
+    detail: "Preparing your QR code and server address",
   },
 ];
 
@@ -176,36 +177,35 @@ export function OnboardingPage({
       ? 1
       : session?.status === "failed"
         ? Math.max(0.25, currentRank / PROGRESS_STEPS.length)
-        : Math.min(0.92, (currentRank + 0.5) / PROGRESS_STEPS.length);
+        : Math.max(0, Math.min(0.92, (currentRank + 0.5) / PROGRESS_STEPS.length));
 
   return (
-    <section className="pt-10 pb-14 sm:pt-14">
+    <section className="mx-auto max-w-[880px] pt-8 pb-14 sm:pt-12">
       <div className="flex items-center justify-between gap-4">
         <button
           type="button"
           onClick={onBackHome}
-          className="btn-ghost -ml-2 h-8 cursor-pointer px-2 text-xs"
+          className="btn-ghost -ml-2 h-8 shrink-0 cursor-pointer px-2 text-xs"
         >
           ← Back
         </button>
-        {session && (
-          <span className="font-mono text-xs text-[var(--ink-muted)]">{session.publicUrl}</span>
+        {session && session.status !== "ready" && (
+          <span className="truncate font-mono text-xs text-[var(--ink-muted)]">
+            {session.publicUrl}
+          </span>
         )}
       </div>
 
       {!session && !loadError && (
         <div className="flex min-h-[30vh] items-center justify-center py-12">
           <p aria-live="polite" className="tui-label inline-flex items-center">
-            Loading server status
-            <span aria-hidden="true" className="inline-block w-[3ch] text-left">
-              <span className="loading-dots-text" />
-            </span>
+            Checking server status…
           </p>
         </div>
       )}
 
       {loadError && !session && (
-        <div className="surface-card mt-6 p-6 sm:p-8">
+        <div className="mt-8">
           <h1 className="font-display text-xl text-[var(--ink-primary)]">
             Could not open this setup link
           </h1>
@@ -214,27 +214,26 @@ export function OnboardingPage({
       )}
 
       {session && session.status !== "ready" && (
-        <div className="surface-sharp mt-6 overflow-hidden">
+        <div className="mx-auto mt-8 max-w-[620px]">
           <div className="h-[2px] w-full bg-[var(--surface-recessed)]">
             <div
               className="progress-bar-fill h-full w-full"
               style={{
                 transform: `scaleX(${progressFraction})`,
-                backgroundColor:
-                  session.status === "failed" ? "var(--danger)" : "var(--ink-primary)",
+                backgroundColor: session.status === "failed" ? "var(--danger)" : "var(--signal)",
               }}
             />
           </div>
 
-          <div className="p-6 sm:p-8">
+          <div className="pt-8">
             <div className="flex flex-wrap items-baseline justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="font-display text-2xl leading-tight text-[var(--ink-primary)]">
+                <h1 className="font-display text-[28px] leading-tight text-[var(--ink-primary)]">
                   {session.status === "failed"
                     ? "Server setup ran into an error"
                     : session.status === "awaiting_payment"
                       ? "Confirming checkout"
-                      : `Setting up ${session.handle}.turbostart.dev`}
+                      : "Setting up your server"}
                 </h1>
                 {session.status === "failed" ? (
                   <span className="badge badge-error">Failed</span>
@@ -253,11 +252,11 @@ export function OnboardingPage({
 
             <p className="mt-2.5 max-w-[56ch] text-sm text-[var(--ink-secondary)]">
               {session.status === "failed"
-                ? "Nothing was lost. Retry below and setup picks up cleanly from where it stopped."
-                : "Usually ready in a few seconds. You can close this tab and come back anytime. Setup keeps running in the background."}
+                ? "Retry setup to continue from where it stopped."
+                : "Setup continues in the background. You can close this tab and return to this link later."}
             </p>
 
-            <ol className="mt-7 space-y-4">
+            <ol className="mt-8 space-y-5">
               {PROGRESS_STEPS.map((step, index) => {
                 const done = currentRank > index;
                 const failedHere = session.status === "failed" && currentRank === index;
@@ -265,32 +264,17 @@ export function OnboardingPage({
                 return (
                   <li key={step.key} className="flex items-start gap-3.5 text-sm">
                     <span
-                      className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[11px]"
-                      style={{
-                        borderColor: done
-                          ? "transparent"
+                      className={`flex size-6 shrink-0 items-center justify-center rounded-sm font-mono text-xs ${
+                        done
+                          ? "bg-[var(--signal-bg)] text-[var(--signal-fg)]"
                           : failedHere
-                            ? "transparent"
+                            ? "bg-[var(--danger-bg)] text-[var(--danger-fg)]"
                             : active
-                              ? "transparent"
-                              : "var(--border-subtle)",
-                        backgroundColor: done
-                          ? "var(--signal-bg)"
-                          : failedHere
-                            ? "var(--danger-bg)"
-                            : active
-                              ? "var(--btn-bg)"
-                              : "transparent",
-                        color: done
-                          ? "var(--signal-fg)"
-                          : failedHere
-                            ? "var(--danger-fg)"
-                            : active
-                              ? "var(--btn-fg)"
-                              : "var(--ink-muted)",
-                      }}
+                              ? "bg-[var(--btn-bg)] text-[var(--btn-fg)]"
+                              : "bg-[var(--surface-recessed)] text-[var(--ink-muted)]"
+                      }`}
                     >
-                      {done ? "✓" : active ? "→" : failedHere ? "!" : index + 1}
+                      {done ? <CheckIcon /> : failedHere ? "!" : index + 1}
                     </span>
 
                     <div className="min-w-0">
@@ -304,9 +288,7 @@ export function OnboardingPage({
                         {step.label}
                       </div>
                       {active && (
-                        <p className="mt-0.5 font-mono text-xs text-[var(--ink-muted)]">
-                          {step.detail}
-                        </p>
+                        <p className="mt-1 text-[13px] text-[var(--ink-muted)]">{step.detail}</p>
                       )}
                     </div>
                   </li>
@@ -340,49 +322,51 @@ export function OnboardingPage({
       )}
 
       {session && session.status === "ready" && (
-        <div className="mt-6 space-y-6">
-          <div className="surface-sharp">
-            <div className="hairline-b flex flex-wrap items-center justify-between gap-3 bg-[var(--surface-recessed)]/55 px-5 py-3">
-              <div className="flex items-center gap-2.5">
+        <div className="mt-6 space-y-10">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2.5">
                 <span className="badge badge-success">Live</span>
-                <span className="font-mono text-xs font-medium text-[var(--ink-primary)]">
+                <span className="truncate font-mono text-[13px] font-medium text-[var(--ink-primary)]">
                   {session.publicUrl}
                 </span>
                 <button
                   type="button"
                   onClick={() => copyValue(session.publicUrl, "url")}
-                  className="btn-ghost cursor-pointer px-2 py-0.5 font-mono text-xs"
+                  aria-label={copiedKey === "url" ? "Copied address" : "Copy server address"}
+                  className="btn-ghost h-8 w-8 shrink-0 cursor-pointer justify-center"
                 >
                   {copiedKey === "url" ? (
-                    <span style={{ color: "var(--signal)" }}>Copied</span>
+                    <CheckIcon className="size-4 text-[var(--signal)]" />
                   ) : (
-                    "Copy"
+                    <CopyIcon />
                   )}
                 </button>
               </div>
 
               <span className="font-mono text-xs text-[var(--ink-muted)]">
-                {session.t3Version ?? "official t3"}
+                {session.t3Version ?? "Official T3 Code"}
               </span>
             </div>
 
-            <div className="grid md:grid-cols-[auto_1fr]">
-              <div className="flex flex-col items-center justify-center bg-[var(--surface-recessed)]/40 p-6">
+            <div className="mt-6 grid items-center gap-7 md:grid-cols-[auto_minmax(0,1fr)] md:gap-10">
+              <div className="flex flex-col items-center justify-center rounded-[8px] bg-[var(--surface-recessed)] p-5">
                 {session.pairing ? (
-                  <QrCode value={session.pairing.pairUrl} size={188} />
+                  <QrCode value={session.pairing.pairUrl} size={208} />
                 ) : (
-                  <p className="tui-label">No pairing token yet</p>
+                  <p className="tui-label">Select New QR code to pair a device</p>
                 )}
               </div>
 
-              <div className="hairline-t flex flex-col justify-between p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
+              <div className="flex min-w-0 flex-col justify-between">
                 <div>
-                  <h1 className="font-display text-2xl leading-tight text-[var(--ink-primary)]">
+                  <h1 className="font-display text-[28px] leading-tight text-[var(--ink-primary)]">
                     Your server is live.
                   </h1>
                   <p className="mt-2 max-w-[48ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
-                    Scan this QR code with your phone camera or inside the official T3 Code app,
-                    then sign in with your own Claude, Codex, or Gemini account.
+                    {session.pairing
+                      ? "Scan the QR code in T3 Code or open an app below. Then sign in with Claude, Codex, or Gemini."
+                      : "Generate a pairing code to connect T3 Code on your phone or in your browser."}
                   </p>
 
                   <div className="mt-5 flex flex-wrap gap-2">
@@ -414,9 +398,9 @@ export function OnboardingPage({
                   </div>
                 </div>
 
-                <div className="hairline-t mt-6 flex flex-wrap items-center justify-between gap-3 pt-4 text-xs text-[var(--ink-muted)]">
+                <div className="mt-6 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--ink-muted)]">
                   <div className="flex items-center gap-3.5">
-                    <span>Get official app:</span>
+                    <span>Get T3 Code</span>
                     <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
                       App Store
                     </a>
@@ -434,7 +418,7 @@ export function OnboardingPage({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void runAction("pair")}
-                    className="btn-secondary h-8 cursor-pointer px-2.5 text-xs disabled:opacity-60"
+                    className="btn-ghost h-8 cursor-pointer px-2.5 text-xs disabled:opacity-60"
                   >
                     New QR code
                   </button>
@@ -446,9 +430,11 @@ export function OnboardingPage({
           <div className="hairline-t pt-6">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-[var(--ink-primary)]">Server controls</h2>
-                <p className="mt-1 text-xs text-[var(--ink-secondary)]">
-                  Manage servers, teams, metrics, and billing anytime from your{" "}
+                <h2 className="text-base font-semibold text-[var(--ink-primary)]">
+                  Server controls
+                </h2>
+                <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+                  Manage servers, teammates, and billing in your{" "}
                   <button
                     type="button"
                     onClick={onOpenDashboard}
@@ -460,7 +446,9 @@ export function OnboardingPage({
                 </p>
               </div>
               {session.baselineCheckpointId && (
-                <span className="badge">Baseline: {session.baselineCheckpointId}</span>
+                <span className="max-w-full truncate font-mono text-xs text-[var(--ink-muted)]">
+                  Snapshot {session.baselineCheckpointId}
+                </span>
               )}
             </div>
 

@@ -8,7 +8,7 @@ interface QrCodeProps {
 
 export function QrCode({ value, size = 200 }: QrCodeProps) {
   const { modules, dimension } = useMemo(() => {
-    const result = encode(value, { ecc: "M", border: 2 });
+    const result = encode(value, { ecc: "M", border: 4 });
     return { modules: result.data, dimension: result.size };
   }, [value]);
 
@@ -27,7 +27,7 @@ export function QrCode({ value, size = 200 }: QrCodeProps) {
   }, [modules, dimension]);
 
   return (
-    <div className="inline-block border border-[var(--border-subtle)] bg-white p-2.5">
+    <div className="w-fit max-w-full shrink-0 overflow-hidden rounded-[6px] bg-white">
       <svg
         width={size}
         height={size}
@@ -35,7 +35,7 @@ export function QrCode({ value, size = 200 }: QrCodeProps) {
         shapeRendering="crispEdges"
         role="img"
         aria-label="T3 Code server pairing QR code"
-        className="block"
+        className="block h-auto max-w-full shrink-0"
       >
         <rect width={dimension} height={dimension} fill="#ffffff" />
         <path d={pathData} fill="#111111" />

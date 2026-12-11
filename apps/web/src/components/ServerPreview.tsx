@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flashPressed, isEditableTarget } from "../keyboard.ts";
+import { CopyIcon, CheckIcon } from "./Icons.tsx";
 
 interface ServerPreviewProps {
   readonly handle: string;
@@ -36,7 +37,7 @@ const RECOVERY_ACTIONS: Record<
     keyHint: "R",
     shortcut: "r",
     command: "restart",
-    pendingText: "Restarting t3…",
+    pendingText: "Restarting T3 Code…",
     doneText: "Back online in 1.8 s.",
     durationMs: 420,
   },
@@ -45,8 +46,8 @@ const RECOVERY_ACTIONS: Record<
     keyHint: "U",
     shortcut: "u",
     command: "update",
-    pendingText: "Updating t3…",
-    doneText: "Updated to latest t3.",
+    pendingText: "Updating T3 Code…",
+    doneText: "T3 Code updated.",
     durationMs: 520,
   },
   rollback: {
@@ -218,12 +219,15 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
   const activeRecovery = RECOVERY_ACTIONS[recoveryState.activeKey];
 
   return (
-    <div className="surface-sharp">
-      <div className="hairline-b flex flex-wrap items-center justify-between gap-2 bg-[var(--surface-recessed)]/55 px-4 py-2.5">
+    <div className="surface-sharp overflow-hidden" aria-label="Server preview" role="region">
+      <div className="hairline-b flex flex-col gap-3 px-4 py-4 sm:px-6 md:flex-row md:items-center md:justify-between">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="badge badge-success">Online</span>
+          <span className="inline-flex shrink-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
+            <span className="h-1.5 w-1.5 bg-[var(--signal)]" />
+            Preview
+          </span>
           <span className="truncate font-mono text-[13px] font-medium text-[var(--ink-primary)]">
-            {url}
+            {host}
           </span>
           <button
             ref={copyButtonRef}
@@ -231,9 +235,9 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
             onClick={handleCopyUrl}
             aria-label={copied ? "Copied server address" : "Copy server address (C)"}
             title="Copy address (C)"
-            className="btn-ghost relative shrink-0 cursor-pointer px-2 py-0.5 font-mono text-xs before:absolute before:-inset-2"
+            className="btn-ghost size-8 shrink-0 cursor-pointer justify-center"
           >
-            {copied ? <span style={{ color: "var(--signal)" }}>Copied</span> : <span>Copy</span>}
+            {copied ? <CheckIcon className="size-4 text-[var(--signal)]" /> : <CopyIcon />}
           </button>
         </div>
 
@@ -241,7 +245,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           role="tablist"
           aria-label="Server views"
           onKeyDown={handleTabListKeyDown}
-          className="segmented flex items-center gap-0.5"
+          className="segmented grid shrink-0 grid-cols-3 items-center gap-0.5"
         >
           {TABS.map((tab) => {
             const selected = activeTab === tab.id;
@@ -264,18 +268,24 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                 }`}
               >
                 {tab.label}
+                <span className="hidden font-mono text-[11px] text-[var(--ink-muted)] lg:pointer-fine:inline">
+                  {tab.keyHint}
+                </span>
               </button>
             );
           })}
         </div>
       </div>
 
-      <div className="grid md:grid-cols-[1.35fr_0.65fr]">
-        <div role="tabpanel" className="flex min-h-[212px] flex-col justify-between p-5 sm:p-6">
+      <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(15rem,32%)]">
+        <div
+          role="tabpanel"
+          className="flex min-h-[260px] min-w-0 flex-col justify-center p-5 sm:p-7"
+        >
           {activeTab === "connect" && (
-            <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+            <div className="flex flex-col items-center gap-5 text-center sm:flex-row sm:text-left lg:gap-8">
               <div
-                className="surface-well pointer-events-none grid w-fit shrink-0 select-none gap-[2px] p-3"
+                className="pointer-events-none grid w-fit shrink-0 select-none gap-[2px] p-1"
                 style={{ gridTemplateColumns: `repeat(${QR_SIZE}, 5px)` }}
                 aria-hidden="true"
               >
@@ -291,28 +301,25 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
               </div>
 
               <div className="min-w-0 space-y-2">
-                <p className="font-display text-base text-[var(--ink-primary)]">
-                  Open the app and scan once.
+                <p className="font-display text-lg text-[var(--ink-primary)]">
+                  One scan to connect
                 </p>
                 <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  Point the official T3 Code app at your server’s QR code. Nothing to configure.
+                  Once your server is ready, scan its QR code in the T3 Code app to pair your phone.
                 </p>
-                <div className="surface-well inline-flex max-w-full items-center px-2.5 py-1.5 font-mono text-xs text-[var(--ink-secondary)]">
-                  <span className="truncate">https://{host}/pair</span>
+                <div className="inline-flex max-w-full items-center pt-1 font-mono text-xs text-[var(--ink-muted)]">
+                  <span>Sample QR code · {host}</span>
                 </div>
               </div>
             </div>
           )}
 
           {activeTab === "recover" && (
-            <div className="flex h-full flex-col justify-between gap-4">
+            <div className="flex flex-col justify-between gap-5">
               <div className="space-y-1.5">
-                <p className="font-display text-base text-[var(--ink-primary)]">
-                  Fix it yourself in one click.
-                </p>
+                <p className="font-display text-lg text-[var(--ink-primary)]">Get back online</p>
                 <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  If something hangs or breaks, restart T3 Code, pull an update, or rewind your
-                  disk.
+                  Restart T3 Code, install an update, or restore your disk from a snapshot.
                 </p>
               </div>
 
@@ -341,7 +348,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
 
               <div
                 aria-live="polite"
-                className="surface-well flex items-center justify-between gap-3 px-3 py-2 font-mono text-xs"
+                className="surface-well flex flex-col gap-2 px-3 py-2 font-mono text-xs sm:flex-row sm:items-center sm:justify-between"
               >
                 <span className="truncate text-[var(--ink-secondary)]">
                   $ turbostart {activeRecovery.command} --handle {handle}
@@ -365,16 +372,15 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           {activeTab === "logins" && (
             <div className="space-y-3.5">
               <div>
-                <p className="font-display text-base text-[var(--ink-primary)]">
-                  Bring your own AI accounts.
+                <p className="font-display text-lg text-[var(--ink-primary)]">
+                  Use your existing AI accounts
                 </p>
                 <p className="mt-1 text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  Sign in directly on your server. No API markup, and your credentials stay on your
-                  box.
+                  Sign in directly on your private server. Your credentials stay there.
                 </p>
               </div>
 
-              <ul className="surface-well divide-y divide-[var(--border-subtle)] px-3.5">
+              <ul className="divide-y divide-[var(--border-subtle)]">
                 {PROVIDERS.map((provider) => (
                   <li
                     key={provider.name}
@@ -389,7 +395,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
           )}
         </div>
 
-        <dl className="hairline-t flex flex-col justify-between bg-[var(--surface-recessed)]/40 p-5 sm:p-6 md:border-t-0 md:border-l md:border-[var(--border-subtle)]">
+        <dl className="flex min-w-0 flex-col justify-center bg-[var(--surface-recessed)]/65 p-5 sm:p-7">
           <div className="space-y-3">
             <div className="flex items-baseline justify-between gap-3">
               <dt className="tui-label">Server</dt>
@@ -413,7 +419,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
             </div>
           </div>
 
-          <div className="hairline-t mt-4 flex items-center justify-between pt-3">
+          <div className="mt-3 flex items-center justify-between">
             <span className="tui-label">Updates</span>
             <span className="font-mono text-xs text-[var(--ink-primary)]">Self-managed</span>
           </div>
