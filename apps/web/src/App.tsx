@@ -1,7 +1,9 @@
 import { validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getApiBaseUrl } from "./api.ts";
 import { TurbostartMark } from "./components/Mark.tsx";
 import { OnboardingModal } from "./components/OnboardingModal.tsx";
+import { OnboardingPage } from "./components/OnboardingPage.tsx";
 import { ServerPreview } from "./components/ServerPreview.tsx";
 import { flashPressed, isEditableTarget } from "./keyboard.ts";
 
@@ -9,13 +11,36 @@ const GITHUB_URL = "https://github.com/clutchd/turbostart";
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
 const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
 
+interface OnboardingRoute {
+  readonly id: string;
+  readonly token: string;
+  readonly stripeSessionId?: string;
+}
+
+function readOnboardingRoute(): OnboardingRoute | null {
+  if (window.location.pathname !== "/onboarding") return null;
+  const params = new URLSearchParams(window.location.search);
+  const id = params.get("id");
+  const token = params.get("token");
+  if (!id || !token) return null;
+  const stripeSessionId = params.get("session_id") ?? undefined;
+  return { id, token, stripeSessionId };
+}
+
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() =>
     document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
+  const [onboardingRoute, setOnboardingRoute] = useState<OnboardingRoute | null>(() =>
+    readOnboardingRoute(),
+  );
+  const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
+    () => new URLSearchParams(window.location.search).get("canceled") === "1",
+  );
   const [rawHandle, setRawHandle] = useState("clutchd");
   const [handleTouched, setHandleTouched] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<"checking" | "online" | "offline">("checking");
+  const [checkoutEnabled, setCheckoutEnabled] = useState(false);
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
     readonly instant: boolean;
@@ -27,11 +52,26 @@ export function App() {
   const themeButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    function onPopState() {
+      setOnboardingRoute(readOnboardingRoute());
+    }
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
     let active = true;
-    fetch("https://api.turbostart.dev/api/health")
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error("unhealthy"))))
-      .then(() => {
-        if (active) setEdgeStatus("online");
+    fetch(`${getApiBaseUrl()}/api/health`)
+      .then((res) =>
+        res.ok
+          ? (res.json() as Promise<{ readonly checkoutEnabled?: boolean }>)
+          : Promise.reject(new Error("unhealthy")),
+      )
+      .then((data) => {
+        if (active) {
+          setEdgeStatus("online");
+          setCheckoutEnabled(Boolean(data.checkoutEnabled));
+        }
       })
       .catch(() => {
         if (active) setEdgeStatus("offline");
@@ -61,8 +101,21 @@ export function App() {
     setModalState((prev) => ({ ...prev, open: false }));
   }, []);
 
+  const openOnboarding = useCallback((input: { readonly id: string; readonly token: string }) => {
+    const nextUrl = `/onboarding?id=${encodeURIComponent(input.id)}&token=${encodeURIComponent(input.token)}`;
+    window.history.pushState({}, "", nextUrl);
+    setModalState((prev) => ({ ...prev, open: false }));
+    setCheckoutCanceled(false);
+    setOnboardingRoute({ id: input.id, token: input.token });
+  }, []);
+
+  const goHome = useCallback(() => {
+    window.history.pushState({}, "", "/");
+    setOnboardingRoute(null);
+  }, []);
+
   useEffect(() => {
-    if (modalState.open) return;
+    if (modalState.open || onboardingRoute !== null) return;
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
@@ -95,7 +148,7 @@ export function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalState.open, toggleTheme]);
+  }, [modalState.open, onboardingRoute, toggleTheme]);
 
   const handleCheck = validateHandle(rawHandle);
   const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
@@ -112,34 +165,45 @@ export function App() {
         style={{ zIndex: "var(--z-sticky)" }}
       >
         <div className="mx-auto flex h-14 max-w-[920px] items-center justify-between px-5 sm:px-8">
-          <a href="#" className="flex items-center gap-2.5 text-[var(--ink-primary)] no-underline">
+          <a
+            href="/"
+            onClick={(e) => {
+              if (onboardingRoute !== null) {
+                e.preventDefault();
+                goHome();
+              }
+            }}
+            className="flex items-center gap-2.5 text-[var(--ink-primary)] no-underline"
+          >
             <TurbostartMark className="h-[18px] w-[18px]" />
             <span className="font-mono text-[14px] font-medium tracking-[-0.02em]">turbostart</span>
           </a>
 
           <div className="flex items-center gap-5">
-            <nav aria-label="Primary" className="hidden items-center gap-5 text-[14px] sm:flex">
-              <a
-                href="#pricing"
-                className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
-              >
-                Pricing
-              </a>
-              <a
-                href="#teams"
-                className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
-              >
-                Teams
-              </a>
-              <a
-                href={GITHUB_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
-              >
-                GitHub
-              </a>
-            </nav>
+            {onboardingRoute === null && (
+              <nav aria-label="Primary" className="hidden items-center gap-5 text-[14px] sm:flex">
+                <a
+                  href="#pricing"
+                  className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                >
+                  Pricing
+                </a>
+                <a
+                  href="#teams"
+                  className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                >
+                  Teams
+                </a>
+                <a
+                  href={GITHUB_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                >
+                  GitHub
+                </a>
+              </nav>
+            )}
 
             <button
               ref={themeButtonRef}
@@ -184,230 +248,263 @@ export function App() {
       </header>
 
       <main id="main-content" className="mx-auto max-w-[920px] px-5 sm:px-8">
-        <section className="pt-14 pb-10 sm:pt-20 sm:pb-14">
-          <div className="max-w-[580px]">
-            <h1 className="text-[36px] leading-[1.08] font-semibold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-[48px]">
-              T3 Code, hosted for you.
-            </h1>
-
-            <p className="mt-4 max-w-[50ch] text-[16px] leading-[1.55] text-[var(--ink-secondary)] sm:text-[17px]">
-              We run your private T3 Code server in the cloud. Scan one QR code in the official app,
-              sign in with your own AI accounts, and go.
-            </p>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                setHandleTouched(true);
-                if (!handleCheck.ok) return;
-                setModalState({ open: true, instant: false, plan: "personal" });
-              }}
-              className="mt-8"
-              noValidate
-            >
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="hero-handle"
-                  className="block text-[13px] font-medium text-[var(--ink-secondary)]"
-                >
-                  Your address
-                </label>
-                <span className="hidden items-center gap-1.5 text-[12px] text-[var(--ink-muted)] pointer-fine:inline-flex">
-                  <kbd className="kbd">/</kbd>
-                  <span>to edit</span>
-                </span>
-              </div>
-
-              <div className="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-stretch">
-                <label
-                  htmlFor="hero-handle"
-                  className={`flex flex-1 cursor-text items-center rounded-[10px] border bg-[var(--surface-elevated)] px-3.5 transition-[border-color] duration-150 focus-within:border-[var(--ink-primary)] ${
-                    showHandleError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
-                  }`}
-                >
-                  <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
-                    https://
-                  </span>
-                  <input
-                    ref={heroInputRef}
-                    id="hero-handle"
-                    type="text"
-                    value={rawHandle}
-                    onChange={(e) => setRawHandle(e.target.value)}
-                    onBlur={() => setHandleTouched(true)}
-                    spellCheck={false}
-                    autoComplete="off"
-                    data-lpignore="true"
-                    data-1p-ignore=""
-                    placeholder="clutchd"
-                    aria-invalid={showHandleError}
-                    className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] pointer-fine:text-[14px]"
-                  />
-                  <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
-                    .turbostart.dev
-                  </span>
-                </label>
-
+        {onboardingRoute !== null ? (
+          <OnboardingPage
+            id={onboardingRoute.id}
+            token={onboardingRoute.token}
+            stripeSessionId={onboardingRoute.stripeSessionId}
+            onBackHome={goHome}
+          />
+        ) : (
+          <>
+            {checkoutCanceled && (
+              <div className="mt-6 flex items-center justify-between gap-4 rounded-[10px] bg-[var(--surface-recessed)] px-4 py-3 text-[14px] text-[var(--ink-secondary)]">
+                <span>Checkout canceled. Nothing was charged.</span>
                 <button
-                  ref={heroSubmitRef}
-                  type="submit"
-                  title="Start hosting (G)"
-                  className="btn-primary cursor-pointer whitespace-nowrap rounded-[10px] px-5 py-2.5 text-[15px]"
+                  type="button"
+                  onClick={() => setCheckoutCanceled(false)}
+                  className="btn-ghost cursor-pointer rounded-[6px] px-2 py-1 text-[13px]"
                 >
-                  Start hosting
+                  Dismiss
                 </button>
               </div>
+            )}
 
-              <div className="mt-2.5 flex min-h-[22px] flex-wrap items-center justify-between gap-3 text-[13px]">
-                <div>
-                  {showHandleError ? (
-                    <span
-                      role="alert"
-                      className="flex items-center gap-1.5"
-                      style={{ color: "var(--danger)" }}
+            <section className="pt-14 pb-10 sm:pt-20 sm:pb-14">
+              <div className="max-w-[580px]">
+                <h1 className="text-[36px] leading-[1.08] font-semibold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-[48px]">
+                  T3 Code, hosted for you.
+                </h1>
+
+                <p className="mt-4 max-w-[50ch] text-[16px] leading-[1.55] text-[var(--ink-secondary)] sm:text-[17px]">
+                  We run your private T3 Code server in the cloud. Scan one QR code in the official
+                  app, sign in with your own AI accounts, and go.
+                </p>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setHandleTouched(true);
+                    if (!handleCheck.ok) return;
+                    setModalState({ open: true, instant: false, plan: "personal" });
+                  }}
+                  className="mt-8"
+                  noValidate
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="hero-handle"
+                      className="block text-[13px] font-medium text-[var(--ink-secondary)]"
                     >
-                      <span aria-hidden="true">!</span>
-                      <span>{handleCheck.reason}</span>
+                      Your address
+                    </label>
+                    <span className="hidden items-center gap-1.5 text-[12px] text-[var(--ink-muted)] pointer-fine:inline-flex">
+                      <kbd className="kbd">/</kbd>
+                      <span>to edit</span>
                     </span>
-                  ) : (
-                    <span className="tabular-nums text-[var(--ink-muted)]">
-                      $15/month. Cancel anytime.
-                    </span>
-                  )}
-                </div>
+                  </div>
 
-                <div className="flex items-center gap-3.5 text-[var(--ink-muted)]">
-                  <span>Official app:</span>
-                  <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                    App Store
-                  </a>
-                  <a href={ANDROID_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                    Google Play
-                  </a>
-                </div>
-              </div>
-            </form>
-          </div>
+                  <div className="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-stretch">
+                    <label
+                      htmlFor="hero-handle"
+                      className={`flex flex-1 cursor-text items-center rounded-[10px] border bg-[var(--surface-elevated)] px-3.5 transition-[border-color] duration-150 focus-within:border-[var(--ink-primary)] ${
+                        showHandleError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
+                      }`}
+                    >
+                      <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
+                        https://
+                      </span>
+                      <input
+                        ref={heroInputRef}
+                        id="hero-handle"
+                        type="text"
+                        value={rawHandle}
+                        onChange={(e) => setRawHandle(e.target.value)}
+                        onBlur={() => setHandleTouched(true)}
+                        spellCheck={false}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore=""
+                        placeholder="clutchd"
+                        aria-invalid={showHandleError}
+                        className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] pointer-fine:text-[14px]"
+                      />
+                      <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
+                        .turbostart.dev
+                      </span>
+                    </label>
 
-          <div className="mt-10 sm:mt-12">
-            <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
-          </div>
-        </section>
+                    <button
+                      ref={heroSubmitRef}
+                      type="submit"
+                      title="Start hosting (G)"
+                      className="btn-primary cursor-pointer whitespace-nowrap rounded-[10px] px-5 py-2.5 text-[15px]"
+                    >
+                      Start hosting
+                    </button>
+                  </div>
 
-        <section className="hairline-t py-12 sm:py-16">
-          <div className="grid gap-8 sm:grid-cols-2 sm:gap-12">
-            <div>
-              <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-                The real T3 Code.
-              </h2>
-              <p className="mt-2 max-w-[44ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-                We host the official open-source server and connect to the real mobile and desktop
-                apps. Run updates whenever you want.
-              </p>
-            </div>
+                  <div className="mt-2.5 flex min-h-[22px] flex-wrap items-center justify-between gap-3 text-[13px]">
+                    <div>
+                      {showHandleError ? (
+                        <span
+                          role="alert"
+                          className="flex items-center gap-1.5"
+                          style={{ color: "var(--danger)" }}
+                        >
+                          <span aria-hidden="true">!</span>
+                          <span>{handleCheck.reason}</span>
+                        </span>
+                      ) : (
+                        <span className="tabular-nums text-[var(--ink-muted)]">
+                          $15/month. Cancel anytime.
+                        </span>
+                      )}
+                    </div>
 
-            <div>
-              <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-                Private and open source.
-              </h2>
-              <p className="mt-2 max-w-[44ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-                Your server runs on its own isolated disk. We monitor uptime only, never your
-                prompts, code, or logins. Audit the whole stack on{" "}
-                <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-link">
-                  GitHub
-                </a>
-                .
-              </p>
-            </div>
-          </div>
-        </section>
-
-        <section id="pricing" className="hairline-t py-12 sm:py-16">
-          <div className="max-w-[500px]">
-            <h2 className="text-[28px] leading-[1.18] font-semibold tracking-[-0.025em] text-[var(--ink-primary)] sm:text-[32px]">
-              Simple pricing.
-            </h2>
-            <p className="mt-2 text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-              Flat monthly hosting, no token markup. You’re subscribed or you’re not.
-            </p>
-          </div>
-
-          <div className="mt-8 grid gap-4 md:grid-cols-[1.15fr_0.85fr]">
-            <div className="surface-card flex flex-col justify-between rounded-[14px] p-6 sm:p-7">
-              <div>
-                <div className="flex items-baseline justify-between gap-3">
-                  <span className="text-[14px] font-medium text-[var(--ink-secondary)]">
-                    Personal
-                  </span>
-                  <span className="font-mono text-[12px] text-[var(--ink-muted)]">1 server</span>
-                </div>
-
-                <div className="mt-3 flex items-baseline gap-1">
-                  <span className="text-[38px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
-                    $15
-                  </span>
-                  <span className="text-[14px] text-[var(--ink-muted)]">/mo</span>
-                </div>
-
-                <ul className="hairline-t mt-6 space-y-2.5 pt-5 text-[14px] text-[var(--ink-secondary)]">
-                  <li>
-                    Your own{" "}
-                    <span className="font-mono text-[13px] text-[var(--ink-primary)]">
-                      {previewHandle}.turbostart.dev
-                    </span>{" "}
-                    address
-                  </li>
-                  <li>Official T3 Code iOS, Android, and desktop apps</li>
-                  <li>Persistent disk with 300 ms rollback</li>
-                  <li>One-click restart and T3 updates</li>
-                </ul>
+                    <div className="flex items-center gap-3.5 text-[var(--ink-muted)]">
+                      <span>Official app:</span>
+                      <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
+                        App Store
+                      </a>
+                      <a
+                        href={ANDROID_APP_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-link"
+                      >
+                        Google Play
+                      </a>
+                    </div>
+                  </div>
+                </form>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setModalState({ open: true, instant: false, plan: "personal" })}
-                className="btn-primary mt-7 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px]"
-              >
-                Reserve {previewHandle}.turbostart.dev
-              </button>
-            </div>
+              <div className="mt-10 sm:mt-12">
+                <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
+              </div>
+            </section>
 
-            <div
-              id="teams"
-              className="flex flex-col justify-between rounded-[14px] bg-[var(--surface-recessed)] p-6 sm:p-7"
-            >
-              <div>
-                <div className="flex items-baseline justify-between gap-3">
-                  <span className="text-[14px] font-medium text-[var(--ink-secondary)]">Teams</span>
-                  <span className="font-mono text-[12px] tabular-nums text-[var(--ink-muted)]">
-                    Up to 1,000+ servers
-                  </span>
+            <section className="hairline-t py-12 sm:py-16">
+              <div className="grid gap-8 sm:grid-cols-2 sm:gap-12">
+                <div>
+                  <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                    The real T3 Code.
+                  </h2>
+                  <p className="mt-2 max-w-[44ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
+                    We host the official open-source server and connect to the real mobile and
+                    desktop apps. Run updates whenever you want.
+                  </p>
                 </div>
 
-                <p className="mt-3 text-[24px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-                  Per server
-                </p>
+                <div>
+                  <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                    Private and open source.
+                  </h2>
+                  <p className="mt-2 max-w-[44ch] text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
+                    Your server runs on its own isolated disk. We monitor uptime only, never your
+                    prompts, code, or logins. Audit the whole stack on{" "}
+                    <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-link">
+                      GitHub
+                    </a>
+                    .
+                  </p>
+                </div>
+              </div>
+            </section>
 
-                <p className="mt-3 text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
-                  Give everyone at your company their own isolated T3 Code server under one bill,
-                  with your team’s skills preloaded.
+            <section id="pricing" className="hairline-t py-12 sm:py-16">
+              <div className="max-w-[500px]">
+                <h2 className="text-[28px] leading-[1.18] font-semibold tracking-[-0.025em] text-[var(--ink-primary)] sm:text-[32px]">
+                  Simple pricing.
+                </h2>
+                <p className="mt-2 text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
+                  Flat monthly hosting, no token markup. You’re subscribed or you’re not.
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setModalState({ open: true, instant: false, plan: "business" })}
-                className="btn-secondary mt-7 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px]"
-              >
-                Set up a team
-              </button>
-            </div>
-          </div>
+              <div className="mt-8 grid gap-4 md:grid-cols-[1.15fr_0.85fr]">
+                <div className="surface-card flex flex-col justify-between rounded-[14px] p-6 sm:p-7">
+                  <div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="text-[14px] font-medium text-[var(--ink-secondary)]">
+                        Personal
+                      </span>
+                      <span className="font-mono text-[12px] text-[var(--ink-muted)]">
+                        1 server
+                      </span>
+                    </div>
 
-          <p className="mt-6 text-[13px] text-[var(--ink-muted)]">
-            Hosted T3 Code today. More self-hosted tools made easy down the road.
-          </p>
-        </section>
+                    <div className="mt-3 flex items-baseline gap-1">
+                      <span className="text-[38px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
+                        $15
+                      </span>
+                      <span className="text-[14px] text-[var(--ink-muted)]">/mo</span>
+                    </div>
+
+                    <ul className="hairline-t mt-6 space-y-2.5 pt-5 text-[14px] text-[var(--ink-secondary)]">
+                      <li>
+                        Your own{" "}
+                        <span className="font-mono text-[13px] text-[var(--ink-primary)]">
+                          {previewHandle}.turbostart.dev
+                        </span>{" "}
+                        address
+                      </li>
+                      <li>Official T3 Code iOS, Android, and desktop apps</li>
+                      <li>Persistent disk with 300 ms rollback</li>
+                      <li>One-click restart and T3 updates</li>
+                    </ul>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setModalState({ open: true, instant: false, plan: "personal" })}
+                    className="btn-primary mt-7 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px]"
+                  >
+                    Reserve {previewHandle}.turbostart.dev
+                  </button>
+                </div>
+
+                <div
+                  id="teams"
+                  className="flex flex-col justify-between rounded-[14px] bg-[var(--surface-recessed)] p-6 sm:p-7"
+                >
+                  <div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="text-[14px] font-medium text-[var(--ink-secondary)]">
+                        Teams
+                      </span>
+                      <span className="font-mono text-[12px] tabular-nums text-[var(--ink-muted)]">
+                        Up to 1,000+ servers
+                      </span>
+                    </div>
+
+                    <p className="mt-3 text-[24px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                      Per server
+                    </p>
+
+                    <p className="mt-3 text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                      Give everyone at your company their own isolated T3 Code server under one
+                      bill, with your team’s skills preloaded.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setModalState({ open: true, instant: false, plan: "business" })}
+                    className="btn-secondary mt-7 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px]"
+                  >
+                    Set up a team
+                  </button>
+                </div>
+              </div>
+
+              <p className="mt-6 text-[13px] text-[var(--ink-muted)]">
+                Hosted T3 Code today. More self-hosted tools made easy down the road.
+              </p>
+            </section>
+          </>
+        )}
       </main>
 
       <footer
@@ -448,7 +545,7 @@ export function App() {
                 GitHub
               </a>
               <a
-                href="https://api.turbostart.dev/api/health"
+                href={`${getApiBaseUrl()}/api/health`}
                 target="_blank"
                 rel="noreferrer"
                 className="text-link"
@@ -461,23 +558,25 @@ export function App() {
             </div>
           </div>
 
-          <div className="mt-4 hidden flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-[var(--ink-muted)] pointer-fine:flex">
-            <span className="inline-flex items-center gap-1.5">
-              <kbd className="kbd">/</kbd> Edit address
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <kbd className="kbd">1–3</kbd> Views
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <kbd className="kbd">C</kbd> Copy
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <kbd className="kbd">G</kbd> Reserve
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <kbd className="kbd">T</kbd> Theme
-            </span>
-          </div>
+          {onboardingRoute === null && (
+            <div className="mt-4 hidden flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-[var(--ink-muted)] pointer-fine:flex">
+              <span className="inline-flex items-center gap-1.5">
+                <kbd className="kbd">/</kbd> Edit address
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <kbd className="kbd">1–3</kbd> Views
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <kbd className="kbd">C</kbd> Copy
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <kbd className="kbd">G</kbd> Reserve
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <kbd className="kbd">T</kbd> Theme
+              </span>
+            </div>
+          )}
 
           <p className="mt-5 max-w-[65ch] text-[12px] leading-[1.55] text-[var(--ink-muted)]">
             Unofficial hosting notice: turbostart is an independent managed hosting service by
@@ -488,12 +587,14 @@ export function App() {
       </footer>
 
       <OnboardingModal
-        key={`${modalState.open}-${modalState.plan}-${previewHandle}`}
+        key={`${modalState.open}-${modalState.plan}-${previewHandle}-${checkoutEnabled}`}
         open={modalState.open}
         instant={modalState.instant}
+        checkoutEnabled={checkoutEnabled}
         initialHandle={previewHandle}
         initialPlan={modalState.plan}
         onClose={closeModal}
+        onCompProvisionStarted={openOnboarding}
       />
     </div>
   );

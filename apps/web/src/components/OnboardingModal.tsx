@@ -1,5 +1,6 @@
 import { validateHandle } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
+import { checkHandleAvailability, startSignup } from "../api.ts";
 
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
 const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
@@ -7,9 +8,11 @@ const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3too
 interface OnboardingModalProps {
   readonly open: boolean;
   readonly instant: boolean;
+  readonly checkoutEnabled: boolean;
   readonly initialHandle: string;
   readonly initialPlan: "personal" | "business";
   readonly onClose: () => void;
+  readonly onCompProvisionStarted: (input: { readonly id: string; readonly token: string }) => void;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -18,16 +21,23 @@ const FOCUSABLE_SELECTOR =
 export function OnboardingModal({
   open,
   instant,
+  checkoutEnabled,
   initialHandle,
   initialPlan,
   onClose,
+  onCompProvisionStarted,
 }: OnboardingModalProps) {
   const [handleInput, setHandleInput] = useState(initialHandle);
   const [handleTouched, setHandleTouched] = useState(false);
+  const [availabilityError, setAvailabilityError] = useState<string | null>(null);
   const [plan, setPlan] = useState<"personal" | "business">(initialPlan);
   const [email, setEmail] = useState("");
   const [emailError, setEmailError] = useState<string | null>(null);
+  const [showPromoField, setShowPromoField] = useState(!checkoutEnabled);
+  const [promoCode, setPromoCode] = useState("");
   const [teamSize, setTeamSize] = useState("10");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const panelRef = useRef<HTMLDivElement>(null);
   const handleInputRef = useRef<HTMLInputElement>(null);
@@ -91,16 +101,33 @@ export function OnboardingModal({
   if (!open) return null;
 
   const check = validateHandle(handleInput);
-  const showHandleError = handleTouched && !check.ok;
+  const handleError = handleTouched ? (!check.ok ? check.reason : availabilityError) : null;
   const cleanHandle = check.ok ? check.handle : "clutchd";
+  const hasPromoCode = promoCode.trim().length > 0;
 
-  function validateEmailValue(value: string): string | null {
+  function validateEmailValue(value: string, required: boolean): string | null {
     const trimmed = value.trim();
-    if (trimmed.length === 0) return null;
+    if (trimmed.length === 0) {
+      return required ? "Enter your email so we can attach your server." : null;
+    }
     if (!trimmed.includes("@") || !trimmed.includes(".")) {
       return "Enter an email address with an @ symbol and domain.";
     }
     return null;
+  }
+
+  async function checkAvailabilityOnBlur() {
+    setHandleTouched(true);
+    if (!check.ok || plan !== "personal") {
+      setAvailabilityError(null);
+      return;
+    }
+    const res = await checkHandleAvailability(check.handle).catch(() => null);
+    if (res && !res.available) {
+      setAvailabilityError(res.reason ?? `${check.handle}.turbostart.dev is already taken.`);
+    } else {
+      setAvailabilityError(null);
+    }
   }
 
   function handlePlanKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
@@ -108,41 +135,62 @@ export function OnboardingModal({
     e.preventDefault();
     const next = plan === "personal" ? "business" : "personal";
     setPlan(next);
+    setSubmitError(null);
     (next === "personal" ? personalTabRef : businessTabRef).current?.focus();
   }
 
-  function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (submitting) return;
     setHandleTouched(true);
-    const nextEmailError = validateEmailValue(email);
+    setSubmitError(null);
+
+    if (plan === "business") {
+      const nextEmailError = validateEmailValue(email, false);
+      setEmailError(nextEmailError);
+      if (!check.ok || nextEmailError) return;
+
+      const subject = `turbostart for teams (${teamSize} servers)`;
+      const bodyLines = [
+        "Hi William,",
+        "",
+        "I want to set up hosted T3 Code servers for my team on turbostart:",
+        `- Organization prefix: ${cleanHandle}`,
+        `- Approximate servers: ${teamSize}`,
+        `- Email: ${email.trim() || "(replying from this address)"}`,
+      ];
+      window.location.href = `mailto:william@clutchd.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join("\n"))}`;
+      return;
+    }
+
+    const nextEmailError = validateEmailValue(email, true);
     setEmailError(nextEmailError);
     if (!check.ok || nextEmailError) return;
 
-    const subject =
-      plan === "personal"
-        ? `turbostart server request (${cleanHandle}.turbostart.dev, $15/mo)`
-        : `turbostart for teams (${teamSize} servers)`;
+    setSubmitting(true);
+    try {
+      const result = await startSignup({
+        handle: check.handle,
+        email: email.trim(),
+        displayName: check.handle,
+        plan: "personal",
+        promoCode: promoCode.trim() || undefined,
+      });
 
-    const bodyLines =
-      plan === "personal"
-        ? [
-            "Hi William,",
-            "",
-            "I want to set up a hosted T3 Code server on turbostart ($15/mo):",
-            `- Address: https://${cleanHandle}.turbostart.dev`,
-            `- Email: ${email.trim() || "(replying from this address)"}`,
-          ]
-        : [
-            "Hi William,",
-            "",
-            "I want to set up hosted T3 Code servers for my team on turbostart:",
-            `- Organization prefix: ${cleanHandle}`,
-            `- Approximate servers: ${teamSize}`,
-            `- Email: ${email.trim() || "(replying from this address)"}`,
-          ];
+      if (result.mode === "checkout") {
+        window.location.assign(result.checkoutUrl);
+        return;
+      }
 
-    const mailtoHref = `mailto:william@clutchd.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join("\n"))}`;
-    window.location.href = mailtoHref;
+      onCompProvisionStarted({
+        id: result.onboardingId,
+        token: result.accessToken,
+      });
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : "Could not start server setup.");
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   return (
@@ -176,11 +224,14 @@ export function OnboardingModal({
                 id="onboarding-title"
                 className="text-[18px] leading-[1.25] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]"
               >
-                {plan === "personal" ? "Reserve your server" : "Set up a team"}
+                {plan === "personal" ? "Start your server" : "Set up a team"}
               </h2>
               <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
-                Automated checkout is wrapping up. Send your address below and I’ll spin up your
-                server and email your pairing QR code.
+                {plan === "personal"
+                  ? checkoutEnabled
+                    ? "Pick your address and email. Your private T3 Code server spins up right after checkout."
+                    : "Private beta. Enter an invite code to spin up your T3 Code server."
+                  : "Tell us how many servers your company needs and we will set up your org."}
               </p>
             </div>
 
@@ -194,7 +245,7 @@ export function OnboardingModal({
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="mt-5 space-y-4" noValidate>
+          <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4" noValidate>
             <div
               role="tablist"
               aria-label="Plan type"
@@ -207,7 +258,10 @@ export function OnboardingModal({
                 role="tab"
                 tabIndex={plan === "personal" ? 0 : -1}
                 aria-selected={plan === "personal"}
-                onClick={() => setPlan("personal")}
+                onClick={() => {
+                  setPlan("personal");
+                  setSubmitError(null);
+                }}
                 className={`cursor-pointer rounded-[7px] px-3 py-2 text-[13px] font-medium ${
                   plan === "personal"
                     ? "tab-active"
@@ -222,7 +276,10 @@ export function OnboardingModal({
                 role="tab"
                 tabIndex={plan === "business" ? 0 : -1}
                 aria-selected={plan === "business"}
-                onClick={() => setPlan("business")}
+                onClick={() => {
+                  setPlan("business");
+                  setSubmitError(null);
+                }}
                 className={`cursor-pointer rounded-[7px] px-3 py-2 text-[13px] font-medium ${
                   plan === "business"
                     ? "tab-active"
@@ -243,7 +300,7 @@ export function OnboardingModal({
               <label
                 htmlFor="modal-handle"
                 className={`mt-1.5 flex cursor-text items-center rounded-[10px] border bg-[var(--surface-recessed)] px-3 transition-[border-color] duration-150 focus-within:border-[var(--ink-primary)] ${
-                  showHandleError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
+                  handleError ? "border-[var(--danger)]" : "border-[var(--border-strong)]"
                 }`}
               >
                 <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
@@ -254,28 +311,31 @@ export function OnboardingModal({
                   id="modal-handle"
                   type="text"
                   value={handleInput}
-                  onChange={(e) => setHandleInput(e.target.value)}
-                  onBlur={() => setHandleTouched(true)}
+                  onChange={(e) => {
+                    setHandleInput(e.target.value);
+                    if (availabilityError) setAvailabilityError(null);
+                  }}
+                  onBlur={() => void checkAvailabilityOnBlur()}
                   spellCheck={false}
                   autoComplete="off"
                   data-lpignore="true"
                   data-1p-ignore=""
                   placeholder="clutchd"
-                  aria-invalid={showHandleError}
+                  aria-invalid={handleError !== null}
                   className="min-w-0 flex-1 bg-transparent py-2.5 font-mono text-base font-medium text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] pointer-fine:text-[14px]"
                 />
                 <span className="select-none font-mono text-[14px] text-[var(--ink-muted)]">
                   .turbostart.dev
                 </span>
               </label>
-              {showHandleError && (
+              {handleError && (
                 <p
                   role="alert"
                   className="mt-1.5 flex items-center gap-1.5 text-[13px]"
                   style={{ color: "var(--danger)" }}
                 >
                   <span aria-hidden="true">!</span>
-                  <span>{check.reason}</span>
+                  <span>{handleError}</span>
                 </p>
               )}
             </div>
@@ -295,9 +355,9 @@ export function OnboardingModal({
                 onChange={(e) => {
                   const next = e.target.value;
                   setEmail(next);
-                  if (emailError) setEmailError(validateEmailValue(next));
+                  if (emailError) setEmailError(validateEmailValue(next, plan === "personal"));
                 }}
-                onBlur={() => setEmailError(validateEmailValue(email))}
+                onBlur={() => setEmailError(validateEmailValue(email, plan === "personal"))}
                 placeholder="you@domain.com"
                 aria-invalid={emailError !== null}
                 className={`mt-1.5 w-full rounded-[10px] border bg-[var(--surface-recessed)] px-3 py-2.5 text-base text-[var(--ink-primary)] transition-[border-color] duration-150 outline-none placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)] pointer-fine:text-[14px] ${
@@ -315,6 +375,41 @@ export function OnboardingModal({
                 </p>
               )}
             </div>
+
+            {plan === "personal" && (
+              <div>
+                {!showPromoField ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowPromoField(true)}
+                    className="cursor-pointer text-[13px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 transition-[color] duration-150 hover:text-[var(--ink-primary)]"
+                  >
+                    Have an invite code?
+                  </button>
+                ) : (
+                  <div>
+                    <label
+                      htmlFor="modal-promo"
+                      className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                    >
+                      Invite code
+                    </label>
+                    <input
+                      id="modal-promo"
+                      type="text"
+                      value={promoCode}
+                      onChange={(e) => setPromoCode(e.target.value.toUpperCase())}
+                      spellCheck={false}
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore=""
+                      placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
+                      className="mt-1.5 w-full rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base text-[var(--ink-primary)] transition-[border-color] duration-150 outline-none placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)] pointer-fine:text-[14px]"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {plan === "business" && (
               <div>
@@ -336,11 +431,31 @@ export function OnboardingModal({
               </div>
             )}
 
+            {submitError && (
+              <p
+                role="alert"
+                className="flex items-start gap-2 rounded-[8px] bg-[var(--surface-recessed)] px-3 py-2.5 text-[13px]"
+                style={{ color: "var(--danger)" }}
+              >
+                <span aria-hidden="true">!</span>
+                <span>{submitError}</span>
+              </p>
+            )}
+
             <button
               type="submit"
-              className="btn-primary w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px]"
+              disabled={submitting || (plan === "personal" && !checkoutEnabled && !hasPromoCode)}
+              className="btn-primary w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {plan === "personal" ? `Request ${cleanHandle}.turbostart.dev` : "Request team setup"}
+              {submitting
+                ? hasPromoCode
+                  ? "Starting your server…"
+                  : "Opening checkout…"
+                : plan === "business"
+                  ? "Request team setup"
+                  : hasPromoCode || !checkoutEnabled
+                    ? `Spin up ${cleanHandle}.turbostart.dev`
+                    : "Continue to checkout"}
             </button>
 
             <div className="hairline-t flex items-center justify-between pt-3.5 text-[13px] text-[var(--ink-muted)]">

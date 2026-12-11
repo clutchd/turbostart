@@ -1,0 +1,642 @@
+import type * as cf from "@cloudflare/workers-types";
+import { type TenantRouteRecord, routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
+import {
+  DEFAULT_AGENTS_MD,
+  REMOTE_DONE_PATH,
+  REMOTE_ERR_PATH,
+  REMOTE_LOG_PATH,
+  REMOTE_SETUP_PATH,
+  REMOTE_WRAPPER_PATH,
+  T3_HEALTH_PATH,
+  T3_SERVICE_NAME,
+  T3_SERVICE_PORT,
+  T3_SETUP_SCRIPT,
+  buildBootstrapWrapper,
+  buildDirectPairUrl,
+  buildMobileAppPairLink,
+  shellQuote,
+} from "./blueprint.ts";
+import { WorkerSpritesClient } from "./sprites-worker.ts";
+
+export type OnboardingStatus =
+  | "awaiting_payment"
+  | "creating_sprite"
+  | "bootstrapping"
+  | "starting_t3"
+  | "ready"
+  | "failed";
+
+export interface OnboardingSessionRow {
+  readonly id: string;
+  readonly access_token: string;
+  readonly handle: string;
+  readonly display_name: string;
+  readonly owner_email: string;
+  readonly org_slug: string;
+  readonly plan: string;
+  readonly promo_code: string | null;
+  readonly stripe_session_id: string | null;
+  readonly status: OnboardingStatus;
+  readonly sprite_name: string | null;
+  readonly sprite_url: string | null;
+  readonly baseline_checkpoint_id: string | null;
+  readonly t3_version: string | null;
+  readonly pair_url: string | null;
+  readonly mobile_app_link: string | null;
+  readonly pair_expires_at: string | null;
+  readonly error_detail: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface OnboardingDeps {
+  readonly kv: cf.KVNamespace;
+  readonly db: cf.D1Database;
+  readonly baseDomain: string;
+  readonly flyApiToken?: string;
+  readonly flyOrg: string;
+  readonly stripeApiKey?: string;
+  readonly stripePriceId?: string;
+}
+
+export interface PublicOnboardingView {
+  readonly id: string;
+  readonly handle: string;
+  readonly publicUrl: string;
+  readonly status: OnboardingStatus;
+  readonly spriteName: string | null;
+  readonly t3Version: string | null;
+  readonly baselineCheckpointId: string | null;
+  readonly pairing: {
+    readonly pairUrl: string;
+    readonly mobileAppLink: string;
+    readonly expiresAt: string;
+  } | null;
+  readonly errorDetail: string | null;
+  readonly logTail?: string;
+  readonly updatedAt: string;
+}
+
+export function toPublicOnboardingView(
+  row: OnboardingSessionRow,
+  baseDomain: string,
+  logTail?: string,
+): PublicOnboardingView {
+  return {
+    id: row.id,
+    handle: row.handle,
+    publicUrl: `https://${row.handle}.${baseDomain}`,
+    status: row.status,
+    spriteName: row.sprite_name,
+    t3Version: row.t3_version,
+    baselineCheckpointId: row.baseline_checkpoint_id,
+    pairing:
+      row.pair_url && row.mobile_app_link && row.pair_expires_at
+        ? {
+            pairUrl: row.pair_url,
+            mobileAppLink: row.mobile_app_link,
+            expiresAt: row.pair_expires_at,
+          }
+        : null,
+    errorDetail: row.error_detail,
+    ...(logTail ? { logTail } : {}),
+    updatedAt: row.updated_at,
+  };
+}
+
+function getSpritesClient(deps: OnboardingDeps): WorkerSpritesClient {
+  if (!deps.flyApiToken || deps.flyApiToken.trim().length === 0) {
+    throw new Error("Fly Sprites provisioning is not configured on this environment yet.");
+  }
+  return new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg);
+}
+
+async function reloadSession(db: cf.D1Database, id: string): Promise<OnboardingSessionRow> {
+  const row = await db
+    .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
+    .bind(id)
+    .first<OnboardingSessionRow>();
+  if (!row) throw new Error("Onboarding session disappeared");
+  return row;
+}
+
+async function markFailed(
+  db: cf.D1Database,
+  id: string,
+  detail: string,
+): Promise<OnboardingSessionRow> {
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      "UPDATE onboarding_sessions SET status = 'failed', error_detail = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(detail.slice(0, 1000), now, id)
+    .run();
+  return reloadSession(db, id);
+}
+
+async function mintPairingOnSprite(
+  sprites: WorkerSpritesClient,
+  spriteName: string,
+  publicUrl: string,
+): Promise<{
+  readonly pairUrl: string;
+  readonly mobileAppLink: string;
+  readonly expiresAt: string;
+}> {
+  const execResult = await sprites.exec({
+    name: spriteName,
+    cmd: [
+      "bash",
+      "-lc",
+      `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(publicUrl)} --ttl 30m --label ${shellQuote("turbostart onboarding")} --json`,
+    ],
+  });
+  if (execResult.exitCode !== 0) {
+    throw new Error(
+      `t3 auth pairing create failed (${execResult.exitCode}): ${(execResult.stderr || execResult.stdout).slice(0, 300)}`,
+    );
+  }
+  const parsed = JSON.parse(execResult.stdout.trim()) as {
+    readonly credential?: string;
+    readonly pairUrl?: string;
+    readonly expiresAt?: string;
+  };
+  if (!parsed.credential || !parsed.expiresAt) {
+    throw new Error("t3 auth pairing create returned unexpected output");
+  }
+  const pairUrl = parsed.pairUrl ?? buildDirectPairUrl(publicUrl, parsed.credential);
+  const mobileAppLink = buildMobileAppPairLink(pairUrl);
+  return { pairUrl, mobileAppLink, expiresAt: parsed.expiresAt };
+}
+
+/**
+ * Advances a single onboarding session by at most ONE fast (<3s) step so
+ * Cloudflare Workers never hit wall-clock limits during T3 installation.
+ */
+export async function advanceOnboardingSession(
+  initial: OnboardingSessionRow,
+  deps: OnboardingDeps,
+): Promise<{ readonly session: OnboardingSessionRow; readonly logTail?: string }> {
+  if (
+    initial.status === "ready" ||
+    initial.status === "failed" ||
+    initial.status === "awaiting_payment"
+  ) {
+    return { session: initial };
+  }
+
+  const sprites = getSpritesClient(deps);
+  const publicUrl = `https://${initial.handle}.${deps.baseDomain}`;
+  const spriteName = initial.sprite_name ?? spriteNameForHandle(initial.handle);
+
+  try {
+    if (initial.status === "creating_sprite") {
+      const sprite = await sprites.ensureSprite(spriteName, [
+        "managed-by=turbostart",
+        `turbostart.org=${initial.org_slug}`,
+        `turbostart.handle=${initial.handle}`,
+        "turbostart.tier=starter",
+      ]);
+
+      const wrapper = buildBootstrapWrapper({
+        displayName: initial.display_name,
+        publicUrl,
+        ownerEmail: initial.owner_email,
+      });
+
+      await Promise.all([
+        sprites.writeFile({
+          name: sprite.name,
+          path: REMOTE_SETUP_PATH,
+          content: T3_SETUP_SCRIPT,
+          mode: "0755",
+        }),
+        sprites.writeFile({
+          name: sprite.name,
+          path: REMOTE_WRAPPER_PATH,
+          content: wrapper,
+          mode: "0755",
+        }),
+        sprites.writeFile({
+          name: sprite.name,
+          path: "/home/sprite/workspace/AGENTS.md",
+          content: DEFAULT_AGENTS_MD,
+          mode: "0644",
+        }),
+      ]);
+
+      // Launch bootstrap detached so this Worker poll returns immediately.
+      await sprites.exec({
+        name: sprite.name,
+        cmd: [
+          "bash",
+          "-lc",
+          `nohup bash ${REMOTE_WRAPPER_PATH} >/dev/null 2>&1 </dev/null & echo started`,
+        ],
+      });
+
+      const now = new Date().toISOString();
+      await deps.db
+        .prepare(
+          "UPDATE onboarding_sessions SET status = 'bootstrapping', sprite_name = ?, sprite_url = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(sprite.name, sprite.url, now, initial.id)
+        .run();
+
+      return { session: await reloadSession(deps.db, initial.id) };
+    }
+
+    if (initial.status === "bootstrapping") {
+      const [doneText, errText, logText] = await Promise.all([
+        sprites.readFile(spriteName, REMOTE_DONE_PATH).catch(() => undefined),
+        sprites.readFile(spriteName, REMOTE_ERR_PATH).catch(() => undefined),
+        sprites.readFile(spriteName, REMOTE_LOG_PATH).catch(() => undefined),
+      ]);
+
+      const logTail = logText ? logText.trim().split("\n").slice(-8).join("\n") : undefined;
+
+      if (errText !== undefined) {
+        const failed = await markFailed(
+          deps.db,
+          initial.id,
+          logTail || errText.trim() || "T3 Code installation failed inside the Sprite.",
+        );
+        return { session: failed, logTail };
+      }
+
+      if (doneText === undefined) {
+        return { session: initial, logTail };
+      }
+
+      const t3Version = doneText.trim() || "t3";
+      await sprites.putService({
+        name: spriteName,
+        serviceName: T3_SERVICE_NAME,
+        cmd: "bash",
+        args: [
+          "-lc",
+          `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
+        ],
+        dir: "/home/sprite/workspace",
+        httpPort: T3_SERVICE_PORT,
+      });
+
+      const now = new Date().toISOString();
+      await deps.db
+        .prepare(
+          "UPDATE onboarding_sessions SET status = 'starting_t3', t3_version = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(t3Version, now, initial.id)
+        .run();
+
+      return { session: await reloadSession(deps.db, initial.id), logTail };
+    }
+
+    if (initial.status === "starting_t3") {
+      const probe = await sprites.exec({
+        name: spriteName,
+        cmd: [
+          "bash",
+          "-lc",
+          `curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
+        ],
+      });
+      if (probe.exitCode !== 0) {
+        return { session: initial };
+      }
+
+      const spriteUrl = initial.sprite_url ?? (await sprites.getSprite(spriteName))?.url ?? "";
+      if (!spriteUrl) {
+        throw new Error(`Could not resolve Fly Sprite URL for ${spriteName}`);
+      }
+
+      const checkpoint = await sprites.createCheckpoint(
+        spriteName,
+        `baseline (${initial.t3_version ?? "t3"})`,
+      );
+      const pairing = await mintPairingOnSprite(sprites, spriteName, publicUrl);
+
+      const now = new Date().toISOString();
+      const orgId = crypto.randomUUID();
+      await deps.db
+        .prepare(
+          `INSERT INTO organizations
+            (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?, 'starter', ?, ?)
+           ON CONFLICT(slug) DO UPDATE SET
+            subscription_status = 'active',
+            updated_at = excluded.updated_at`,
+        )
+        .bind(
+          orgId,
+          initial.org_slug,
+          initial.display_name,
+          initial.plan === "business" ? "business" : "personal",
+          initial.owner_email,
+          initial.plan === "business" ? null : 1,
+          now,
+          now,
+        )
+        .run();
+
+      const orgRow = await deps.db
+        .prepare("SELECT id FROM organizations WHERE slug = ?")
+        .bind(initial.org_slug)
+        .first<{ id: string }>();
+
+      if (orgRow) {
+        await deps.db
+          .prepare(
+            `INSERT INTO instances
+              (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'fly-sprite', 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
+             ON CONFLICT(handle) DO UPDATE SET
+              sprite_name = excluded.sprite_name,
+              sprite_url = excluded.sprite_url,
+              status = 'running',
+              last_checkpoint_id = excluded.last_checkpoint_id,
+              t3_version = excluded.t3_version,
+              updated_at = excluded.updated_at`,
+          )
+          .bind(
+            crypto.randomUUID(),
+            orgRow.id,
+            initial.owner_email,
+            initial.handle,
+            initial.display_name,
+            spriteName,
+            spriteUrl,
+            publicUrl,
+            checkpoint.id,
+            initial.t3_version ?? "t3",
+            now,
+            now,
+          )
+          .run();
+      }
+
+      const routeRecord: TenantRouteRecord = {
+        handle: initial.handle,
+        orgSlug: initial.org_slug,
+        spriteName,
+        spriteUrl,
+        status: "active",
+        updatedAt: now,
+      };
+      await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
+
+      await deps.db
+        .prepare(
+          `UPDATE onboarding_sessions
+           SET status = 'ready',
+               sprite_url = ?,
+               baseline_checkpoint_id = ?,
+               pair_url = ?,
+               mobile_app_link = ?,
+               pair_expires_at = ?,
+               error_detail = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(
+          spriteUrl,
+          checkpoint.id,
+          pairing.pairUrl,
+          pairing.mobileAppLink,
+          pairing.expiresAt,
+          now,
+          initial.id,
+        )
+        .run();
+
+      return { session: await reloadSession(deps.db, initial.id) };
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const failed = await markFailed(deps.db, initial.id, detail);
+    return { session: failed };
+  }
+
+  return { session: initial };
+}
+
+export async function runOnboardingAction(
+  session: OnboardingSessionRow,
+  action: "health" | "restart" | "update" | "rollback" | "pair" | "retry",
+  deps: OnboardingDeps,
+): Promise<{
+  readonly ok: boolean;
+  readonly message: string;
+  readonly latencyMs: number;
+  readonly session: OnboardingSessionRow;
+}> {
+  const startedAt = Date.now();
+  const sprites = getSpritesClient(deps);
+  const spriteName = session.sprite_name ?? spriteNameForHandle(session.handle);
+  const publicUrl = `https://${session.handle}.${deps.baseDomain}`;
+
+  if (action === "retry") {
+    const now = new Date().toISOString();
+    await deps.db
+      .prepare(
+        "UPDATE onboarding_sessions SET status = 'creating_sprite', error_detail = NULL, updated_at = ? WHERE id = ?",
+      )
+      .bind(now, session.id)
+      .run();
+    const refreshed = await reloadSession(deps.db, session.id);
+    return {
+      ok: true,
+      message: "Retrying server setup.",
+      latencyMs: Date.now() - startedAt,
+      session: refreshed,
+    };
+  }
+
+  if (action === "pair") {
+    const pairing = await mintPairingOnSprite(sprites, spriteName, publicUrl);
+    const now = new Date().toISOString();
+    await deps.db
+      .prepare(
+        "UPDATE onboarding_sessions SET pair_url = ?, mobile_app_link = ?, pair_expires_at = ?, updated_at = ? WHERE id = ?",
+      )
+      .bind(pairing.pairUrl, pairing.mobileAppLink, pairing.expiresAt, now, session.id)
+      .run();
+    return {
+      ok: true,
+      message: "Minted a fresh 30-minute pairing QR code.",
+      latencyMs: Date.now() - startedAt,
+      session: await reloadSession(deps.db, session.id),
+    };
+  }
+
+  if (action === "health") {
+    const probe = await sprites.exec({
+      name: spriteName,
+      cmd: [
+        "bash",
+        "-lc",
+        `curl -fsS --max-time 3 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
+      ],
+    });
+    const ok = probe.exitCode === 0;
+    const latencyMs = Date.now() - startedAt;
+    return {
+      ok,
+      message: ok
+        ? `T3 Code answered healthy in ${latencyMs} ms.`
+        : "T3 Code did not answer. Try restarting it.",
+      latencyMs,
+      session,
+    };
+  }
+
+  if (action === "restart") {
+    await sprites.restartService(spriteName, T3_SERVICE_NAME);
+    const latencyMs = Date.now() - startedAt;
+    return {
+      ok: true,
+      message: `Restarted T3 Code in ${latencyMs} ms.`,
+      latencyMs,
+      session,
+    };
+  }
+
+  if (action === "update") {
+    const updateRes = await sprites.exec({
+      name: spriteName,
+      cmd: [
+        "bash",
+        "-lc",
+        'export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 update --yes && t3 --version',
+      ],
+    });
+    if (updateRes.exitCode !== 0) {
+      throw new Error(`t3 update failed: ${(updateRes.stderr || updateRes.stdout).slice(0, 240)}`);
+    }
+    await sprites.restartService(spriteName, T3_SERVICE_NAME);
+    const version = updateRes.stdout.trim().split("\n").at(-1) ?? session.t3_version ?? "t3";
+    const now = new Date().toISOString();
+    await deps.db
+      .prepare("UPDATE onboarding_sessions SET t3_version = ?, updated_at = ? WHERE id = ?")
+      .bind(version, now, session.id)
+      .run();
+    return {
+      ok: true,
+      message: `Updated to ${version}.`,
+      latencyMs: Date.now() - startedAt,
+      session: await reloadSession(deps.db, session.id),
+    };
+  }
+
+  // rollback
+  const checkpointId = session.baseline_checkpoint_id;
+  if (!checkpointId) {
+    throw new Error("No baseline snapshot recorded for this server yet.");
+  }
+  await sprites.restoreCheckpoint(spriteName, checkpointId);
+  await sprites.restartService(spriteName, T3_SERVICE_NAME);
+  return {
+    ok: true,
+    message: `Rewound disk to ${checkpointId} in ${Date.now() - startedAt} ms.`,
+    latencyMs: Date.now() - startedAt,
+    session,
+  };
+}
+
+async function resolveStripeStarterPriceId(
+  stripeApiKey: string,
+  explicitPriceId?: string,
+): Promise<string> {
+  if (explicitPriceId && explicitPriceId.trim().length > 0) {
+    return explicitPriceId.trim();
+  }
+  const res = await fetch("https://api.stripe.com/v1/prices?active=true&type=recurring&limit=20", {
+    headers: { authorization: `Bearer ${stripeApiKey}` },
+  });
+  if (!res.ok) {
+    throw new Error(`Stripe price lookup failed (${res.status})`);
+  }
+  const payload = (await res.json()) as {
+    readonly data?: ReadonlyArray<{
+      readonly id: string;
+      readonly unit_amount?: number | null;
+      readonly metadata?: Record<string, string>;
+    }>;
+  };
+  const match =
+    payload.data?.find((p) => p.metadata?.tier === "starter") ??
+    payload.data?.find((p) => p.unit_amount === 1500) ??
+    payload.data?.[0];
+  if (!match) {
+    throw new Error("No active Stripe recurring price found.");
+  }
+  return match.id;
+}
+
+export async function createStripeCheckoutSession(input: {
+  readonly stripeApiKey: string;
+  readonly stripePriceId?: string;
+  readonly onboardingId: string;
+  readonly accessToken: string;
+  readonly handle: string;
+  readonly orgSlug: string;
+  readonly ownerEmail: string;
+  readonly returnOrigin: string;
+}): Promise<{ readonly sessionId: string; readonly checkoutUrl: string }> {
+  const priceId = await resolveStripeStarterPriceId(input.stripeApiKey, input.stripePriceId);
+  const successUrl = `${input.returnOrigin}/onboarding?id=${encodeURIComponent(input.onboardingId)}&token=${encodeURIComponent(input.accessToken)}&session_id={CHECKOUT_SESSION_ID}`;
+  const cancelUrl = `${input.returnOrigin}/?canceled=1`;
+
+  const body = new URLSearchParams({
+    mode: "subscription",
+    "line_items[0][price]": priceId,
+    "line_items[0][quantity]": "1",
+    allow_promotion_codes: "true",
+    customer_email: input.ownerEmail,
+    success_url: successUrl,
+    cancel_url: cancelUrl,
+    "metadata[onboardingId]": input.onboardingId,
+    "metadata[handle]": input.handle,
+    "metadata[orgSlug]": input.orgSlug,
+    "subscription_data[metadata][orgSlug]": input.orgSlug,
+    "subscription_data[metadata][handle]": input.handle,
+  });
+
+  const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${input.stripeApiKey}`,
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Stripe Checkout creation failed (${res.status}): ${text.slice(0, 200)}`);
+  }
+  const data = (await res.json()) as { readonly id?: string; readonly url?: string };
+  if (!data.id || !data.url) {
+    throw new Error("Stripe Checkout returned no URL");
+  }
+  return { sessionId: data.id, checkoutUrl: data.url };
+}
+
+export async function verifyStripeCheckoutPaid(
+  stripeApiKey: string,
+  stripeSessionId: string,
+): Promise<boolean> {
+  const res = await fetch(
+    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(stripeSessionId)}`,
+    { headers: { authorization: `Bearer ${stripeApiKey}` } },
+  );
+  if (!res.ok) return false;
+  const data = (await res.json()) as {
+    readonly payment_status?: string;
+    readonly status?: string;
+  };
+  return (
+    data.status === "complete" &&
+    (data.payment_status === "paid" || data.payment_status === "no_payment_required")
+  );
+}

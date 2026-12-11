@@ -1,4 +1,7 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
 import { buildUpstreamRequest, classifyHost } from "./routing.ts";
@@ -143,5 +146,95 @@ describe("control API auth & routes", () => {
     );
     expect(allowed.status).toBe(200);
     expect(store.has("route:jake")).toBe(true);
+  });
+
+  test("redeems a single-use 100% off invite code once and rejects reuse", async () => {
+    const { kv } = makeFakeKv();
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    sqlite.exec(readFileSync(resolve(migrationsDir, "0001_initial.sql"), "utf8"));
+    sqlite.exec(readFileSync(resolve(migrationsDir, "0002_onboarding.sql"), "utf8"));
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return {
+          ...makeBound([]),
+          bind: (...args: unknown[]) => makeBound(args),
+        };
+      },
+    } as unknown as cf.D1Database;
+
+    const deps = {
+      kv,
+      db: d1,
+      adminToken: "secret-admin-token",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+    };
+
+    const createCode = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/promo-codes", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer secret-admin-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          code: "CLUTCHD-FOUNDER",
+          percentOff: 100,
+          maxRedemptions: 1,
+          note: "Founder test",
+        }),
+      }),
+      deps,
+    );
+    expect(createCode.status).toBe(201);
+
+    const firstSignup = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/public/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          handle: "clutchd",
+          email: "william@clutchd.com",
+          promoCode: "clutchd-founder",
+          returnOrigin: "https://turbostart.dev",
+        }),
+      }),
+      deps,
+    );
+    expect(firstSignup.status).toBe(201);
+    const body = (await firstSignup.json()) as {
+      readonly mode: string;
+      readonly onboardingId: string;
+      readonly accessToken: string;
+    };
+    expect(body.mode).toBe("comp");
+    expect(body.onboardingId.length).toBeGreaterThan(10);
+
+    const secondSignup = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/public/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          handle: "clutchd2",
+          email: "william@clutchd.com",
+          promoCode: "CLUTCHD-FOUNDER",
+          returnOrigin: "https://turbostart.dev",
+        }),
+      }),
+      deps,
+    );
+    expect(secondSignup.status).toBe(400);
   });
 });

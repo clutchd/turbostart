@@ -13,12 +13,24 @@ import {
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
+import {
+  type OnboardingSessionRow,
+  advanceOnboardingSession,
+  createStripeCheckoutSession,
+  runOnboardingAction,
+  toPublicOnboardingView,
+  verifyStripeCheckoutPaid,
+} from "./onboarding.ts";
 
 export interface ControlPlaneDeps {
   readonly kv: cf.KVNamespace;
   readonly db: cf.D1Database;
   readonly adminToken: string;
   readonly stripeWebhookSecret?: string;
+  readonly stripeApiKey?: string;
+  readonly stripePriceId?: string;
+  readonly flyApiToken?: string;
+  readonly flyOrg?: string;
   readonly stage: string;
   readonly baseDomain: string;
 }
@@ -63,6 +75,38 @@ const PutRoutePayload = Schema.Struct({
   status: Schema.optional(Schema.Literals(["active", "suspended"])),
 });
 
+const PublicSignupPayload = Schema.Struct({
+  handle: Schema.String,
+  email: Schema.String,
+  displayName: Schema.optional(Schema.String),
+  plan: Schema.optional(Schema.Literals(["personal", "business"])),
+  promoCode: Schema.optional(Schema.String),
+  returnOrigin: Schema.optional(Schema.String),
+});
+
+const PublicActionPayload = Schema.Struct({
+  token: Schema.String,
+  action: Schema.Literals(["health", "restart", "update", "rollback", "pair", "retry"]),
+});
+
+const CreatePromoCodePayload = Schema.Struct({
+  code: Schema.String,
+  percentOff: Schema.Number,
+  maxRedemptions: Schema.optional(Schema.NullOr(Schema.Number)),
+  note: Schema.optional(Schema.NullOr(Schema.String)),
+  expiresAt: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+interface PromoCodeRow {
+  readonly code: string;
+  readonly percent_off: number;
+  readonly max_redemptions: number | null;
+  readonly redeemed_count: number;
+  readonly note: string | null;
+  readonly expires_at: string | null;
+  readonly created_at: string;
+}
+
 interface OrgRow {
   readonly id: string;
   readonly slug: string;
@@ -97,14 +141,47 @@ interface InstanceRow {
   readonly updated_at: string;
 }
 
-const json = (data: unknown, status = 200): Response =>
+const json = (data: unknown, status = 200, cors = false): Response =>
   new Response(JSON.stringify(data), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
+      ...(cors
+        ? {
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": "GET, POST, OPTIONS",
+            "access-control-allow-headers": "content-type, authorization",
+          }
+        : {}),
     },
   });
+
+const randomHex = (bytes = 24): string => {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+};
+
+const resolveSafeReturnOrigin = (raw: string | undefined, baseDomain: string): string => {
+  const fallback = `https://${baseDomain}`;
+  if (!raw) return fallback;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    const allowed =
+      host === baseDomain.toLowerCase() ||
+      host.endsWith(`.${baseDomain.toLowerCase()}`) ||
+      host.endsWith(".workers.dev") ||
+      host === "localhost" ||
+      host === "127.0.0.1";
+    return allowed ? parsed.origin : fallback;
+  } catch {
+    return fallback;
+  }
+};
 
 export const constantTimeEqual = (a: string, b: string): boolean => {
   const left = new TextEncoder().encode(a);
@@ -261,6 +338,7 @@ export const handleControlRequest = async (
         service: "turbostart-router",
         stage: deps.stage,
         domain: deps.baseDomain,
+        checkoutEnabled: Boolean(deps.stripeApiKey),
         notice:
           "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",
       }),
@@ -273,6 +351,308 @@ export const handleControlRequest = async (
         },
       },
     );
+  }
+
+  if (method === "OPTIONS" && pathname.startsWith("/api/public/")) {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization",
+        "access-control-max-age": "86400",
+      },
+    });
+  }
+
+  // --- Public self-serve onboarding & checkout endpoints (CORS-enabled) ---
+  if (method === "GET" && pathname === "/api/public/availability") {
+    const rawHandle = url.searchParams.get("handle") ?? "";
+    const check = validateHandle(rawHandle);
+    if (!check.ok) {
+      return json(
+        { available: false, handle: normalizeHandle(rawHandle), reason: check.reason },
+        200,
+        true,
+      );
+    }
+
+    const existingRoute = await deps.kv.get(routeKeyForHandle(check.handle));
+    const existingInstance = await deps.db
+      .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
+      .bind(check.handle)
+      .first<{ handle: string }>();
+
+    if (existingRoute || existingInstance) {
+      return json(
+        {
+          available: false,
+          handle: check.handle,
+          reason: `${check.handle}.${deps.baseDomain} is already taken.`,
+        },
+        200,
+        true,
+      );
+    }
+
+    return json({ available: true, handle: check.handle }, 200, true);
+  }
+
+  if (method === "POST" && pathname === "/api/public/signup") {
+    const parsed = await decodeJson(request, PublicSignupPayload);
+    if (!parsed.ok) return json({ error: "Invalid signup request." }, 400, true);
+
+    const handleCheck = validateHandle(parsed.value.handle);
+    if (!handleCheck.ok) {
+      return json({ error: handleCheck.reason }, 400, true);
+    }
+
+    const email = parsed.value.email.trim();
+    if (!email.includes("@") || !email.includes(".")) {
+      return json({ error: "Enter a valid email address." }, 400, true);
+    }
+
+    const existingRoute = await deps.kv.get(routeKeyForHandle(handleCheck.handle));
+    const existingInstance = await deps.db
+      .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
+      .bind(handleCheck.handle)
+      .first<{ handle: string }>();
+    if (existingRoute || existingInstance) {
+      return json(
+        { error: `${handleCheck.handle}.${deps.baseDomain} is already taken.` },
+        409,
+        true,
+      );
+    }
+
+    const plan = parsed.value.plan ?? "personal";
+    const displayName = parsed.value.displayName?.trim() || handleCheck.handle;
+    const returnOrigin = resolveSafeReturnOrigin(parsed.value.returnOrigin, deps.baseDomain);
+    const onboardingId = crypto.randomUUID();
+    const accessToken = randomHex(24);
+    const now = new Date().toISOString();
+    const rawPromo = parsed.value.promoCode?.trim().toUpperCase() ?? "";
+
+    // Path A: 100%-off comp / founder invite code stored in D1.
+    if (rawPromo.length > 0) {
+      const promo = await deps.db
+        .prepare("SELECT * FROM promo_codes WHERE code = ?")
+        .bind(rawPromo)
+        .first<PromoCodeRow>();
+
+      if (!promo) {
+        return json({ error: "That invite code was not recognized." }, 400, true);
+      }
+      if (promo.expires_at && Date.parse(promo.expires_at) < Date.now()) {
+        return json({ error: "That invite code has expired." }, 400, true);
+      }
+      if (promo.max_redemptions !== null && promo.redeemed_count >= promo.max_redemptions) {
+        return json({ error: "That invite code has already been used." }, 400, true);
+      }
+      if (promo.percent_off < 100) {
+        return json(
+          {
+            error:
+              "Enter this discount code on the Stripe checkout page to apply your percentage discount.",
+          },
+          400,
+          true,
+        );
+      }
+
+      const claim = await deps.db
+        .prepare(
+          `UPDATE promo_codes
+           SET redeemed_count = redeemed_count + 1
+           WHERE code = ? AND (max_redemptions IS NULL OR redeemed_count < max_redemptions)`,
+        )
+        .bind(promo.code)
+        .run();
+      if ((claim.meta?.changes ?? 0) === 0) {
+        return json({ error: "That invite code has already been used." }, 400, true);
+      }
+
+      await deps.db
+        .prepare(
+          `INSERT INTO onboarding_sessions
+            (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'creating_sprite', ?, ?)`,
+        )
+        .bind(
+          onboardingId,
+          accessToken,
+          handleCheck.handle,
+          displayName,
+          email,
+          handleCheck.handle,
+          plan,
+          promo.code,
+          now,
+          now,
+        )
+        .run();
+
+      const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(onboardingId)}&token=${encodeURIComponent(accessToken)}`;
+      return json({ mode: "comp", onboardingId, accessToken, onboardingUrl }, 201, true);
+    }
+
+    // Path B: Stripe Checkout (supports Stripe promotion codes like early-bird discounts).
+    if (!deps.stripeApiKey) {
+      return json(
+        {
+          error:
+            "Public card checkout is not enabled yet. Enter an invite code to spin up a server now.",
+        },
+        503,
+        true,
+      );
+    }
+
+    await deps.db
+      .prepare(
+        `INSERT INTO onboarding_sessions
+          (id, access_token, handle, display_name, owner_email, org_slug, plan, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
+      )
+      .bind(
+        onboardingId,
+        accessToken,
+        handleCheck.handle,
+        displayName,
+        email,
+        handleCheck.handle,
+        plan,
+        now,
+        now,
+      )
+      .run();
+
+    try {
+      const checkout = await createStripeCheckoutSession({
+        stripeApiKey: deps.stripeApiKey,
+        stripePriceId: deps.stripePriceId,
+        onboardingId,
+        accessToken,
+        handle: handleCheck.handle,
+        orgSlug: handleCheck.handle,
+        ownerEmail: email,
+        returnOrigin,
+      });
+
+      await deps.db
+        .prepare(
+          "UPDATE onboarding_sessions SET stripe_session_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(checkout.sessionId, new Date().toISOString(), onboardingId)
+        .run();
+
+      return json(
+        {
+          mode: "checkout",
+          onboardingId,
+          checkoutUrl: checkout.checkoutUrl,
+        },
+        201,
+        true,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return json({ error: detail }, 502, true);
+    }
+  }
+
+  const onboardingMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)$/.exec(pathname);
+  if (onboardingMatch && method === "GET") {
+    const id = onboardingMatch[1]!;
+    const token = url.searchParams.get("token") ?? "";
+    const stripeSessionId = url.searchParams.get("session_id") ?? undefined;
+
+    let session = await deps.db
+      .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
+      .bind(id)
+      .first<OnboardingSessionRow>();
+    if (!session || !constantTimeEqual(session.access_token, token)) {
+      return json({ error: "Onboarding session not found." }, 404, true);
+    }
+
+    if (session.status === "awaiting_payment" && deps.stripeApiKey) {
+      const checkSessionId = stripeSessionId ?? session.stripe_session_id ?? undefined;
+      if (checkSessionId && (await verifyStripeCheckoutPaid(deps.stripeApiKey, checkSessionId))) {
+        const now = new Date().toISOString();
+        await deps.db
+          .prepare(
+            "UPDATE onboarding_sessions SET status = 'creating_sprite', stripe_session_id = ?, updated_at = ? WHERE id = ?",
+          )
+          .bind(checkSessionId, now, session.id)
+          .run();
+        session =
+          (await deps.db
+            .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
+            .bind(id)
+            .first<OnboardingSessionRow>()) ?? session;
+      }
+    }
+
+    const advanced = await advanceOnboardingSession(session, {
+      kv: deps.kv,
+      db: deps.db,
+      baseDomain: deps.baseDomain,
+      flyApiToken: deps.flyApiToken,
+      flyOrg: deps.flyOrg ?? "turbostart",
+      stripeApiKey: deps.stripeApiKey,
+      stripePriceId: deps.stripePriceId,
+    });
+
+    return json(
+      { session: toPublicOnboardingView(advanced.session, deps.baseDomain, advanced.logTail) },
+      200,
+      true,
+    );
+  }
+
+  const onboardingActionMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)\/actions$/.exec(
+    pathname,
+  );
+  if (onboardingActionMatch && method === "POST") {
+    const id = onboardingActionMatch[1]!;
+    const parsed = await decodeJson(request, PublicActionPayload);
+    if (!parsed.ok) return json({ error: "Invalid action request." }, 400, true);
+
+    const session = await deps.db
+      .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
+      .bind(id)
+      .first<OnboardingSessionRow>();
+    if (!session || !constantTimeEqual(session.access_token, parsed.value.token)) {
+      return json({ error: "Onboarding session not found." }, 404, true);
+    }
+
+    try {
+      const result = await runOnboardingAction(session, parsed.value.action, {
+        kv: deps.kv,
+        db: deps.db,
+        baseDomain: deps.baseDomain,
+        flyApiToken: deps.flyApiToken,
+        flyOrg: deps.flyOrg ?? "turbostart",
+        stripeApiKey: deps.stripeApiKey,
+        stripePriceId: deps.stripePriceId,
+      });
+      return json(
+        {
+          ok: result.ok,
+          message: result.message,
+          latencyMs: result.latencyMs,
+          session: toPublicOnboardingView(result.session, deps.baseDomain),
+        },
+        200,
+        true,
+      );
+    } catch (error) {
+      return json(
+        { ok: false, error: error instanceof Error ? error.message : String(error) },
+        500,
+        true,
+      );
+    }
   }
 
   // Stripe billing webhook (authenticated via Stripe-Signature HMAC, not admin bearer).
@@ -314,6 +694,15 @@ export const handleControlRequest = async (
     let nextStatus: SubscriptionStatus | undefined;
     if (event.type === "checkout.session.completed") {
       nextStatus = "active";
+      const onboardingId = obj?.metadata?.onboardingId;
+      if (onboardingId) {
+        await deps.db
+          .prepare(
+            "UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
+          )
+          .bind(now, onboardingId)
+          .run();
+      }
     } else if (
       event.type === "customer.subscription.created" ||
       event.type === "customer.subscription.updated"
@@ -361,6 +750,57 @@ export const handleControlRequest = async (
   }
   if (!verifyBearerToken(request, deps.adminToken)) {
     return json({ error: "Unauthorized" }, 401);
+  }
+
+  // --- Admin promo / comp codes ---
+  if (pathname === "/api/promo-codes" && method === "GET") {
+    const rows = await deps.db
+      .prepare("SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 100")
+      .all<PromoCodeRow>();
+    return json({ promoCodes: rows.results ?? [] });
+  }
+
+  if (pathname === "/api/promo-codes" && method === "POST") {
+    const parsed = await decodeJson(request, CreatePromoCodePayload);
+    if (!parsed.ok) return parsed.response;
+
+    const code = parsed.value.code.trim().toUpperCase();
+    if (code.length < 3 || !/^[A-Z0-9_-]+$/.test(code)) {
+      return json(
+        { error: "Code must be 3+ uppercase letters, numbers, hyphens, or underscores." },
+        400,
+      );
+    }
+    if (parsed.value.percentOff < 1 || parsed.value.percentOff > 100) {
+      return json({ error: "percentOff must be between 1 and 100." }, 400);
+    }
+
+    const now = new Date().toISOString();
+    await deps.db
+      .prepare(
+        `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, note, expires_at, created_at)
+         VALUES (?, ?, ?, 0, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET
+          percent_off = excluded.percent_off,
+          max_redemptions = excluded.max_redemptions,
+          note = excluded.note,
+          expires_at = excluded.expires_at`,
+      )
+      .bind(
+        code,
+        Math.round(parsed.value.percentOff),
+        parsed.value.maxRedemptions ?? null,
+        parsed.value.note ?? null,
+        parsed.value.expiresAt ?? null,
+        now,
+      )
+      .run();
+
+    const saved = await deps.db
+      .prepare("SELECT * FROM promo_codes WHERE code = ?")
+      .bind(code)
+      .first<PromoCodeRow>();
+    return json({ promoCode: saved }, 201);
   }
 
   // --- Organizations ---

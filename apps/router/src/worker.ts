@@ -38,12 +38,16 @@ export const layer = Router.make(
     })),
   ),
   Effect.gen(function* () {
-    const { stage, baseDomain } = yield* StageSettings;
+    const { stage, production, baseDomain } = yield* StageSettings;
     const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
     const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
     const randomAdminSecret = yield* RouterAdminSecret;
     const adminSecret = yield* randomAdminSecret;
     const stripeWebhookSecret = yield* Config.option(Config.Redacted("STRIPE_WEBHOOK_SECRET"));
+    const flyApiTokenConfig = yield* Config.option(Config.Redacted("FLY_API_TOKEN"));
+    const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
+    const rawStripeApiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
+    const stripePriceIdConfig = yield* Config.option(Config.String("STRIPE_PRICE_ID"));
 
     return {
       fetch: Effect.gen(function* () {
@@ -54,6 +58,22 @@ export const layer = Router.make(
         const adminToken = Redacted.value(yield* adminSecret);
         const webhookSecret = Option.isSome(stripeWebhookSecret)
           ? Redacted.value(stripeWebhookSecret.value)
+          : undefined;
+        const flyApiToken = Option.isSome(flyApiTokenConfig)
+          ? Redacted.value(flyApiTokenConfig.value)
+          : undefined;
+        const candidateStripeKey = Option.isSome(rawStripeApiKey)
+          ? Redacted.value(rawStripeApiKey.value).trim()
+          : "";
+        const isTestStripeKey =
+          candidateStripeKey.startsWith("rk_test_") || candidateStripeKey.startsWith("sk_test_");
+        const stripeApiKey =
+          candidateStripeKey.length > 0 &&
+          ((production && !isTestStripeKey) || (!production && isTestStripeKey))
+            ? candidateStripeKey
+            : undefined;
+        const stripePriceId = Option.isSome(stripePriceIdConfig)
+          ? stripePriceIdConfig.value
           : undefined;
 
         const incomingUrl = new URL(request.url);
@@ -71,6 +91,10 @@ export const layer = Router.make(
               db,
               adminToken,
               stripeWebhookSecret: webhookSecret,
+              stripeApiKey,
+              stripePriceId,
+              flyApiToken,
+              flyOrg,
               stage,
               baseDomain,
             }),
