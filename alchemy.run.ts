@@ -18,10 +18,13 @@ export default Alchemy.Stack(
   "turbostart",
   {
     providers: Layer.mergeAll(Cloudflare.providers(), Fly.providers(), Stripe.providers()),
-    // Remote Cloudflare state in deployed stages so CI and local deploys share state;
+    // Dedicated remote Cloudflare state store so TurboStart stays isolated from other
+    // projects in the Clutchd account (e.g. tryloro.com on older Alchemy state versions);
     // `alchemy dev` keeps state local on disk and requires no cloud credentials.
     state: Layer.unwrap(
-      Effect.map(Alchemy.ALCHEMY_DEV, (dev) => (dev ? Alchemy.localState() : Cloudflare.state())),
+      Effect.map(Alchemy.ALCHEMY_DEV, (dev) =>
+        dev ? Alchemy.localState() : Cloudflare.state({ workerName: "turbostart-state-store" }),
+      ),
     ).pipe(Layer.orDie),
   },
   Effect.gen(function* () {
