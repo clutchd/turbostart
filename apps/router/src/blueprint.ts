@@ -8,11 +8,159 @@
 export const T3_SERVICE_NAME = "t3code";
 export const T3_SERVICE_PORT = 3773;
 export const T3_HEALTH_PATH = "/.well-known/t3/environment";
+export const KEEPALIVE_SERVICE_NAME = "turbostart-keepalive";
 export const REMOTE_SETUP_PATH = "/home/sprite/.turbostart/setup.sh";
 export const REMOTE_WRAPPER_PATH = "/home/sprite/.turbostart/run-bootstrap.sh";
+export const REMOTE_KEEPALIVE_PATH = "/home/sprite/.turbostart/keepalive.py";
 export const REMOTE_DONE_PATH = "/home/sprite/.turbostart/bootstrap.done";
 export const REMOTE_ERR_PATH = "/home/sprite/.turbostart/bootstrap.err";
 export const REMOTE_LOG_PATH = "/home/sprite/.turbostart/bootstrap.log";
+
+/**
+ * Lightweight active-agent keepalive daemon for Fly.io Sprites 2.
+ * Holds a rolling 90s `sprite-env keep-awake` lease while T3 Code has an active
+ * turn/stream/workflow or a non-idle agent/build process is burning CPU, and
+ * releases the lease immediately on idle so auto-suspend kicks in cleanly.
+ */
+export const TURBOSTART_KEEPALIVE_SCRIPT = `#!/usr/bin/env python3
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+SPRITE_ENV = "/.sprite/bin/sprite-env"
+T3_DB_PATH = "/home/sprite/.t3/userdata/statev2.sqlite"
+POLL_SECONDS = 15
+HOLD_DURATION = "90s"
+IGNORE_COMMS = frozenset({
+    "systemd",
+    "systemd-journal",
+    "systemd-logind",
+    "dbus-daemon",
+    "t3-resource-mon",
+    "keepalive.py",
+})
+
+
+def t3_has_active_work() -> bool:
+    if not os.path.exists(T3_DB_PATH):
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{T3_DB_PATH}?mode=ro", uri=True, timeout=0.5)
+        cur = conn.cursor()
+        checks = (
+            "SELECT 1 FROM projection_thread_sessions WHERE active_turn_id IS NOT NULL OR status IN ('running', 'starting', 'busy') LIMIT 1",
+            "SELECT 1 FROM projection_thread_messages WHERE is_streaming = 1 LIMIT 1",
+            "SELECT 1 FROM workflow_runs WHERE ended_at IS NULL AND status IN ('running', 'starting', 'queued') LIMIT 1",
+        )
+        for sql in checks:
+            try:
+                if cur.execute(sql).fetchone() is not None:
+                    return True
+            except sqlite3.OperationalError:
+                continue
+        return False
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def sample_user_process_ticks() -> dict[int, tuple[str, int]]:
+    out: dict[int, tuple[str, int]] = {}
+    my_pid = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid or pid <= 2:
+            continue
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+            lparen = raw.find("(")
+            rparen = raw.rfind(")")
+            if lparen < 0 or rparen < 0:
+                continue
+            comm = raw[lparen + 1 : rparen]
+            fields = raw[rparen + 2 :].split()
+            if len(fields) < 13:
+                continue
+            ticks = int(fields[11]) + int(fields[12])
+            out[pid] = (comm, ticks)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def has_active_cpu_work(
+    prev: dict[int, tuple[str, int]], curr: dict[int, tuple[str, int]]
+) -> bool:
+    for pid, (comm, ticks) in curr.items():
+        if comm in IGNORE_COMMS:
+            continue
+        prev_entry = prev.get(pid)
+        delta = ticks - prev_entry[1] if prev_entry is not None else ticks
+        if delta >= 15:
+            return True
+    return False
+
+
+def call_sprite_env(*args: str) -> None:
+    if not os.path.exists(SPRITE_ENV):
+        return
+    try:
+        subprocess.run(
+            [SPRITE_ENV, *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def main() -> None:
+    holding = False
+
+    def handle_stop(_signum: int, _frame: object) -> None:
+        if holding:
+            call_sprite_env("keep-awake", "--release")
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    prev_ticks = sample_user_process_ticks()
+    while True:
+        time.sleep(POLL_SECONDS)
+        curr_ticks = sample_user_process_ticks()
+        active = t3_has_active_work() or has_active_cpu_work(prev_ticks, curr_ticks)
+        prev_ticks = curr_ticks
+
+        if active:
+            call_sprite_env("keep-awake", "--for", HOLD_DURATION)
+            holding = True
+        elif holding:
+            call_sprite_env("keep-awake", "--release")
+            holding = False
+
+
+if __name__ == "__main__":
+    main()
+`;
 
 export const DEFAULT_AGENTS_MD = `# Workspace Agent Guide
 

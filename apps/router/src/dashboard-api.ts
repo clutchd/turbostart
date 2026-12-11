@@ -601,7 +601,7 @@ export async function handleDashboardRequest(
                 spriteName: inst.sprite_name,
                 status,
                 specs: {
-                  cpus: live?.maxCpus ?? 8,
+                  cpus: live?.maxCpus ?? 4,
                   ramGb: live?.maxRamGb ?? 4,
                 },
                 t3Version: inst.t3_version,
@@ -617,7 +617,7 @@ export async function handleDashboardRequest(
               publicUrl: `https://${sess.handle}.${deps.baseDomain}`,
               spriteName: sess.sprite_name,
               status: sess.status === "failed" ? "error" : "provisioning",
-              specs: { cpus: 8, ramGb: 4 },
+              specs: { cpus: 4, ramGb: 4 },
               t3Version: sess.t3_version,
               baselineCheckpointId: sess.baseline_checkpoint_id,
               onboardingId: sess.id,

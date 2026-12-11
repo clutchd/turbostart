@@ -64,6 +64,12 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
   const url = new URL(request.url);
   const path = url.pathname;
   if (
+    request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
+    url.searchParams.has("token")
+  ) {
+    return true;
+  }
+  if (
     path === "/pair" ||
     path === "/pair/" ||
     path.startsWith("/api/auth/") ||

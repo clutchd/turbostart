@@ -2,7 +2,9 @@ import type * as cf from "@cloudflare/workers-types";
 import { type TenantRouteRecord, routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
 import {
   DEFAULT_AGENTS_MD,
+  KEEPALIVE_SERVICE_NAME,
   REMOTE_DONE_PATH,
+  REMOTE_KEEPALIVE_PATH,
   REMOTE_LOG_PATH,
   REMOTE_SETUP_PATH,
   REMOTE_WRAPPER_PATH,
@@ -10,13 +12,19 @@ import {
   T3_SERVICE_NAME,
   T3_SERVICE_PORT,
   T3_SETUP_SCRIPT,
+  TURBOSTART_KEEPALIVE_SCRIPT,
   buildBootstrapWrapper,
   buildDirectPairUrl,
   buildMobileAppPairLink,
   shellQuote,
 } from "./blueprint.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
-import { Sprites2Client } from "./sprites2-worker.ts";
+import {
+  DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+  DEFAULT_SPRITE_MAX_CPUS,
+  DEFAULT_SPRITE_MAX_RAM_GB,
+  Sprites2Client,
+} from "./sprites2-worker.ts";
 import { claimWarmSprite, replenishWarmPoolIfNeeded } from "./warm-pool.ts";
 
 export type OnboardingStatus =
@@ -153,7 +161,12 @@ export async function ensureGoldenSprites2Checkpoint(
   const sprite = await sprites2.ensureSprite(
     goldenName,
     ["turbostart", "role-golden", `pkg-${pkg}`],
-    { publicUrl: false, maxCpus: 8, maxRamGb: 4, idleTimeoutMs: 300_000 },
+    {
+      publicUrl: false,
+      maxCpus: DEFAULT_SPRITE_MAX_CPUS,
+      maxRamGb: DEFAULT_SPRITE_MAX_RAM_GB,
+      idleTimeoutMs: DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+    },
   );
 
   const wrapper = buildBootstrapWrapper({
@@ -173,6 +186,12 @@ export async function ensureGoldenSprites2Checkpoint(
       name: sprite.name,
       path: REMOTE_WRAPPER_PATH,
       content: wrapper,
+      mode: "0755",
+    }),
+    sprites2.writeFile({
+      name: sprite.name,
+      path: REMOTE_KEEPALIVE_PATH,
+      content: TURBOSTART_KEEPALIVE_SCRIPT,
       mode: "0755",
     }),
     sprites2.writeFile({
@@ -197,17 +216,26 @@ export async function ensureGoldenSprites2Checkpoint(
     );
   }
 
-  await sprites2.putService({
-    name: sprite.name,
-    serviceName: T3_SERVICE_NAME,
-    cmd: "bash",
-    args: [
-      "-c",
-      `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
-    ],
-    dir: "/home/sprite/workspace",
-    httpPort: T3_SERVICE_PORT,
-  });
+  await Promise.all([
+    sprites2.putService({
+      name: sprite.name,
+      serviceName: T3_SERVICE_NAME,
+      cmd: "bash",
+      args: [
+        "-c",
+        `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
+      ],
+      dir: "/home/sprite/workspace",
+      httpPort: T3_SERVICE_PORT,
+    }),
+    sprites2.putService({
+      name: sprite.name,
+      serviceName: KEEPALIVE_SERVICE_NAME,
+      cmd: "python3",
+      args: [REMOTE_KEEPALIVE_PATH],
+      dir: "/home/sprite/workspace",
+    }),
+  ]);
 
   const health = await sprites2.exec({
     name: sprite.name,
@@ -655,6 +683,12 @@ export async function runFullProvisioning(
       }),
       sprites.writeFile({
         name: sprite.name,
+        path: REMOTE_KEEPALIVE_PATH,
+        content: TURBOSTART_KEEPALIVE_SCRIPT,
+        mode: "0755",
+      }),
+      sprites.writeFile({
+        name: sprite.name,
         path: "/home/sprite/workspace/AGENTS.md",
         content: DEFAULT_AGENTS_MD,
         mode: "0644",
@@ -703,6 +737,15 @@ export async function runFullProvisioning(
       dir: "/home/sprite/workspace",
       httpPort: T3_SERVICE_PORT,
     });
+    if (sprites instanceof Sprites2Client) {
+      await sprites.putService({
+        name: sprite.name,
+        serviceName: KEEPALIVE_SERVICE_NAME,
+        cmd: "python3",
+        args: [REMOTE_KEEPALIVE_PATH],
+        dir: "/home/sprite/workspace",
+      });
+    }
 
     const healthWait = await sprites.exec({
       name: sprite.name,

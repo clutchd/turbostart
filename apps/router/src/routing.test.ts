@@ -354,6 +354,20 @@ describe("control API auth & routes", () => {
         }),
       ),
     ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/ws?token=ws-ticket-123", {
+          headers: { upgrade: "websocket" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/ws", {
+          headers: { upgrade: "websocket" },
+        }),
+      ),
+    ).toBe(false);
   });
 
   test("passwordless email login issues session cookie, loads dashboard, and creates isolated teams", async () => {

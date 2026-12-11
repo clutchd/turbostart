@@ -292,7 +292,7 @@ export class WorkerSpritesClient {
     readonly cmd: string;
     readonly args: ReadonlyArray<string>;
     readonly dir?: string;
-    readonly httpPort: number;
+    readonly httpPort?: number;
   }): Promise<void> {
     const res = await this.#request(
       `/sprites/${encodeURIComponent(input.name)}/services/${encodeURIComponent(input.serviceName)}`,
@@ -303,7 +303,7 @@ export class WorkerSpritesClient {
           cmd: input.cmd,
           args: [...input.args],
           dir: input.dir,
-          http_port: input.httpPort,
+          ...(input.httpPort !== undefined ? { http_port: input.httpPort } : {}),
         }),
       },
     );

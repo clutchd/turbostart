@@ -7,6 +7,9 @@ import {
 
 const SPRITES_API_BASE = "https://api.sprites.dev/v1";
 export const SPRITES2_BETA_HEADER = "2026-12-01";
+export const DEFAULT_SPRITE_MAX_CPUS = 4;
+export const DEFAULT_SPRITE_MAX_RAM_GB = 4;
+export const DEFAULT_SPRITE_IDLE_TIMEOUT_MS = 180_000;
 
 export interface Sprites2UsageBucketPoint {
   readonly start: string;
@@ -192,8 +195,8 @@ export class Sprites2Client {
                 item.status === "warm_stopped"
               ? "suspended"
               : "cold",
-        maxCpus: item.config?.max_cpus ?? 8,
-        maxRamGb: item.config?.max_ram_gb ?? 4,
+        maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
+        maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
       }));
   }
 
@@ -218,10 +221,10 @@ export class Sprites2Client {
         labels: sanitizeSprites2Labels(labels),
         url_settings: { auth: options?.publicUrl ? "public" : "sprite" },
         config: {
-          max_cpus: options?.maxCpus ?? 8,
-          max_ram_gb: options?.maxRamGb ?? 4,
+          max_cpus: options?.maxCpus ?? DEFAULT_SPRITE_MAX_CPUS,
+          max_ram_gb: options?.maxRamGb ?? DEFAULT_SPRITE_MAX_RAM_GB,
           auto_idle: "suspend",
-          idle_timeout_ms: options?.idleTimeoutMs ?? 300_000,
+          idle_timeout_ms: options?.idleTimeoutMs ?? DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
         },
       }),
     });
@@ -284,6 +287,37 @@ export class Sprites2Client {
     const fetched = await this.getSprite(input.newSpriteName);
     if (!fetched) throw new Error(`S2 fork(${input.newSpriteName}) produced no sprite`);
     return fetched;
+  }
+
+  async updateSpriteConfig(
+    name: string,
+    labels: ReadonlyArray<string>,
+    config: {
+      readonly maxCpus?: number;
+      readonly maxRamGb?: number;
+      readonly idleTimeoutMs?: number;
+    },
+  ): Promise<void> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        labels: sanitizeSprites2Labels(labels),
+        config: {
+          max_cpus: config.maxCpus ?? DEFAULT_SPRITE_MAX_CPUS,
+          max_ram_gb: config.maxRamGb ?? DEFAULT_SPRITE_MAX_RAM_GB,
+          auto_idle: "suspend",
+          idle_timeout_ms: config.idleTimeoutMs ?? DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+        },
+      }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(
+        `S2 updateSpriteConfig(${name}) failed (${res.status}): ${text.slice(0, 200)}`,
+      );
+    }
+    await res.text().catch(() => undefined);
   }
 
   async deleteSprite(name: string): Promise<void> {
@@ -414,24 +448,27 @@ export class Sprites2Client {
     readonly cmd: string;
     readonly args: ReadonlyArray<string>;
     readonly dir?: string;
-    readonly httpPort: number;
+    readonly httpPort?: number;
   }): Promise<void> {
     // In Sprites 2, registering the built-in `http` service serves the Sprite's main URL.
     const serviceKey = input.serviceName === "t3code" ? "http" : input.serviceName;
+    const body: Record<string, unknown> = {
+      process: {
+        argv: [input.cmd, ...input.args],
+        cwd: input.dir ?? "/home/sprite/workspace",
+      },
+      desired_state: "running",
+      restart: "always",
+    };
+    if (input.httpPort !== undefined) {
+      body.endpoint = { port: input.httpPort, protocol: "http" };
+    }
     const res = await this.#request(
       `/sprites/${encodeURIComponent(input.name)}/services/${encodeURIComponent(serviceKey)}`,
       {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          endpoint: { port: input.httpPort, protocol: "http" },
-          process: {
-            argv: [input.cmd, ...input.args],
-            cwd: input.dir ?? "/home/sprite/workspace",
-          },
-          desired_state: "running",
-          restart: "always",
-        }),
+        body: JSON.stringify(body),
       },
     );
     if (!res.ok) {
