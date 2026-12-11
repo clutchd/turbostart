@@ -911,25 +911,37 @@ export async function createStripeCheckoutSession(input: {
   readonly orgSlug: string;
   readonly ownerEmail: string;
   readonly returnOrigin: string;
+  readonly quantity?: number;
+  readonly successUrl?: string;
+  readonly cancelUrl?: string;
+  readonly customerId?: string | null;
 }): Promise<{ readonly sessionId: string; readonly checkoutUrl: string }> {
   const priceId = await resolveStripeStarterPriceId(input.stripeApiKey, input.stripePriceId);
-  const successUrl = `${input.returnOrigin}/onboarding?id=${encodeURIComponent(input.onboardingId)}&token=${encodeURIComponent(input.accessToken)}&session_id={CHECKOUT_SESSION_ID}`;
-  const cancelUrl = `${input.returnOrigin}/?canceled=1`;
+  const quantity = Math.max(1, Math.min(10, Math.round(input.quantity ?? 1)));
+  const successUrl =
+    input.successUrl ??
+    `${input.returnOrigin}/onboarding?id=${encodeURIComponent(input.onboardingId)}&token=${encodeURIComponent(input.accessToken)}&session_id={CHECKOUT_SESSION_ID}`;
+  const cancelUrl = input.cancelUrl ?? `${input.returnOrigin}/?canceled=1`;
 
-  const body = new URLSearchParams({
+  const params: Record<string, string> = {
     mode: "subscription",
     "line_items[0][price]": priceId,
-    "line_items[0][quantity]": "1",
+    "line_items[0][quantity]": String(quantity),
     allow_promotion_codes: "true",
-    customer_email: input.ownerEmail,
     success_url: successUrl,
     cancel_url: cancelUrl,
     "metadata[onboardingId]": input.onboardingId,
     "metadata[handle]": input.handle,
     "metadata[orgSlug]": input.orgSlug,
+    "metadata[quantity]": String(quantity),
     "subscription_data[metadata][orgSlug]": input.orgSlug,
     "subscription_data[metadata][handle]": input.handle,
-  });
+  };
+  if (input.customerId) {
+    params.customer = input.customerId;
+  } else {
+    params.customer_email = input.ownerEmail;
+  }
 
   const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
     method: "POST",
@@ -937,7 +949,7 @@ export async function createStripeCheckoutSession(input: {
       authorization: `Bearer ${input.stripeApiKey}`,
       "content-type": "application/x-www-form-urlencoded",
     },
-    body,
+    body: new URLSearchParams(params),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -950,21 +962,44 @@ export async function createStripeCheckoutSession(input: {
   return { sessionId: data.id, checkoutUrl: data.url };
 }
 
-export async function verifyStripeCheckoutPaid(
+export async function inspectStripeCheckoutSession(
   stripeApiKey: string,
   stripeSessionId: string,
-): Promise<boolean> {
+): Promise<{
+  readonly paid: boolean;
+  readonly customerId: string | null;
+  readonly subscriptionId: string | null;
+  readonly orgSlug: string | null;
+}> {
   const res = await fetch(
     `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(stripeSessionId)}`,
     { headers: { authorization: `Bearer ${stripeApiKey}` } },
   );
-  if (!res.ok) return false;
+  if (!res.ok) {
+    return { paid: false, customerId: null, subscriptionId: null, orgSlug: null };
+  }
   const data = (await res.json()) as {
     readonly payment_status?: string;
     readonly status?: string;
+    readonly customer?: string | null;
+    readonly subscription?: string | null;
+    readonly metadata?: Record<string, string>;
   };
-  return (
+  const paid =
     data.status === "complete" &&
-    (data.payment_status === "paid" || data.payment_status === "no_payment_required")
-  );
+    (data.payment_status === "paid" || data.payment_status === "no_payment_required");
+  return {
+    paid,
+    customerId: typeof data.customer === "string" ? data.customer : null,
+    subscriptionId: typeof data.subscription === "string" ? data.subscription : null,
+    orgSlug: data.metadata?.orgSlug ?? null,
+  };
+}
+
+export async function verifyStripeCheckoutPaid(
+  stripeApiKey: string,
+  stripeSessionId: string,
+): Promise<boolean> {
+  const info = await inspectStripeCheckoutSession(stripeApiKey, stripeSessionId);
+  return info.paid;
 }

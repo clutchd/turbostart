@@ -160,6 +160,7 @@ export async function checkHandleAvailability(handle: string): Promise<{
 export type SignupResponse =
   | {
       readonly mode: "comp" | "prorated";
+      readonly count?: number;
       readonly onboardingId: string;
       readonly accessToken: string;
       readonly onboardingUrl: string;
@@ -170,6 +171,7 @@ export type SignupResponse =
     }
   | {
       readonly mode: "checkout";
+      readonly count?: number;
       readonly onboardingId: string;
       readonly checkoutUrl: string;
     };
@@ -441,12 +443,28 @@ export async function removeTeamMember(teamSlug: string, memberId: string): Prom
   }
 }
 
+export async function deleteTeam(teamSlug: string): Promise<void> {
+  const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}`, {
+    method: "DELETE",
+    credentials: "include",
+  });
+  const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not delete team (${res.status}).`);
+  }
+}
+
 export async function createTeamServer(
   teamSlug: string,
   input: {
-    readonly handle: string;
+    readonly handle?: string;
     readonly assigneeEmail?: string;
+    readonly servers?: ReadonlyArray<{
+      readonly handle: string;
+      readonly assigneeEmail?: string;
+    }>;
     readonly promoCode?: string;
+    readonly confirmProration?: boolean;
   },
 ): Promise<SignupResponse> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/servers`, {
@@ -456,7 +474,9 @@ export async function createTeamServer(
     body: JSON.stringify({
       handle: input.handle,
       assigneeEmail: input.assigneeEmail,
+      servers: input.servers,
       promoCode: input.promoCode,
+      confirmProration: input.confirmProration,
       returnOrigin: window.location.origin,
     }),
   });
@@ -467,6 +487,36 @@ export async function createTeamServer(
     throw new Error(payload.error ?? `Could not start server (${res.status}).`);
   }
   return payload as SignupResponse;
+}
+
+export async function completeCheckout(sessionId: string): Promise<{
+  readonly count: number;
+  readonly handles: ReadonlyArray<string>;
+  readonly teamSlug: string;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/billing/checkout-complete`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sessionId,
+      returnOrigin: window.location.origin,
+    }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly count?: number;
+    readonly handles?: ReadonlyArray<string>;
+    readonly teamSlug?: string;
+    readonly error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not finalize checkout (${res.status}).`);
+  }
+  return {
+    count: payload.count ?? 1,
+    handles: payload.handles ?? [],
+    teamSlug: payload.teamSlug ?? "",
+  };
 }
 
 export async function runServerAction(

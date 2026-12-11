@@ -846,4 +846,206 @@ describe("control API auth & routes", () => {
     expect(sent[0]?.to).toBe("alex@acme.example");
     expect(String(sent[0]?.text)).toMatch(/\b\d{6}\b/);
   });
+
+  test("enforces payment before multi-server provisioning and protects team deletion", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    for (const file of [
+      "0001_initial.sql",
+      "0002_onboarding.sql",
+      "0003_warm_pool.sql",
+      "0004_accounts_and_sprites2.sql",
+      "0005_team_permissions.sql",
+    ]) {
+      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
+    }
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
+      },
+    } as unknown as cf.D1Database;
+
+    const deps = {
+      kv: {
+        get: async () => null,
+        put: async () => undefined,
+        delete: async () => undefined,
+      } as unknown as cf.KVNamespace,
+      db: d1,
+      adminToken: "admin-secret",
+      stripeApiKey: "rk_test_123",
+      stripePriceId: "price_test_900",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+    };
+
+    const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
+    const verifyRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/verify-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({ email: "owner@acme.example", code }),
+      }),
+      deps,
+    );
+    const cookiePair = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
+
+    // Cannot delete the only workspace on the account.
+    const dash = (await (
+      await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard", {
+          headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+        }),
+        deps,
+      )
+    ).json()) as { readonly teams: ReadonlyArray<{ readonly slug: string }> };
+
+    const deleteLast = await handleControlRequest(
+      new Request(`https://api.turbostart.dev/api/teams/${dash.teams[0]!.slug}`, {
+        method: "DELETE",
+        headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+      }),
+      deps,
+    );
+    expect(deleteLast.status).toBe(400);
+
+    // Create a second team and test batch Stripe Checkout (2 servers at once).
+    const teamRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/teams", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ name: "Acme Ops" }),
+      }),
+      deps,
+    );
+    expect(teamRes.status).toBe(201);
+    const { team } = (await teamRes.json()) as {
+      readonly team: {
+        readonly id: string;
+        readonly slug: string;
+        readonly subscriptionStatus: string;
+      };
+    };
+    expect(team.subscriptionStatus).toBe("inactive");
+
+    let checkoutBody = "";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/v1/checkout/sessions") && init?.method === "POST") {
+        checkoutBody = init.body instanceof URLSearchParams ? init.body.toString() : "";
+        return new Response(
+          JSON.stringify({
+            id: "cs_test_batch",
+            url: "https://checkout.stripe.com/pay/cs_test_batch",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/v1/checkout/sessions/cs_test_batch")) {
+        return new Response(
+          JSON.stringify({
+            id: "cs_test_batch",
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_test_1",
+            subscription: "sub_test_1",
+            metadata: { orgSlug: team.slug },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const batchRes = await handleControlRequest(
+        new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: cookiePair,
+            origin: "https://turbostart.dev",
+          },
+          body: JSON.stringify({
+            servers: [
+              { handle: "box-one", assigneeEmail: "one@acme.example" },
+              { handle: "box-two", assigneeEmail: "two@acme.example" },
+            ],
+          }),
+        }),
+        deps,
+      );
+      expect(batchRes.status).toBe(201);
+      const batchJson = (await batchRes.json()) as {
+        readonly mode: string;
+        readonly count: number;
+        readonly checkoutUrl: string;
+      };
+      expect(batchJson.mode).toBe("checkout");
+      expect(batchJson.count).toBe(2);
+      expect(checkoutBody).toContain("line_items%5B0%5D%5Bquantity%5D=2");
+
+      // Zero Sprites started before payment completes.
+      const pendingBefore = sqlite
+        .query("SELECT status FROM onboarding_sessions WHERE stripe_session_id = 'cs_test_batch'")
+        .all() as Array<{ readonly status: string }>;
+      expect(pendingBefore.map((r) => r.status)).toEqual(["awaiting_payment", "awaiting_payment"]);
+
+      // Completing checkout links Stripe subscription and claims both rows.
+      const completeRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/billing/checkout-complete", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: cookiePair,
+            origin: "https://turbostart.dev",
+          },
+          body: JSON.stringify({ sessionId: "cs_test_batch" }),
+        }),
+        deps,
+      );
+      expect(completeRes.status).toBe(200);
+      const pendingAfter = sqlite
+        .query("SELECT status FROM onboarding_sessions WHERE stripe_session_id = 'cs_test_batch'")
+        .all() as Array<{ readonly status: string }>;
+      expect(pendingAfter.map((r) => r.status)).toEqual(["creating_sprite", "creating_sprite"]);
+      const orgAfter = sqlite
+        .query("SELECT stripe_subscription_id, subscription_status FROM organizations WHERE id = ?")
+        .get(team.id) as {
+        readonly stripe_subscription_id: string;
+        readonly subscription_status: string;
+      };
+      expect(orgAfter.stripe_subscription_id).toBe("sub_test_1");
+      expect(orgAfter.subscription_status).toBe("active");
+
+      // Deleting the empty team succeeds cleanly.
+      const deleteTeamRes = await handleControlRequest(
+        new Request(`https://api.turbostart.dev/api/teams/${team.slug}`, {
+          method: "DELETE",
+          headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+        }),
+        deps,
+      );
+      expect(deleteTeamRes.status).toBe(200);
+      expect(sqlite.query("SELECT id FROM organizations WHERE id = ?").get(team.id)).toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

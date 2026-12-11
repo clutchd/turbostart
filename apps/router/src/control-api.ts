@@ -382,7 +382,7 @@ export const handleControlRequest = async (
       pathname === "/api/dashboard" ||
       pathname.startsWith("/api/teams") ||
       pathname.startsWith("/api/servers/") ||
-      pathname === "/api/billing/portal")
+      pathname.startsWith("/api/billing/"))
   ) {
     return new Response(null, {
       status: 204,
@@ -815,13 +815,30 @@ export const handleControlRequest = async (
     let nextStatus: SubscriptionStatus | undefined;
     if (event.type === "checkout.session.completed") {
       nextStatus = "active";
+      const stripeSessionId = obj?.id;
       const onboardingId = obj?.metadata?.onboardingId;
-      if (onboardingId) {
+      const pendingRows = stripeSessionId
+        ? await deps.db
+            .prepare(
+              "SELECT id FROM onboarding_sessions WHERE stripe_session_id = ? AND status = 'awaiting_payment'",
+            )
+            .bind(stripeSessionId)
+            .all<{ readonly id: string }>()
+        : { results: [] as Array<{ readonly id: string }> };
+
+      const targetIds = Array.from(
+        new Set([
+          ...(pendingRows.results ?? []).map((r) => r.id),
+          ...(onboardingId ? [onboardingId] : []),
+        ]),
+      );
+
+      for (const sessionRowId of targetIds) {
         const claimed = await deps.db
           .prepare(
             "UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
           )
-          .bind(now, onboardingId)
+          .bind(now, sessionRowId)
           .run();
         if (
           (claimed.meta?.changes ?? 0) > 0 &&
@@ -829,7 +846,7 @@ export const handleControlRequest = async (
           (deps.sprites2ApiToken || deps.flyApiToken)
         ) {
           deps.scheduleBackground(
-            runFullProvisioning(onboardingId, {
+            runFullProvisioning(sessionRowId, {
               kv: deps.kv,
               db: deps.db,
               baseDomain: deps.baseDomain,

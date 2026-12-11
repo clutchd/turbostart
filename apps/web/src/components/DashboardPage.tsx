@@ -8,8 +8,10 @@ import {
   type ServerMetrics,
   type ServerUsagePoint,
   addTeamMember,
+  completeCheckout,
   createTeam,
   createTeamServer,
+  deleteTeam,
   fetchDashboard,
   logoutAccount,
   openBillingPortal,
@@ -64,6 +66,7 @@ interface InvitePanelState {
 }
 
 interface ProvisionedHandoff {
+  readonly count: number;
   readonly handle: string;
   readonly assigneeEmail: string;
   readonly onboardingId: string;
@@ -71,6 +74,29 @@ interface ProvisionedHandoff {
   readonly emailed: boolean;
   readonly shareText: string;
   readonly prorationDetail?: string;
+}
+
+interface ServerDraftRow {
+  readonly id: string;
+  readonly handle: string;
+  readonly handleEdited: boolean;
+  readonly assigneeEmail: string;
+}
+
+const NO_AUTOFILL = {
+  autoComplete: "off",
+  "data-lpignore": "true",
+  "data-1p-ignore": "",
+  "data-bwignore": "true",
+} as const;
+
+function makeDraftRow(email = ""): ServerDraftRow {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    handle: email ? suggestHandleFromEmail(email) : "",
+    handleEdited: false,
+    assigneeEmail: email,
+  };
 }
 
 type ServerDrawerMode = "qr" | "send" | "metrics";
@@ -163,15 +189,19 @@ export function DashboardPage({
 
   const [newServerOpen, setNewServerOpen] = useState(false);
   const [newServerMode, setNewServerMode] = useState<"self" | "teammate">("self");
-  const [newHandle, setNewHandle] = useState("");
-  const [handleEditedManually, setHandleEditedManually] = useState(false);
-  const [newAssigneeEmail, setNewAssigneeEmail] = useState("");
+  const [serverDrafts, setServerDrafts] = useState<ReadonlyArray<ServerDraftRow>>(() => [
+    makeDraftRow(),
+  ]);
   const [newPromo, setNewPromo] = useState("");
   const [serverCreateBusy, setServerCreateBusy] = useState(false);
   const [serverCreateError, setServerCreateError] = useState<string | null>(null);
   const [handoff, setHandoff] = useState<ProvisionedHandoff | null>(null);
 
   const [spinDownTarget, setSpinDownTarget] = useState<DashboardServer | null>(null);
+  const [deleteTeamOpen, setDeleteTeamOpen] = useState(false);
+  const [deleteTeamBusy, setDeleteTeamBusy] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
 
   // Per-server row state
   const [openMenuHandle, setOpenMenuHandle] = useState<string | null>(null);
@@ -227,6 +257,39 @@ export function DashboardPage({
     void reload();
   }, [reload]);
 
+  // Handle return from Stripe Checkout (?checkout=success&session_id=... or ?canceled=1).
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const checkout = params.get("checkout");
+    const sessionId = params.get("session_id");
+    const canceled = params.get("canceled");
+    if (checkout === "success" && sessionId) {
+      window.history.replaceState({}, "", "/dashboard");
+      setBanner({ ok: true, text: "Payment confirmed. Spinning up your servers…" });
+      void completeCheckout(sessionId)
+        .then(async (res) => {
+          if (res.teamSlug) setSelectedTeamSlug(res.teamSlug);
+          setBanner({
+            ok: true,
+            text: `Payment confirmed. Provisioning ${res.count} ${res.count === 1 ? "server" : "servers"} (${res.handles.join(", ")}).`,
+          });
+          await reload();
+        })
+        .catch((err) => {
+          setBanner({
+            ok: false,
+            text: err instanceof Error ? err.message : "Could not finalize checkout.",
+          });
+        });
+    } else if (canceled === "1") {
+      window.history.replaceState({}, "", "/dashboard");
+      setBanner({
+        ok: true,
+        text: "Checkout canceled. No servers were created and nothing was charged.",
+      });
+    }
+  }, [reload]);
+
   useEffect(() => {
     if (!copiedKey) return;
     const t = window.setTimeout(() => setCopiedKey(null), 1500);
@@ -235,15 +298,32 @@ export function DashboardPage({
 
   const activeTeam = data?.teams.find((t) => t.slug === selectedTeamSlug) ?? data?.teams[0] ?? null;
   const isTeamAdmin = activeTeam?.role === "owner" || activeTeam?.role === "admin";
+  const isTeamOwner = activeTeam?.role === "owner";
+
+  useEffect(() => {
+    if (activeTeam) {
+      setRenameDraft(activeTeam.name);
+    }
+  }, [activeTeam?.id, activeTeam?.name]);
+
+  // Gently poll while any server in the active team is still provisioning.
+  const hasProvisioningServer = Boolean(
+    activeTeam?.servers.some((s) => s.status === "provisioning"),
+  );
+  useEffect(() => {
+    if (!hasProvisioningServer) return;
+    const id = window.setInterval(() => {
+      void reload();
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [hasProvisioningServer, reload]);
 
   const openNewServerModal = useCallback(
     (prefill?: { readonly mode?: "self" | "teammate"; readonly email?: string }) => {
       const mode = prefill?.mode ?? "self";
       const email = prefill?.email ?? "";
       setNewServerMode(mode);
-      setNewAssigneeEmail(email);
-      setNewHandle(email ? suggestHandleFromEmail(email) : "");
-      setHandleEditedManually(false);
+      setServerDrafts([makeDraftRow(email)]);
       setNewPromo("");
       setServerCreateError(null);
       setHandoff(null);
@@ -257,6 +337,10 @@ export function DashboardPage({
     function onKeyDown(e: KeyboardEvent) {
       if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
+        if (deleteTeamOpen) {
+          setDeleteTeamOpen(false);
+          return;
+        }
         if (spinDownTarget) {
           setSpinDownTarget(null);
           return;
@@ -282,6 +366,7 @@ export function DashboardPage({
         !newServerOpen &&
         !newTeamOpen &&
         !spinDownTarget &&
+        !deleteTeamOpen &&
         !isEditableTarget(e.target) &&
         e.key.toLowerCase() === "n" &&
         activeTeam?.canProvision
@@ -294,6 +379,7 @@ export function DashboardPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     activeTeam?.canProvision,
+    deleteTeamOpen,
     newServerOpen,
     newTeamOpen,
     openMemberMenuId,
@@ -349,42 +435,62 @@ export function DashboardPage({
   async function handleCreateServer(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (serverCreateBusy || !activeTeam) return;
-    const check = validateHandle(newHandle);
-    if (!check.ok) {
-      setServerCreateError(
-        newHandle.trim().length === 0
-          ? "Choose a server address."
-          : "Use 3 to 32 lowercase letters, numbers, or hyphens.",
-      );
-      return;
-    }
-    if (newServerMode === "teammate") {
-      const trimmedEmail = newAssigneeEmail.trim();
-      if (!trimmedEmail.includes("@") || !trimmedEmail.includes(".")) {
-        setServerCreateError("Enter your teammate's email address.");
+
+    const prepared: Array<{ readonly handle: string; readonly assigneeEmail?: string }> = [];
+    const seen = new Set<string>();
+
+    for (let i = 0; i < serverDrafts.length; i += 1) {
+      const row = serverDrafts[i]!;
+      const check = validateHandle(row.handle);
+      if (!check.ok) {
+        setServerCreateError(
+          row.handle.trim().length === 0
+            ? `Choose a server address${serverDrafts.length > 1 ? ` for server #${i + 1}` : ""}.`
+            : `Server #${i + 1}: use 3 to 32 lowercase letters, numbers, or hyphens.`,
+        );
         return;
       }
+      if (seen.has(check.handle)) {
+        setServerCreateError(`Duplicate address: ${check.handle}.turbostart.dev.`);
+        return;
+      }
+      seen.add(check.handle);
+
+      let assigneeEmail: string | undefined;
+      if (newServerMode === "teammate") {
+        const trimmedEmail = row.assigneeEmail.trim().toLowerCase();
+        if (!trimmedEmail.includes("@") || !trimmedEmail.includes(".")) {
+          setServerCreateError(
+            `Enter a valid teammate email${serverDrafts.length > 1 ? ` for ${check.handle}` : ""}.`,
+          );
+          return;
+        }
+        assigneeEmail = trimmedEmail;
+      }
+      prepared.push({ handle: check.handle, ...(assigneeEmail ? { assigneeEmail } : {}) });
     }
 
     setServerCreateBusy(true);
     setServerCreateError(null);
     try {
-      const assigneeEmail =
-        newServerMode === "teammate" ? newAssigneeEmail.trim().toLowerCase() : undefined;
       const res = await createTeamServer(activeTeam.slug, {
-        handle: check.handle,
-        assigneeEmail,
+        servers: prepared,
         promoCode: newPromo.trim() || undefined,
+        confirmProration: Boolean(activeTeam.hasStripeSubscription),
       });
       if (res.mode === "checkout") {
         window.location.assign(res.checkoutUrl);
         return;
       }
 
-      if (assigneeEmail && data && assigneeEmail !== data.account.email && res.shareText) {
+      if (res.shareText) {
         setHandoff({
-          handle: check.handle,
-          assigneeEmail,
+          count: res.count ?? prepared.length,
+          handle: prepared[0]!.handle,
+          assigneeEmail:
+            prepared.length === 1
+              ? (prepared[0]!.assigneeEmail ?? data?.account.email ?? "")
+              : `${prepared.length} teammates`,
           onboardingId: res.onboardingId,
           accessToken: res.accessToken,
           emailed: Boolean(res.inviteEmailQueued),
@@ -396,6 +502,14 @@ export function DashboardPage({
       }
 
       setNewServerOpen(false);
+      if (prepared.length > 1) {
+        setBanner({
+          ok: true,
+          text: `Provisioning ${prepared.length} servers (${prepared.map((p) => p.handle).join(", ")}). They will appear live in ~8 seconds.`,
+        });
+        await reload();
+        return;
+      }
       onOpenOnboarding({ id: res.onboardingId, token: res.accessToken });
     } catch (err) {
       setServerCreateError(err instanceof Error ? err.message : "Could not start server.");
@@ -498,9 +612,10 @@ export function DashboardPage({
     }
   }
 
-  async function handleToggleSelfServe() {
-    if (!activeTeam || !isTeamAdmin || policyBusy) return;
-    const nextValue = !activeTeam.membersCanProvision;
+  async function handleSetProvisioningPolicy(nextValue: boolean) {
+    if (!activeTeam || !isTeamAdmin || policyBusy || activeTeam.membersCanProvision === nextValue) {
+      return;
+    }
     setPolicyBusy(true);
     setData((prev) =>
       prev
@@ -519,8 +634,8 @@ export function DashboardPage({
       setBanner({
         ok: true,
         text: nextValue
-          ? "Team members can now spin up their own servers."
-          : "Only owners and admins can spin up new servers.",
+          ? "Updated policy: team members can now spin up their own servers."
+          : "Updated policy: only owners and admins can spin up new servers.",
       });
     } catch (err) {
       setBanner({
@@ -530,6 +645,48 @@ export function DashboardPage({
       await reload();
     } finally {
       setPolicyBusy(false);
+    }
+  }
+
+  async function handleRenameTeam(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!activeTeam || !isTeamAdmin || renameBusy) return;
+    const trimmed = renameDraft.trim();
+    if (trimmed.length < 2 || trimmed === activeTeam.name) return;
+    setRenameBusy(true);
+    try {
+      await updateTeamSettings(activeTeam.slug, { name: trimmed });
+      setBanner({ ok: true, text: `Renamed team to ${trimmed}.` });
+      await reload();
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not rename team.",
+      });
+    } finally {
+      setRenameBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteTeam() {
+    if (!activeTeam || !isTeamOwner || deleteTeamBusy) return;
+    setDeleteTeamBusy(true);
+    try {
+      const deletedName = activeTeam.name;
+      await deleteTeam(activeTeam.slug);
+      setDeleteTeamOpen(false);
+      setActiveTab("servers");
+      setSelectedTeamSlug("");
+      setBanner({ ok: true, text: `Deleted team "${deletedName}".` });
+      await reload();
+    } catch (err) {
+      setDeleteTeamOpen(false);
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not delete team.",
+      });
+    } finally {
+      setDeleteTeamBusy(false);
     }
   }
 
@@ -762,9 +919,20 @@ export function DashboardPage({
             <span aria-hidden="true" className="text-[var(--border-strong)]">
               ·
             </span>
-            <span className="text-[var(--ink-muted)]">
-              {activeTeam.membersCanProvision ? "Members can self-provision" : "Admin-provisioned"}
-            </span>
+            {isTeamAdmin ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab("team")}
+                title="Change team provisioning policy"
+                className="cursor-pointer rounded-[6px] bg-[var(--surface-recessed)] px-2 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+              >
+                {activeTeam.membersCanProvision ? "Members self-serve" : "Admin-provisioned"}
+              </button>
+            ) : (
+              <span className="text-[var(--ink-muted)]">
+                {activeTeam.membersCanProvision ? "Members self-serve" : "Admin-provisioned"}
+              </span>
+            )}
           </div>
         </div>
 
@@ -815,7 +983,7 @@ export function DashboardPage({
           }`}
         >
           <UsersIcon className="h-3.5 w-3.5" />
-          <span>Team</span>
+          <span>Team &amp; settings</span>
           <span className="font-mono text-[11px] tabular-nums opacity-65">
             {activeTeam.members.length}
           </span>
@@ -1238,6 +1406,7 @@ export function DashboardPage({
                                 <input
                                   id={`send-email-${server.handle}`}
                                   type="email"
+                                  {...NO_AUTOFILL}
                                   value={sendEmailDraft[server.handle] ?? ""}
                                   onChange={(e) =>
                                     setSendEmailDraft((prev) => ({
@@ -1399,46 +1568,56 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* TEAM VIEW */}
+      {/* TEAM & SETTINGS VIEW */}
       {activeTab === "team" && (
         <div className="mt-5 space-y-5">
-          {/* Self-serve provisioning policy */}
+          {/* Provisioning policy selector */}
           <div className="surface-card flex flex-col justify-between gap-4 rounded-[14px] p-5 sm:flex-row sm:items-center">
-            <div className="max-w-[54ch]">
+            <div className="max-w-[50ch]">
               <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
-                Allow teammates to spin up their own servers
+                Server provisioning mode
               </h2>
               <p className="mt-1 text-[13px] leading-[1.5] text-[var(--ink-secondary)]">
                 {activeTeam.membersCanProvision
-                  ? "Anyone on this team can sign in and spin up their own isolated T3 Code server under this team's billing."
+                  ? "Members can sign in and spin up their own T3 Code servers under this team's billing."
                   : "Only owners and admins can spin up new servers and send them to teammates."}
               </p>
             </div>
 
-            <button
-              type="button"
-              role="switch"
-              aria-checked={activeTeam.membersCanProvision}
-              disabled={!isTeamAdmin || policyBusy}
-              onClick={() => void handleToggleSelfServe()}
-              className={`relative inline-flex h-[24px] w-[42px] shrink-0 items-center rounded-full transition-[background-color] duration-150 ${
-                isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-55"
-              }`}
-              style={{
-                backgroundColor: activeTeam.membersCanProvision
-                  ? "var(--signal)"
-                  : "var(--border-strong)",
-              }}
+            <div
+              role="radiogroup"
+              aria-label="Server provisioning mode"
+              className="inline-grid shrink-0 grid-cols-2 gap-1 rounded-[10px] bg-[var(--surface-recessed)] p-[3px]"
             >
-              <span
-                className="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform duration-150"
-                style={{
-                  transform: activeTeam.membersCanProvision
-                    ? "translateX(21px)"
-                    : "translateX(3px)",
-                }}
-              />
-            </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!activeTeam.membersCanProvision}
+                disabled={!isTeamAdmin || policyBusy}
+                onClick={() => void handleSetProvisioningPolicy(false)}
+                className={`rounded-[7px] px-3 py-1.5 text-[12.5px] font-medium whitespace-nowrap transition-[color,background-color] duration-150 ${
+                  !activeTeam.membersCanProvision
+                    ? "tab-active"
+                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+              >
+                Admin-provisioned
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeTeam.membersCanProvision}
+                disabled={!isTeamAdmin || policyBusy}
+                onClick={() => void handleSetProvisioningPolicy(true)}
+                className={`rounded-[7px] px-3 py-1.5 text-[12.5px] font-medium whitespace-nowrap transition-[color,background-color] duration-150 ${
+                  activeTeam.membersCanProvision
+                    ? "tab-active"
+                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                } ${isTeamAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+              >
+                Members self-serve
+              </button>
+            </div>
           </div>
 
           {/* Add teammate + Members list */}
@@ -1459,6 +1638,7 @@ export function DashboardPage({
                     <input
                       id="add-member-email"
                       type="email"
+                      {...NO_AUTOFILL}
                       value={memberEmailInput}
                       onChange={(e) => setMemberEmailInput(e.target.value)}
                       placeholder="alex@acme.com"
@@ -1623,10 +1803,75 @@ export function DashboardPage({
               );
             })}
           </div>
+
+          {/* Team rename & Danger zone */}
+          {isTeamAdmin && (
+            <div className="surface-card space-y-5 rounded-[14px] p-5">
+              <form
+                onSubmit={(e) => void handleRenameTeam(e)}
+                className="flex flex-wrap items-end gap-2.5"
+              >
+                <div className="min-w-[220px] flex-1">
+                  <label
+                    htmlFor="rename-team-input"
+                    className="block text-[12px] font-medium text-[var(--ink-primary)]"
+                  >
+                    Team name
+                  </label>
+                  <input
+                    id="rename-team-input"
+                    type="text"
+                    {...NO_AUTOFILL}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    placeholder="Acme Inc"
+                    className="field-input mt-1 w-full rounded-[8px] bg-[var(--surface-recessed)] px-3 py-1.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={
+                    renameBusy ||
+                    renameDraft.trim().length < 2 ||
+                    renameDraft.trim() === activeTeam.name
+                  }
+                  className="btn-secondary h-[36px] cursor-pointer rounded-[8px] px-3.5 text-[13px] disabled:opacity-50"
+                >
+                  {renameBusy ? "Saving…" : "Save name"}
+                </button>
+              </form>
+
+              {isTeamOwner && (
+                <div className="hairline-t flex flex-wrap items-center justify-between gap-3 pt-4">
+                  <div>
+                    <h3 className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                      Delete team
+                    </h3>
+                    <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                      {data.teams.length <= 1
+                        ? "You need at least one workspace on your account."
+                        : activeTeam.servers.length > 0
+                          ? `Spin down all ${activeTeam.servers.length} active ${activeTeam.servers.length === 1 ? "server" : "servers"} before deleting this team.`
+                          : "Permanently remove this team and its member list."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={data.teams.length <= 1 || activeTeam.servers.length > 0}
+                    onClick={() => setDeleteTeamOpen(true)}
+                    className="btn-secondary h-[34px] cursor-pointer rounded-[8px] px-3 text-[13px] disabled:cursor-not-allowed disabled:opacity-45"
+                    style={{ color: "var(--danger)" }}
+                  >
+                    Delete team…
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {/* MODAL: NEW SERVER */}
+      {/* MODAL: NEW SERVER (1 OR MULTIPLE WITH PAYMENT GATE) */}
       {newServerOpen && (
         <div
           className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
@@ -1639,7 +1884,7 @@ export function DashboardPage({
             role="dialog"
             aria-modal="true"
             aria-labelledby="new-server-modal-title"
-            className="modal-panel surface-modal w-full max-w-[460px] rounded-[16px] p-6"
+            className="modal-panel surface-modal max-h-[90dvh] w-full max-w-[500px] overflow-y-auto rounded-[16px] p-6"
           >
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -1647,7 +1892,9 @@ export function DashboardPage({
                   id="new-server-modal-title"
                   className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
                 >
-                  {handoff ? "Server provisioning" : "Spin up a T3 Code server"}
+                  {handoff
+                    ? `Provisioning ${handoff.count === 1 ? "server" : `${handoff.count} servers`}`
+                    : "Spin up T3 Code servers"}
                 </h2>
                 <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
                   {handoff
@@ -1669,7 +1916,7 @@ export function DashboardPage({
               <div className="mt-5 space-y-4">
                 <p className="text-[13px] leading-[1.55] text-[var(--ink-secondary)]">
                   {handoff.emailed
-                    ? "We will email setup instructions as soon as it boots. You can also copy the message below right now."
+                    ? "We will email setup instructions as soon as provisioning completes. You can also copy the handoff message below."
                     : "Send this message to your teammate so they can pair their phone or browser:"}
                 </p>
                 {handoff.prorationDetail && (
@@ -1677,7 +1924,7 @@ export function DashboardPage({
                     {handoff.prorationDetail}
                   </p>
                 )}
-                <pre className="overflow-x-auto whitespace-pre-wrap rounded-[10px] bg-[var(--surface-recessed)] p-3.5 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]">
+                <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap rounded-[10px] bg-[var(--surface-recessed)] p-3.5 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]">
                   {handoff.shareText}
                 </pre>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1698,19 +1945,29 @@ export function DashboardPage({
                       </>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewServerOpen(false);
-                      onOpenOnboarding({
-                        id: handoff.onboardingId,
-                        token: handoff.accessToken,
-                      });
-                    }}
-                    className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px]"
-                  >
-                    View setup
-                  </button>
+                  {handoff.count === 1 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewServerOpen(false);
+                        onOpenOnboarding({
+                          id: handoff.onboardingId,
+                          token: handoff.accessToken,
+                        });
+                      }}
+                      className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px]"
+                    >
+                      View setup
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setNewServerOpen(false)}
+                      className="btn-secondary cursor-pointer rounded-[9px] px-3.5 py-2 text-[13px]"
+                    >
+                      Done
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1749,96 +2006,167 @@ export function DashboardPage({
                           : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                       }`}
                     >
-                      Send to a teammate
+                      Send to teammates
                     </button>
                   </div>
                 )}
 
-                {newServerMode === "teammate" && (
-                  <div>
-                    <label
-                      htmlFor="modal-assignee-email"
-                      className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                <div className="space-y-3">
+                  {serverDrafts.map((row, idx) => (
+                    <div
+                      key={row.id}
+                      className={
+                        serverDrafts.length > 1
+                          ? "rounded-[12px] bg-[var(--surface-recessed)]/60 p-3"
+                          : "space-y-3"
+                      }
                     >
-                      Teammate email
-                    </label>
-                    <input
-                      id="modal-assignee-email"
-                      type="email"
-                      autoFocus
-                      value={newAssigneeEmail}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setNewAssigneeEmail(val);
-                        if (!handleEditedManually) {
-                          setNewHandle(suggestHandleFromEmail(val));
-                        }
-                        if (serverCreateError) setServerCreateError(null);
-                      }}
-                      placeholder="alex@acme.com"
-                      className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                    />
-                    {otherMembers.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {otherMembers.map((m) => (
+                      {serverDrafts.length > 1 && (
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                            Server #{idx + 1}
+                          </span>
                           <button
-                            key={m.id}
                             type="button"
-                            onClick={() => {
-                              setNewAssigneeEmail(m.email);
-                              if (!handleEditedManually) {
-                                setNewHandle(suggestHandleFromEmail(m.email));
-                              }
-                            }}
-                            className="btn-ghost cursor-pointer rounded-[6px] bg-[var(--surface-recessed)] px-2 py-0.5 font-mono text-[11px]"
+                            onClick={() =>
+                              setServerDrafts((prev) => prev.filter((item) => item.id !== row.id))
+                            }
+                            aria-label={`Remove server ${idx + 1}`}
+                            className="btn-ghost flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px]"
                           >
-                            {m.email}
+                            <CloseIcon className="h-3 w-3" />
                           </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                        </div>
+                      )}
 
-                <div>
-                  <label
-                    htmlFor="modal-new-handle"
-                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
-                  >
-                    Server address
-                  </label>
-                  <label
-                    htmlFor="modal-new-handle"
-                    className="input-shell mt-1.5 flex cursor-text items-center rounded-[10px] bg-[var(--surface-recessed)] px-3"
-                  >
-                    <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                      https://
-                    </span>
-                    <input
-                      id="modal-new-handle"
-                      type="text"
-                      autoFocus={newServerMode === "self"}
-                      value={newHandle}
-                      onChange={(e) => {
-                        setNewHandle(e.target.value);
-                        setHandleEditedManually(e.target.value.trim().length > 0);
-                        if (serverCreateError) setServerCreateError(null);
-                      }}
-                      spellCheck={false}
-                      autoComplete="off"
-                      placeholder={newServerMode === "teammate" ? "alex" : "ops-box"}
-                      className="min-w-0 flex-1 bg-transparent py-2 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                    />
-                    <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                      .turbostart.dev
-                    </span>
-                  </label>
+                      {newServerMode === "teammate" && (
+                        <div className="mb-2.5">
+                          <label
+                            htmlFor={`modal-assignee-${row.id}`}
+                            className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
+                          >
+                            Teammate email
+                          </label>
+                          <input
+                            id={`modal-assignee-${row.id}`}
+                            type="email"
+                            autoFocus={idx === 0}
+                            {...NO_AUTOFILL}
+                            value={row.assigneeEmail}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setServerDrafts((prev) =>
+                                prev.map((item) =>
+                                  item.id === row.id
+                                    ? {
+                                        ...item,
+                                        assigneeEmail: val,
+                                        handle: item.handleEdited
+                                          ? item.handle
+                                          : suggestHandleFromEmail(val),
+                                      }
+                                    : item,
+                                ),
+                              );
+                              if (serverCreateError) setServerCreateError(null);
+                            }}
+                            placeholder="alex@acme.com"
+                            className="field-input mt-1 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                          />
+                          {idx === 0 && otherMembers.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              {otherMembers.map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setServerDrafts((prev) =>
+                                      prev.map((item) =>
+                                        item.id === row.id
+                                          ? {
+                                              ...item,
+                                              assigneeEmail: m.email,
+                                              handle: item.handleEdited
+                                                ? item.handle
+                                                : suggestHandleFromEmail(m.email),
+                                            }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="btn-ghost cursor-pointer rounded-[6px] bg-[var(--surface-recessed)] px-2 py-0.5 font-mono text-[11px]"
+                                >
+                                  {m.email}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div>
+                        <label
+                          htmlFor={`modal-handle-${row.id}`}
+                          className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
+                        >
+                          Server address
+                        </label>
+                        <label
+                          htmlFor={`modal-handle-${row.id}`}
+                          className="input-shell mt-1 flex cursor-text items-center rounded-[10px] bg-[var(--surface-recessed)] px-3"
+                        >
+                          <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                            https://
+                          </span>
+                          <input
+                            id={`modal-handle-${row.id}`}
+                            type="text"
+                            autoFocus={idx === 0 && newServerMode === "self"}
+                            {...NO_AUTOFILL}
+                            spellCheck={false}
+                            value={row.handle}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setServerDrafts((prev) =>
+                                prev.map((item) =>
+                                  item.id === row.id
+                                    ? {
+                                        ...item,
+                                        handle: val,
+                                        handleEdited: val.trim().length > 0,
+                                      }
+                                    : item,
+                                ),
+                              );
+                              if (serverCreateError) setServerCreateError(null);
+                            }}
+                            placeholder={newServerMode === "teammate" ? "alex" : "ops-box"}
+                            className="min-w-0 flex-1 bg-transparent py-2 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                          />
+                          <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                            .turbostart.dev
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  ))}
+
+                  {serverDrafts.length < 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setServerDrafts((prev) => [...prev, makeDraftRow()])}
+                      className="btn-ghost inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12.5px]"
+                    >
+                      <PlusIcon className="h-3.5 w-3.5" />
+                      <span>Add another server</span>
+                    </button>
+                  )}
                 </div>
 
                 <div>
                   <label
                     htmlFor="modal-new-promo"
-                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                    className="block text-[12.5px] font-medium text-[var(--ink-primary)]"
                   >
                     {data.checkoutEnabled || activeTeam.hasStripeSubscription
                       ? "Invite code (optional)"
@@ -1847,16 +2175,16 @@ export function DashboardPage({
                   <input
                     id="modal-new-promo"
                     type="text"
+                    {...NO_AUTOFILL}
+                    spellCheck={false}
                     value={newPromo}
                     onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
-                    spellCheck={false}
-                    autoComplete="off"
                     placeholder={
                       data.checkoutEnabled || activeTeam.hasStripeSubscription
-                        ? "Optional invite code"
+                        ? "Optional 100% off code"
                         : "Enter invite code"
                     }
-                    className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                    className="field-input mt-1 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                   />
                 </div>
 
@@ -1866,22 +2194,33 @@ export function DashboardPage({
                   </p>
                 )}
 
-                <div className="flex items-center justify-between gap-3 pt-1">
-                  <span className="text-[12px] text-[var(--ink-muted)]">
-                    {activeTeam.hasStripeSubscription
-                      ? "Prorated onto your team subscription."
-                      : "Cancel or spin down anytime."}
-                  </span>
+                <div className="hairline-t flex flex-wrap items-center justify-between gap-3 pt-4">
+                  <div className="tabular-nums">
+                    <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                      {newPromo.trim().length > 0
+                        ? `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · invite code`
+                        : `${serverDrafts.length} ${serverDrafts.length === 1 ? "server" : "servers"} · $${serverDrafts.length * 9}/mo`}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--ink-muted)]">
+                      {newPromo.trim().length > 0
+                        ? "Requires 1 code redemption per server."
+                        : activeTeam.hasStripeSubscription
+                          ? "Prorated onto your team card on file."
+                          : "Paid via Stripe Checkout before provisioning."}
+                    </div>
+                  </div>
                   <button
                     type="submit"
                     disabled={serverCreateBusy}
-                    className="btn-primary h-[40px] cursor-pointer rounded-[10px] px-4 text-[14px] disabled:opacity-60"
+                    className="btn-primary h-[40px] cursor-pointer rounded-[10px] px-4 text-[13.5px] disabled:opacity-60"
                   >
                     {serverCreateBusy
-                      ? "Starting…"
-                      : newServerMode === "teammate"
-                        ? "Spin up & send"
-                        : "Spin up server"}
+                      ? "Processing…"
+                      : newPromo.trim().length > 0
+                        ? "Redeem & spin up"
+                        : activeTeam.hasStripeSubscription
+                          ? `Confirm $${serverDrafts.length * 9}/mo & spin up`
+                          : `Checkout · $${serverDrafts.length * 9}/mo`}
                   </button>
                 </div>
               </form>
@@ -1930,15 +2269,17 @@ export function DashboardPage({
             <form onSubmit={(e) => void handleCreateTeam(e)} className="mt-5 space-y-4" noValidate>
               <div>
                 <label
-                  htmlFor="modal-new-team-name"
+                  htmlFor="modal-new-team-label"
                   className="block text-[13px] font-medium text-[var(--ink-primary)]"
                 >
                   Team name
                 </label>
                 <input
-                  id="modal-new-team-name"
+                  id="modal-new-team-label"
+                  name="workspace-label"
                   type="text"
                   autoFocus
+                  {...NO_AUTOFILL}
                   value={newTeamName}
                   onChange={(e) => {
                     setNewTeamName(e.target.value);
@@ -1961,7 +2302,7 @@ export function DashboardPage({
                     Let teammates spin up their own servers
                   </span>
                   <span className="block text-[12px] text-[var(--ink-muted)]">
-                    You can change this anytime in Team settings.
+                    You can switch between Admin-provisioned and Self-serve anytime.
                   </span>
                 </span>
               </label>
@@ -1989,6 +2330,53 @@ export function DashboardPage({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRM DELETE TEAM */}
+      {deleteTeamOpen && (
+        <div
+          className="modal-backdrop fixed inset-0 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          style={{ zIndex: "var(--z-modal)" }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDeleteTeamOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-team-modal-title"
+            className="modal-panel surface-modal w-full max-w-[420px] rounded-[16px] p-6"
+          >
+            <h2
+              id="delete-team-modal-title"
+              className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]"
+            >
+              Delete {activeTeam.name}?
+            </h2>
+            <p className="mt-2 text-[13.5px] leading-[1.55] text-[var(--ink-secondary)]">
+              This permanently removes the team workspace and all member memberships. This cannot be
+              undone.
+            </p>
+            <div className="mt-6 flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setDeleteTeamOpen(false)}
+                className="btn-secondary h-[38px] cursor-pointer rounded-[9px] px-3.5 text-[13px]"
+              >
+                Keep team
+              </button>
+              <button
+                type="button"
+                disabled={deleteTeamBusy}
+                onClick={() => void handleConfirmDeleteTeam()}
+                className="h-[38px] cursor-pointer rounded-[9px] px-4 text-[13px] font-medium text-white disabled:opacity-60"
+                style={{ backgroundColor: "var(--danger)" }}
+              >
+                {deleteTeamBusy ? "Deleting…" : "Delete team"}
+              </button>
+            </div>
           </div>
         </div>
       )}
