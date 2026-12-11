@@ -24,7 +24,70 @@ export interface OnboardingView {
   readonly updatedAt: string;
 }
 
+export interface AccountInfo {
+  readonly id: string;
+  readonly email: string;
+}
+
+export interface ServerMetrics {
+  readonly cpus: number;
+  readonly memTotalMb: number;
+  readonly memUsedMb: number;
+  readonly memAvailableMb: number;
+  readonly t3RssMb: number;
+  readonly diskUsedPercent: string;
+  readonly diskUsed: string;
+  readonly diskTotal: string;
+  readonly loadAvg: string;
+  readonly uptimeSeconds: number;
+  readonly spriteStatus?: string;
+  readonly usage?: {
+    readonly cpuSeconds: number;
+    readonly ramGbHours: number;
+    readonly storageGbAvg: number;
+    readonly estimatedMonthlyUsd: number;
+    readonly partial: boolean;
+  };
+}
+
+export interface DashboardServer {
+  readonly id: string;
+  readonly handle: string;
+  readonly displayName: string;
+  readonly publicUrl: string;
+  readonly spriteName: string | null;
+  readonly status: string;
+  readonly t3Version: string | null;
+  readonly baselineCheckpointId: string | null;
+  readonly onboardingId?: string;
+  readonly onboardingToken?: string;
+  readonly createdAt: string;
+}
+
+export interface DashboardTeam {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly subscriptionStatus: string;
+  readonly hasStripeCustomer: boolean;
+  readonly servers: ReadonlyArray<DashboardServer>;
+}
+
+export interface DashboardPayload {
+  readonly account: AccountInfo;
+  readonly checkoutEnabled: boolean;
+  readonly spritesBackend: "sprites1" | "sprites2";
+  readonly teams: ReadonlyArray<DashboardTeam>;
+}
+
 export type RecoveryAction = "health" | "restart" | "update" | "rollback" | "pair" | "retry";
+export type DashboardServerAction =
+  | "pair"
+  | "health"
+  | "restart"
+  | "update"
+  | "rollback"
+  | "metrics";
 
 export function getApiBaseUrl(): string {
   const envUrl = (import.meta as { readonly env?: Record<string, string | undefined> }).env
@@ -82,6 +145,7 @@ export async function startSignup(input: {
 }): Promise<SignupResponse> {
   const res = await fetch(`${getApiBaseUrl()}/api/public/signup`, {
     method: "POST",
+    credentials: "include",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       ...input,
@@ -108,6 +172,7 @@ export async function fetchOnboardingStatus(input: {
 
   const res = await fetch(
     `${getApiBaseUrl()}/api/public/onboarding/${encodeURIComponent(input.id)}?${params.toString()}`,
+    { credentials: "include" },
   );
   const payload = (await res.json().catch(() => ({}))) as {
     readonly session?: OnboardingView;
@@ -133,6 +198,7 @@ export async function triggerOnboardingAction(input: {
     `${getApiBaseUrl()}/api/public/onboarding/${encodeURIComponent(input.id)}/actions`,
     {
       method: "POST",
+      credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ token: input.token, action: input.action }),
     },
@@ -153,4 +219,183 @@ export async function triggerOnboardingAction(input: {
     latencyMs: payload.latencyMs ?? 0,
     session: payload.session,
   };
+}
+
+export async function fetchCurrentAccount(): Promise<{
+  readonly account: AccountInfo | null;
+  readonly emailDeliveryConfigured: boolean;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/auth/me`, { credentials: "include" });
+  if (!res.ok) return { account: null, emailDeliveryConfigured: false };
+  return (await res.json()) as {
+    readonly account: AccountInfo | null;
+    readonly emailDeliveryConfigured: boolean;
+  };
+}
+
+export async function requestEmailLoginCode(
+  email: string,
+): Promise<{ readonly expiresAt: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/api/auth/request-code`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly expiresAt?: string;
+    readonly error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not send sign-in code (${res.status}).`);
+  }
+  return { expiresAt: payload.expiresAt ?? "" };
+}
+
+export async function verifyEmailLoginCode(email: string, code: string): Promise<AccountInfo> {
+  const res = await fetch(`${getApiBaseUrl()}/api/auth/verify-code`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, code }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly account?: AccountInfo;
+    readonly error?: string;
+  };
+  if (!res.ok || !payload.account) {
+    throw new Error(payload.error ?? `Could not verify code (${res.status}).`);
+  }
+  return payload.account;
+}
+
+export async function logoutAccount(): Promise<void> {
+  await fetch(`${getApiBaseUrl()}/api/auth/logout`, {
+    method: "POST",
+    credentials: "include",
+  }).catch(() => undefined);
+}
+
+export async function fetchDashboard(): Promise<DashboardPayload> {
+  const res = await fetch(`${getApiBaseUrl()}/api/dashboard`, { credentials: "include" });
+  const payload = (await res.json().catch(() => ({}))) as Partial<DashboardPayload> & {
+    readonly error?: string;
+  };
+  if (res.status === 401) {
+    throw new Error("UNAUTHENTICATED");
+  }
+  if (!res.ok || !payload.account || !payload.teams) {
+    throw new Error(payload.error ?? `Could not load dashboard (${res.status}).`);
+  }
+  return payload as DashboardPayload;
+}
+
+export async function createTeam(name: string): Promise<DashboardTeam> {
+  const res = await fetch(`${getApiBaseUrl()}/api/teams`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly team?: DashboardTeam;
+    readonly error?: string;
+  };
+  if (!res.ok || !payload.team) {
+    throw new Error(payload.error ?? `Could not create team (${res.status}).`);
+  }
+  return payload.team;
+}
+
+export async function createTeamServer(
+  teamSlug: string,
+  input: {
+    readonly handle: string;
+    readonly promoCode?: string;
+  },
+): Promise<SignupResponse> {
+  const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/servers`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      handle: input.handle,
+      promoCode: input.promoCode,
+      returnOrigin: window.location.origin,
+    }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
+    readonly error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Could not start server (${res.status}).`);
+  }
+  return payload as SignupResponse;
+}
+
+export async function runServerAction(
+  handle: string,
+  action: DashboardServerAction,
+): Promise<{
+  readonly ok: boolean;
+  readonly message: string;
+  readonly latencyMs: number;
+  readonly pairing?: {
+    readonly pairUrl: string;
+    readonly mobileAppLink: string;
+    readonly expiresAt: string;
+  };
+  readonly metrics?: ServerMetrics;
+  readonly t3Version?: string;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/servers/${encodeURIComponent(handle)}/actions`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly ok?: boolean;
+    readonly message?: string;
+    readonly latencyMs?: number;
+    readonly pairing?: {
+      readonly pairUrl: string;
+      readonly mobileAppLink: string;
+      readonly expiresAt: string;
+    };
+    readonly metrics?: ServerMetrics;
+    readonly t3Version?: string;
+    readonly error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error ?? `Action failed (${res.status}).`);
+  }
+  return {
+    ok: payload.ok ?? true,
+    message: payload.message ?? "Done.",
+    latencyMs: payload.latencyMs ?? 0,
+    pairing: payload.pairing,
+    metrics: payload.metrics,
+    t3Version: payload.t3Version,
+  };
+}
+
+export async function openBillingPortal(teamSlug: string): Promise<string> {
+  const res = await fetch(`${getApiBaseUrl()}/api/billing/portal`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      teamSlug,
+      returnUrl: `${window.location.origin}/dashboard`,
+    }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    readonly url?: string;
+    readonly error?: string;
+  };
+  if (!res.ok || !payload.url) {
+    throw new Error(payload.error ?? `Could not open billing portal (${res.status}).`);
+  }
+  return payload.url;
 }

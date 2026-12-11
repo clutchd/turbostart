@@ -170,8 +170,55 @@ export const warmSprites = sqliteTable(
   (table) => [index("idx_warm_sprites_status").on(table.package, table.status, table.createdAt)],
 );
 
+export const accounts = sqliteTable("accounts", {
+  id: text("id").primaryKey(),
+  email: text("email").notNull().unique(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const loginCodes = sqliteTable(
+  "login_codes",
+  {
+    id: text("id").primaryKey(),
+    email: text("email").notNull(),
+    codeHash: text("code_hash").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    expiresAt: text("expires_at").notNull(),
+    usedAt: text("used_at"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("idx_login_codes_email_created").on(table.email, table.createdAt)],
+);
+
+export const accountSessions = sqliteTable(
+  "account_sessions",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id")
+      .notNull()
+      .references(() => accounts.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull().unique(),
+    expiresAt: text("expires_at").notNull(),
+    createdAt: text("created_at").notNull(),
+    lastSeenAt: text("last_seen_at").notNull(),
+  },
+  (table) => [index("idx_account_sessions_account_id").on(table.accountId)],
+);
+
+export const goldenCheckpoints = sqliteTable("golden_checkpoints", {
+  package: text("package").primaryKey(),
+  spriteName: text("sprite_name").notNull(),
+  checkpointId: text("checkpoint_id").notNull(),
+  version: text("version").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export type OrganizationRow = typeof organizations.$inferSelect;
 export type InstanceRow = typeof instances.$inferSelect;
 export type PromoCodeRow = typeof promoCodes.$inferSelect;
 export type OnboardingSessionDbRow = typeof onboardingSessions.$inferSelect;
 export type WarmSpriteDbRow = typeof warmSprites.$inferSelect;
+export type AccountRow = typeof accounts.$inferSelect;
+export type AccountSessionRow = typeof accountSessions.$inferSelect;
+export type GoldenCheckpointRow = typeof goldenCheckpoints.$inferSelect;

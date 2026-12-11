@@ -11,7 +11,12 @@ import * as Schema from "effect/Schema";
 import { handleControlRequest } from "./control-api.ts";
 import { ControlPlaneDb, RouterAdminSecret, TenantRoutes } from "./infra/resources.ts";
 import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
-import { buildUpstreamRequest, classifyHost, renderStatusPage } from "./routing.ts";
+import {
+  buildUpstreamRequest,
+  classifyHost,
+  renderStatusPage,
+  shouldAllowTenantRequest,
+} from "./routing.ts";
 
 const decodeRoute = Schema.decodeUnknownOption(TenantRouteRecord);
 
@@ -45,6 +50,8 @@ export const layer = Router.make(
     const adminSecret = yield* randomAdminSecret;
     const stripeWebhookSecret = yield* Config.option(Config.Redacted("STRIPE_WEBHOOK_SECRET"));
     const flyApiTokenConfig = yield* Config.option(Config.Redacted("FLY_API_TOKEN"));
+    const sprites2ApiTokenConfig = yield* Config.option(Config.Redacted("SPRITES2_API_TOKEN"));
+    const resendApiKeyConfig = yield* Config.option(Config.Redacted("RESEND_API_KEY"));
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
     const rawStripeApiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
     const stripePriceIdConfig = yield* Config.option(Config.String("STRIPE_PRICE_ID"));
@@ -61,6 +68,12 @@ export const layer = Router.make(
           : undefined;
         const flyApiToken = Option.isSome(flyApiTokenConfig)
           ? Redacted.value(flyApiTokenConfig.value)
+          : undefined;
+        const sprites2ApiToken = Option.isSome(sprites2ApiTokenConfig)
+          ? Redacted.value(sprites2ApiTokenConfig.value)
+          : undefined;
+        const resendApiKey = Option.isSome(resendApiKeyConfig)
+          ? Redacted.value(resendApiKeyConfig.value)
           : undefined;
         const candidateStripeKey = Option.isSome(rawStripeApiKey)
           ? Redacted.value(rawStripeApiKey.value).trim()
@@ -94,6 +107,8 @@ export const layer = Router.make(
               stripeApiKey,
               stripePriceId,
               flyApiToken,
+              sprites2ApiToken,
+              resendApiKey,
               flyOrg,
               stage,
               baseDomain,
@@ -131,6 +146,21 @@ export const layer = Router.make(
               message:
                 "This workspace is paused because its organization subscription is inactive.",
               detail: `Organization: ${route.orgSlug}`,
+            }),
+          );
+        }
+
+        // Edge wake-protection gate: block unauthenticated bots/scanners before waking the Sprite.
+        if (!shouldAllowTenantRequest(request)) {
+          return toEffectResponse(
+            renderStatusPage({
+              status: 401,
+              title: "Sign in to open this server",
+              message:
+                "This private T3 Code server only accepts paired browsers and official T3 Code apps. Open it from your turbostart dashboard to pair this browser.",
+              actionHref: `https://${baseDomain}/dashboard`,
+              actionLabel: "Open turbostart dashboard",
+              detail: `${route.handle}.${baseDomain}`,
             }),
           );
         }

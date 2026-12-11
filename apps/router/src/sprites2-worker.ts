@@ -1,0 +1,507 @@
+import {
+  type WorkerCheckpoint,
+  type WorkerExecResult,
+  type WorkerSpriteInfo,
+  parseSpritesExecFrames,
+} from "./sprites-worker.ts";
+
+const SPRITES_API_BASE = "https://api.sprites.dev/v1";
+export const SPRITES2_BETA_HEADER = "2026-12-01";
+
+export interface Sprites2UsageSummary {
+  readonly cpuSeconds: number;
+  readonly ramGbHours: number;
+  readonly storageGbAvg: number;
+  readonly estimatedMonthlyUsd: number;
+  readonly partial: boolean;
+}
+
+export interface SpriteLiveMetrics {
+  readonly cpus: number;
+  readonly memTotalMb: number;
+  readonly memUsedMb: number;
+  readonly memAvailableMb: number;
+  readonly t3RssMb: number;
+  readonly diskUsedPercent: string;
+  readonly diskUsed: string;
+  readonly diskTotal: string;
+  readonly loadAvg: string;
+  readonly uptimeSeconds: number;
+  readonly spriteStatus?: string;
+  readonly usage?: Sprites2UsageSummary;
+}
+
+interface NdjsonEvent {
+  readonly type?: string;
+  readonly error?: string;
+  readonly message?: string;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly data?: string;
+  readonly exit_status?: number;
+  readonly sprite?: {
+    readonly id: string;
+    readonly name: string;
+    readonly url?: string;
+    readonly status?: string;
+    readonly labels?: ReadonlyArray<string>;
+    readonly services?: Record<string, { readonly public_url?: string }>;
+  };
+}
+
+function parseNdjsonEvents(text: string): ReadonlyArray<NdjsonEvent> {
+  const events: NdjsonEvent[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      events.push(JSON.parse(trimmed) as NdjsonEvent);
+    } catch {
+      // Ignore non-JSON preamble/progress lines
+    }
+  }
+  return events;
+}
+
+function toWorkerSpriteStatus(raw?: string): "cold" | "warm" | "running" {
+  if (raw === "running") return "running";
+  if (raw === "warm" || raw === "warm_stopped" || raw === "suspended") return "warm";
+  return "cold";
+}
+
+function normalizeSpritePayload(raw: {
+  readonly id: string;
+  readonly name: string;
+  readonly url?: string;
+  readonly status?: string;
+  readonly labels?: ReadonlyArray<string>;
+  readonly services?: Record<string, { readonly public_url?: string }>;
+  readonly data?: {
+    readonly id: string;
+    readonly name: string;
+    readonly url?: string;
+    readonly status?: string;
+    readonly labels?: ReadonlyArray<string>;
+    readonly services?: Record<string, { readonly public_url?: string }>;
+  };
+}): WorkerSpriteInfo {
+  const sprite = raw.data ?? raw;
+  const serviceUrl = sprite.services?.http?.public_url ?? sprite.services?.t3code?.public_url;
+  const url = (sprite.url ?? serviceUrl ?? "").replace(/\/+$/, "");
+  return {
+    id: sprite.id,
+    name: sprite.name,
+    url,
+    status: toWorkerSpriteStatus(sprite.status),
+    labels: sprite.labels ?? [],
+  };
+}
+
+/**
+ * Pure Web `fetch` client for Fly.io Sprites 2 (`Sprites-Api-Beta: 2026-12-01`).
+ * Supports instant checkpoint forking (up to 10,000 forks per golden checkpoint),
+ * `auto_idle: "suspend"` with configurable `idle_timeout_ms`, private/authenticated
+ * Sprite URLs, and per-Sprite usage metering.
+ */
+export class Sprites2Client {
+  readonly #token: string;
+
+  constructor(token: string) {
+    this.#token = token.trim();
+  }
+
+  get bearerToken(): string {
+    return this.#token;
+  }
+
+  async #request(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${this.#token}`);
+    headers.set("Sprites-Api-Beta", SPRITES2_BETA_HEADER);
+    return fetch(`${SPRITES_API_BASE}${path}`, { ...init, headers });
+  }
+
+  async getSprite(name: string): Promise<WorkerSpriteInfo | undefined> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}`);
+    if (res.status === 404) return undefined;
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 getSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    const raw = (await res.json()) as Parameters<typeof normalizeSpritePayload>[0];
+    return normalizeSpritePayload(raw);
+  }
+
+  async ensureSprite(
+    name: string,
+    labels: ReadonlyArray<string>,
+    options?: {
+      readonly publicUrl?: boolean;
+      readonly maxCpus?: number;
+      readonly maxRamGb?: number;
+      readonly idleTimeoutMs?: number;
+    },
+  ): Promise<WorkerSpriteInfo> {
+    const existing = await this.getSprite(name);
+    if (existing) return existing;
+
+    const res = await this.#request("/sprites", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name,
+        labels: [...labels],
+        url_settings: { auth: options?.publicUrl ? "public" : "sprite" },
+        config: {
+          max_cpus: options?.maxCpus ?? 8,
+          max_ram_gb: options?.maxRamGb ?? 4,
+          auto_idle: "suspend",
+          idle_timeout_ms: options?.idleTimeoutMs ?? 300_000,
+        },
+      }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`S2 createSprite(${name}) failed (${res.status}): ${text.slice(0, 240)}`);
+    }
+    const events = parseNdjsonEvents(text);
+    const errEvent = events.find((e) => e.type === "error");
+    if (errEvent) {
+      throw new Error(
+        `S2 createSprite(${name}) error: ${errEvent.error ?? errEvent.message ?? "unknown"}`,
+      );
+    }
+    const spriteEvent = [...events].reverse().find((e) => e.sprite);
+    if (spriteEvent?.sprite) {
+      return normalizeSpritePayload(spriteEvent.sprite);
+    }
+    const fetched = await this.getSprite(name);
+    if (!fetched) throw new Error(`S2 createSprite(${name}) completed without sprite metadata`);
+    return fetched;
+  }
+
+  /**
+   * Forks an independent customer Sprite from a pre-built golden checkpoint in seconds.
+   * Inherits the checkpoint's filesystem, services, config, and egress policy.
+   */
+  async forkFromCheckpoint(input: {
+    readonly sourceName: string;
+    readonly checkpointId: string;
+    readonly newSpriteName: string;
+    readonly labels: ReadonlyArray<string>;
+    readonly publicUrl?: boolean;
+  }): Promise<WorkerSpriteInfo> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(input.sourceName)}/fork`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: input.checkpointId,
+        new_sprite_name: input.newSpriteName,
+        labels: [...input.labels],
+        url_settings: { auth: input.publicUrl ? "public" : "sprite" },
+      }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(
+        `S2 fork(${input.sourceName}@${input.checkpointId}) failed (${res.status}): ${text.slice(0, 240)}`,
+      );
+    }
+    const events = parseNdjsonEvents(text);
+    const errEvent = events.find((e) => e.type === "error");
+    if (errEvent) {
+      throw new Error(`S2 fork error: ${errEvent.error ?? errEvent.message ?? "unknown"}`);
+    }
+    const forkEvent = [...events].reverse().find((e) => e.sprite);
+    if (forkEvent?.sprite) {
+      return normalizeSpritePayload(forkEvent.sprite);
+    }
+    const fetched = await this.getSprite(input.newSpriteName);
+    if (!fetched) throw new Error(`S2 fork(${input.newSpriteName}) produced no sprite`);
+    return fetched;
+  }
+
+  async deleteSprite(name: string): Promise<void> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    });
+    if (res.status === 404) return;
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 deleteSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+  }
+
+  async writeFile(input: {
+    readonly name: string;
+    readonly path: string;
+    readonly content: string;
+    readonly mode?: string;
+  }): Promise<void> {
+    const params = new URLSearchParams({
+      path: input.path,
+      workingDir: "/",
+      mkdirParents: "true",
+    });
+    if (input.mode) params.set("mode", input.mode);
+
+    const res = await this.#request(
+      `/sprites/${encodeURIComponent(input.name)}/fs/write?${params.toString()}`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: new TextEncoder().encode(input.content),
+      },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 writeFile(${input.path}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+  }
+
+  async exec(input: {
+    readonly name: string;
+    readonly cmd: ReadonlyArray<string>;
+    readonly env?: ReadonlyArray<string>;
+    readonly dir?: string;
+  }): Promise<WorkerExecResult> {
+    const params = new URLSearchParams();
+    for (const part of input.cmd) params.append("cmd", part);
+    for (const entry of input.env ?? []) params.append("env", entry);
+    if (input.dir) params.set("dir", input.dir);
+
+    const res = await this.#request(
+      `/sprites/${encodeURIComponent(input.name)}/exec?${params.toString()}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+      },
+    );
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (!res.ok) {
+      const text = new TextDecoder().decode(bytes);
+      throw new Error(`S2 exec(${input.name}) failed (${res.status}): ${text.slice(0, 240)}`);
+    }
+
+    const framed = parseSpritesExecFrames(bytes);
+    if (framed) return framed;
+
+    const text = new TextDecoder().decode(bytes);
+    const events = parseNdjsonEvents(text);
+    if (events.length > 0) {
+      const finalExec = [...events].reverse().find((e) => e.type === "exec");
+      if (finalExec) {
+        return {
+          stdout: finalExec.stdout ?? "",
+          stderr: finalExec.stderr ?? "",
+          exitCode: finalExec.exit_status ?? 0,
+        };
+      }
+      const stdout = events
+        .filter((e) => e.type === "stdout" && typeof e.data === "string")
+        .map((e) => e.data)
+        .join("");
+      const stderr = events
+        .filter((e) => e.type === "stderr" && typeof e.data === "string")
+        .map((e) => e.data)
+        .join("");
+      const exitEvent = [...events].reverse().find((e) => typeof e.exit_status === "number");
+      return { stdout, stderr, exitCode: exitEvent?.exit_status ?? 0 };
+    }
+    return { stdout: text, stderr: "", exitCode: 0 };
+  }
+
+  async putService(input: {
+    readonly name: string;
+    readonly serviceName: string;
+    readonly cmd: string;
+    readonly args: ReadonlyArray<string>;
+    readonly dir?: string;
+    readonly httpPort: number;
+  }): Promise<void> {
+    // In Sprites 2, registering the built-in `http` service serves the Sprite's main URL.
+    const serviceKey = input.serviceName === "t3code" ? "http" : input.serviceName;
+    const res = await this.#request(
+      `/sprites/${encodeURIComponent(input.name)}/services/${encodeURIComponent(serviceKey)}`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          endpoint: { port: input.httpPort, protocol: "http" },
+          process: {
+            argv: [input.cmd, ...input.args],
+            cwd: input.dir ?? "/home/sprite/workspace",
+          },
+          desired_state: "running",
+          restart: "always",
+        }),
+      },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 putService(${serviceKey}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    await res.text().catch(() => undefined);
+  }
+
+  async restartService(name: string, serviceName: string): Promise<void> {
+    const serviceKey = serviceName === "t3code" ? "http" : serviceName;
+    const res = await this.#request(
+      `/sprites/${encodeURIComponent(name)}/services/${encodeURIComponent(serviceKey)}/restart`,
+      { method: "POST" },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(
+        `S2 restartService(${serviceKey}) failed (${res.status}): ${text.slice(0, 200)}`,
+      );
+    }
+    await res.text().catch(() => undefined);
+  }
+
+  async listCheckpoints(name: string): Promise<ReadonlyArray<WorkerCheckpoint>> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}/checkpoints`);
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 listCheckpoints(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    type RawCheckpoint = {
+      readonly id: string;
+      readonly comment?: string;
+      readonly create_time?: string;
+    };
+    const raw: unknown = await res.json();
+    const items: ReadonlyArray<RawCheckpoint> = Array.isArray(raw)
+      ? (raw as ReadonlyArray<RawCheckpoint>)
+      : ((raw as { readonly checkpoints?: ReadonlyArray<RawCheckpoint> }).checkpoints ?? []);
+    return items.map((item) => ({
+      id: item.id,
+      comment: item.comment,
+      createTime: item.create_time,
+    }));
+  }
+
+  async createCheckpoint(name: string, comment: string): Promise<WorkerCheckpoint> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}/checkpoint`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ comment }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 createCheckpoint(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    await res.text().catch(() => undefined);
+    const listed = await this.listCheckpoints(name);
+    const latest = listed.find((c) => c.id !== "Current") ?? listed[0];
+    return latest ?? { id: "v1", comment };
+  }
+
+  async restoreCheckpoint(name: string, checkpointId: string): Promise<void> {
+    const res = await this.#request(
+      `/sprites/${encodeURIComponent(name)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+      { method: "POST" },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(
+        `S2 restoreCheckpoint(${checkpointId}) failed (${res.status}): ${text.slice(0, 200)}`,
+      );
+    }
+    await res.text().catch(() => undefined);
+  }
+
+  async getUsage(name: string): Promise<Sprites2UsageSummary | undefined> {
+    const now = new Date();
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const params = new URLSearchParams({
+      start: monthStart.toISOString(),
+      end: now.toISOString(),
+    });
+    const res = await this.#request(`/usage/${encodeURIComponent(name)}?${params.toString()}`);
+    if (!res.ok) return undefined;
+    const payload = (await res.json()) as {
+      readonly partial?: boolean;
+      readonly usage?: ReadonlyArray<{
+        readonly cpu_time_sec?: number;
+        readonly reserved_memory_byte_sec?: number;
+        readonly hot_storage_byte_sec?: number;
+        readonly storage_byte_sec?: number;
+      }>;
+    };
+    let cpuSeconds = 0;
+    let memByteSec = 0;
+    let hotStorageByteSec = 0;
+    let coldStorageByteSec = 0;
+    for (const bucket of payload.usage ?? []) {
+      cpuSeconds += bucket.cpu_time_sec ?? 0;
+      memByteSec += bucket.reserved_memory_byte_sec ?? 0;
+      hotStorageByteSec += bucket.hot_storage_byte_sec ?? 0;
+      coldStorageByteSec += bucket.storage_byte_sec ?? 0;
+    }
+    const GiB = 1024 ** 3;
+    const ramGbHours = memByteSec / (GiB * 3600);
+    const elapsedSec = Math.max(1, (now.getTime() - monthStart.getTime()) / 1000);
+    const storageGbAvg = coldStorageByteSec / (GiB * elapsedSec);
+    const hotGbHours = hotStorageByteSec / (GiB * 3600);
+    const coldGbHours = coldStorageByteSec / (GiB * 3600);
+    const estimatedMonthlyUsd =
+      (cpuSeconds / 3600) * 0.0385 +
+      ramGbHours * 0.021875 +
+      hotGbHours * 0.000683 +
+      coldGbHours * 0.000027;
+
+    return {
+      cpuSeconds: Math.round(cpuSeconds * 10) / 10,
+      ramGbHours: Math.round(ramGbHours * 100) / 100,
+      storageGbAvg: Math.round(storageGbAvg * 100) / 100,
+      estimatedMonthlyUsd: Math.round(estimatedMonthlyUsd * 100) / 100,
+      partial: Boolean(payload.partial),
+    };
+  }
+}
+
+/** Collects live CPU, memory, disk, load, and T3 RSS metrics from any Sprite in one exec call. */
+export async function collectSpriteLiveMetrics(
+  execFn: (input: {
+    readonly name: string;
+    readonly cmd: ReadonlyArray<string>;
+  }) => Promise<WorkerExecResult>,
+  spriteName: string,
+  extra?: { readonly spriteStatus?: string; readonly usage?: Sprites2UsageSummary },
+): Promise<SpriteLiveMetrics> {
+  const script = [
+    "cpus=$(nproc 2>/dev/null || echo 1)",
+    'mem_line=$(free -m | awk "/^Mem:/ {print \\$2,\\$3,\\$7}")',
+    'rss_kb=$(ps -eo rss,args | awk "/t3 serve/ && !/awk/ {sum+=\\$1} END {print sum+0}")',
+    'df_line=$(df -h /home/sprite | awk "NR==2 {print \\$2,\\$3,\\$5}")',
+    'load=$(cut -d" " -f1-3 /proc/loadavg)',
+    "up=$(cut -d. -f1 /proc/uptime)",
+    'printf "%s|%s|%s|%s|%s|%s\\n" "$cpus" "$mem_line" "$rss_kb" "$df_line" "$load" "$up"',
+  ].join("; ");
+
+  const res = await execFn({ name: spriteName, cmd: ["bash", "-c", script] });
+  if (res.exitCode !== 0) {
+    throw new Error(`Metrics probe failed (${res.exitCode}): ${res.stderr.slice(0, 160)}`);
+  }
+  const line = res.stdout.trim().split("\n").at(-1) ?? "";
+  const [cpusStr, memStr = "", rssStr = "0", dfStr = "", loadAvg = "", upStr = "0"] =
+    line.split("|");
+  const [memTotal = "0", memUsed = "0", memAvail = "0"] = memStr.trim().split(/\s+/);
+  const [diskTotal = "0G", diskUsed = "0G", diskPct = "0%"] = dfStr.trim().split(/\s+/);
+
+  return {
+    cpus: Number.parseInt(cpusStr || "1", 10) || 1,
+    memTotalMb: Number.parseInt(memTotal, 10) || 0,
+    memUsedMb: Number.parseInt(memUsed, 10) || 0,
+    memAvailableMb: Number.parseInt(memAvail, 10) || 0,
+    t3RssMb: Math.round((Number.parseInt(rssStr, 10) || 0) / 1024),
+    diskTotal,
+    diskUsed,
+    diskUsedPercent: diskPct,
+    loadAvg: loadAvg.trim(),
+    uptimeSeconds: Number.parseInt(upStr, 10) || 0,
+    ...(extra?.spriteStatus ? { spriteStatus: extra.spriteStatus } : {}),
+    ...(extra?.usage ? { usage: extra.usage } : {}),
+  };
+}

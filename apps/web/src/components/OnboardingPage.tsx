@@ -16,6 +16,7 @@ interface OnboardingPageProps {
   readonly token: string;
   readonly stripeSessionId?: string;
   readonly onBackHome: () => void;
+  readonly onOpenDashboard: () => void;
 }
 
 const PROGRESS_STEPS: ReadonlyArray<{
@@ -67,7 +68,13 @@ function formatElapsed(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
-export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: OnboardingPageProps) {
+export function OnboardingPage({
+  id,
+  token,
+  stripeSessionId,
+  onBackHome,
+  onOpenDashboard,
+}: OnboardingPageProps) {
   const [session, setSession] = useState<OnboardingView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollTrigger, setPollTrigger] = useState(0);
@@ -440,8 +447,15 @@ export function OnboardingPage({ id, token, stripeSessionId, onBackHome }: Onboa
                   Server controls
                 </h2>
                 <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
-                  Bookmark this page to check health, restart T3 Code, install updates, or rewind
-                  your disk anytime.
+                  Manage servers, teams, metrics, and billing anytime from your{" "}
+                  <button
+                    type="button"
+                    onClick={onOpenDashboard}
+                    className="cursor-pointer text-[var(--ink-primary)] underline decoration-[var(--border-strong)] underline-offset-4"
+                  >
+                    turbostart dashboard
+                  </button>
+                  .
                 </p>
               </div>
               {session.baselineCheckpointId && (

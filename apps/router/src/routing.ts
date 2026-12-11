@@ -40,6 +40,54 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
   return { kind: "tenant", handle: normalizeHandle(label) };
 };
 
+/**
+ * Edge wake-protection gate for `<handle>.turbostart.dev`:
+ * Prevents unauthenticated bots, scanners, and random visits to `/` from waking
+ * a sleeping Fly Sprite (and costing CPU/RAM). Legitimate paired browsers
+ * (`t3_session_*` cookie), official mobile/desktop apps (`Authorization` header),
+ * and the `/pair` / `/api/auth/*` / `/.well-known/*` handshake routes pass straight through.
+ */
+export const shouldAllowTenantRequest = (request: Request): boolean => {
+  const cookie = request.headers.get("cookie") ?? "";
+  if (cookie.includes("t3_session_")) return true;
+
+  if (request.headers.has("authorization")) return true;
+
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (
+    path === "/pair" ||
+    path === "/pair/" ||
+    path.startsWith("/api/auth/") ||
+    path.startsWith("/.well-known/") ||
+    path.startsWith("/assets/") ||
+    path.startsWith("/favicon") ||
+    path.startsWith("/icon") ||
+    path.startsWith("/manifest") ||
+    path.startsWith("/apple-touch-icon") ||
+    path === "/robots.txt"
+  ) {
+    return true;
+  }
+
+  const referer = request.headers.get("referer");
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (
+        refUrl.host === url.host &&
+        (refUrl.pathname === "/pair" || refUrl.pathname === "/pair/")
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed Referer
+    }
+  }
+
+  return false;
+};
+
 /** Rewrite an incoming browser or T3 Code mobile request onto the customer's Fly Sprite origin. */
 export const buildUpstreamRequest = (request: Request, spriteUrl: string): Request => {
   const incomingUrl = new URL(request.url);
@@ -85,8 +133,14 @@ export const renderStatusPage = (input: {
   readonly title: string;
   readonly message: string;
   readonly detail?: string;
+  readonly actionHref?: string;
+  readonly actionLabel?: string;
 }): Response => {
   const detailBlock = input.detail ? `<p class="detail">${escapeHtml(input.detail)}</p>` : "";
+  const actionBlock =
+    input.actionHref && input.actionLabel
+      ? `<a class="action" href="${escapeHtml(input.actionHref)}">${escapeHtml(input.actionLabel)}</a>`
+      : "";
 
   const html = `<!doctype html>
 <html lang="en">
@@ -133,6 +187,17 @@ export const renderStatusPage = (input: {
       font-size: 12px;
       color: #71717a;
     }
+    .action {
+      display: inline-block;
+      margin-top: 16px;
+      padding: 9px 14px;
+      border-radius: 8px;
+      background: #fafafa;
+      color: #0a0a0b;
+      font-size: 13px;
+      font-weight: 500;
+      text-decoration: none;
+    }
   </style>
 </head>
 <body>
@@ -140,6 +205,7 @@ export const renderStatusPage = (input: {
     <p class="eyebrow">turbostart · HTTP ${input.status}</p>
     <h1>${escapeHtml(input.title)}</h1>
     <p>${escapeHtml(input.message)}</p>
+    ${actionBlock}
     ${detailBlock}
   </main>
 </body>

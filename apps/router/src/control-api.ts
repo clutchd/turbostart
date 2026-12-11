@@ -13,15 +13,19 @@ import {
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
+import { buildSessionCookie, createAccountSession } from "./auth.ts";
+import { corsHeadersForRequest, handleDashboardRequest } from "./dashboard-api.ts";
 import {
   type OnboardingSessionRow,
   createStripeCheckoutSession,
+  ensureGoldenSprites2Checkpoint,
   runFullProvisioning,
   runOnboardingAction,
   toPublicOnboardingView,
   verifyStripeCheckoutPaid,
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
+import { Sprites2Client } from "./sprites2-worker.ts";
 import { TARGET_WARM_POOL_SIZE, type WarmSpriteRow, createWarmStandbySprite } from "./warm-pool.ts";
 
 export interface ControlPlaneDeps {
@@ -32,6 +36,8 @@ export interface ControlPlaneDeps {
   readonly stripeApiKey?: string;
   readonly stripePriceId?: string;
   readonly flyApiToken?: string;
+  readonly sprites2ApiToken?: string;
+  readonly resendApiKey?: string;
   readonly flyOrg?: string;
   readonly stage: string;
   readonly baseDomain: string;
@@ -334,6 +340,16 @@ export const handleControlRequest = async (
   const { pathname } = url;
   const method = request.method.toUpperCase();
 
+  const json = (data: unknown, status = 200, cors = false): Response =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        ...(cors ? corsHeadersForRequest(request, deps.baseDomain) : {}),
+      },
+    });
+
   if (method === "GET" && (pathname === "/" || pathname === "/api/health")) {
     return new Response(
       JSON.stringify({
@@ -342,6 +358,7 @@ export const handleControlRequest = async (
         stage: deps.stage,
         domain: deps.baseDomain,
         checkoutEnabled: Boolean(deps.stripeApiKey),
+        spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
         notice:
           "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",
       }),
@@ -350,22 +367,46 @@ export const handleControlRequest = async (
         headers: {
           "content-type": "application/json; charset=utf-8",
           "cache-control": "no-store",
-          "access-control-allow-origin": "*",
+          ...corsHeadersForRequest(request, deps.baseDomain),
         },
       },
     );
   }
 
-  if (method === "OPTIONS" && pathname.startsWith("/api/public/")) {
+  if (
+    method === "OPTIONS" &&
+    (pathname.startsWith("/api/public/") ||
+      pathname.startsWith("/api/auth/") ||
+      pathname === "/api/dashboard" ||
+      pathname.startsWith("/api/teams") ||
+      pathname.startsWith("/api/servers/") ||
+      pathname === "/api/billing/portal")
+  ) {
     return new Response(null, {
       status: 204,
       headers: {
-        "access-control-allow-origin": "*",
-        "access-control-allow-methods": "GET, POST, OPTIONS",
-        "access-control-allow-headers": "content-type, authorization",
+        ...corsHeadersForRequest(request, deps.baseDomain),
         "access-control-max-age": "86400",
       },
     });
+  }
+
+  // --- Passwordless email auth, dashboard, teams, metrics & billing ---
+  const dashboardResponse = await handleDashboardRequest(request, {
+    kv: deps.kv,
+    db: deps.db,
+    baseDomain: deps.baseDomain,
+    flyApiToken: deps.flyApiToken,
+    sprites2ApiToken: deps.sprites2ApiToken,
+    resendApiKey: deps.resendApiKey,
+    flyOrg: deps.flyOrg ?? "turbostart",
+    stripeApiKey: deps.stripeApiKey,
+    stripePriceId: deps.stripePriceId,
+    stage: deps.stage,
+    scheduleBackground: deps.scheduleBackground,
+  });
+  if (dashboardResponse) {
+    return dashboardResponse;
   }
 
   // --- Public self-serve onboarding & checkout endpoints (CORS-enabled) ---
@@ -496,20 +537,36 @@ export const handleControlRequest = async (
         .run();
 
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(onboardingId)}&token=${encodeURIComponent(accessToken)}`;
-      if (deps.scheduleBackground && deps.flyApiToken) {
+      if (deps.scheduleBackground && (deps.sprites2ApiToken || deps.flyApiToken)) {
         deps.scheduleBackground(
           runFullProvisioning(onboardingId, {
             kv: deps.kv,
             db: deps.db,
             baseDomain: deps.baseDomain,
             flyApiToken: deps.flyApiToken,
+            sprites2ApiToken: deps.sprites2ApiToken,
             flyOrg: deps.flyOrg ?? "turbostart",
             stripeApiKey: deps.stripeApiKey,
             stripePriceId: deps.stripePriceId,
           }),
         );
       }
-      return json({ mode: "comp", onboardingId, accessToken, onboardingUrl }, 201, true);
+      // Auto-sign the user into their turbostart account so /dashboard works immediately.
+      const accountSession = await createAccountSession(deps.db, email).catch(() => null);
+      return new Response(
+        JSON.stringify({ mode: "comp", onboardingId, accessToken, onboardingUrl }),
+        {
+          status: 201,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            ...corsHeadersForRequest(request, deps.baseDomain),
+            ...(accountSession
+              ? { "set-cookie": buildSessionCookie(request, accountSession.token, deps.baseDomain) }
+              : {}),
+          },
+        },
+      );
     }
 
     // Path B: Stripe Checkout (supports Stripe promotion codes like early-bird discounts).
@@ -629,12 +686,13 @@ export const handleControlRequest = async (
       }
     }
 
-    if (shouldKickoff && deps.flyApiToken) {
+    if (shouldKickoff && (deps.sprites2ApiToken || deps.flyApiToken)) {
       const onboardingDeps = {
         kv: deps.kv,
         db: deps.db,
         baseDomain: deps.baseDomain,
         flyApiToken: deps.flyApiToken,
+        sprites2ApiToken: deps.sprites2ApiToken,
         flyOrg: deps.flyOrg ?? "turbostart",
         stripeApiKey: deps.stripeApiKey,
         stripePriceId: deps.stripePriceId,
@@ -646,7 +704,32 @@ export const handleControlRequest = async (
       }
     }
 
-    return json({ session: toPublicOnboardingView(session, deps.baseDomain) }, 200, true);
+    const extraHeaders: Record<string, string> = {};
+    if (shouldKickoff) {
+      const acctSession = await createAccountSession(deps.db, session.owner_email).catch(
+        () => null,
+      );
+      if (acctSession) {
+        extraHeaders["set-cookie"] = buildSessionCookie(
+          request,
+          acctSession.token,
+          deps.baseDomain,
+        );
+      }
+    }
+
+    return new Response(
+      JSON.stringify({ session: toPublicOnboardingView(session, deps.baseDomain) }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          ...corsHeadersForRequest(request, deps.baseDomain),
+          ...extraHeaders,
+        },
+      },
+    );
   }
 
   const onboardingActionMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)\/actions$/.exec(
@@ -674,6 +757,7 @@ export const handleControlRequest = async (
           db: deps.db,
           baseDomain: deps.baseDomain,
           flyApiToken: deps.flyApiToken,
+          sprites2ApiToken: deps.sprites2ApiToken,
           flyOrg: deps.flyOrg ?? "turbostart",
           stripeApiKey: deps.stripeApiKey,
           stripePriceId: deps.stripePriceId,
@@ -1166,6 +1250,16 @@ export const handleControlRequest = async (
       .run();
     await deps.kv.delete(routeKeyForHandle(handle!));
     return json({ deleted: true, handle });
+  }
+
+  // --- Sprites 2 golden checkpoint init (admin-only) ---
+  if (method === "POST" && pathname === "/api/golden/init") {
+    if (!deps.sprites2ApiToken) {
+      return json({ error: "SPRITES2_API_TOKEN is not configured on this environment." }, 400);
+    }
+    const sprites2 = new Sprites2Client(deps.sprites2ApiToken);
+    const golden = await ensureGoldenSprites2Checkpoint(deps.db, sprites2, "t3code");
+    return json({ ok: true, golden }, 201);
   }
 
   // --- Direct KV routes (for fast CLI/provisioner sync) ---

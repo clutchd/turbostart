@@ -16,6 +16,7 @@ import {
   shellQuote,
 } from "./blueprint.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
+import { Sprites2Client } from "./sprites2-worker.ts";
 import { claimWarmSprite, replenishWarmPoolIfNeeded } from "./warm-pool.ts";
 
 export type OnboardingStatus =
@@ -54,6 +55,7 @@ export interface OnboardingDeps {
   readonly db: cf.D1Database;
   readonly baseDomain: string;
   readonly flyApiToken?: string;
+  readonly sprites2ApiToken?: string;
   readonly flyOrg: string;
   readonly stripeApiKey?: string;
   readonly stripePriceId?: string;
@@ -106,11 +108,132 @@ export function toPublicOnboardingView(
   };
 }
 
-function getSpritesClient(deps: OnboardingDeps): WorkerSpritesClient {
+export type ActiveSpritesClient = WorkerSpritesClient | Sprites2Client;
+
+export function getActiveSpritesClient(deps: OnboardingDeps): ActiveSpritesClient {
+  if (deps.sprites2ApiToken && deps.sprites2ApiToken.trim().length > 0) {
+    return new Sprites2Client(deps.sprites2ApiToken);
+  }
   if (!deps.flyApiToken || deps.flyApiToken.trim().length === 0) {
     throw new Error("Fly Sprites provisioning is not configured on this environment yet.");
   }
   return new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg);
+}
+
+/**
+ * Ensures one golden Sprites 2 checkpoint exists for `pkg` (`t3code`).
+ * Customer signups fork up to 10,000 independent Sprites directly from this checkpoint.
+ */
+export async function ensureGoldenSprites2Checkpoint(
+  db: cf.D1Database,
+  sprites2: Sprites2Client,
+  pkg = "t3code",
+): Promise<{
+  readonly spriteName: string;
+  readonly checkpointId: string;
+  readonly version: string;
+}> {
+  const existing = await db
+    .prepare("SELECT sprite_name, checkpoint_id, version FROM golden_checkpoints WHERE package = ?")
+    .bind(pkg)
+    .first<{
+      readonly sprite_name: string;
+      readonly checkpoint_id: string;
+      readonly version: string;
+    }>();
+  if (existing) {
+    return {
+      spriteName: existing.sprite_name,
+      checkpointId: existing.checkpoint_id,
+      version: existing.version,
+    };
+  }
+
+  const goldenName = `ts-golden-${pkg}`;
+  const sprite = await sprites2.ensureSprite(
+    goldenName,
+    ["managed-by=turbostart", "turbostart.role=golden", `turbostart.package=${pkg}`],
+    { publicUrl: false, maxCpus: 8, maxRamGb: 4, idleTimeoutMs: 300_000 },
+  );
+
+  const wrapper = buildBootstrapWrapper({
+    displayName: "turbostart",
+    publicUrl: "",
+    ownerEmail: "workspace@turbostart.dev",
+  });
+
+  await Promise.all([
+    sprites2.writeFile({
+      name: sprite.name,
+      path: REMOTE_SETUP_PATH,
+      content: T3_SETUP_SCRIPT,
+      mode: "0755",
+    }),
+    sprites2.writeFile({
+      name: sprite.name,
+      path: REMOTE_WRAPPER_PATH,
+      content: wrapper,
+      mode: "0755",
+    }),
+    sprites2.writeFile({
+      name: sprite.name,
+      path: "/home/sprite/workspace/AGENTS.md",
+      content: DEFAULT_AGENTS_MD,
+      mode: "0644",
+    }),
+  ]);
+
+  const boot = await sprites2.exec({
+    name: sprite.name,
+    cmd: ["bash", REMOTE_WRAPPER_PATH],
+  });
+  if (boot.exitCode !== 0) {
+    throw new Error(
+      `Golden S2 bootstrap failed (${boot.exitCode}): ${(boot.stderr || boot.stdout).slice(-300)}`,
+    );
+  }
+
+  await sprites2.putService({
+    name: sprite.name,
+    serviceName: T3_SERVICE_NAME,
+    cmd: "bash",
+    args: [
+      "-c",
+      `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
+    ],
+    dir: "/home/sprite/workspace",
+    httpPort: T3_SERVICE_PORT,
+  });
+
+  const health = await sprites2.exec({
+    name: sprite.name,
+    cmd: [
+      "bash",
+      "-c",
+      `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && t3 --version && exit 0; sleep 0.5; done; exit 1`,
+    ],
+  });
+  if (health.exitCode !== 0) {
+    throw new Error(`Golden S2 Sprite ${sprite.name} failed T3 health check`);
+  }
+  const version = health.stdout.trim().split("\n").at(-1)?.trim() || "t3";
+  const checkpoint = await sprites2.createCheckpoint(sprite.name, `golden ${pkg} (${version})`);
+  const now = new Date().toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO golden_checkpoints (package, sprite_name, checkpoint_id, version, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(package) DO UPDATE SET
+        sprite_name = excluded.sprite_name,
+        checkpoint_id = excluded.checkpoint_id,
+        version = excluded.version,
+        updated_at = excluded.updated_at`,
+    )
+    .bind(pkg, sprite.name, checkpoint.id, version, now)
+    .run();
+
+  return { spriteName: sprite.name, checkpointId: checkpoint.id, version };
 }
 
 async function reloadSession(db: cf.D1Database, id: string): Promise<OnboardingSessionRow> {
@@ -138,7 +261,7 @@ async function markFailed(
 }
 
 async function mintPairingOnSprite(
-  sprites: WorkerSpritesClient,
+  sprites: ActiveSpritesClient,
   spriteName: string,
   publicUrl: string,
 ): Promise<{
@@ -180,7 +303,7 @@ async function mintPairingOnSprite(
 }
 
 async function personalizeAndMintOnWarmSprite(
-  sprites: WorkerSpritesClient,
+  sprites: ActiveSpritesClient,
   input: {
     readonly spriteName: string;
     readonly displayName: string;
@@ -277,6 +400,14 @@ async function persistReadyInstance(
   if (orgRow) {
     await deps.db
       .prepare(
+        `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
+         VALUES (?, ?, ?, 'owner', ?)`,
+      )
+      .bind(crypto.randomUUID(), orgRow.id, initial.owner_email.trim().toLowerCase(), now)
+      .run();
+
+    await deps.db
+      .prepare(
         `INSERT INTO instances
           (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'fly-sprite', 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
@@ -361,11 +492,64 @@ export async function runFullProvisioning(
     return initial;
   }
 
-  const sprites = getSpritesClient(deps);
+  const sprites = getActiveSpritesClient(deps);
   const publicUrl = `https://${initial.handle}.${deps.baseDomain}`;
 
   try {
-    // Fast path: claim an already-bootstrapped standby Sprite from the warm pool (~2-3s).
+    // Sprites 2 path: fork straight from one golden checkpoint (up to 10,000 forks, no warm pool needed).
+    if (sprites instanceof Sprites2Client) {
+      const golden = await ensureGoldenSprites2Checkpoint(deps.db, sprites, "t3code");
+      const targetName = initial.sprite_name ?? spriteNameForHandle(initial.handle);
+
+      const forked =
+        (await sprites.getSprite(targetName)) ??
+        (await sprites.forkFromCheckpoint({
+          sourceName: golden.spriteName,
+          checkpointId: golden.checkpointId,
+          newSpriteName: targetName,
+          labels: [
+            "managed-by=turbostart",
+            `turbostart.org=${initial.org_slug}`,
+            `turbostart.handle=${initial.handle}`,
+            "turbostart.tier=starter",
+          ],
+          publicUrl: true,
+        }));
+
+      await deps.db
+        .prepare(
+          "UPDATE onboarding_sessions SET status = 'starting_t3', sprite_name = ?, sprite_url = ?, t3_version = ?, baseline_checkpoint_id = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(
+          forked.name,
+          forked.url,
+          golden.version,
+          golden.checkpointId,
+          new Date().toISOString(),
+          sessionId,
+        )
+        .run();
+
+      const pairing = await personalizeAndMintOnWarmSprite(sprites, {
+        spriteName: forked.name,
+        displayName: initial.display_name,
+        ownerEmail: initial.owner_email,
+        publicUrl,
+      });
+
+      const baseline = await sprites.createCheckpoint(forked.name, `baseline (${golden.version})`);
+
+      return persistReadyInstance(deps, initial, {
+        spriteName: forked.name,
+        spriteUrl: forked.url,
+        publicUrl,
+        checkpointId: baseline.id,
+        t3Version: golden.version,
+        pairing,
+      });
+    }
+
+    // Sprites 1 fast path: claim an already-bootstrapped standby Sprite from the warm pool (~2-3s).
     if (!initial.sprite_name) {
       const warm = await claimWarmSprite(deps.db, initial.handle, "t3code");
       if (warm) {
@@ -535,7 +719,7 @@ export async function runOnboardingAction(
   readonly session: OnboardingSessionRow;
 }> {
   const startedAt = Date.now();
-  const sprites = getSpritesClient(deps);
+  const sprites = getActiveSpritesClient(deps);
   const spriteName = session.sprite_name ?? spriteNameForHandle(session.handle);
   const publicUrl = `https://${session.handle}.${deps.baseDomain}`;
 
@@ -680,8 +864,9 @@ async function resolveStripeStarterPriceId(
     }>;
   };
   const match =
+    payload.data?.find((p) => p.metadata?.tier === "starter" && p.unit_amount === 900) ??
     payload.data?.find((p) => p.metadata?.tier === "starter") ??
-    payload.data?.find((p) => p.unit_amount === 1500) ??
+    payload.data?.find((p) => p.unit_amount === 900) ??
     payload.data?.[0];
   if (!match) {
     throw new Error("No active Stripe recurring price found.");

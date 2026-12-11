@@ -3,8 +3,9 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
+import { createLoginCodeRecord } from "./auth.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
-import { buildUpstreamRequest, classifyHost } from "./routing.ts";
+import { buildUpstreamRequest, classifyHost, shouldAllowTenantRequest } from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
 
@@ -308,5 +309,151 @@ describe("control API auth & routes", () => {
 
     const second = await claimWarmSprite(d1, "bob");
     expect(second).toBeNull();
+  });
+
+  test("edge wake-protection gate blocks unauthenticated scanners while allowing paired sessions and pairing routes", () => {
+    expect(shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/"))).toBe(false);
+    expect(shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/wp-admin"))).toBe(
+      false,
+    );
+    expect(shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/.env"))).toBe(
+      false,
+    );
+
+    expect(shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/pair"))).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/.well-known/t3/environment"),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/api/auth/browser-session", { method: "POST" }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { cookie: "t3_session_abc123=secret" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/ws?orchestrationProtocol=2", {
+          headers: { authorization: "Bearer some-mobile-token" },
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  test("passwordless email login issues session cookie, loads dashboard, and creates isolated teams", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    for (const file of [
+      "0001_initial.sql",
+      "0002_onboarding.sql",
+      "0003_warm_pool.sql",
+      "0004_accounts_and_sprites2.sql",
+    ]) {
+      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
+    }
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return {
+          ...makeBound([]),
+          bind: (...args: unknown[]) => makeBound(args),
+        };
+      },
+    } as unknown as cf.D1Database;
+
+    const kv = {
+      get: async () => null,
+      put: async () => undefined,
+      delete: async () => undefined,
+    } as unknown as cf.KVNamespace;
+
+    const deps = {
+      kv,
+      db: d1,
+      adminToken: "admin-secret",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+    };
+
+    const { code } = await createLoginCodeRecord(d1, "william@clutchd.com");
+
+    const badVerify = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/verify-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({ email: "william@clutchd.com", code: "000000" }),
+      }),
+      deps,
+    );
+    expect(badVerify.status).toBe(401);
+
+    const goodVerify = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/verify-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({ email: "william@clutchd.com", code }),
+      }),
+      deps,
+    );
+    expect(goodVerify.status).toBe(200);
+    const setCookie = goodVerify.headers.get("set-cookie");
+    expect(setCookie).toContain("turbostart_session=");
+    const cookiePair = setCookie!.split(";")[0]!;
+
+    const dashRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/dashboard", {
+        headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+      }),
+      deps,
+    );
+    expect(dashRes.status).toBe(200);
+    const dash = (await dashRes.json()) as {
+      readonly account: { readonly email: string };
+      readonly teams: ReadonlyArray<{ readonly slug: string }>;
+    };
+    expect(dash.account.email).toBe("william@clutchd.com");
+    expect(dash.teams.length).toBe(1);
+
+    const teamRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/teams", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookiePair,
+          origin: "https://turbostart.dev",
+        },
+        body: JSON.stringify({ name: "City Mechanical" }),
+      }),
+      deps,
+    );
+    expect(teamRes.status).toBe(201);
+
+    const dashAfter = (await (
+      await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard", {
+          headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+        }),
+        deps,
+      )
+    ).json()) as { readonly teams: ReadonlyArray<{ readonly name: string }> };
+    expect(dashAfter.teams.length).toBe(2);
+    expect(dashAfter.teams.some((t) => t.name === "City Mechanical")).toBe(true);
   });
 });

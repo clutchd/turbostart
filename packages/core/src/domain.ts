@@ -43,7 +43,7 @@ export const MACHINE_TIER_SPECS = {
   starter: {
     label: "Starter",
     description: "Dedicated Fly Sprite, sleeps to $0 idle, wakes in ~300ms.",
-    monthlyPriceUsdCents: 1500,
+    monthlyPriceUsdCents: 900,
   },
   standard: {
     label: "Standard",

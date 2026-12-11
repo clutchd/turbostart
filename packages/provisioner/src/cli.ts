@@ -9,6 +9,7 @@ import {
   getPoolStatus,
   launchDrizzleStudio,
   listPromoCodes,
+  mintCliLoginCode,
   runSignupBenchmark,
   warmPoolSprites,
 } from "./ops.ts";
@@ -42,6 +43,7 @@ Usage:
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
   bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--stage prod]
   bun run turbostart bench       [--stage prod] [--max-ms 10000] [--keep]
+  bun run turbostart auth        code --email <addr> [--stage prod]
   bun run turbostart db          studio [--stage prod] [--port 4983]
 
 Options:
@@ -151,6 +153,26 @@ async function main() {
       return;
     }
     console.error(`Unknown promo subcommand: ${sub}`);
+    process.exit(1);
+  }
+
+  if (command === "auth") {
+    const sub = positionals[0] ?? "code";
+    if (sub === "code") {
+      if (!values.email) {
+        console.error("auth code requires --email <addr>");
+        process.exit(1);
+      }
+      console.log(
+        JSON.stringify(
+          await mintCliLoginCode({ email: values.email, stage: values.stage }),
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    console.error(`Unknown auth subcommand: ${sub}`);
     process.exit(1);
   }
 

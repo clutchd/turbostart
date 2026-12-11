@@ -1,6 +1,8 @@
 import { validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getApiBaseUrl } from "./api.ts";
+import { type AccountInfo, fetchCurrentAccount, getApiBaseUrl } from "./api.ts";
+import { DashboardPage } from "./components/DashboardPage.tsx";
+import { LoginPage } from "./components/LoginPage.tsx";
 import { TurbostartMark } from "./components/Mark.tsx";
 import { OnboardingModal } from "./components/OnboardingModal.tsx";
 import { OnboardingPage } from "./components/OnboardingPage.tsx";
@@ -11,29 +13,44 @@ const GITHUB_URL = "https://github.com/clutchd/turbostart";
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
 const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
 
-interface OnboardingRoute {
-  readonly id: string;
-  readonly token: string;
-  readonly stripeSessionId?: string;
-}
+type AppRoute =
+  | { readonly kind: "home" }
+  | { readonly kind: "login" }
+  | { readonly kind: "dashboard" }
+  | {
+      readonly kind: "onboarding";
+      readonly id: string;
+      readonly token: string;
+      readonly stripeSessionId?: string;
+    };
 
-function readOnboardingRoute(): OnboardingRoute | null {
-  if (window.location.pathname !== "/onboarding") return null;
-  const params = new URLSearchParams(window.location.search);
-  const id = params.get("id");
-  const token = params.get("token");
-  if (!id || !token) return null;
-  const stripeSessionId = params.get("session_id") ?? undefined;
-  return { id, token, stripeSessionId };
+function readAppRoute(): AppRoute {
+  const path = window.location.pathname;
+  if (path === "/login") return { kind: "login" };
+  if (path === "/dashboard") return { kind: "dashboard" };
+  if (path === "/onboarding") {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("id");
+    const token = params.get("token");
+    if (id && token) {
+      return {
+        kind: "onboarding",
+        id,
+        token,
+        stripeSessionId: params.get("session_id") ?? undefined,
+      };
+    }
+  }
+  return { kind: "home" };
 }
 
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() =>
     document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
-  const [onboardingRoute, setOnboardingRoute] = useState<OnboardingRoute | null>(() =>
-    readOnboardingRoute(),
-  );
+  const [route, setRoute] = useState<AppRoute>(() => readAppRoute());
+  const [account, setAccount] = useState<AccountInfo | null>(null);
+  const [emailDeliveryConfigured, setEmailDeliveryConfigured] = useState(false);
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
@@ -52,10 +69,25 @@ export function App() {
 
   useEffect(() => {
     function onPopState() {
-      setOnboardingRoute(readOnboardingRoute());
+      setRoute(readAppRoute());
     }
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetchCurrentAccount()
+      .then((res) => {
+        if (active) {
+          setAccount(res.account);
+          setEmailDeliveryConfigured(res.emailDeliveryConfigured);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -100,21 +132,38 @@ export function App() {
     setModalState((prev) => ({ ...prev, open: false }));
   }, []);
 
-  const openOnboarding = useCallback((input: { readonly id: string; readonly token: string }) => {
-    const nextUrl = `/onboarding?id=${encodeURIComponent(input.id)}&token=${encodeURIComponent(input.token)}`;
-    window.history.pushState({}, "", nextUrl);
-    setModalState((prev) => ({ ...prev, open: false }));
-    setCheckoutCanceled(false);
-    setOnboardingRoute({ id: input.id, token: input.token });
+  const navigateTo = useCallback((nextPath: string, nextRoute: AppRoute) => {
+    window.history.pushState({}, "", nextPath);
+    setRoute(nextRoute);
   }, []);
+
+  const openOnboarding = useCallback(
+    (input: { readonly id: string; readonly token: string }) => {
+      const nextUrl = `/onboarding?id=${encodeURIComponent(input.id)}&token=${encodeURIComponent(input.token)}`;
+      setModalState((prev) => ({ ...prev, open: false }));
+      setCheckoutCanceled(false);
+      navigateTo(nextUrl, { kind: "onboarding", id: input.id, token: input.token });
+      void fetchCurrentAccount()
+        .then((res) => setAccount(res.account))
+        .catch(() => undefined);
+    },
+    [navigateTo],
+  );
 
   const goHome = useCallback(() => {
-    window.history.pushState({}, "", "/");
-    setOnboardingRoute(null);
-  }, []);
+    navigateTo("/", { kind: "home" });
+  }, [navigateTo]);
+
+  const goDashboard = useCallback(() => {
+    navigateTo("/dashboard", { kind: "dashboard" });
+  }, [navigateTo]);
+
+  const goLogin = useCallback(() => {
+    navigateTo("/login", { kind: "login" });
+  }, [navigateTo]);
 
   useEffect(() => {
-    if (modalState.open || onboardingRoute !== null) return;
+    if (modalState.open || route.kind !== "home") return;
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
@@ -147,7 +196,7 @@ export function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalState.open, onboardingRoute, toggleTheme]);
+  }, [modalState.open, route.kind, toggleTheme]);
 
   const handleCheck = validateHandle(rawHandle);
   const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
@@ -169,7 +218,7 @@ export function App() {
           <a
             href="/"
             onClick={(e) => {
-              if (onboardingRoute !== null) {
+              if (route.kind !== "home") {
                 e.preventDefault();
                 goHome();
               }
@@ -180,8 +229,8 @@ export function App() {
             <span className="font-mono text-[14px] font-medium tracking-[-0.02em]">turbostart</span>
           </a>
 
-          <div className="flex items-center gap-5">
-            {onboardingRoute === null && (
+          <div className="flex items-center gap-4 sm:gap-5">
+            {route.kind === "home" && (
               <nav aria-label="Primary" className="hidden items-center gap-5 text-[14px] sm:flex">
                 <a
                   href="#pricing"
@@ -198,6 +247,20 @@ export function App() {
                   GitHub
                 </a>
               </nav>
+            )}
+
+            {route.kind !== "dashboard" && (
+              <a
+                href={account ? "/dashboard" : "/login"}
+                onClick={(e) => {
+                  e.preventDefault();
+                  if (account) goDashboard();
+                  else goLogin();
+                }}
+                className="btn-secondary rounded-[8px] px-3 py-1.5 text-[13px] no-underline"
+              >
+                {account ? "Dashboard" : "Sign in"}
+              </a>
             )}
 
             <button
@@ -243,12 +306,31 @@ export function App() {
       </header>
 
       <main id="main-content" className="mx-auto w-full max-w-[920px] flex-1 px-5 sm:px-8">
-        {onboardingRoute !== null ? (
+        {route.kind === "onboarding" ? (
           <OnboardingPage
-            id={onboardingRoute.id}
-            token={onboardingRoute.token}
-            stripeSessionId={onboardingRoute.stripeSessionId}
+            id={route.id}
+            token={route.token}
+            stripeSessionId={route.stripeSessionId}
             onBackHome={goHome}
+            onOpenDashboard={goDashboard}
+          />
+        ) : route.kind === "login" ? (
+          <LoginPage
+            emailDeliveryConfigured={emailDeliveryConfigured}
+            onAuthenticated={(signedIn) => {
+              setAccount(signedIn);
+              goDashboard();
+            }}
+            onBackHome={goHome}
+          />
+        ) : route.kind === "dashboard" ? (
+          <DashboardPage
+            onRequireLogin={goLogin}
+            onSignedOut={() => {
+              setAccount(null);
+              goHome();
+            }}
+            onOpenOnboarding={openOnboarding}
           />
         ) : (
           <>
@@ -357,7 +439,7 @@ export function App() {
                         </span>
                       ) : (
                         <span className="tabular-nums text-[var(--ink-muted)]">
-                          $15/month. Cancel anytime.
+                          $9/month. Cancel anytime.
                         </span>
                       )}
                     </div>
@@ -428,7 +510,7 @@ export function App() {
                 <div>
                   <div className="flex items-baseline gap-1.5">
                     <span className="text-[40px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
-                      $15
+                      $9
                     </span>
                     <span className="text-[14px] text-[var(--ink-muted)]">/mo per server</span>
                   </div>
@@ -521,7 +603,7 @@ export function App() {
             </div>
           </div>
 
-          {onboardingRoute === null && (
+          {route.kind === "home" && (
             <div className="mt-4 hidden flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-[var(--ink-muted)] pointer-fine:flex">
               <span className="inline-flex items-center gap-1.5">
                 <kbd className="kbd">/</kbd> Edit address
