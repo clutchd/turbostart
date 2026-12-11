@@ -262,7 +262,8 @@ async function persistReadyInstance(
       initial.display_name,
       initial.plan === "business" ? "business" : "personal",
       initial.owner_email,
-      initial.plan === "business" ? null : 1,
+      // Every account/team can spin up additional isolated servers without a plan upgrade.
+      null,
       now,
       now,
     )

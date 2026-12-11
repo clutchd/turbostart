@@ -77,7 +77,7 @@ export async function startSignup(input: {
   readonly handle: string;
   readonly email: string;
   readonly displayName?: string;
-  readonly plan: "personal" | "business";
+  readonly plan?: "personal" | "business";
   readonly promoCode?: string;
 }): Promise<SignupResponse> {
   const res = await fetch(`${getApiBaseUrl()}/api/public/signup`, {
@@ -85,6 +85,7 @@ export async function startSignup(input: {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       ...input,
+      plan: input.plan ?? "personal",
       returnOrigin: window.location.origin,
     }),
   });

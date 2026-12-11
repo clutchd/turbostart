@@ -44,8 +44,7 @@ export function App() {
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
     readonly instant: boolean;
-    readonly plan: "personal" | "business";
-  }>({ open: false, instant: false, plan: "personal" });
+  }>({ open: false, instant: false });
 
   const heroInputRef = useRef<HTMLInputElement>(null);
   const heroSubmitRef = useRef<HTMLButtonElement>(null);
@@ -142,7 +141,7 @@ export function App() {
       if (key === "g") {
         e.preventDefault();
         flashPressed(heroSubmitRef.current);
-        setModalState({ open: true, instant: true, plan: "personal" });
+        setModalState({ open: true, instant: true });
       }
     }
 
@@ -189,12 +188,6 @@ export function App() {
                   className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
                 >
                   Pricing
-                </a>
-                <a
-                  href="#teams"
-                  className="text-[var(--ink-secondary)] transition-[color] duration-150 hover:text-[var(--ink-primary)]"
-                >
-                  Teams
                 </a>
                 <a
                   href={GITHUB_URL}
@@ -290,7 +283,7 @@ export function App() {
                       setHandleTouched(true);
                       if (!handleCheck.ok) return;
                     }
-                    setModalState({ open: true, instant: false, plan: "personal" });
+                    setModalState({ open: true, instant: false });
                   }}
                   className="mt-8"
                   noValidate
@@ -421,89 +414,52 @@ export function App() {
             </section>
 
             <section id="pricing" className="hairline-t py-12 sm:py-16">
-              <div className="max-w-[500px]">
+              <div className="max-w-[540px]">
                 <h2 className="text-[28px] leading-[1.18] font-semibold tracking-[-0.025em] text-[var(--ink-primary)] sm:text-[32px]">
                   Simple pricing.
                 </h2>
                 <p className="mt-2 text-[15px] leading-[1.55] text-[var(--ink-secondary)]">
-                  Flat monthly hosting, no token markup. You’re subscribed or you’re not.
+                  One price per server, no token markup. Start solo or spin up teams with isolated
+                  servers per team whenever you need them.
                 </p>
               </div>
 
-              <div className="mt-8 grid gap-4 md:grid-cols-[1.15fr_0.85fr]">
-                <div className="surface-card flex flex-col justify-between rounded-[14px] p-6 sm:p-7">
-                  <div>
-                    <div className="flex items-baseline justify-between gap-3">
-                      <span className="text-[14px] font-medium text-[var(--ink-secondary)]">
-                        Personal
-                      </span>
-                      <span className="font-mono text-[12px] text-[var(--ink-muted)]">
-                        1 server
-                      </span>
-                    </div>
-
-                    <div className="mt-3 flex items-baseline gap-1">
-                      <span className="text-[38px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
-                        $15
-                      </span>
-                      <span className="text-[14px] text-[var(--ink-muted)]">/mo</span>
-                    </div>
-
-                    <ul className="hairline-t mt-6 space-y-2.5 pt-5 text-[14px] text-[var(--ink-secondary)]">
-                      <li>
-                        Your own{" "}
-                        <span className="font-mono text-[13px] text-[var(--ink-primary)]">
-                          {previewHandle}.turbostart.dev
-                        </span>{" "}
-                        address
-                      </li>
-                      <li>Official T3 Code iOS, Android, and desktop apps</li>
-                      <li>Persistent disk with 300 ms rollback</li>
-                      <li>One-click restart and T3 updates</li>
-                    </ul>
+              <div className="surface-card mt-8 grid gap-6 rounded-[14px] p-6 sm:p-8 md:grid-cols-[0.95fr_1.05fr] md:items-center md:gap-10">
+                <div>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-[40px] leading-none font-semibold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
+                      $15
+                    </span>
+                    <span className="text-[14px] text-[var(--ink-muted)]">/mo per server</span>
                   </div>
+
+                  <p className="mt-3 max-w-[34ch] text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
+                    Cancel anytime. Add extra servers or create separate teams under the same
+                    account with no plan upgrade.
+                  </p>
 
                   <button
                     type="button"
-                    onClick={() => setModalState({ open: true, instant: false, plan: "personal" })}
-                    className="btn-primary mt-7 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px]"
+                    onClick={() => setModalState({ open: true, instant: false })}
+                    className="btn-primary mt-6 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[15px] sm:w-auto sm:px-5"
                   >
                     Reserve {previewHandle}.turbostart.dev
                   </button>
                 </div>
 
-                <div
-                  id="teams"
-                  className="surface-recessed-card flex flex-col justify-between rounded-[14px] p-6 sm:p-7"
-                >
-                  <div>
-                    <div className="flex items-baseline justify-between gap-3">
-                      <span className="text-[14px] font-medium text-[var(--ink-secondary)]">
-                        Teams
-                      </span>
-                      <span className="font-mono text-[12px] tabular-nums text-[var(--ink-muted)]">
-                        Up to 1,000+ servers
-                      </span>
-                    </div>
-
-                    <p className="mt-3 text-[24px] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-                      Per server
-                    </p>
-
-                    <p className="mt-3 text-[14px] leading-[1.55] text-[var(--ink-secondary)]">
-                      Give everyone at your company their own isolated T3 Code server under one
-                      bill, with your team’s skills preloaded.
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setModalState({ open: true, instant: false, plan: "business" })}
-                    className="btn-secondary mt-7 w-full cursor-pointer rounded-[10px] px-4 py-2.5 text-[14px]"
-                  >
-                    Set up a team
-                  </button>
-                </div>
+                <ul className="hairline-t space-y-2.5 pt-5 text-[14px] text-[var(--ink-secondary)] md:border-t-0 md:border-l md:border-[var(--border-subtle)] md:pt-0 md:pl-8">
+                  <li>
+                    Your own{" "}
+                    <span className="font-mono text-[13px] text-[var(--ink-primary)]">
+                      {previewHandle}.turbostart.dev
+                    </span>{" "}
+                    address
+                  </li>
+                  <li>Official T3&nbsp;Code iOS, Android, and desktop apps</li>
+                  <li>Spin up teams anytime with isolated VMs per team</li>
+                  <li>Persistent disk with 300 ms rollback</li>
+                  <li>One-click restart and self-managed updates</li>
+                </ul>
               </div>
 
               <p className="mt-6 text-[13px] text-[var(--ink-muted)]">
@@ -594,12 +550,11 @@ export function App() {
       </footer>
 
       <OnboardingModal
-        key={`${modalState.open}-${modalState.plan}-${typedHandle}-${checkoutEnabled}`}
+        key={`${modalState.open}-${typedHandle}-${checkoutEnabled}`}
         open={modalState.open}
         instant={modalState.instant}
         checkoutEnabled={checkoutEnabled}
         initialHandle={typedHandle}
-        initialPlan={modalState.plan}
         onClose={closeModal}
         onCompProvisionStarted={openOnboarding}
       />

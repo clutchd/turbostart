@@ -10,7 +10,6 @@ interface OnboardingModalProps {
   readonly instant: boolean;
   readonly checkoutEnabled: boolean;
   readonly initialHandle: string;
-  readonly initialPlan: "personal" | "business";
   readonly onClose: () => void;
   readonly onCompProvisionStarted: (input: { readonly id: string; readonly token: string }) => void;
 }
@@ -23,27 +22,22 @@ export function OnboardingModal({
   instant,
   checkoutEnabled,
   initialHandle,
-  initialPlan,
   onClose,
   onCompProvisionStarted,
 }: OnboardingModalProps) {
   const [handleInput, setHandleInput] = useState(initialHandle);
   const [handleTouched, setHandleTouched] = useState(false);
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
-  const [plan, setPlan] = useState<"personal" | "business">(initialPlan);
   const [email, setEmail] = useState("");
   const [emailError, setEmailError] = useState<string | null>(null);
   const [showPromoField, setShowPromoField] = useState(!checkoutEnabled);
   const [promoCode, setPromoCode] = useState("");
   const [promoError, setPromoError] = useState<string | null>(null);
-  const [teamSize, setTeamSize] = useState("10");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const panelRef = useRef<HTMLDivElement>(null);
   const handleInputRef = useRef<HTMLInputElement>(null);
-  const personalTabRef = useRef<HTMLButtonElement>(null);
-  const businessTabRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const backdropPressStartedRef = useRef(false);
 
@@ -111,13 +105,12 @@ export function OnboardingModal({
           : "Use 3 to 32 lowercase letters, numbers, or hyphens."
         : availabilityError;
   const handleError = handleTouched ? formattedHandleError : null;
-  const cleanHandle = check.ok ? check.handle : "clutchd";
   const hasPromoCode = promoCode.trim().length > 0;
 
-  function validateEmailValue(value: string, required: boolean): string | null {
+  function validateEmailValue(value: string): string | null {
     const trimmed = value.trim();
     if (trimmed.length === 0) {
-      return required ? "Enter your email so we can attach your server." : null;
+      return "Enter your email so we can attach your server.";
     }
     if (!trimmed.includes("@") || !trimmed.includes(".")) {
       return "Enter an email address with an @ symbol and domain.";
@@ -127,7 +120,7 @@ export function OnboardingModal({
 
   async function checkAvailabilityOnBlur() {
     setHandleTouched(true);
-    if (!check.ok || plan !== "personal") {
+    if (!check.ok) {
       setAvailabilityError(null);
       return;
     }
@@ -139,40 +132,13 @@ export function OnboardingModal({
     }
   }
 
-  function handlePlanKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    const next = plan === "personal" ? "business" : "personal";
-    setPlan(next);
-    setSubmitError(null);
-    (next === "personal" ? personalTabRef : businessTabRef).current?.focus();
-  }
-
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (submitting) return;
     setHandleTouched(true);
     setSubmitError(null);
 
-    if (plan === "business") {
-      const nextEmailError = validateEmailValue(email, false);
-      setEmailError(nextEmailError);
-      if (!check.ok || nextEmailError) return;
-
-      const subject = `turbostart for teams (${teamSize} servers)`;
-      const bodyLines = [
-        "Hi William,",
-        "",
-        "I want to set up hosted T3 Code servers for my team on turbostart:",
-        `- Organization prefix: ${cleanHandle}`,
-        `- Approximate servers: ${teamSize}`,
-        `- Email: ${email.trim() || "(replying from this address)"}`,
-      ];
-      window.location.href = `mailto:william@clutchd.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join("\n"))}`;
-      return;
-    }
-
-    const nextEmailError = validateEmailValue(email, true);
+    const nextEmailError = validateEmailValue(email);
     const nextPromoError =
       !checkoutEnabled && promoCode.trim().length === 0
         ? "Enter your invite code to spin up a server during private beta."
@@ -187,7 +153,6 @@ export function OnboardingModal({
         handle: check.handle,
         email: email.trim(),
         displayName: check.handle,
-        plan: "personal",
         promoCode: promoCode.trim() || undefined,
       });
 
@@ -238,14 +203,12 @@ export function OnboardingModal({
                 id="onboarding-title"
                 className="text-[18px] leading-[1.25] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]"
               >
-                {plan === "personal" ? "Start your server" : "Set up a team"}
+                Start your server
               </h2>
               <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
-                {plan === "personal"
-                  ? checkoutEnabled
-                    ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
-                    : "Private beta. Enter an invite code to start your T3\u00A0Code server."
-                  : "Tell us how many servers your company needs and we will set up your org."}
+                {checkoutEnabled
+                  ? "Pick your address and email. Your private T3\u00A0Code server spins up right after checkout."
+                  : "Private beta. Enter an invite code to start your T3\u00A0Code server."}
               </p>
             </div>
 
@@ -260,56 +223,12 @@ export function OnboardingModal({
           </div>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4" noValidate>
-            <div
-              role="tablist"
-              aria-label="Plan type"
-              onKeyDown={handlePlanKeyDown}
-              className="grid grid-cols-2 gap-1 rounded-[10px] bg-[var(--surface-recessed)] p-[3px]"
-            >
-              <button
-                ref={personalTabRef}
-                type="button"
-                role="tab"
-                tabIndex={plan === "personal" ? 0 : -1}
-                aria-selected={plan === "personal"}
-                onClick={() => {
-                  setPlan("personal");
-                  setSubmitError(null);
-                }}
-                className={`cursor-pointer rounded-[7px] px-3 py-2 text-[13px] font-medium ${
-                  plan === "personal"
-                    ? "tab-active"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                }`}
-              >
-                Personal ($15/mo)
-              </button>
-              <button
-                ref={businessTabRef}
-                type="button"
-                role="tab"
-                tabIndex={plan === "business" ? 0 : -1}
-                aria-selected={plan === "business"}
-                onClick={() => {
-                  setPlan("business");
-                  setSubmitError(null);
-                }}
-                className={`cursor-pointer rounded-[7px] px-3 py-2 text-[13px] font-medium ${
-                  plan === "business"
-                    ? "tab-active"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                }`}
-              >
-                Teams
-              </button>
-            </div>
-
             <div>
               <label
                 htmlFor="modal-handle"
                 className="block text-[13px] font-medium text-[var(--ink-primary)]"
               >
-                {plan === "personal" ? "Server address" : "Team prefix"}
+                Server address
               </label>
               <label
                 htmlFor="modal-handle"
@@ -370,9 +289,9 @@ export function OnboardingModal({
                 onChange={(e) => {
                   const next = e.target.value;
                   setEmail(next);
-                  if (emailError) setEmailError(validateEmailValue(next, plan === "personal"));
+                  if (emailError) setEmailError(validateEmailValue(next));
                 }}
-                onBlur={() => setEmailError(validateEmailValue(email, plan === "personal"))}
+                onBlur={() => setEmailError(validateEmailValue(email))}
                 placeholder="you@domain.com"
                 aria-invalid={emailError !== null}
                 className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
@@ -391,76 +310,54 @@ export function OnboardingModal({
               )}
             </div>
 
-            {plan === "personal" && (
-              <div>
-                {!showPromoField ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowPromoField(true)}
-                    className="cursor-pointer text-[13px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 transition-[color] duration-150 hover:text-[var(--ink-primary)]"
-                  >
-                    Have an invite code?
-                  </button>
-                ) : (
-                  <div>
-                    <label
-                      htmlFor="modal-promo"
-                      className="block text-[13px] font-medium text-[var(--ink-primary)]"
-                    >
-                      Invite code
-                    </label>
-                    <input
-                      id="modal-promo"
-                      type="text"
-                      value={promoCode}
-                      onChange={(e) => {
-                        setPromoCode(e.target.value.toUpperCase());
-                        if (promoError) setPromoError(null);
-                      }}
-                      spellCheck={false}
-                      autoComplete="off"
-                      data-lpignore="true"
-                      data-1p-ignore=""
-                      aria-invalid={promoError !== null}
-                      placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
-                      className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
-                    />
-                    {promoError && (
-                      <p
-                        role="alert"
-                        className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
-                        style={{ color: "var(--danger)" }}
-                      >
-                        <span aria-hidden="true" className="font-semibold">
-                          !
-                        </span>
-                        <span>{promoError}</span>
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {plan === "business" && (
-              <div>
-                <label
-                  htmlFor="modal-seats"
-                  className="block text-[13px] font-medium text-[var(--ink-primary)]"
+            <div>
+              {!showPromoField ? (
+                <button
+                  type="button"
+                  onClick={() => setShowPromoField(true)}
+                  className="cursor-pointer text-[13px] text-[var(--ink-muted)] underline decoration-[var(--border-strong)] underline-offset-4 transition-[color] duration-150 hover:text-[var(--ink-primary)]"
                 >
-                  Servers needed
-                </label>
-                <input
-                  id="modal-seats"
-                  type="number"
-                  min={2}
-                  max={1000}
-                  value={teamSize}
-                  onChange={(e) => setTeamSize(e.target.value)}
-                  className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base tabular-nums text-[var(--ink-primary)] pointer-fine:text-[14px]"
-                />
-              </div>
-            )}
+                  Have an invite code?
+                </button>
+              ) : (
+                <div>
+                  <label
+                    htmlFor="modal-promo"
+                    className="block text-[13px] font-medium text-[var(--ink-primary)]"
+                  >
+                    Invite code
+                  </label>
+                  <input
+                    id="modal-promo"
+                    type="text"
+                    value={promoCode}
+                    onChange={(e) => {
+                      setPromoCode(e.target.value.toUpperCase());
+                      if (promoError) setPromoError(null);
+                    }}
+                    spellCheck={false}
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore=""
+                    aria-invalid={promoError !== null}
+                    placeholder={checkoutEnabled ? "Optional 100% off code" : "Enter invite code"}
+                    className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2.5 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
+                  />
+                  {promoError && (
+                    <p
+                      role="alert"
+                      className="mt-1.5 flex items-start gap-1.5 text-[13px] leading-[1.4]"
+                      style={{ color: "var(--danger)" }}
+                    >
+                      <span aria-hidden="true" className="font-semibold">
+                        !
+                      </span>
+                      <span>{promoError}</span>
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
 
             {submitError && (
               <p
@@ -482,13 +379,11 @@ export function OnboardingModal({
                 ? hasPromoCode
                   ? "Starting your server…"
                   : "Opening checkout…"
-                : plan === "business"
-                  ? "Request team setup"
-                  : hasPromoCode || !checkoutEnabled
-                    ? check.ok
-                      ? `Spin up ${check.handle}.turbostart.dev`
-                      : "Spin up server"
-                    : "Continue to checkout"}
+                : hasPromoCode || !checkoutEnabled
+                  ? check.ok
+                    ? `Spin up ${check.handle}.turbostart.dev`
+                    : "Spin up server"
+                  : "Continue to checkout"}
             </button>
 
             <div className="hairline-t flex items-center justify-between pt-3.5 text-[13px] text-[var(--ink-muted)]">
