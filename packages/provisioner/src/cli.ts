@@ -5,7 +5,9 @@ import * as Layer from "effect/Layer";
 import QRCode from "qrcode";
 import {
   createPromoCode,
+  deprovisionHandle,
   getPoolStatus,
+  launchDrizzleStudio,
   listPromoCodes,
   runSignupBenchmark,
   warmPoolSprites,
@@ -35,10 +37,12 @@ Usage:
   bun run turbostart checkpoint --handle <slug> [--comment "before upgrade"]
   bun run turbostart snapshots  --handle <slug>
   bun run turbostart rollback   --handle <slug> --checkpoint <id>
-  bun run turbostart teardown   --handle <slug>
-  bun run turbostart pool       <status|warm> [--count 2] [--stage prod]
-  bun run turbostart promo      <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--stage prod]
-  bun run turbostart bench      [--stage prod] [--max-ms 10000] [--keep]
+  bun run turbostart teardown    --handle <slug>
+  bun run turbostart deprovision --handle <slug> [--stage prod]
+  bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
+  bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--stage prod]
+  bun run turbostart bench       [--stage prod] [--max-ms 10000] [--keep]
+  bun run turbostart db          studio [--stage prod] [--port 4983]
 
 Options:
   --org <slug>            Organization slug (defaults to handle; use a business org for multi-VM)
@@ -89,6 +93,7 @@ async function main() {
       "max-redemptions": { type: "string" },
       note: { type: "string" },
       "max-ms": { type: "string" },
+      port: { type: "string" },
       keep: { type: "boolean", default: false },
       "skills-repo": { type: "string" },
       "install-executor": { type: "boolean", default: false },
@@ -147,6 +152,27 @@ async function main() {
     }
     console.error(`Unknown promo subcommand: ${sub}`);
     process.exit(1);
+  }
+
+  if (command === "db") {
+    const sub = positionals[0] ?? "studio";
+    if (sub === "studio") {
+      const port = values.port ? Number.parseInt(values.port, 10) : 4983;
+      const exitCode = await launchDrizzleStudio({ stage: values.stage, port });
+      process.exit(exitCode);
+    }
+    console.error(`Unknown db subcommand: ${sub}`);
+    process.exit(1);
+  }
+
+  if (command === "deprovision") {
+    if (!values.handle) {
+      console.error("deprovision requires --handle <slug>");
+      process.exit(1);
+    }
+    const report = await deprovisionHandle({ handle: values.handle, stage: values.stage });
+    console.log(JSON.stringify(report, null, 2));
+    return;
   }
 
   if (command === "bench") {

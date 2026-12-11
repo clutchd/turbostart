@@ -1,7 +1,8 @@
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { routeKeyForHandle } from "@turbostart/core";
+import { routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
 import * as Effect from "effect/Effect";
 import { SpritesClient, SpritesClientLive } from "./sprites.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./t3.ts";
@@ -279,6 +280,104 @@ export async function createPromoCode(input: {
 export async function listPromoCodes(stage = "prod") {
   const env = resolveCfEnv(stage);
   return queryD1(env, "SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 50");
+}
+
+/**
+ * Completely deprovisions a handle across Fly.io Sprites, Cloudflare KV, and D1.
+ * Looks up every Sprite attached to the handle (including warm-pool sprites).
+ */
+export async function deprovisionHandle(input: {
+  readonly handle: string;
+  readonly stage: string;
+}) {
+  const env = resolveCfEnv(input.stage);
+  const handle = input.handle.trim().toLowerCase();
+
+  const [instanceRows, sessionRows, warmRows] = await Promise.all([
+    queryD1<{ readonly sprite_name: string }>(
+      env,
+      "SELECT sprite_name FROM instances WHERE handle = ?",
+      [handle],
+    ),
+    queryD1<{ readonly sprite_name: string | null }>(
+      env,
+      "SELECT sprite_name FROM onboarding_sessions WHERE handle = ?",
+      [handle],
+    ),
+    queryD1<{ readonly sprite_name: string }>(
+      env,
+      "SELECT sprite_name FROM warm_sprites WHERE claimed_by_handle = ?",
+      [handle],
+    ),
+  ]);
+
+  const spriteNames = Array.from(
+    new Set(
+      [
+        spriteNameForHandle(handle),
+        ...instanceRows.map((r) => r.sprite_name),
+        ...sessionRows.map((r) => r.sprite_name).filter((s): s is string => Boolean(s)),
+        ...warmRows.map((r) => r.sprite_name),
+      ].filter(Boolean),
+    ),
+  );
+
+  for (const spriteName of spriteNames) {
+    await Effect.runPromise(
+      SpritesClient.pipe(
+        Effect.flatMap((c) => c.deleteSprite(spriteName)),
+        Effect.provide(SpritesClientLive),
+      ),
+    );
+  }
+
+  await deleteKvKey(env, routeKeyForHandle(handle));
+  await queryD1(env, "DELETE FROM instances WHERE handle = ?", [handle]);
+  await queryD1(env, "DELETE FROM onboarding_sessions WHERE handle = ?", [handle]);
+  await queryD1(env, "DELETE FROM warm_sprites WHERE claimed_by_handle = ?", [handle]);
+  await queryD1(env, "DELETE FROM health_events WHERE instance_handle = ?", [handle]);
+  await queryD1(env, "DELETE FROM organizations WHERE slug = ?", [handle]);
+
+  return {
+    ok: true,
+    stage: input.stage,
+    handle,
+    deletedSprites: spriteNames,
+    clearedKvKey: routeKeyForHandle(handle),
+  };
+}
+
+/**
+ * Resolves the stage's Cloudflare D1 database ID and launches Drizzle Studio locally
+ * over `d1-http` using the existing `.env` Cloudflare credentials.
+ */
+export async function launchDrizzleStudio(input: {
+  readonly stage: string;
+  readonly port?: number;
+}): Promise<number> {
+  const env = resolveCfEnv(input.stage);
+  const databaseId = await resolveD1DatabaseId(env);
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+  const port = input.port ?? 4983;
+
+  console.log(
+    `Launching Drizzle Studio for ${input.stage} D1 (${databaseId}) on https://local.drizzle.studio (port ${port})...`,
+  );
+
+  return new Promise<number>((resolveExit, rejectExit) => {
+    const child = spawn("bunx", ["drizzle-kit", "studio", "--port", String(port)], {
+      cwd: repoRoot,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        CLOUDFLARE_ACCOUNT_ID: env.accountId,
+        CLOUDFLARE_API_TOKEN: env.apiToken,
+        TURBOSTART_D1_DATABASE_ID: databaseId,
+      },
+    });
+    child.on("error", rejectExit);
+    child.on("exit", (code) => resolveExit(code ?? 0));
+  });
 }
 
 export async function runSignupBenchmark(input: {

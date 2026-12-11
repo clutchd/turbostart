@@ -62,6 +62,13 @@ bun run turbostart promo list --stage prod
 
 # End-to-end signup -> ready -> live HTTPS 200 benchmark (auto-cleans up by default)
 bun run turbostart bench --stage prod --max-ms 10000
+
+# Completely wipe a handle across Fly Sprites, KV, and D1
+bun run turbostart deprovision --handle clutchd --stage prod
+
+# Open Drizzle Studio against live Cloudflare D1 (prod or staging)
+bun run db:studio
+bun run db:studio:staging
 ```
 
 ## License

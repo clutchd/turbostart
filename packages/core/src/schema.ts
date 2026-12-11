@@ -1,0 +1,177 @@
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+export const organizations = sqliteTable(
+  "organizations",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    kind: text("kind", { enum: ["personal", "business"] }).notNull(),
+    ownerEmail: text("owner_email").notNull(),
+    stripeCustomerId: text("stripe_customer_id"),
+    stripeSubscriptionId: text("stripe_subscription_id"),
+    subscriptionStatus: text("subscription_status", {
+      enum: ["inactive", "trialing", "active", "past_due", "canceled"],
+    })
+      .notNull()
+      .default("inactive"),
+    maxInstances: integer("max_instances"),
+    defaultMachineTier: text("default_machine_tier", {
+      enum: ["starter", "standard", "pro"],
+    })
+      .notNull()
+      .default("starter"),
+    defaultSkillsRepo: text("default_skills_repo"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [index("idx_organizations_stripe_customer").on(table.stripeCustomerId)],
+);
+
+export const members = sqliteTable(
+  "members",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    role: text("role", { enum: ["owner", "admin", "member"] }).notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [uniqueIndex("idx_members_org_email").on(table.orgId, table.email)],
+);
+
+export const instances = sqliteTable(
+  "instances",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    ownerEmail: text("owner_email").notNull(),
+    handle: text("handle").notNull().unique(),
+    displayName: text("display_name").notNull(),
+    provider: text("provider").notNull().default("fly-sprite"),
+    machineTier: text("machine_tier", {
+      enum: ["starter", "standard", "pro"],
+    })
+      .notNull()
+      .default("starter"),
+    spriteName: text("sprite_name").notNull().unique(),
+    spriteUrl: text("sprite_url").notNull(),
+    publicUrl: text("public_url").notNull(),
+    status: text("status", {
+      enum: ["provisioning", "running", "sleeping", "suspended", "error", "deleted"],
+    })
+      .notNull()
+      .default("provisioning"),
+    lastCheckpointId: text("last_checkpoint_id"),
+    t3Version: text("t3_version"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_instances_org_id").on(table.orgId),
+    index("idx_instances_status").on(table.status),
+  ],
+);
+
+export const healthEvents = sqliteTable(
+  "health_events",
+  {
+    id: text("id").primaryKey(),
+    instanceHandle: text("instance_handle").notNull(),
+    eventType: text("event_type", {
+      enum: [
+        "provision",
+        "health_check",
+        "wake",
+        "restart",
+        "update",
+        "checkpoint",
+        "rollback",
+        "proxy_error",
+        "teardown",
+      ],
+    }).notNull(),
+    statusCode: integer("status_code"),
+    latencyMs: integer("latency_ms"),
+    detail: text("detail"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("idx_health_events_handle_created").on(table.instanceHandle, table.createdAt)],
+);
+
+export const promoCodes = sqliteTable("promo_codes", {
+  code: text("code").primaryKey(),
+  percentOff: integer("percent_off").notNull(),
+  maxRedemptions: integer("max_redemptions"),
+  redeemedCount: integer("redeemed_count").notNull().default(0),
+  note: text("note"),
+  expiresAt: text("expires_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const onboardingSessions = sqliteTable(
+  "onboarding_sessions",
+  {
+    id: text("id").primaryKey(),
+    accessToken: text("access_token").notNull(),
+    handle: text("handle").notNull(),
+    displayName: text("display_name").notNull(),
+    ownerEmail: text("owner_email").notNull(),
+    orgSlug: text("org_slug").notNull(),
+    plan: text("plan").notNull().default("personal"),
+    promoCode: text("promo_code"),
+    stripeSessionId: text("stripe_session_id"),
+    status: text("status", {
+      enum: [
+        "awaiting_payment",
+        "creating_sprite",
+        "bootstrapping",
+        "starting_t3",
+        "ready",
+        "failed",
+      ],
+    }).notNull(),
+    spriteName: text("sprite_name"),
+    spriteUrl: text("sprite_url"),
+    baselineCheckpointId: text("baseline_checkpoint_id"),
+    t3Version: text("t3_version"),
+    pairUrl: text("pair_url"),
+    mobileAppLink: text("mobile_app_link"),
+    pairExpiresAt: text("pair_expires_at"),
+    errorDetail: text("error_detail"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_onboarding_handle").on(table.handle),
+    index("idx_onboarding_stripe_session").on(table.stripeSessionId),
+  ],
+);
+
+export const warmSprites = sqliteTable(
+  "warm_sprites",
+  {
+    spriteName: text("sprite_name").primaryKey(),
+    package: text("package").notNull().default("t3code"),
+    spriteUrl: text("sprite_url").notNull(),
+    t3Version: text("t3_version").notNull(),
+    baselineCheckpointId: text("baseline_checkpoint_id").notNull(),
+    status: text("status", { enum: ["ready", "claimed"] })
+      .notNull()
+      .default("ready"),
+    claimedByHandle: text("claimed_by_handle"),
+    createdAt: text("created_at").notNull(),
+    claimedAt: text("claimed_at"),
+  },
+  (table) => [index("idx_warm_sprites_status").on(table.package, table.status, table.createdAt)],
+);
+
+export type OrganizationRow = typeof organizations.$inferSelect;
+export type InstanceRow = typeof instances.$inferSelect;
+export type PromoCodeRow = typeof promoCodes.$inferSelect;
+export type OnboardingSessionDbRow = typeof onboardingSessions.$inferSelect;
+export type WarmSpriteDbRow = typeof warmSprites.$inferSelect;
