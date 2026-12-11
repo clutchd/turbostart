@@ -47,6 +47,39 @@ export const ControlPlaneDb = StageSettings.pipe(
 /** Auto-generated bearer token protecting internal control-plane endpoints. */
 export const RouterAdminSecret = Alchemy.makeRandom("RouterAdminSecret", { bytes: 32 });
 
+/** Native Cloudflare Workers `send_email` binding for transactional login & invite emails. */
+export const MailSender = Cloudflare.Email.SendEmail("MailSender");
+
+/**
+ * Onboards `mail.<baseDomain>` on Cloudflare Email Service (auto-provisions SPF, DKIM,
+ * and return-path DNS records on the Cloudflare zone). Enabled when `CLOUDFLARE_EMAIL_SENDING_ENABLED=1`
+ * and `CLOUDFLARE_API_TOKEN` includes `Zone -> Email Sending: Edit`.
+ */
+export const OptionalCloudflareEmailSending = Effect.gen(function* () {
+  const flag = yield* Config.withDefault(Config.String("CLOUDFLARE_EMAIL_SENDING_ENABLED"), "");
+  const enabled = flag === "1" || flag.toLowerCase() === "true";
+  if (!enabled) return undefined;
+
+  const { baseDomain, attachLiveDomains } = yield* StageSettings;
+  if (!attachLiveDomains) {
+    return { domain: `mail.${baseDomain}`, managedByThisStage: false as const };
+  }
+
+  const zone = yield* TurboStartZone;
+  const subdomain = yield* Cloudflare.Email.SendingSubdomain("MailSendingSubdomain", {
+    zoneId: zone.zoneId,
+    name: `mail.${baseDomain}`,
+    previewEnabled: false,
+  }).pipe(adopt(true), retain());
+
+  return {
+    domain: subdomain.name,
+    subdomainId: subdomain.subdomainId,
+    enabled: subdomain.enabled,
+    managedByThisStage: true as const,
+  };
+});
+
 /**
  * Proxied wildcard placeholder + Worker Route so every `https://<handle>.turbostart.dev`
  * hits the edge router with Cloudflare Universal SSL and full WebSocket support.
@@ -75,7 +108,7 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
   });
 
 /**
- * Simple v1 Stripe catalog: one Starter monthly plan ($15/mo) + webhook endpoint.
+ * Simple v1 Stripe catalog: one Starter monthly plan ($9/mo) + webhook endpoint.
  * Skipped cleanly until `STRIPE_API_KEY` is provided so Cloudflare-only deploys work immediately.
  */
 export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>) =>

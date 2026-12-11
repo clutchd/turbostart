@@ -29,24 +29,24 @@ bun run deploy -- --stage prod
 
 # Provision a hosted T3 Code instance (supports --dry-run)
 bun run turbostart provision \
-  --handle clutchd \
-  --name "Clutchd" \
-  --email william@clutchd.com \
-  --org clutchd \
+  --handle acme \
+  --name "Acme Inc" \
+  --email you@acme.com \
+  --org acme \
   --dry-run
 ```
 
 ## Self-service recovery & maintenance
 
 ```bash
-bun run turbostart health     --handle clutchd
-bun run turbostart restart    --handle clutchd
-bun run turbostart update     --handle clutchd
-bun run turbostart checkpoint --handle clutchd --comment "before risky change"
-bun run turbostart snapshots  --handle clutchd
-bun run turbostart rollback   --handle clutchd --checkpoint v1
-bun run turbostart pair       --handle clutchd
-bun run turbostart teardown   --handle clutchd
+bun run turbostart health     --handle acme
+bun run turbostart restart    --handle acme
+bun run turbostart update     --handle acme
+bun run turbostart checkpoint --handle acme --comment "before risky change"
+bun run turbostart snapshots  --handle acme
+bun run turbostart rollback   --handle acme --checkpoint v1
+bun run turbostart pair       --handle acme
+bun run turbostart teardown   --handle acme
 ```
 
 ## Operations CLI (warm pool, invite codes, latency benchmark)
@@ -64,10 +64,10 @@ bun run turbostart promo list --stage prod
 bun run turbostart bench --stage prod --max-ms 10000
 
 # Completely wipe a handle across Fly Sprites, KV, and D1
-bun run turbostart deprovision --handle clutchd --stage prod
+bun run turbostart deprovision --handle acme --stage prod
 
 # Mint a 6-digit passwordless login code for /dashboard directly from D1
-bun run turbostart auth code --email william@clutchd.com --stage prod
+bun run turbostart auth code --email you@acme.com --stage prod
 
 # Open Drizzle Studio against live Cloudflare D1 (prod or staging)
 bun run db:studio

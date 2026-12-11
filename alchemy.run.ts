@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import {
   ControlPlaneDb,
+  OptionalCloudflareEmailSending,
   OptionalStripeBilling,
   RouterAdminSecret,
   TenantRoutes,
@@ -19,8 +20,7 @@ export default Alchemy.Stack(
   {
     providers: Layer.mergeAll(Cloudflare.providers(), Fly.providers(), Stripe.providers()),
     // Dedicated remote Cloudflare state store so turbostart stays isolated from other
-    // projects in the Clutchd account (e.g. tryloro.com on older Alchemy state versions);
-    // `alchemy dev` keeps state local on disk and requires no cloud credentials.
+    // projects in the same Cloudflare account; `alchemy dev` keeps state local on disk.
     state: Layer.unwrap(
       Effect.map(Alchemy.ALCHEMY_DEV, (dev) =>
         dev ? Alchemy.localState() : Cloudflare.state({ workerName: "turbostart-state-store" }),
@@ -51,6 +51,9 @@ export default Alchemy.Stack(
     // Attach *.turbostart.dev wildcard DNS + Worker route in production.
     const wildcard = attachLiveDomains ? yield* WildcardEdgeRouting(router.workerName) : undefined;
 
+    // Onboard native Cloudflare Email Sending subdomain (mail.turbostart.dev) when enabled.
+    const emailSending = yield* OptionalCloudflareEmailSending;
+
     // Provision Stripe Starter product, monthly price, and webhook when a stage-appropriate STRIPE_API_KEY is set.
     const webhookBaseUrl = attachLiveDomains ? `https://${apiHost}` : router.url;
     const stripe = yield* OptionalStripeBilling(webhookBaseUrl);
@@ -69,6 +72,17 @@ export default Alchemy.Stack(
             zoneId: wildcard.zone.zoneId,
             wildcardPattern: wildcard.route.pattern,
             wildcardDnsRecordId: wildcard.dnsRecord.recordId,
+          }
+        : {}),
+      ...(emailSending
+        ? {
+            emailSendingDomain: emailSending.domain,
+            ...(emailSending.managedByThisStage
+              ? {
+                  emailSendingSubdomainId: emailSending.subdomainId,
+                  emailSendingEnabled: emailSending.enabled,
+                }
+              : {}),
           }
         : {}),
       ...(stripe

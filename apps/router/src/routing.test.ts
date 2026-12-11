@@ -153,7 +153,7 @@ describe("control API auth & routes", () => {
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          orgSlug: "city-mechanical",
+          orgSlug: "acme",
           spriteName: "ts-jake",
           spriteUrl: "https://ts-jake.sprites.app",
         }),
@@ -207,7 +207,7 @@ describe("control API auth & routes", () => {
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          code: "CLUTCHD-FOUNDER",
+          code: "TEST-FOUNDER",
           percentOff: 100,
           maxRedemptions: 1,
           note: "Founder test",
@@ -222,9 +222,9 @@ describe("control API auth & routes", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          handle: "clutchd",
-          email: "william@clutchd.com",
-          promoCode: "clutchd-founder",
+          handle: "acme-box",
+          email: "owner@acme.example",
+          promoCode: "test-founder",
           returnOrigin: "https://turbostart.dev",
         }),
       }),
@@ -244,9 +244,9 @@ describe("control API auth & routes", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          handle: "clutchd2",
-          email: "william@clutchd.com",
-          promoCode: "CLUTCHD-FOUNDER",
+          handle: "acme-box2",
+          email: "other@acme.example",
+          promoCode: "TEST-FOUNDER",
           returnOrigin: "https://turbostart.dev",
         }),
       }),
@@ -395,13 +395,13 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
     };
 
-    const { code } = await createLoginCodeRecord(d1, "william@clutchd.com");
+    const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
 
     const badVerify = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/auth/verify-code", {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "william@clutchd.com", code: "000000" }),
+        body: JSON.stringify({ email: "owner@acme.example", code: "000000" }),
       }),
       deps,
     );
@@ -411,7 +411,7 @@ describe("control API auth & routes", () => {
       new Request("https://api.turbostart.dev/api/auth/verify-code", {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "william@clutchd.com", code }),
+        body: JSON.stringify({ email: "owner@acme.example", code }),
       }),
       deps,
     );
@@ -431,7 +431,7 @@ describe("control API auth & routes", () => {
       readonly account: { readonly email: string };
       readonly teams: ReadonlyArray<{ readonly slug: string }>;
     };
-    expect(dash.account.email).toBe("william@clutchd.com");
+    expect(dash.account.email).toBe("owner@acme.example");
     expect(dash.teams.length).toBe(1);
 
     const teamRes = await handleControlRequest(
@@ -442,7 +442,7 @@ describe("control API auth & routes", () => {
           cookie: cookiePair,
           origin: "https://turbostart.dev",
         },
-        body: JSON.stringify({ name: "City Mechanical" }),
+        body: JSON.stringify({ name: "Acme Inc" }),
       }),
       deps,
     );
@@ -457,7 +457,7 @@ describe("control API auth & routes", () => {
       )
     ).json()) as { readonly teams: ReadonlyArray<{ readonly name: string }> };
     expect(dashAfter.teams.length).toBe(2);
-    expect(dashAfter.teams.some((t) => t.name === "City Mechanical")).toBe(true);
+    expect(dashAfter.teams.some((t) => t.name === "Acme Inc")).toBe(true);
 
     // Security regression: unauthenticated signup must NEVER issue a session cookie or attach to an existing email.
     sqlite.exec(
@@ -471,7 +471,7 @@ describe("control API auth & routes", () => {
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
         body: JSON.stringify({
           handle: "evil-box",
-          email: "william@clutchd.com",
+          email: "owner@acme.example",
           promoCode: "TEST-SEC",
         }),
       }),
@@ -608,12 +608,12 @@ describe("control API auth & routes", () => {
       },
     };
 
-    const { code } = await createLoginCodeRecord(d1, "admin@citymech.com");
+    const { code } = await createLoginCodeRecord(d1, "admin@acme.example");
     const verifyRes = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/auth/verify-code", {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "admin@citymech.com", code }),
+        body: JSON.stringify({ email: "admin@acme.example", code }),
       }),
       deps,
     );
@@ -627,7 +627,7 @@ describe("control API auth & routes", () => {
           cookie: cookiePair,
           origin: "https://turbostart.dev",
         },
-        body: JSON.stringify({ name: "City Mechanical" }),
+        body: JSON.stringify({ name: "Acme Inc" }),
       }),
       deps,
     );
@@ -650,7 +650,7 @@ describe("control API auth & routes", () => {
         },
         body: JSON.stringify({
           handle: "alex-box",
-          assigneeEmail: "alex@citymech.com",
+          assigneeEmail: "alex@acme.example",
           promoCode: "TEAM-COMP",
         }),
       }),
@@ -661,17 +661,17 @@ describe("control API auth & routes", () => {
       readonly assigneeEmail: string;
       readonly shareText: string;
     };
-    expect(assignPayload.assigneeEmail).toBe("alex@citymech.com");
+    expect(assignPayload.assigneeEmail).toBe("alex@acme.example");
     expect(assignPayload.shareText).toContain("https://alex-box.turbostart.dev");
     const memberRow = sqlite
       .query("SELECT role FROM members WHERE org_id = ? AND email = ?")
-      .get(team.id, "alex@citymech.com") as { readonly role: string } | null;
+      .get(team.id, "alex@acme.example") as { readonly role: string } | null;
     expect(memberRow?.role).toBe("member");
 
     // Seed a live instance and verify Prometheus metrics + spin-down deletion.
     sqlite.exec(
       `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
-       VALUES ('inst-1', '${team.id}', 'alex@citymech.com', 'alex-box', 'alex-box', 'fly-sprite-v2', 'starter', 'ts-alex-box', 'https://ts-alex-box.sprites.app', 'https://alex-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
+       VALUES ('inst-1', '${team.id}', 'alex@acme.example', 'alex-box', 'alex-box', 'fly-sprite-v2', 'starter', 'ts-alex-box', 'https://ts-alex-box.sprites.app', 'https://alex-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
     );
 
     const unauthMetrics = await handleControlRequest(
@@ -721,12 +721,12 @@ describe("control API auth & routes", () => {
     );
     expect(policyOff.status).toBe(200);
 
-    const { code: alexCode } = await createLoginCodeRecord(d1, "alex@citymech.com");
+    const { code: alexCode } = await createLoginCodeRecord(d1, "alex@acme.example");
     const alexVerify = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/auth/verify-code", {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "alex@citymech.com", code: alexCode }),
+        body: JSON.stringify({ email: "alex@acme.example", code: alexCode }),
       }),
       deps,
     );
@@ -774,5 +774,76 @@ describe("control API auth & routes", () => {
       deps,
     );
     expect(allowedMemberProvision.status).toBe(201);
+  });
+
+  test("delivers passwordless login codes through native Cloudflare Email Service binding", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    for (const file of ["0001_initial.sql", "0004_accounts_and_sprites2.sql"]) {
+      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
+    }
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
+      },
+    } as unknown as cf.D1Database;
+
+    const sent: Array<Record<string, unknown>> = [];
+    const sendEmailBinding = {
+      send: async (message: Record<string, unknown>) => {
+        sent.push(message);
+        return { messageId: "msg_test_1" };
+      },
+    } as unknown as cf.SendEmail;
+
+    const deps = {
+      kv: {
+        get: async () => null,
+        put: async () => undefined,
+        delete: async () => undefined,
+      } as unknown as cf.KVNamespace,
+      db: d1,
+      adminToken: "admin-secret",
+      sendEmailBinding,
+      emailSendingDomain: "mail.turbostart.dev",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+    };
+
+    const meRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/me", {
+        headers: { origin: "https://turbostart.dev" },
+      }),
+      deps,
+    );
+    expect(meRes.status).toBe(200);
+    expect(
+      ((await meRes.json()) as { emailDeliveryConfigured: boolean }).emailDeliveryConfigured,
+    ).toBe(true);
+
+    const codeRes = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/auth/request-code", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+        body: JSON.stringify({ email: "alex@acme.example" }),
+      }),
+      deps,
+    );
+    expect(codeRes.status).toBe(200);
+    expect(sent.length).toBe(1);
+    expect(sent[0]?.from).toEqual({ name: "turbostart", email: "login@mail.turbostart.dev" });
+    expect(sent[0]?.to).toBe("alex@acme.example");
+    expect(String(sent[0]?.text)).toMatch(/\b\d{6}\b/);
   });
 });

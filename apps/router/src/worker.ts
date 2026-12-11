@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { handleControlRequest } from "./control-api.ts";
-import { ControlPlaneDb, RouterAdminSecret, TenantRoutes } from "./infra/resources.ts";
+import { ControlPlaneDb, MailSender, RouterAdminSecret, TenantRoutes } from "./infra/resources.ts";
 import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
 import {
   buildUpstreamRequest,
@@ -46,12 +46,17 @@ export const layer = Router.make(
     const { stage, production, baseDomain } = yield* StageSettings;
     const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
     const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
+    const mailClient = yield* Cloudflare.Email.Send(yield* MailSender);
     const randomAdminSecret = yield* RouterAdminSecret;
     const adminSecret = yield* randomAdminSecret;
     const stripeWebhookSecret = yield* Config.option(Config.Redacted("STRIPE_WEBHOOK_SECRET"));
     const flyApiTokenConfig = yield* Config.option(Config.Redacted("FLY_API_TOKEN"));
     const sprites2ApiTokenConfig = yield* Config.option(Config.Redacted("SPRITES2_API_TOKEN"));
     const resendApiKeyConfig = yield* Config.option(Config.Redacted("RESEND_API_KEY"));
+    const emailSendingFlag = yield* Config.withDefault(
+      Config.String("CLOUDFLARE_EMAIL_SENDING_ENABLED"),
+      "",
+    );
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
     const rawStripeApiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
     const stripePriceIdConfig = yield* Config.option(Config.String("STRIPE_PRICE_ID"));
@@ -62,6 +67,9 @@ export const layer = Router.make(
         const execCtx = yield* Cloudflare.Workers.WorkerExecutionContext;
         const kv = yield* routesKv.raw;
         const db = yield* controlDb.raw;
+        const rawMailSender = yield* mailClient.raw;
+        const cfEmailEnabled =
+          emailSendingFlag === "1" || emailSendingFlag.toLowerCase() === "true";
         const adminToken = Redacted.value(yield* adminSecret);
         const webhookSecret = Option.isSome(stripeWebhookSecret)
           ? Redacted.value(stripeWebhookSecret.value)
@@ -108,6 +116,8 @@ export const layer = Router.make(
               stripePriceId,
               flyApiToken,
               sprites2ApiToken,
+              sendEmailBinding: cfEmailEnabled ? rawMailSender : undefined,
+              emailSendingDomain: cfEmailEnabled ? `mail.${baseDomain}` : undefined,
               resendApiKey,
               flyOrg,
               stage,
@@ -207,7 +217,11 @@ export const layer = Router.make(
     };
   }).pipe(
     Effect.provide(
-      Layer.mergeAll(Cloudflare.KV.ReadWriteNamespaceBinding, Cloudflare.D1.QueryDatabaseBinding),
+      Layer.mergeAll(
+        Cloudflare.KV.ReadWriteNamespaceBinding,
+        Cloudflare.D1.QueryDatabaseBinding,
+        Cloudflare.Email.SendBinding,
+      ),
     ),
   ),
 );

@@ -49,26 +49,26 @@ describe("turbostart Fly Sprites provisioner", () => {
 
     const result = await Effect.runPromise(
       provisionInstance({
-        handle: "Jake_Ops",
-        displayName: "Jake Ops",
-        userEmail: "jake@citymechanical.com",
-        orgSlug: "city-mechanical",
+        handle: "Alex_Ops",
+        displayName: "Alex Ops",
+        userEmail: "alex@acme.example",
+        orgSlug: "acme",
         requestT3Connect: true,
       }).pipe(Effect.provide(Layer.mergeAll(SpritesClientDryRun, spyRouter))),
     );
 
-    expect(result.handle).toBe("jake-ops");
-    expect(result.orgSlug).toBe("city-mechanical");
-    expect(result.spriteName).toBe("ts-jake-ops");
-    expect(result.publicUrl).toBe("https://jake-ops.turbostart.dev");
+    expect(result.handle).toBe("alex-ops");
+    expect(result.orgSlug).toBe("acme");
+    expect(result.spriteName).toBe("ts-alex-ops");
+    expect(result.publicUrl).toBe("https://alex-ops.turbostart.dev");
     expect(result.baselineCheckpointId).toBe("v1-dryrun");
     expect(result.pairing.mobileAppLink).toStartWith("t3code://pair?pairingUrl=");
     expect(result.t3Connect?.code).toBe("DRY-1234");
     expect(recordedRoutes).toEqual([
       {
-        handle: "jake-ops",
-        orgSlug: "city-mechanical",
-        spriteUrl: "https://ts-jake-ops-dryrun.sprites.app",
+        handle: "alex-ops",
+        orgSlug: "acme",
+        spriteUrl: "https://ts-alex-ops-dryrun.sprites.app",
       },
     ]);
     expect(recordedEvents).toContain("provision");

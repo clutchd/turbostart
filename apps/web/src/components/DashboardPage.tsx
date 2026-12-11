@@ -1461,7 +1461,7 @@ export function DashboardPage({
                       type="email"
                       value={memberEmailInput}
                       onChange={(e) => setMemberEmailInput(e.target.value)}
-                      placeholder="josh@company.com"
+                      placeholder="alex@acme.com"
                       className="field-input mt-1 w-full rounded-[8px] bg-[var(--surface-recessed)] px-3 py-1.5 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[13px]"
                     />
                   </div>
@@ -1775,7 +1775,7 @@ export function DashboardPage({
                         }
                         if (serverCreateError) setServerCreateError(null);
                       }}
-                      placeholder="josh@company.com"
+                      placeholder="alex@acme.com"
                       className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                     />
                     {otherMembers.length > 0 && (
@@ -1826,7 +1826,7 @@ export function DashboardPage({
                       }}
                       spellCheck={false}
                       autoComplete="off"
-                      placeholder={newServerMode === "teammate" ? "josh" : "ops-box"}
+                      placeholder={newServerMode === "teammate" ? "alex" : "ops-box"}
                       className="min-w-0 flex-1 bg-transparent py-2 font-mono text-base font-medium text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                     />
                     <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
@@ -1851,7 +1851,11 @@ export function DashboardPage({
                     onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
                     spellCheck={false}
                     autoComplete="off"
-                    placeholder="CLUTCHD-FOUNDER"
+                    placeholder={
+                      data.checkoutEnabled || activeTeam.hasStripeSubscription
+                        ? "Optional invite code"
+                        : "Enter invite code"
+                    }
                     className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 font-mono text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                   />
                 </div>
@@ -1940,7 +1944,7 @@ export function DashboardPage({
                     setNewTeamName(e.target.value);
                     if (teamError) setTeamError(null);
                   }}
-                  placeholder="City Mechanical"
+                  placeholder="Acme Inc"
                   className="field-input mt-1.5 w-full rounded-[10px] bg-[var(--surface-recessed)] px-3 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]/60 pointer-fine:text-[14px]"
                 />
               </div>

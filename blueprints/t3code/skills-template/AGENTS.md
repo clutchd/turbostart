@@ -1,6 +1,6 @@
 # Company Agent Instructions (Template)
 
-Drop this folder into a private repo (e.g., `github.com/city-mechanical/agent-skills`) and pass its URL via `DEFAULT_SKILLS_REPO` (or `--skills-repo`) when provisioning a user's T3 Code server.
+Drop this folder into a private repo (e.g., `github.com/acme/agent-skills`) and pass its URL via `DEFAULT_SKILLS_REPO` (or `--skills-repo`) when provisioning a user's T3 Code server.
 
 ## Guidelines for this workspace
 

@@ -2,12 +2,14 @@ import type * as cf from "@cloudflare/workers-types";
 import { normalizeHandle, routeKeyForHandle, validateHandle } from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import {
+  type EmailTransport,
   buildClearSessionCookie,
   buildSessionCookie,
   buildTeamInviteMessage,
   buildTeammateShareMessage,
   createLoginCodeRecord,
   ensureAccountForEmail,
+  isEmailTransportConfigured,
   normalizeEmail,
   resolveAuthenticatedAccount,
   revokeAccountSession,
@@ -36,9 +38,19 @@ import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
 import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 
 export interface DashboardDeps extends OnboardingDeps {
+  readonly sendEmailBinding?: cf.SendEmail;
+  readonly emailSendingDomain?: string;
   readonly resendApiKey?: string;
   readonly stage: string;
   readonly scheduleBackground?: (task: Promise<unknown>) => void;
+}
+
+function getEmailTransport(deps: DashboardDeps): EmailTransport {
+  return {
+    sendEmailBinding: deps.sendEmailBinding,
+    sendingDomain: deps.emailSendingDomain,
+    resendApiKey: deps.resendApiKey,
+  };
 }
 
 const RequestCodePayload = Schema.Struct({
@@ -350,7 +362,7 @@ export async function handleDashboardRequest(
     const account = await resolveAuthenticatedAccount(request, deps.db);
     return jsonWithCors(request, deps.baseDomain, {
       account: account ? { id: account.id, email: account.email } : null,
-      emailDeliveryConfigured: Boolean(deps.resendApiKey?.trim()),
+      emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
     });
   }
 
@@ -364,14 +376,15 @@ export async function handleDashboardRequest(
     }
 
     const { code, expiresAt } = await createLoginCodeRecord(deps.db, email);
+    const transport = getEmailTransport(deps);
 
-    if (!deps.resendApiKey || deps.resendApiKey.trim().length === 0) {
+    if (!isEmailTransportConfigured(transport)) {
       return jsonWithCors(
         request,
         deps.baseDomain,
         {
           error:
-            "Email delivery is not configured on this environment yet. Use `bun run turbostart auth code` or configure RESEND_API_KEY.",
+            "Email delivery is not enabled yet. Enable Cloudflare Email Sending via Alchemy or run `bun run turbostart auth code`.",
         },
         503,
       );
@@ -379,7 +392,7 @@ export async function handleDashboardRequest(
 
     try {
       await sendLoginCodeEmail({
-        resendApiKey: deps.resendApiKey,
+        transport,
         toEmail: email,
         code,
         baseDomain: deps.baseDomain,
@@ -575,7 +588,7 @@ export async function handleDashboardRequest(
     return jsonWithCors(request, deps.baseDomain, {
       account: { id: account.id, email: account.email },
       checkoutEnabled: Boolean(deps.stripeApiKey),
-      emailDeliveryConfigured: Boolean(deps.resendApiKey?.trim()),
+      emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
       spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
       teams: hydratedTeams,
     });
@@ -781,10 +794,11 @@ export async function handleDashboardRequest(
       baseDomain: deps.baseDomain,
     });
 
+    const transport = getEmailTransport(deps);
     let emailed = false;
-    if (deps.resendApiKey?.trim() && email !== account.email) {
+    if (isEmailTransportConfigured(transport) && email !== account.email) {
       await sendTeamMemberInviteEmail({
-        resendApiKey: deps.resendApiKey,
+        transport,
         toEmail: email,
         invitedByEmail: account.email,
         teamName: team.name,
@@ -1072,15 +1086,13 @@ export async function handleDashboardRequest(
     const publicUrl = `https://${check.handle}.${deps.baseDomain}`;
 
     if (isImmediate) {
+      const transport = getEmailTransport(deps);
+      const emailReady = isEmailTransportConfigured(transport);
       const runAndNotify = async () => {
         const finished = await runFullProvisioning(id, deps);
-        if (
-          targetOwnerEmail !== account.email &&
-          deps.resendApiKey?.trim() &&
-          finished.status === "ready"
-        ) {
+        if (targetOwnerEmail !== account.email && emailReady && finished.status === "ready") {
           await sendTeammateOnboardingEmail({
-            resendApiKey: deps.resendApiKey,
+            transport,
             toEmail: targetOwnerEmail,
             invitedByEmail: account.email,
             teamName: team.name,
@@ -1118,9 +1130,7 @@ export async function handleDashboardRequest(
           accessToken,
           onboardingUrl,
           assigneeEmail: targetOwnerEmail,
-          inviteEmailQueued: Boolean(
-            targetOwnerEmail !== account.email && deps.resendApiKey?.trim(),
-          ),
+          inviteEmailQueued: Boolean(targetOwnerEmail !== account.email && emailReady),
           ...(proration ? { proration } : {}),
           ...(shareText ? { shareText } : {}),
         },
@@ -1414,10 +1424,11 @@ export async function handleDashboardRequest(
           baseDomain: deps.baseDomain,
         });
 
+        const transport = getEmailTransport(deps);
         let emailed = false;
-        if (deps.resendApiKey?.trim()) {
+        if (isEmailTransportConfigured(transport)) {
           await sendTeammateOnboardingEmail({
-            resendApiKey: deps.resendApiKey,
+            transport,
             toEmail: recipientEmail,
             invitedByEmail: account.email,
             teamName,

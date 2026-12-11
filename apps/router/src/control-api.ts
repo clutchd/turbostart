@@ -37,6 +37,8 @@ export interface ControlPlaneDeps {
   readonly stripePriceId?: string;
   readonly flyApiToken?: string;
   readonly sprites2ApiToken?: string;
+  readonly sendEmailBinding?: cf.SendEmail;
+  readonly emailSendingDomain?: string;
   readonly resendApiKey?: string;
   readonly flyOrg?: string;
   readonly stage: string;
@@ -398,6 +400,8 @@ export const handleControlRequest = async (
     baseDomain: deps.baseDomain,
     flyApiToken: deps.flyApiToken,
     sprites2ApiToken: deps.sprites2ApiToken,
+    sendEmailBinding: deps.sendEmailBinding,
+    emailSendingDomain: deps.emailSendingDomain,
     resendApiKey: deps.resendApiKey,
     flyOrg: deps.flyOrg ?? "turbostart",
     stripeApiKey: deps.stripeApiKey,

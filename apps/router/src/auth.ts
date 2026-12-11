@@ -271,39 +271,90 @@ export async function verifyLoginCode(
   return { ok: true, account, token };
 }
 
+export interface EmailTransport {
+  readonly sendEmailBinding?: cf.SendEmail;
+  readonly sendingDomain?: string;
+  readonly resendApiKey?: string;
+}
+
+export function isEmailTransportConfigured(transport: EmailTransport): boolean {
+  return Boolean(
+    (transport.sendEmailBinding && transport.sendingDomain) || transport.resendApiKey?.trim(),
+  );
+}
+
+async function deliverEmail(
+  transport: EmailTransport,
+  input: {
+    readonly fromLocal: string;
+    readonly baseDomain: string;
+    readonly toEmail: string;
+    readonly subject: string;
+    readonly text: string;
+    readonly html: string;
+  },
+): Promise<void> {
+  if (transport.sendEmailBinding && transport.sendingDomain) {
+    await transport.sendEmailBinding.send({
+      from: {
+        name: "turbostart",
+        email: `${input.fromLocal}@${transport.sendingDomain}`,
+      },
+      to: input.toEmail,
+      subject: input.subject,
+      text: input.text,
+      html: input.html,
+    });
+    return;
+  }
+
+  if (!transport.resendApiKey?.trim()) {
+    throw new Error("Email delivery is not configured.");
+  }
+
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${transport.resendApiKey.trim()}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      from: `turbostart <${input.fromLocal}@${input.baseDomain}>`,
+      to: [input.toEmail],
+      subject: input.subject,
+      text: input.text,
+      html: input.html,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Email delivery failed (${res.status}): ${body.slice(0, 200)}`);
+  }
+}
+
 export async function sendLoginCodeEmail(input: {
-  readonly resendApiKey: string;
+  readonly transport: EmailTransport;
   readonly toEmail: string;
   readonly code: string;
   readonly baseDomain: string;
 }): Promise<void> {
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${input.resendApiKey.trim()}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      from: `turbostart <login@${input.baseDomain}>`,
-      to: [input.toEmail],
-      subject: `Your turbostart sign-in code: ${input.code}`,
-      text: [
-        `Your turbostart sign-in code is: ${input.code}`,
-        "",
-        "It expires in 10 minutes. If you did not request this code, you can safely ignore this email.",
-      ].join("\n"),
-      html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#111;">
+  await deliverEmail(input.transport, {
+    fromLocal: "login",
+    baseDomain: input.baseDomain,
+    toEmail: input.toEmail,
+    subject: `Your turbostart sign-in code: ${input.code}`,
+    text: [
+      `Your turbostart sign-in code is: ${input.code}`,
+      "",
+      "It expires in 10 minutes. If you did not request this code, you can safely ignore this email.",
+    ].join("\n"),
+    html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#111;">
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
   <p style="font-size:15px;line-height:1.5;margin:0 0 16px;">Enter this code to sign in to your turbostart dashboard:</p>
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:600;letter-spacing:0.18em;background:#f4f4f2;padding:14px 18px;border-radius:10px;text-align:center;margin:0 0 16px;">${input.code}</p>
   <p style="font-size:13px;color:#666;margin:0;">This code expires in 10 minutes.</p>
 </div>`,
-    }),
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Resend delivery failed (${res.status}): ${body.slice(0, 200)}`);
-  }
 }
 
 export function buildTeammateShareMessage(input: {
@@ -332,7 +383,7 @@ export function buildTeammateShareMessage(input: {
 }
 
 export async function sendTeammateOnboardingEmail(input: {
-  readonly resendApiKey: string;
+  readonly transport: EmailTransport;
   readonly toEmail: string;
   readonly invitedByEmail: string;
   readonly teamName: string;
@@ -352,18 +403,13 @@ export async function sendTeammateOnboardingEmail(input: {
     baseDomain: input.baseDomain,
   });
 
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${input.resendApiKey.trim()}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      from: `turbostart <onboarding@${input.baseDomain}>`,
-      to: [input.toEmail],
-      subject: `Your T3 Code server (${input.handle}.${input.baseDomain}) is ready`,
-      text,
-      html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
+  await deliverEmail(input.transport, {
+    fromLocal: "onboarding",
+    baseDomain: input.baseDomain,
+    toEmail: input.toEmail,
+    subject: `Your T3 Code server (${input.handle}.${input.baseDomain}) is ready`,
+    text,
+    html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
   <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">Your private T3 Code server is ready.</h2>
   <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
@@ -379,12 +425,7 @@ export async function sendTeammateOnboardingEmail(input: {
   </ol>
   <p style="font-size:12px;color:#777;margin:0;">Direct pairing links expire after 30 minutes. You can mint a new one anytime from your dashboard.</p>
 </div>`,
-    }),
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Resend onboarding delivery failed (${res.status}): ${body.slice(0, 200)}`);
-  }
 }
 
 export function buildTeamInviteMessage(input: {
@@ -403,7 +444,7 @@ export function buildTeamInviteMessage(input: {
 }
 
 export async function sendTeamMemberInviteEmail(input: {
-  readonly resendApiKey: string;
+  readonly transport: EmailTransport;
   readonly toEmail: string;
   readonly invitedByEmail: string;
   readonly teamName: string;
@@ -417,18 +458,13 @@ export async function sendTeamMemberInviteEmail(input: {
     baseDomain: input.baseDomain,
   });
 
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${input.resendApiKey.trim()}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      from: `turbostart <onboarding@${input.baseDomain}>`,
-      to: [input.toEmail],
-      subject: `${input.invitedByEmail} added you to ${input.teamName} on turbostart`,
-      text,
-      html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
+  await deliverEmail(input.transport, {
+    fromLocal: "onboarding",
+    baseDomain: input.baseDomain,
+    toEmail: input.toEmail,
+    subject: `${input.invitedByEmail} added you to ${input.teamName} on turbostart`,
+    text,
+    html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
   <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">You're on the ${input.teamName} team.</h2>
   <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
@@ -442,10 +478,5 @@ export async function sendTeamMemberInviteEmail(input: {
     <a href="${loginUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:9px;">Sign in to dashboard</a>
   </p>
 </div>`,
-    }),
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Resend team invite failed (${res.status}): ${body.slice(0, 200)}`);
-  }
 }
