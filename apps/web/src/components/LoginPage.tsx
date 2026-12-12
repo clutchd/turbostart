@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   type AccountInfo,
+  InvalidEmailCodeError,
   prefetchDashboard,
   requestEmailLoginCode,
   verifyEmailLoginCode,
@@ -25,12 +26,12 @@ export function LoginPage({
   const [step, setStep] = useState<"email" | "code">("email");
   const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState("");
+  const codeField = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  async function handleRequestCode(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function sendCode() {
     if (busy) return;
     const trimmed = email.trim();
     if (!trimmed.includes("@") || !trimmed.includes(".")) {
@@ -43,8 +44,10 @@ export function LoginPage({
     setNotice(null);
     try {
       await requestEmailLoginCode(trimmed);
+      setCode("");
       setStep("code");
-      setNotice(`We sent a 6-digit code to ${trimmed}.`);
+      setNotice(`We sent ${step === "code" ? "a new" : "a"} 6-digit code to ${trimmed}.`);
+      codeField.current?.focus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not send sign-in code.");
     } finally {
@@ -56,23 +59,27 @@ export function LoginPage({
     e.preventDefault();
     if (busy) return;
     const trimmedEmail = email.trim();
-    const cleanedCode = code.replace(/\s+/g, "");
     if (!trimmedEmail.includes("@") || !trimmedEmail.includes(".")) {
       setError("Enter a valid email address.");
       return;
     }
-    if (!/^\d{6}$/.test(cleanedCode)) {
+    if (code.length !== 6) {
       setError("Enter the 6-digit sign-in code.");
+      codeField.current?.focus();
       return;
     }
 
     setBusy(true);
     setError(null);
     try {
-      const account = await verifyEmailLoginCode(trimmedEmail, cleanedCode);
+      const account = await verifyEmailLoginCode(trimmedEmail, code);
       prefetchDashboard();
       onAuthenticated(account);
     } catch (err) {
+      if (err instanceof InvalidEmailCodeError) {
+        setCode("");
+        codeField.current?.focus();
+      }
       setError(err instanceof Error ? err.message : "Could not verify code.");
     } finally {
       setBusy(false);
@@ -111,7 +118,10 @@ export function LoginPage({
 
         {step === "email" ? (
           <form
-            onSubmit={(e) => void handleRequestCode(e)}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendCode();
+            }}
             className="mt-7 space-y-5 text-left"
             noValidate
           >
@@ -122,6 +132,9 @@ export function LoginPage({
               <input
                 id="login-email"
                 type="email"
+                readOnly={busy}
+                autoCapitalize="none"
+                autoCorrect="off"
                 autoComplete="email"
                 value={email}
                 onChange={(e) => {
@@ -157,6 +170,7 @@ export function LoginPage({
             <div className="pt-1 text-center">
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => {
                   setError(null);
                   setStep("code");
@@ -182,10 +196,15 @@ export function LoginPage({
               <input
                 id="verify-email"
                 type="email"
+                readOnly={busy}
+                autoCapitalize="none"
+                autoCorrect="off"
                 autoComplete="email"
                 value={email}
                 onChange={(e) => {
                   setEmail(e.target.value);
+                  setNotice(null);
+                  setCode("");
                   if (error) setError(null);
                 }}
                 placeholder="you@domain.com"
@@ -199,11 +218,12 @@ export function LoginPage({
               </label>
               <input
                 id="login-code"
+                ref={codeField}
                 type="text"
+                readOnly={busy}
                 autoFocus
                 inputMode="numeric"
                 autoComplete="one-time-code"
-                maxLength={6}
                 value={code}
                 onChange={(e) => {
                   setCode(e.target.value.replace(/[^0-9]/g, "").slice(0, 6));
@@ -235,15 +255,25 @@ export function LoginPage({
               Sign in
             </button>
 
-            <div className="flex items-center justify-center pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-x-4">
               <button
                 type="button"
+                disabled={busy}
+                onClick={() => void sendCode()}
+                className="text-link min-h-11 cursor-pointer text-[13px]"
+              >
+                Resend code
+              </button>
+              <button
+                type="button"
+                disabled={busy}
                 onClick={() => {
                   setStep("email");
+                  setCode("");
                   setError(null);
                   setNotice(null);
                 }}
-                className="text-link cursor-pointer text-[13px]"
+                className="text-link min-h-11 cursor-pointer text-[13px]"
               >
                 Use a different email
               </button>

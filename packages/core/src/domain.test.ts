@@ -11,7 +11,9 @@ describe("handles", () => {
     expect(normalizeHandle("  Jake_Ops!  ")).toBe("jake-ops");
     expect(validateHandle("jake-ops")).toEqual({ ok: true, handle: "jake-ops" });
     expect(validateHandle("api").ok).toBe(false);
+    expect(validateHandle("a").ok).toBe(false);
     expect(validateHandle("ab").ok).toBe(false);
+    expect(validateHandle("abc").ok).toBe(true);
     expect(spriteNameForHandle("jake-ops")).toBe("ts-jake-ops");
   });
 });

@@ -46,6 +46,8 @@ The homepage and [direct signup link](https://turbostart.dev/?start=1) offer a p
 
 Set `STRIPE_API_KEY` in the deploy environment for each stage. Staging accepts test keys and requires a comma-separated `STRIPE_TEST_EMAILS` allowlist. Production accepts live keys only. Configure email delivery and Sprites before opening checkout. Without billing configuration, the site saves launch email requests in `launch_requests` and accepts existing invites. It sends no automatic marketing email.
 
+Share the [invite form](https://turbostart.dev/?start=invite) with people who already have a code. On a phone, choose **Copy pairing link** and then **Open T3 Code**. In **Add environment**, paste the full link into **Address** and tap the checkmark. The app fills in **Code**. On a second device, scan the QR code in T3 Code. Choose **New link** if you need another pairing link. Treat the setup URL and pairing link as private.
+
 Alchemy creates the personal and business hosting products, recurring prices, billing portal configuration and signed webhook at `/api/webhooks/stripe`. It passes the signing secret directly to the worker. Allow Stripe to reach that path on the API host if Canary is behind Cloudflare Access. The redirect and webhook both verify the Stripe order before starting a server, so closing the checkout tab cannot interrupt fulfillment.
 
 Use `bun run turbostart funnel --stage prod` for the last seven UTC calendar days. Homepage loads, demo clicks, signup opens and code requests count once per page load. Checkout, payment, first ready server and first successful T3 Code WebSocket connection count once per order created in the period. The report excludes prompts, user code and credentials.

@@ -474,17 +474,6 @@ fi
 `;
 }
 
-export function buildDirectPairUrl(baseUrl: string, token: string): string {
-  const url = new URL("/pair", baseUrl);
-  url.searchParams.delete("token");
-  url.hash = new URLSearchParams([["token", token]]).toString();
-  return url.toString();
-}
-
-export function buildMobileAppPairLink(pairUrl: string): string {
-  return `t3code://pair?${new URLSearchParams([["pairingUrl", pairUrl]]).toString()}`;
-}
-
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }

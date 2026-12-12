@@ -1,5 +1,11 @@
 import type * as cf from "@cloudflare/workers-types";
-import { normalizeHandle, routeKeyForHandle, validateHandle } from "@turbostart/core";
+import {
+  T3_ADD_ENVIRONMENT_URL,
+  buildDirectPairUrl,
+  normalizeHandle,
+  routeKeyForHandle,
+  validateHandle,
+} from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import {
   type EmailTransport,
@@ -20,14 +26,7 @@ import {
   sendServerReadyEmail,
   verifyLoginCode,
 } from "./auth.ts";
-import {
-  T3_HEALTH_PATH,
-  T3_SERVICE_NAME,
-  T3_SERVICE_PORT,
-  buildDirectPairUrl,
-  buildMobileAppPairLink,
-  shellQuote,
-} from "./blueprint.ts";
+import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT, shellQuote } from "./blueprint.ts";
 import { checkoutEnabled, fulfillCheckout, startCheckout } from "./checkout.ts";
 import {
   type OnboardingDeps,
@@ -1542,12 +1541,11 @@ export async function handleDashboardRequest(
           throw new Error("Unexpected pairing output from T3 Code.");
         }
         const pairUrl = data.pairUrl ?? buildDirectPairUrl(instance.public_url, data.credential);
-        const mobileAppLink = buildMobileAppPairLink(pairUrl);
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
           message: "Minted a fresh 30-minute pairing link.",
           latencyMs: Date.now() - startedAt,
-          pairing: { pairUrl, mobileAppLink, expiresAt: data.expiresAt },
+          pairing: { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: data.expiresAt },
         });
       }
 

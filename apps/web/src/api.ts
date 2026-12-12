@@ -10,6 +10,11 @@ export type OnboardingStatus =
   | "ready"
   | "failed";
 
+export interface PairingLink {
+  readonly pairUrl: string;
+  readonly expiresAt: string;
+}
+
 export interface OnboardingView {
   readonly id: string;
   readonly handle: string;
@@ -18,11 +23,7 @@ export interface OnboardingView {
   readonly spriteName: string | null;
   readonly t3Version: string | null;
   readonly baselineCheckpointId: string | null;
-  readonly pairing: {
-    readonly pairUrl: string;
-    readonly mobileAppLink: string;
-    readonly expiresAt: string;
-  } | null;
+  readonly pairing: PairingLink | null;
   readonly errorDetail: string | null;
   readonly logTail?: string;
   readonly updatedAt: string;
@@ -280,7 +281,7 @@ export async function startSignup(input: {
   readonly displayName?: string;
   readonly plan?: "personal" | "business";
   readonly promoCode?: string;
-}): Promise<SignupResponse> {
+}): Promise<SignupResponse | { readonly mode: "verify" }> {
   const res = await fetch(`${getApiBaseUrl()}/api/public/signup`, {
     method: "POST",
     credentials: "include",
@@ -292,23 +293,37 @@ export async function startSignup(input: {
   });
   const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
     readonly error?: string;
+    readonly signInRequired?: boolean;
   };
+  if (res.status === 409 && payload.signInRequired) return { mode: "verify" };
   if (!res.ok) {
     throw new Error(payload.error ?? `Signup failed (${res.status}).`);
   }
   return payload as SignupResponse;
 }
 
+export class PendingCheckoutError extends Error {}
+export class InvalidSetupLinkError extends Error {
+  constructor() {
+    super(
+      "This setup link is invalid or no longer available. Sign in with your workspace email to find your server.",
+    );
+  }
+}
+
 export async function fetchOnboardingStatus(input: {
   readonly id: string;
   readonly token: string;
 }): Promise<OnboardingView> {
+  if (!input.id || !input.token) throw new InvalidSetupLinkError();
   const params = new URLSearchParams({ token: input.token });
 
   const res = await fetch(
     `${getApiBaseUrl()}/api/public/onboarding/${encodeURIComponent(input.id)}?${params.toString()}`,
-    { credentials: "include" },
+    { credentials: "include", signal: AbortSignal.timeout(10000) },
   );
+  if (res.status === 402) throw new PendingCheckoutError();
+  if ([400, 401, 403, 404, 410].includes(res.status)) throw new InvalidSetupLinkError();
   const payload = (await res.json().catch(() => ({}))) as {
     readonly session?: OnboardingView;
     readonly error?: string;
@@ -397,6 +412,8 @@ export async function requestEmailLoginCode(
   return { expiresAt: payload.expiresAt ?? "" };
 }
 
+export class InvalidEmailCodeError extends Error {}
+
 export async function verifyEmailLoginCode(email: string, code: string): Promise<AccountInfo> {
   const res = await fetch(`${getApiBaseUrl()}/api/auth/verify-code`, {
     method: "POST",
@@ -408,6 +425,11 @@ export async function verifyEmailLoginCode(email: string, code: string): Promise
     readonly account?: AccountInfo;
     readonly error?: string;
   };
+  if (res.status === 401) {
+    throw new InvalidEmailCodeError(
+      payload.error ?? "Try again with the latest code in your email.",
+    );
+  }
   if (!res.ok || !payload.account) {
     throw new Error(payload.error ?? `Could not verify code (${res.status}).`);
   }
@@ -658,11 +680,7 @@ export async function runServerAction(
   readonly message: string;
   readonly latencyMs: number;
   readonly status?: string;
-  readonly pairing?: {
-    readonly pairUrl: string;
-    readonly mobileAppLink: string;
-    readonly expiresAt: string;
-  };
+  readonly pairing?: PairingLink;
   readonly invite?: {
     readonly recipientEmail: string;
     readonly emailed: boolean;
@@ -690,11 +708,7 @@ export async function runServerAction(
     readonly message?: string;
     readonly latencyMs?: number;
     readonly status?: string;
-    readonly pairing?: {
-      readonly pairUrl: string;
-      readonly mobileAppLink: string;
-      readonly expiresAt: string;
-    };
+    readonly pairing?: PairingLink;
     readonly invite?: {
       readonly recipientEmail: string;
       readonly emailed: boolean;

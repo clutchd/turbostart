@@ -429,7 +429,7 @@ export function buildTeammateShareMessage(input: {
     `Open & pair: ${input.connectUrl}`,
     "Steps:",
     "1. Open the link above and sign in with your email code.",
-    "2. Click Open web app or scan the QR code in the official T3 Code mobile app.",
+    "2. Open in a browser, scan the QR code in T3 Code, or copy the pairing link and paste it into Address under Add environment.",
     `3. Manage or restart your server anytime at https://${input.appHost}/dashboard`,
   ].join("\n");
 }
@@ -493,7 +493,7 @@ export async function sendServerReadyEmail(input: {
   </p>
   <ol style="font-size:13px;line-height:1.65;color:#444;padding-left:18px;margin:0 0 18px;">
     <li>Sign in with your email address (${escapeHtml(input.toEmail)}).</li>
-    <li>Open T3 Code in a browser or pair your phone with the mobile app.</li>
+    <li>Open in a browser or copy the pairing link. In T3 Code, paste it into <strong>Address</strong> under <strong>Add environment</strong>.</li>
     <li>Sign in with your own Claude, Codex, or Gemini account inside T3 Code.</li>
   </ol>
   <p style="font-size:12px;color:#777;margin:0;">This link stays valid anytime you need to pair a new browser or device.</p>

@@ -338,6 +338,27 @@ describe("control API auth & routes", () => {
     expect(body.mode).toBe("comp");
     expect(body.onboardingId.length).toBeGreaterThan(10);
 
+    const pairUrl = "https://acme-box.turbostart.dev/pair#token=test-code";
+    sqlite
+      .query(
+        "UPDATE onboarding_sessions SET status = 'ready', pair_url = ?, mobile_app_link = ?, pair_expires_at = ? WHERE id = ?",
+      )
+      .run(
+        pairUrl,
+        `t3code://pair?pairingUrl=${encodeURIComponent(pairUrl)}`,
+        new Date(Date.now() + 60000).toISOString(),
+        body.onboardingId,
+      );
+    const setup = await handleControlRequest(
+      new Request(
+        `https://api.turbostart.dev/api/public/onboarding/${body.onboardingId}?token=${body.accessToken}`,
+      ),
+      deps,
+    );
+    expect(await setup.json()).toMatchObject({
+      session: { pairing: { pairUrl, mobileAppLink: "t3code://connections/new" } },
+    });
+
     const secondSignup = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/public/signup", {
         method: "POST",
@@ -625,6 +646,7 @@ describe("control API auth & routes", () => {
     );
     expect(hijackAttempt.status).toBe(409);
     expect(hijackAttempt.headers.get("set-cookie")).toBeNull();
+    expect(await hijackAttempt.json()).toMatchObject({ signInRequired: true });
 
     const freshSignup = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/public/signup", {

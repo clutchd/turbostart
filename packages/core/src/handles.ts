@@ -33,7 +33,7 @@ export const RESERVED_HANDLES = new Set([
   "ws",
 ]);
 
-const HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])?$/;
+const HANDLE_PATTERN = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 
 export class InvalidHandleError extends Schema.TaggedError<InvalidHandleError>()(
   "InvalidHandleError",

@@ -3,6 +3,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   InvalidHandleError,
+  T3_ADD_ENVIRONMENT_URL,
+  OFFICIAL_MOBILE_APPS,
+  buildDirectPairUrl,
   type MachineTier,
   spriteNameForHandle,
   validateHandle,
@@ -12,14 +15,11 @@ import * as Schema from "effect/Schema";
 import { RouterClient, type RouterClientError } from "./router-client.ts";
 import { type SpriteCheckpoint, SpritesApiError, SpritesClient } from "./sprites.ts";
 import {
-  OFFICIAL_MOBILE_APPS,
   T3_HEALTH_PATH,
   T3_SERVICE_NAME,
   T3_SERVICE_PORT,
   type T3ConnectRequestResult,
   type T3OutputParseError,
-  buildDirectPairUrl,
-  buildMobileAppPairLink,
   parseConnectRequestJson,
   parsePairingJson,
   shellQuote,
@@ -319,7 +319,6 @@ export const createPairing = Effect.fn("Provisioner.createPairing")(function* (i
   });
   const credential = yield* parsePairingJson(pairingStdout);
   const pairUrl = credential.pairUrl ?? buildDirectPairUrl(publicUrl, credential.credential);
-  const mobileAppLink = buildMobileAppPairLink(pairUrl);
 
   let t3Connect: T3ConnectRequestResult | undefined;
   if (input.userEmail) {
@@ -341,7 +340,7 @@ export const createPairing = Effect.fn("Provisioner.createPairing")(function* (i
     publicUrl,
     pairing: {
       pairUrl,
-      mobileAppLink,
+      mobileAppLink: T3_ADD_ENVIRONMENT_URL,
       expiresAt: credential.expiresAt,
       credentialId: credential.id,
     },

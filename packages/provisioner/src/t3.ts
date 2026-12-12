@@ -53,17 +53,6 @@ export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-export function buildMobileAppPairLink(pairUrl: string): string {
-  return `t3code://pair?${new URLSearchParams([["pairingUrl", pairUrl]]).toString()}`;
-}
-
-export function buildDirectPairUrl(baseUrl: string, token: string): string {
-  const url = new URL("/pair", baseUrl);
-  url.searchParams.delete("token");
-  url.hash = new URLSearchParams([["token", token]]).toString();
-  return url.toString();
-}
-
 export const parsePairingJson = Effect.fn("T3.parsePairingJson")(function* (raw: string) {
   const parsed = yield* Effect.try({
     try: () => JSON.parse(raw) as unknown,
@@ -105,8 +94,3 @@ export const parseConnectRequestJson = Effect.fn("T3.parseConnectRequestJson")(f
     ),
   );
 });
-
-export const OFFICIAL_MOBILE_APPS = {
-  ios: "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
-  android: "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
-} as const;

@@ -395,10 +395,10 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
                   <QrCode value={STUDIO_DEMO_URL} size={154} />
                 </div>
                 <div>
-                  <h3>One scan to connect.</h3>
+                  <h3>Pair your phone.</h3>
                   <p>
-                    Once your workspace is ready, scan its private QR code in T3 Code. Your files
-                    and conversations will be there.
+                    In T3 Code, choose Add environment. Paste your private link into Address or scan
+                    the QR code from a second screen.
                   </p>
                   <small>This sample code opens the live studio workspace.</small>
                 </div>

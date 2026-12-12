@@ -62,7 +62,8 @@ describe("turbostart Fly Sprites provisioner", () => {
     expect(result.spriteName).toBe("ts-alex-ops");
     expect(result.publicUrl).toBe("https://alex-ops.turbostart.dev");
     expect(result.baselineCheckpointId).toBe("v1-dryrun");
-    expect(result.pairing.mobileAppLink).toStartWith("t3code://pair?pairingUrl=");
+    expect(result.pairing.mobileAppLink).toBe("t3code://connections/new");
+    expect(result.pairing.pairUrl).toContain("#token=");
     expect(result.t3Connect?.code).toBe("DRY-1234");
     expect(recordedRoutes).toEqual([
       {

@@ -1,4 +1,4 @@
-import { normalizeHandle, validateHandle } from "@turbostart/core";
+import { OFFICIAL_MOBILE_APPS, normalizeHandle, validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
@@ -35,8 +35,6 @@ import "./home.css";
 import { flashPressed, isEditableTarget } from "./keyboard.ts";
 
 const GITHUB_URL = "https://github.com/clutchd/turbostart";
-const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
-const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
 
 type AppRoute =
   | { readonly kind: "home" }
@@ -63,15 +61,7 @@ function readAppRoute(): AppRoute {
   }
   if (path === "/dashboard") return { kind: "dashboard" };
   if (path === "/onboarding") {
-    const id = params.get("id");
-    const token = params.get("token");
-    if (id && token) {
-      return {
-        kind: "onboarding",
-        id,
-        token,
-      };
-    }
+    return { kind: "onboarding", id: params.get("id") ?? "", token: params.get("token") ?? "" };
   }
   return { kind: "home" };
 }
@@ -95,10 +85,15 @@ export function App() {
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
     readonly instant: boolean;
-  }>(() => ({
-    open: route.kind === "home" && new URLSearchParams(window.location.search).get("start") === "1",
-    instant: false,
-  }));
+    readonly invite?: boolean;
+  }>(() => {
+    const start = new URLSearchParams(window.location.search).get("start");
+    return {
+      open: route.kind === "home" && (start === "1" || start === "invite"),
+      instant: false,
+      invite: start === "invite",
+    };
+  });
 
   const heroInputRef = useRef<HTMLInputElement>(null);
   const heroSubmitRef = useRef<HTMLButtonElement>(null);
@@ -219,6 +214,19 @@ export function App() {
     },
     [navigateTo],
   );
+
+  const requireDashboardLogin = useCallback(() => {
+    const params = new URLSearchParams(window.location.search);
+    const target = params.get("connect");
+    const sessionId = params.get("session_id");
+    const nextPath =
+      params.get("checkout") === "success" && sessionId
+        ? `/dashboard?checkout=success&session_id=${encodeURIComponent(sessionId)}`
+        : target
+          ? `/dashboard?connect=${encodeURIComponent(target)}`
+          : undefined;
+    goLogin({ email: params.get("email") ?? undefined, nextPath });
+  }, [goLogin]);
 
   useEffect(() => {
     if (modalState.open) return;
@@ -396,6 +404,7 @@ export function App() {
       >
         {route.kind === "onboarding" ? (
           <OnboardingPage
+            key={route.id}
             id={route.id}
             token={route.token}
             onBackHome={goHome}
@@ -417,15 +426,7 @@ export function App() {
           />
         ) : route.kind === "dashboard" ? (
           <DashboardPage
-            onRequireLogin={() => {
-              const params = new URLSearchParams(window.location.search);
-              const emailHint = params.get("email") ?? undefined;
-              const connectTarget = params.get("connect");
-              const nextPath = connectTarget
-                ? `/dashboard?connect=${encodeURIComponent(connectTarget)}`
-                : undefined;
-              goLogin({ email: emailHint, nextPath });
-            }}
+            onRequireLogin={requireDashboardLogin}
             onSignedOut={() => {
               setAccount(null);
               goHome();
@@ -496,11 +497,12 @@ export function App() {
                           if (rawHandle.trim()) setHandleTouched(true);
                         }}
                         spellCheck={false}
+                        autoCorrect="off"
                         autoComplete="off"
                         data-lpignore="true"
                         data-1p-ignore=""
                         autoCapitalize="none"
-                        placeholder="studio"
+                        placeholder="my-studio"
                         aria-invalid={showHandleError}
                       />
                       <span>.turbostart.dev</span>
@@ -540,6 +542,15 @@ export function App() {
                     </>
                   )}
                 </div>
+                {collectingEmails && (
+                  <button
+                    type="button"
+                    className="text-link min-h-11 cursor-pointer text-[13px]"
+                    onClick={() => setModalState({ open: true, instant: false, invite: true })}
+                  >
+                    Redeem an invite
+                  </button>
+                )}
               </form>
               <ServerPreview
                 handle={previewHandle}
@@ -573,15 +584,20 @@ export function App() {
                       <QrIcon className="size-[66px]" />
                     </div>
                   </div>
-                  <h3>Scan once to pair</h3>
+                  <h3>Open T3 Code</h3>
                   <p>
-                    Open your link in a browser or pair in seconds with T3 Code on{" "}
-                    <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
+                    Use your browser or paste the pairing link into T3 Code on{" "}
+                    <a
+                      href={OFFICIAL_MOBILE_APPS.ios}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-link"
+                    >
                       iPhone
                     </a>{" "}
                     or{" "}
                     <a
-                      href={ANDROID_APP_URL}
+                      href={OFFICIAL_MOBILE_APPS.android}
                       target="_blank"
                       rel="noreferrer"
                       className="text-link"
@@ -779,6 +795,7 @@ export function App() {
         offline={edgeStatus === "offline"}
         open={modalState.open}
         instant={modalState.instant}
+        initialInvite={modalState.invite}
         checkoutEnabled={checkoutEnabled}
         initialHandle={typedHandle}
         onClose={closeModal}

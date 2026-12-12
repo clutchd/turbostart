@@ -681,66 +681,67 @@
 [data-theme="dark"] .login:before {
   opacity: 0.4;
 }
-.pairing-panel {
-  margin-top: 24px;
-  display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
-  gap: clamp(24px, 4vw, 54px);
-  align-items: center;
-}
-.pairing-code {
-  background: radial-gradient(ellipse at center, var(--surface-elevated), var(--surface-hover));
-  border-radius: 14px;
-  display: grid;
-  place-items: center;
-  min-height: 248px;
-  padding: 20px;
-}
-.pairing-code > div {
-  box-shadow: 0 4px 25px -6px rgb(0 0 0 / 0.15);
+.ready .pairing-panel {
+  margin-top: 22px;
 }
 .pairing-panel h1 {
   font-size: clamp(28px, 3vw, 38px);
   letter-spacing: -0.05em;
 }
 .pairing-actions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
   gap: 8px;
   margin-top: 20px;
 }
 .pairing-actions > * {
-  font-size: 13px;
-  height: 40px;
+  min-height: 46px;
+  padding-inline: 16px;
+  font-size: 14px;
 }
-@media (max-width: 780px) {
+.pairing-code {
+  background: var(--surface-recessed);
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  margin-top: 12px;
+}
+.pairing-code > div {
+  box-shadow: 0 4px 25px -6px rgb(0 0 0 / 0.15);
+}
+@media (max-width: 780px), (pointer: coarse) {
   .ready {
     max-width: 510px;
     margin-inline: auto;
   }
-  .pairing-panel {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .pairing-code {
-    min-height: 216px;
-    padding: 14px;
-  }
-  .pairing-actions {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-  }
-  .pairing-actions > * {
-    padding: 0 4px;
-    font-size: 12px;
-    gap: 5px;
-  }
-}
-@media (max-width: 370px) {
-  .pairing-actions svg {
+  .pairing-desktop {
     display: none;
   }
-  .ready .btn-secondary {
-    gap: 4px;
+}
+@media (min-width: 781px) and (pointer: fine) {
+  .pairing-phone {
+    display: none;
+  }
+  .pairing-active {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: clamp(24px, 4vw, 54px);
+    align-items: center;
+  }
+  .pairing-code {
+    grid-area: 1 / 1;
+    margin-top: 0;
+  }
+  .pairing-actions {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .pairing-actions > * {
+    min-height: 42px;
+  }
+  .pairing-actions a[target="_blank"] {
+    background: var(--btn-bg);
+    color: var(--btn-fg);
   }
 }
 .dashboard .nav-tab[aria-pressed="true"] {
@@ -763,8 +764,8 @@
   text-wrap: balance;
 }
 @media (max-width: 640px) {
-  .drawer a,
-  .drawer button {
+  .drawer:not(:has(.pairing-panel)) a,
+  .drawer:not(:has(.pairing-panel)) button {
     min-height: 38px;
     padding-inline: 6px;
   }

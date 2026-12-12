@@ -1,6 +1,8 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
   type SubscriptionStatus,
+  T3_ADD_ENVIRONMENT_URL,
+  buildDirectPairUrl,
   type TenantRouteRecord,
   isSubscriptionEntitled,
   routeKeyForHandle,
@@ -24,8 +26,6 @@ import {
   TURBOSTART_KEEPALIVE_SCRIPT,
   TURBOSTART_RUN_T3_SCRIPT,
   buildBootstrapWrapper,
-  buildDirectPairUrl,
-  buildMobileAppPairLink,
   shellQuote,
 } from "./blueprint.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
@@ -110,10 +110,10 @@ export function toPublicOnboardingView(
     t3Version: row.t3_version,
     baselineCheckpointId: row.baseline_checkpoint_id,
     pairing:
-      row.pair_url && row.mobile_app_link && row.pair_expires_at
+      row.pair_url && row.pair_expires_at
         ? {
             pairUrl: row.pair_url,
-            mobileAppLink: row.mobile_app_link,
+            mobileAppLink: T3_ADD_ENVIRONMENT_URL,
             expiresAt: row.pair_expires_at,
           }
         : null,
@@ -347,8 +347,7 @@ async function mintPairingOnSprite(
     throw new Error("t3 auth pairing create returned unexpected output");
   }
   const pairUrl = parsed.pairUrl ?? buildDirectPairUrl(publicUrl, parsed.credential);
-  const mobileAppLink = buildMobileAppPairLink(pairUrl);
-  return { pairUrl, mobileAppLink, expiresAt: parsed.expiresAt };
+  return { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: parsed.expiresAt };
 }
 
 async function personalizeAndMintOnWarmSprite(
@@ -398,8 +397,7 @@ async function personalizeAndMintOnWarmSprite(
     throw new Error("Warm Sprite pairing returned unexpected output");
   }
   const pairUrl = parsed.pairUrl ?? buildDirectPairUrl(input.publicUrl, parsed.credential);
-  const mobileAppLink = buildMobileAppPairLink(pairUrl);
-  return { pairUrl, mobileAppLink, expiresAt: parsed.expiresAt };
+  return { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: parsed.expiresAt };
 }
 
 async function persistReadyInstance(
@@ -878,7 +876,7 @@ export async function runOnboardingAction(
       .run();
     return {
       ok: true,
-      message: "Minted a fresh 30-minute pairing QR code.",
+      message: "Your new pairing link is ready.",
       latencyMs: Date.now() - startedAt,
       session: await reloadSession(deps.db, session.id),
     };

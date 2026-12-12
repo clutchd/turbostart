@@ -264,7 +264,10 @@ async function main() {
       console.log(`  Fly Sprite:   ${result.spriteName} (${result.spriteUrl})`);
       console.log(`  Checkpoint:   ${result.baselineCheckpointId} (baseline rollback)`);
       console.log(`  T3 Version:   ${result.t3Version}`);
-      console.log(`  Pair Link:    ${result.pairing.mobileAppLink}`);
+      console.log(`  Pair Link:    ${result.pairing.pairUrl}`);
+      console.log(
+        `  Open ${result.pairing.mobileAppLink} and paste the private link into Address.`,
+      );
       console.log(`  Expires:      ${result.pairing.expiresAt}`);
       if (result.t3Connect?.code) {
         console.log(`  T3 Connect:   ${result.t3Connect.code} (for ${values.email})`);
@@ -294,7 +297,10 @@ async function main() {
         small: true,
       });
       console.log(`\nPairing link for ${result.publicUrl}`);
-      console.log(`  Mobile link: ${result.pairing.mobileAppLink}`);
+      console.log(`  Pair link:   ${result.pairing.pairUrl}`);
+      console.log(
+        `  Open ${result.pairing.mobileAppLink} and paste the private link into Address.`,
+      );
       console.log(`  Expires:     ${result.pairing.expiresAt}\n`);
       console.log(qr);
       return;

@@ -5,6 +5,7 @@ import {
   type DashboardPayload,
   type DashboardServer,
   type DashboardServerAction,
+  type PairingLink,
   type ServerMetrics,
   type ServerUsagePoint,
   addTeamMember,
@@ -49,18 +50,12 @@ import {
   TrashIcon,
   UsersIcon,
 } from "./Icons.tsx";
-import { QrCode } from "./QrCode.tsx";
+import { PairingPanel } from "./PairingPanel.tsx";
 
 interface DashboardPageProps {
   readonly onRequireLogin: () => void;
   readonly onSignedOut: () => void;
   readonly onOpenOnboarding: (input: { readonly id: string; readonly token: string }) => void;
-}
-
-interface PairingPanelState {
-  readonly pairUrl: string;
-  readonly mobileAppLink: string;
-  readonly expiresAt: string;
 }
 
 interface InvitePanelState {
@@ -205,13 +200,13 @@ export function DashboardPage({
   onSignedOut,
   onOpenOnboarding,
 }: DashboardPageProps) {
-  // Hydrate synchronously from session cache so dashboard renders at 0ms with zero loading flash.
-  const [data, setData] = useState<DashboardPayload | null>(() => readCachedDashboard());
+  // Confirm the current account before acting on an invite or checkout return.
+  const [data, setData] = useState<DashboardPayload | null>(() =>
+    window.location.search ? null : readCachedDashboard(),
+  );
   const [showColdLoading, setShowColdLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedTeamSlug, setSelectedTeamSlug] = useState<string>(
-    () => readCachedDashboard()?.teams[0]?.slug ?? "",
-  );
+  const [selectedTeamSlug, setSelectedTeamSlug] = useState(data?.teams[0]?.slug ?? "");
   const [activeTab, setActiveTab] = useState<"servers" | "team">("servers");
   const [banner, setBanner] = useState<{ readonly ok: boolean; readonly text: string } | null>(
     null,
@@ -252,7 +247,7 @@ export function DashboardPage({
   const [rowNotice, setRowNotice] = useState<
     Record<string, { readonly ok: boolean; readonly text: string } | undefined>
   >({});
-  const [pairingMap, setPairingMap] = useState<Record<string, PairingPanelState | undefined>>({});
+  const [pairingMap, setPairingMap] = useState<Record<string, PairingLink | undefined>>({});
   const [metricsMap, setMetricsMap] = useState<Record<string, ServerMetrics | undefined>>({});
   const [inviteMap, setInviteMap] = useState<Record<string, InvitePanelState | undefined>>({});
   const [sendEmailDraft, setSendEmailDraft] = useState<Record<string, string | undefined>>({});
@@ -273,6 +268,11 @@ export function DashboardPage({
   const [openMemberMenuId, setOpenMemberMenuId] = useState<string | null>(null);
 
   const handledConnectParamRef = useRef<string | null>(null);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [checkoutSession, setCheckoutSession] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("checkout") === "success" ? params.get("session_id") : null;
+  });
 
   const updateDashboard = useCallback((updater: (prev: DashboardPayload) => DashboardPayload) => {
     setData((prev) => {
@@ -311,17 +311,15 @@ export function DashboardPage({
     return () => window.clearTimeout(timer);
   }, [data, loadError]);
 
-  // Handle return from Stripe Checkout (?checkout=success&session_id=... or ?canceled=1).
+  const accountId = data?.account.id;
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const checkout = params.get("checkout");
-    const sessionId = params.get("session_id");
-    const canceled = params.get("canceled");
-    if (checkout === "success" && sessionId) {
-      window.history.replaceState({}, "", "/dashboard");
-      setBanner({ ok: true, text: "Confirming payment with Stripe…" });
-      void completeCheckout(sessionId)
-        .then(async (res) => {
+    if (checkoutSession && accountId && !checkoutError) {
+      let active = true;
+      void completeCheckout(checkoutSession)
+        .then((res) => {
+          if (!active) return;
+          window.history.replaceState({}, "", "/dashboard");
+          setCheckoutSession(null);
           if (res.setup) {
             onOpenOnboarding(res.setup);
             return;
@@ -331,22 +329,24 @@ export function DashboardPage({
             ok: true,
             text: `Payment confirmed. Provisioning ${res.count} ${res.count === 1 ? "server" : "servers"} (${res.handles.join(", ")}).`,
           });
-          await reload();
+          void reload();
         })
         .catch((err) => {
-          setBanner({
-            ok: false,
-            text: err instanceof Error ? err.message : "Could not finalize checkout.",
-          });
+          if (!active) return;
+          setCheckoutError(err instanceof Error ? err.message : "Could not confirm checkout.");
         });
-    } else if (canceled === "1") {
+      return () => {
+        active = false;
+      };
+    }
+    if (new URLSearchParams(window.location.search).get("canceled") === "1") {
       window.history.replaceState({}, "", "/dashboard");
       setBanner({
         ok: true,
         text: "Checkout canceled. No servers were created and nothing was charged.",
       });
     }
-  }, [reload, onOpenOnboarding]);
+  }, [accountId, checkoutError, checkoutSession, reload, onOpenOnboarding]);
 
   useEffect(() => {
     if (!copiedKey) return;
@@ -676,7 +676,8 @@ export function DashboardPage({
       return;
     }
     setDrawerByHandle((prev) => ({ ...prev, [server.handle]: mode }));
-    if (mode === "qr" && !pairingMap[server.handle]) {
+    const pairing = pairingMap[server.handle];
+    if (mode === "qr" && (!pairing || Date.parse(pairing.expiresAt) <= Date.now())) {
       void handleServerAction(server.handle, "pair");
     }
     if (mode === "metrics" && !metricsMap[server.handle]) {
@@ -705,14 +706,14 @@ export function DashboardPage({
         setActiveTab("servers");
         setDrawerByHandle((prev) => ({ ...prev, [target.handle]: "qr" }));
         void handleServerAction(target.handle, "pair");
-        setBanner({
-          ok: true,
-          text: `Connect to ${target.handle}.turbostart.dev in the web app or scan the QR code below.`,
-        });
-        break;
+        window.history.replaceState({}, "", "/dashboard");
+        return;
       }
     }
-    window.history.replaceState({}, "", "/dashboard");
+    setBanner({
+      ok: false,
+      text: "Workspace not found. Sign in with the email that received the invite.",
+    });
   }, [data]);
 
   async function handleConfirmSpinDown() {
@@ -930,6 +931,35 @@ export function DashboardPage({
     onSignedOut();
   }
 
+  if (checkoutSession && !loadError) {
+    return (
+      <section className="mx-auto max-w-lg py-14" role="status">
+        <h1 className="font-display text-2xl">
+          {checkoutError
+            ? "We couldn’t confirm your subscription yet"
+            : "Confirming your subscription…"}
+        </h1>
+        <p className="mt-3 text-sm leading-relaxed text-[var(--ink-secondary)]">
+          {checkoutError ?? "We’ll open setup as soon as Stripe confirms payment."}
+        </p>
+        {checkoutError && (
+          <div className="mt-6 flex flex-wrap items-center gap-4">
+            <button
+              type="button"
+              className="btn-primary min-h-11 cursor-pointer px-4"
+              onClick={() => setCheckoutError(null)}
+            >
+              Check again
+            </button>
+            <a className="text-link text-sm" href="/dashboard">
+              View dashboard
+            </a>
+          </div>
+        )}
+      </section>
+    );
+  }
+
   if (!data && !loadError) {
     if (!showColdLoading) return null;
     return (
@@ -951,6 +981,13 @@ export function DashboardPage({
           <p className="mt-2 text-sm text-[var(--ink-secondary)]">
             {loadError ?? "No workspace found."}
           </p>
+          <button
+            type="button"
+            onClick={() => void reload()}
+            className="btn-secondary mt-4 min-h-11 cursor-pointer px-4"
+          >
+            Try again
+          </button>
         </div>
       </section>
     );
@@ -1329,13 +1366,13 @@ export function DashboardPage({
                         >
                           <button
                             type="button"
-                            disabled={busy === "pair"}
+                            disabled={!!busy}
                             onClick={() =>
                               void handleServerAction(server.handle, "pair", {
                                 openWebAfterPair: true,
                               })
                             }
-                            className="btn-secondary mr-1 inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-[13px] leading-none disabled:opacity-60 max-[52rem]:mr-auto"
+                            className="btn-secondary pairing-desktop mr-1 inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 text-[13px] leading-none disabled:opacity-60 max-[52rem]:mr-auto"
                           >
                             <span>Open</span>
                             <ArrowUpRightIcon className="h-3.5 w-3.5" />
@@ -1344,10 +1381,18 @@ export function DashboardPage({
                           <button
                             type="button"
                             onClick={() => toggleServerDrawer(server, "qr")}
+                            className="btn-secondary pairing-phone mr-auto min-h-11 cursor-pointer px-4"
+                            aria-expanded={drawer === "qr"}
+                          >
+                            {drawer === "qr" ? "Close" : "Connect"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleServerDrawer(server, "qr")}
                             aria-label="Pair phone QR code"
                             aria-expanded={drawer === "qr"}
                             title="Phone QR"
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[5px] ${
+                            className={`pairing-desktop flex h-8 w-8 cursor-pointer items-center justify-center rounded-[5px] ${
                               drawer === "qr"
                                 ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
                                 : "btn-ghost"
@@ -1497,65 +1542,14 @@ export function DashboardPage({
                       </div>
                     )}
 
-                    {/* Inline QR / Connect drawer */}
                     {drawer === "qr" && (
                       <div className="surface-well drawer mb-4 p-4 sm:p-6">
-                        <div className="flex flex-col items-center gap-5 text-center sm:flex-row sm:gap-8 sm:text-left">
-                          {pairing ? (
-                            <>
-                              <QrCode value={pairing.pairUrl} size={156} />
-                              <div className="min-w-0 flex-1 space-y-2">
-                                <p className="font-display text-lg">Connect to T3 Code</p>
-                                <p className="text-[13px] text-[var(--ink-secondary)]">
-                                  Scan with your phone or open T3 Code below. The link expires in 30
-                                  minutes.
-                                </p>
-                                <div className="grid grid-cols-2 gap-2 pt-2 sm:flex sm:flex-wrap">
-                                  <a
-                                    href={pairing.pairUrl}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs leading-none no-underline"
-                                  >
-                                    <span>Open web app</span>
-                                    <ArrowUpRightIcon />
-                                  </a>
-                                  <a
-                                    href={pairing.mobileAppLink}
-                                    className="btn-secondary inline-flex h-8 items-center px-3 text-xs no-underline"
-                                  >
-                                    Open mobile app
-                                  </a>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      copyText(`pair-${server.handle}`, pairing.pairUrl)
-                                    }
-                                    className="btn-secondary h-8 cursor-pointer px-3 text-xs"
-                                  >
-                                    {copiedKey === `pair-${server.handle}`
-                                      ? "Copied link"
-                                      : "Copy pair link"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy === "pair"}
-                                    onClick={() => void handleServerAction(server.handle, "pair")}
-                                    className="btn-ghost h-8 cursor-pointer px-2.5 text-xs"
-                                  >
-                                    Refresh QR
-                                  </button>
-                                </div>
-                              </div>
-                            </>
-                          ) : (
-                            <p className="tui-label py-2">
-                              {busy === "pair"
-                                ? "Preparing pairing code…"
-                                : "Close and reopen to try pairing again."}
-                            </p>
-                          )}
-                        </div>
+                        <PairingPanel
+                          key={pairing?.expiresAt}
+                          pairing={pairing ?? null}
+                          refreshing={busy === "pair"}
+                          onRefresh={() => void handleServerAction(server.handle, "pair")}
+                        />
                       </div>
                     )}
 

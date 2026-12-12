@@ -2,6 +2,7 @@ import { validateHandle } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
+  InvalidEmailCodeError,
   STUDIO_DEMO_URL,
   checkHandleAvailability,
   countSignupStep,
@@ -21,6 +22,7 @@ interface OnboardingModalProps {
   readonly account: AccountInfo | null;
   readonly onSignedIn: (account: AccountInfo) => void;
   readonly initialHandle: string;
+  readonly initialInvite?: boolean;
   readonly onClose: () => void;
   readonly onCompProvisionStarted: (input: { readonly id: string; readonly token: string }) => void;
 }
@@ -36,6 +38,7 @@ export function OnboardingModal({
   onSignedIn,
   offline,
   initialHandle,
+  initialInvite = false,
   onClose,
   onCompProvisionStarted,
 }: OnboardingModalProps) {
@@ -46,7 +49,9 @@ export function OnboardingModal({
   const email = enteredEmail ?? account?.email ?? "";
   const [step, setStep] = useState<"details" | "verify" | "saved">("details");
   const [code, setCode] = useState("");
-  const [showPromoField, setShowPromoField] = useState(false);
+  const [showPromoField, setShowPromoField] = useState(initialInvite);
+  const [resent, setResent] = useState(false);
+  const [signInEmail, setSignInEmail] = useState<string>();
   const [promoCode, setPromoCode] = useState("");
   const waitingList = checkoutEnabled === false && !showPromoField;
   const emailField = useRef<HTMLInputElement>(null);
@@ -129,7 +134,8 @@ export function OnboardingModal({
   const handleError = handleTouched ? formattedHandleError : null;
   const redeeming = showPromoField && promoCode.trim().length > 0;
   const normalizedEmail = email.trim().toLowerCase();
-  const signedIn = account?.email === normalizedEmail;
+  const signedIn = account?.email === normalizedEmail && signInEmail !== normalizedEmail;
+  const needsCode = !signedIn && (!redeeming || signInEmail === normalizedEmail);
   const verifying = step === "verify";
   const busy = submitting || checkoutEnabled === null;
   const title =
@@ -146,7 +152,7 @@ export function OnboardingModal({
     step === "saved"
       ? "We’ll email you when you can subscribe. You can explore the live workspace now."
       : verifying
-        ? `Enter the 6-digit code we sent to ${normalizedEmail}.`
+        ? `Enter the ${resent ? "new " : ""}6-digit code we sent to ${normalizedEmail}.`
         : waitingList
           ? "We’ll email you when $9/month agent hosting opens. No payment today."
           : showPromoField
@@ -154,6 +160,22 @@ export function OnboardingModal({
             : signedIn
               ? "Review your workspace, then subscribe on Stripe."
               : "Verify your email, then subscribe on Stripe.";
+
+  async function resendCode() {
+    if (busy) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      await requestEmailLoginCode(normalizedEmail);
+      setCode("");
+      setResent(true);
+      codeField.current?.focus();
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : "Couldn’t send a new code.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -188,7 +210,7 @@ export function OnboardingModal({
           return;
         }
       }
-      if (!signedIn && !redeeming) {
+      if (needsCode) {
         if (!verifying) {
           await requestEmailLoginCode(normalizedEmail);
           countSignupStep("verify");
@@ -197,10 +219,12 @@ export function OnboardingModal({
         }
         if (code.length !== 6) {
           setSubmitError("Enter all six digits.");
+          codeField.current?.focus();
           return;
         }
         const signedInAccount = await verifyEmailLoginCode(normalizedEmail, code);
         onSignedIn(signedInAccount);
+        setSignInEmail(undefined);
         setStep("details");
         setCode("");
       }
@@ -209,12 +233,21 @@ export function OnboardingModal({
         email: normalizedEmail,
         promoCode: redeeming ? promoCode.trim() : undefined,
       });
+      if (result.mode === "verify") {
+        setSignInEmail(normalizedEmail);
+        setSubmitError("Verify your email to continue. We’ve kept your details here.");
+        return;
+      }
       if (result.mode === "checkout") {
         window.location.assign(result.checkoutUrl);
         return;
       }
       onCompProvisionStarted({ id: result.onboardingId, token: result.accessToken });
     } catch (error) {
+      if (error instanceof InvalidEmailCodeError) {
+        setCode("");
+        codeField.current?.focus();
+      }
       setSubmitError(
         error instanceof Error ? error.message : "Couldn’t start setup. Please try again.",
       );
@@ -253,7 +286,10 @@ export function OnboardingModal({
               {title}
             </h2>
             {checkoutEnabled !== null && (
-              <p className="mt-2 text-sm leading-relaxed wrap-anywhere text-[var(--ink-secondary)]">
+              <p
+                role="status"
+                className="mt-2 text-sm leading-relaxed wrap-anywhere text-[var(--ink-secondary)]"
+              >
                 {description}
               </p>
             )}
@@ -307,24 +343,39 @@ export function OnboardingModal({
                   id="modal-code"
                   type="text"
                   value={code}
+                  readOnly={submitting}
                   inputMode="numeric"
                   autoComplete="one-time-code"
-                  onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  onChange={(e) => {
+                    setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                    setSubmitError(null);
+                  }}
                   className="field-input mt-1.5 h-12 w-full px-3 text-center font-mono text-lg tracking-[.3em]"
                   placeholder="000000"
                 />
-                <button
-                  type="button"
-                  className="text-link mt-3 cursor-pointer text-xs"
-                  disabled={submitting}
-                  onClick={() => {
-                    setStep("details");
-                    setCode("");
-                    setSubmitError(null);
-                  }}
-                >
-                  Change email or request a new code
-                </button>
+                <div className="flex flex-wrap items-center justify-between gap-x-4">
+                  <button
+                    type="button"
+                    className="text-link min-h-11 cursor-pointer text-[13px]"
+                    disabled={submitting}
+                    onClick={() => void resendCode()}
+                  >
+                    Resend code
+                  </button>
+                  <button
+                    type="button"
+                    className="text-link min-h-11 cursor-pointer text-[13px]"
+                    disabled={submitting}
+                    onClick={() => {
+                      setStep("details");
+                      setCode("");
+                      setResent(false);
+                      setSubmitError(null);
+                    }}
+                  >
+                    Change email
+                  </button>
+                </div>
               </div>
             ) : (
               <>
@@ -343,13 +394,19 @@ export function OnboardingModal({
                         ref={handleInputRef}
                         id="modal-handle"
                         type="text"
+                        readOnly={submitting}
                         value={handleInput}
                         onChange={(e) => {
                           setHandleInput(e.target.value);
                           setAvailabilityError(null);
+                          setSubmitError(null);
                         }}
-                        onBlur={() => setHandleTouched(true)}
+                        onBlur={() => {
+                          setHandleTouched(true);
+                          if (check.ok) setHandleInput(check.handle);
+                        }}
                         spellCheck={false}
+                        autoCorrect="off"
                         autoComplete="off"
                         data-lpignore="true"
                         data-1p-ignore=""
@@ -385,9 +442,15 @@ export function OnboardingModal({
                     id="modal-email"
                     type="email"
                     autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    readOnly={submitting}
                     maxLength={254}
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setSubmitError(null);
+                    }}
                     placeholder="you@example.com"
                     className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
                   />
@@ -400,8 +463,14 @@ export function OnboardingModal({
                     <input
                       id="modal-promo"
                       autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      readOnly={submitting}
                       value={promoCode}
-                      onChange={(e) => setPromoCode(e.target.value.toUpperCase())}
+                      onChange={(e) => {
+                        setPromoCode(e.target.value.toUpperCase());
+                        setSubmitError(null);
+                      }}
                       placeholder="Enter code"
                       className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm"
                     />
@@ -418,9 +487,15 @@ export function OnboardingModal({
                     <span className="whitespace-nowrap">$9 / month</span>
                   </div>
                 )}
-                <p className="text-[13px] leading-normal text-[var(--ink-secondary)]">
-                  {HOSTING_FIT}
-                </p>
+                {verifying ? (
+                  <p className="font-mono text-[13px] wrap-anywhere text-[var(--ink-secondary)]">
+                    {handleInput}.turbostart.dev
+                  </p>
+                ) : (
+                  <p className="text-[13px] leading-normal text-[var(--ink-secondary)]">
+                    {HOSTING_FIT}
+                  </p>
+                )}
                 {checkoutEnabled && (
                   <p className="text-xs leading-normal text-[var(--ink-secondary)]">
                     Renews monthly. Cancel in Billing. AI usage is separate. Taxes appear at
@@ -456,11 +531,11 @@ export function OnboardingModal({
                 ? "Just a moment…"
                 : waitingList
                   ? "Notify me"
-                  : showPromoField
-                    ? "Redeem invite"
-                    : verifying || signedIn
-                      ? "Continue to Stripe"
-                      : "Send verification code"}
+                  : !verifying && needsCode && (!showPromoField || redeeming)
+                    ? "Send verification code"
+                    : showPromoField
+                      ? "Redeem invite"
+                      : "Continue to Stripe"}
               <ArrowRightIcon />
             </button>
 
@@ -468,7 +543,7 @@ export function OnboardingModal({
               <div className="text-center">
                 <button
                   type="button"
-                  className="text-link cursor-pointer text-xs"
+                  className="text-link min-h-11 cursor-pointer text-[13px]"
                   disabled={submitting}
                   onClick={() => {
                     setShowPromoField(!showPromoField);

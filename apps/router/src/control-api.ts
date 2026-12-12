@@ -512,8 +512,8 @@ export const handleControlRequest = async (
       if (existingAccount || existingOrg || existingOwnedInstance) {
         return json(
           {
-            error:
-              "An account for this email already exists. Sign in to your dashboard to add another server.",
+            signInRequired: true,
+            error: "Sign in with your workspace email to add another server.",
           },
           409,
           true,

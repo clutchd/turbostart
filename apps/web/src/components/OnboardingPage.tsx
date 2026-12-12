@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  InvalidSetupLinkError,
+  PendingCheckoutError,
   type OnboardingStatus,
   type OnboardingView,
   type RecoveryAction,
@@ -7,19 +9,14 @@ import {
   triggerOnboardingAction,
 } from "../api.ts";
 import {
-  ArrowUpRightIcon,
   CheckIcon,
   CopyIcon,
   DownloadIcon,
   HeartPulseIcon,
-  PhoneIcon,
   RefreshIcon,
   RewindIcon,
 } from "./Icons.tsx";
-import { QrCode } from "./QrCode.tsx";
-
-const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
-const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
+import { AppDownload, PairingPanel } from "./PairingPanel.tsx";
 
 interface OnboardingPageProps {
   readonly id: string;
@@ -45,13 +42,13 @@ const PROGRESS_STEPS: ReadonlyArray<{
   },
   {
     key: "starting_t3",
-    label: "Start T3 Code and save a snapshot",
+    label: "Start T3 Code",
     detail: "Checking server health and saving a recovery point",
   },
   {
     key: "ready",
     label: "Ready to connect",
-    detail: "Preparing your QR code and server address",
+    detail: "Preparing your private link",
   },
 ];
 
@@ -79,48 +76,65 @@ function formatElapsed(seconds: number): string {
 
 export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: OnboardingPageProps) {
   const [session, setSession] = useState<OnboardingView | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<Error | null>(null);
   const [pollTrigger, setPollTrigger] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [copiedKey, setCopiedKey] = useState<"url" | "pair" | null>(null);
+  const [copied, setCopied] = useState(false);
   const [busyAction, setBusyAction] = useState<RecoveryAction | null>(null);
   const [actionNotice, setActionNotice] = useState<{
     readonly ok: boolean;
     readonly text: string;
   } | null>(null);
 
-  const pollOnce = useCallback(async () => {
-    try {
-      const next = await fetchOnboardingStatus({ id, token });
-      setSession(next);
-      setLoadError(null);
-      return next;
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : "Could not reach turbostart.");
-      return null;
-    }
-  }, [id, token]);
-
   useEffect(() => {
     let active = true;
+    let waiting = false;
     let timer: number | undefined;
+    let failures = 0;
 
-    async function loop() {
-      const next = await pollOnce();
-      if (!active) return;
-      if (!next || (next.status !== "ready" && next.status !== "failed")) {
-        timer = window.setTimeout(() => {
-          void loop();
-        }, 800);
+    async function checkStatus() {
+      if (!active || waiting || document.hidden) return;
+      window.clearTimeout(timer);
+      waiting = true;
+      try {
+        const next = await fetchOnboardingStatus({ id, token });
+        if (!active) return;
+        setSession(next);
+        setLoadError(null);
+        if (next.status === "ready" || next.status === "failed") {
+          active = false;
+          return;
+        }
+        failures = 0;
+      } catch (error) {
+        if (!active) return;
+        if (error instanceof InvalidSetupLinkError) {
+          setLoadError(error);
+          setSession(null);
+          active = false;
+          return;
+        }
+        failures++;
+        setLoadError(error instanceof Error ? error : new Error("Could not reach turbostart."));
+      } finally {
+        waiting = false;
       }
+      timer = window.setTimeout(
+        checkStatus,
+        failures ? Math.min(15000, 1500 * 2 ** failures) : 1000,
+      );
     }
 
-    void loop();
+    void checkStatus();
+    document.addEventListener("visibilitychange", checkStatus);
+    window.addEventListener("online", checkStatus);
     return () => {
       active = false;
-      if (timer !== undefined) window.clearTimeout(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", checkStatus);
+      window.removeEventListener("online", checkStatus);
     };
-  }, [pollOnce, pollTrigger]);
+  }, [id, token, pollTrigger]);
 
   const isProvisioning =
     session !== null && session.status !== "ready" && session.status !== "failed";
@@ -135,16 +149,18 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
   }, [isProvisioning]);
 
   useEffect(() => {
-    if (!copiedKey) return;
-    const timer = window.setTimeout(() => setCopiedKey(null), 1500);
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1500);
     return () => window.clearTimeout(timer);
-  }, [copiedKey]);
+  }, [copied]);
 
-  function copyValue(value: string, key: "url" | "pair") {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(value);
+  async function copyAddress(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+    } catch {
+      setActionNotice({ ok: false, text: "Select the server address to copy it manually." });
     }
-    setCopiedKey(key);
   }
 
   async function runAction(action: RecoveryAction) {
@@ -154,7 +170,9 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
     try {
       const result = await triggerOnboardingAction({ id, token, action });
       setSession(result.session);
-      setActionNotice({ ok: result.ok, text: result.message });
+      if (!result.ok || action !== "retry") {
+        setActionNotice({ ok: result.ok, text: result.message });
+      }
       if (action === "retry") {
         setElapsedSec(0);
         setPollTrigger((n) => n + 1);
@@ -206,12 +224,36 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
         </div>
       )}
 
-      {loadError && !session && (
-        <div className="mt-8">
-          <h1 className="font-display text-xl text-[var(--ink-primary)]">
-            Could not open this setup link
-          </h1>
-          <p className="mt-2 text-sm text-[var(--ink-secondary)]">{loadError}</p>
+      {loadError && (
+        <div className="mx-auto mt-8 max-w-[620px]" role="status">
+          {loadError instanceof InvalidSetupLinkError ? (
+            <>
+              <h1 className="font-display text-xl">Could not open this setup link</h1>
+              <p className="mt-2 text-sm text-[var(--ink-secondary)]">{loadError.message}</p>
+              <button
+                type="button"
+                onClick={onOpenDashboard}
+                className="btn-primary mt-5 min-h-11 cursor-pointer px-4"
+              >
+                Open dashboard
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-[var(--ink-secondary)]">
+                {loadError instanceof PendingCheckoutError
+                  ? "Waiting for checkout confirmation. We’ll check again automatically."
+                  : "Can’t reach your workspace right now. We’ll keep trying."}
+              </p>
+              <button
+                type="button"
+                onClick={() => setPollTrigger((n) => n + 1)}
+                className="text-link min-h-11 cursor-pointer text-sm"
+              >
+                Check now
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -240,12 +282,11 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
                 {session.status === "failed" ? (
                   <span className="badge badge-error">Failed</span>
                 ) : (
-                  <span className="badge badge-warning">Provisioning</span>
+                  <span className="badge badge-warning">In progress</span>
                 )}
               </div>
 
               <div className="flex items-center gap-3 font-mono text-xs text-[var(--ink-muted)]">
-                {session.spriteName && <span>{session.spriteName}</span>}
                 {isProvisioning && (
                   <span className="tabular-nums">{formatElapsed(elapsedSec)}</span>
                 )}
@@ -255,8 +296,13 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
             <p className="mt-2.5 max-w-[56ch] text-sm text-[var(--ink-secondary)]">
               {session.status === "failed"
                 ? "Retry setup to continue from where it stopped."
-                : "Setup continues in the background. You can close this tab and return to this link later."}
+                : "Setup continues in the background. You can return to this page anytime."}
             </p>
+            {isProvisioning && (
+              <p className="mt-3 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                While you wait, install T3 Code from <AppDownload />. Come back here to connect.
+              </p>
+            )}
 
             <ol className="mt-8 space-y-5">
               {PROGRESS_STEPS.map((step, index) => {
@@ -313,10 +359,15 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void runAction("retry")}
-                  className="btn-primary h-9 cursor-pointer px-4 text-xs disabled:opacity-60"
+                  className="btn-primary min-h-11 cursor-pointer px-4 text-sm disabled:opacity-60"
                 >
-                  Retry setup
+                  {busyAction === "retry" ? "Retrying…" : "Retry setup"}
                 </button>
+                {actionNotice && !actionNotice.ok && (
+                  <p role="alert" className="text-sm text-[var(--danger-fg)]">
+                    {actionNotice.text}
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -324,140 +375,66 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
       )}
 
       {session && session.status === "ready" && (
-        <div className="ready mt-5 space-y-10">
+        <div className="ready mt-5 space-y-7">
           <div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--signal-fg)]">
-                  <i className="size-1.5 rounded-full bg-[var(--signal)]" />
-                  Live
-                </span>
-                <span className="truncate font-mono text-[13px] font-medium text-[var(--ink-primary)]">
-                  {session.publicUrl.replace(/^https?:\/\//, "")}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => copyValue(session.publicUrl, "url")}
-                  aria-label={copiedKey === "url" ? "Copied address" : "Copy server address"}
-                  className="btn-ghost h-8 w-8 shrink-0 cursor-pointer justify-center"
-                >
-                  {copiedKey === "url" ? (
-                    <CheckIcon className="size-4 text-[var(--signal)]" />
-                  ) : (
-                    <CopyIcon />
-                  )}
-                </button>
-              </div>
-
-              <span className="font-mono text-xs text-[var(--ink-muted)]">
-                {session.t3Version ?? "Official T3 Code"}
+            <div className="flex min-w-0 items-center gap-2.5">
+              <i className="size-1.5 shrink-0 rounded-full bg-[var(--signal)]" />
+              <span className="font-mono text-[13px] font-medium wrap-anywhere text-[var(--ink-primary)]">
+                {session.publicUrl.replace(/^https?:\/\//, "")}
               </span>
             </div>
 
-            <div className="pairing-panel">
-              <div className="pairing-code">
-                {session.pairing ? (
-                  <QrCode value={session.pairing.pairUrl} size={208} />
-                ) : (
-                  <p className="tui-label">Select New QR code to pair a device</p>
-                )}
-              </div>
-
-              <div className="flex min-w-0 flex-col justify-between">
-                <div>
-                  <h1 className="font-display text-[28px] leading-tight text-[var(--ink-primary)]">
-                    Your workspace is ready.
-                  </h1>
-                  <p className="mt-2 max-w-[48ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
-                    {session.pairing
-                      ? "Scan the code with your phone or open T3 Code below. Sign in with Claude, Codex, or Gemini to start your first task."
-                      : "Generate a pairing code to connect T3 Code on your phone or in your browser."}
-                  </p>
-
-                  <div className="pairing-actions">
-                    {session.pairing && (
-                      <>
-                        <a
-                          href={session.pairing.mobileAppLink}
-                          className="btn-primary inline-flex h-9 items-center px-3.5 text-xs no-underline"
-                        >
-                          <PhoneIcon /> Mobile app
-                        </a>
-                        <a
-                          href={session.pairing.pairUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs no-underline"
-                        >
-                          Web app <ArrowUpRightIcon />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => copyValue(session.pairing!.pairUrl, "pair")}
-                          className="btn-ghost h-9 cursor-pointer gap-1.5 px-2 text-xs"
-                        >
-                          <CopyIcon /> {copiedKey === "pair" ? "Copied" : "Copy link"}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[var(--ink-muted)]">
-                  <div className="flex items-center gap-3.5">
-                    <span>Get T3 Code</span>
-                    <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                      App Store
-                    </a>
-                    <a
-                      href={ANDROID_APP_URL}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-link"
-                    >
-                      Google Play
-                    </a>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => void runAction("pair")}
-                    className="btn-ghost h-8 cursor-pointer gap-1.5 text-xs disabled:opacity-60"
-                  >
-                    <RefreshIcon /> New QR code
-                  </button>
-                </div>
-              </div>
-            </div>
+            <PairingPanel
+              key={session.pairing?.expiresAt}
+              setup
+              pairing={session.pairing}
+              refreshing={busyAction === "pair"}
+              onRefresh={() => void runAction("pair")}
+            />
+            {actionNotice && (
+              <p
+                role="status"
+                className="mt-4 text-sm"
+                style={{ color: actionNotice.ok ? "var(--signal-fg)" : "var(--danger-fg)" }}
+              >
+                {actionNotice.text}
+              </p>
+            )}
           </div>
 
-          <div className="hairline-t pt-6">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-[var(--ink-primary)]">
-                  Server controls
-                </h2>
-                <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
-                  Manage servers, teammates, and billing in your{" "}
-                  <button
-                    type="button"
-                    onClick={onOpenDashboard}
-                    className="cursor-pointer font-medium text-[var(--ink-primary)] underline decoration-[var(--border-strong)] underline-offset-4"
-                  >
-                    turbostart dashboard
-                  </button>
-                  .
-                </p>
-              </div>
+          <div className="hairline-t pt-5">
+            <h2 className="text-base font-semibold">Your first task</h2>
+            <p className="mt-2 max-w-[62ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
+              Sign in to Claude, Codex, or Gemini in T3 Code. Try asking “Draft a follow-up after a
+              sales call.” Connect your tools through MCP when you’re ready.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenDashboard}
+              className="text-link mt-2 min-h-11 cursor-pointer text-sm"
+            >
+              Manage workspace and billing
+            </button>
+          </div>
+
+          <details className="hairline-t pt-3">
+            <summary className="cursor-pointer py-3 text-sm font-medium">Server controls</summary>
+            <div className="flex flex-wrap gap-3 font-mono text-xs text-[var(--ink-muted)]">
+              <span>{session.t3Version ?? "Official T3 Code"}</span>
               {session.baselineCheckpointId && (
-                <span className="max-w-full truncate font-mono text-xs text-[var(--ink-muted)]">
-                  Snapshot {session.baselineCheckpointId}
-                </span>
+                <span className="max-w-full truncate">Snapshot {session.baselineCheckpointId}</span>
               )}
             </div>
 
-            <div className="mt-5 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+            <button
+              type="button"
+              onClick={() => void copyAddress(session.publicUrl)}
+              className="btn-ghost mt-2 min-h-11 cursor-pointer gap-2 text-[13px]"
+            >
+              {copied ? <CheckIcon /> : <CopyIcon />}
+              {copied ? "Copied address" : "Copy server address"}
+            </button>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
               {(
                 [
                   { id: "health", icon: HeartPulseIcon, label: "Check health" },
@@ -478,17 +455,7 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
                 </button>
               ))}
             </div>
-
-            {actionNotice && (
-              <p
-                role="status"
-                className="mt-4 font-mono text-xs tabular-nums"
-                style={{ color: actionNotice.ok ? "var(--signal-fg)" : "var(--danger-fg)" }}
-              >
-                {actionNotice.text}
-              </p>
-            )}
-          </div>
+          </details>
         </div>
       )}
     </section>
