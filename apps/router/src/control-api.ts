@@ -662,7 +662,6 @@ export const handleControlRequest = async (
   if (onboardingMatch && method === "GET") {
     const id = onboardingMatch[1]!;
     const token = url.searchParams.get("token") ?? "";
-    const stripeSessionId = url.searchParams.get("session_id") ?? undefined;
 
     let session = await deps.db
       .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
@@ -674,14 +673,16 @@ export const handleControlRequest = async (
 
     let shouldKickoff = false;
     if (session.status === "awaiting_payment" && deps.stripeApiKey) {
-      const checkSessionId = stripeSessionId ?? session.stripe_session_id ?? undefined;
+      // Only the Checkout session created for this signup can pay for it. A `session_id` from the
+      // URL is caller-controlled, so trusting it lets one paid checkout unlock any unpaid signup.
+      const checkSessionId = session.stripe_session_id;
       if (checkSessionId && (await verifyStripeCheckoutPaid(deps.stripeApiKey, checkSessionId))) {
         const now = new Date().toISOString();
         const claimed = await deps.db
           .prepare(
-            "UPDATE onboarding_sessions SET status = 'creating_sprite', stripe_session_id = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
+            "UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
           )
-          .bind(checkSessionId, now, session.id)
+          .bind(now, session.id)
           .run();
         if ((claimed.meta?.changes ?? 0) > 0) {
           shouldKickoff = true;

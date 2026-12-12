@@ -1186,6 +1186,116 @@ describe("control API auth & routes", () => {
     }
   });
 
+  test("public onboarding only accepts payment from its own Stripe Checkout session", async () => {
+    const sqlite = new Database(":memory:");
+    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
+    for (const file of [
+      "0001_initial.sql",
+      "0002_onboarding.sql",
+      "0003_warm_pool.sql",
+      "0004_accounts_and_sprites2.sql",
+      "0005_team_permissions.sql",
+    ]) {
+      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
+    }
+
+    const d1 = {
+      prepare: (sql: string) => {
+        const makeBound = (args: ReadonlyArray<unknown>) => ({
+          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
+          all: async <T>() => ({
+            results: sqlite.query(sql).all(...(args as never[])) as T[],
+          }),
+          run: async () => {
+            const info = sqlite.query(sql).run(...(args as never[]));
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
+      },
+    } as unknown as cf.D1Database;
+
+    const deps = {
+      kv: {
+        get: async () => null,
+        put: async () => undefined,
+        delete: async () => undefined,
+      } as unknown as cf.KVNamespace,
+      db: d1,
+      adminToken: "admin-secret",
+      stripeApiKey: "rk_test_123",
+      stripePriceId: "price_test_900",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+    };
+
+    const paidSessions = new Set(["cs_test_paid_elsewhere"]);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/v1/checkout/sessions") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "cs_test_own",
+            url: "https://checkout.stripe.com/pay/cs_test_own",
+          }),
+          { status: 200 },
+        );
+      }
+      const paid = paidSessions.has(url.split("/").at(-1) ?? "");
+      return new Response(
+        JSON.stringify(
+          paid
+            ? { status: "complete", payment_status: "paid" }
+            : { status: "open", payment_status: "unpaid" },
+        ),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    try {
+      const signupRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/public/signup", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ handle: "free-rider", email: "rider@example.com" }),
+        }),
+        deps,
+      );
+      expect(signupRes.status).toBe(201);
+      const { onboardingId } = (await signupRes.json()) as { readonly onboardingId: string };
+      const { access_token: accessToken } = sqlite
+        .query("SELECT access_token FROM onboarding_sessions WHERE id = ?")
+        .get(onboardingId) as { readonly access_token: string };
+
+      const pollStatus = async () => {
+        const res = await handleControlRequest(
+          new Request(
+            `https://api.turbostart.dev/api/public/onboarding/${onboardingId}?token=${accessToken}&session_id=cs_test_paid_elsewhere`,
+          ),
+          deps,
+        );
+        expect(res.status).toBe(200);
+        return sqlite
+          .query("SELECT status, stripe_session_id FROM onboarding_sessions WHERE id = ?")
+          .get(onboardingId);
+      };
+
+      expect(await pollStatus()).toEqual({
+        status: "awaiting_payment",
+        stripe_session_id: "cs_test_own",
+      });
+
+      paidSessions.add("cs_test_own");
+      expect(await pollStatus()).toEqual({
+        status: "creating_sprite",
+        stripe_session_id: "cs_test_own",
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test("invite emails use scanner-safe dashboard links, log telemetry, and report delivery errors honestly", async () => {
     const sqlite = new Database(":memory:");
     const migrationsDir = resolve(import.meta.dir, "../../../migrations");
