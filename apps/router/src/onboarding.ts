@@ -1,5 +1,11 @@
 import type * as cf from "@cloudflare/workers-types";
-import { type TenantRouteRecord, routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
+import {
+  type SubscriptionStatus,
+  type TenantRouteRecord,
+  isSubscriptionEntitled,
+  routeKeyForHandle,
+  spriteNameForHandle,
+} from "@turbostart/core";
 import {
   DEFAULT_AGENTS_MD,
   KEEPALIVE_SERVICE_NAME,
@@ -69,8 +75,6 @@ export interface OnboardingDeps {
   readonly flyApiToken?: string;
   readonly sprites2ApiToken?: string;
   readonly flyOrg: string;
-  readonly stripeApiKey?: string;
-  readonly stripePriceId?: string;
 }
 
 export interface PublicOnboardingView {
@@ -422,7 +426,7 @@ async function persistReadyInstance(
         (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 'active', ?, 'starter', ?, ?)
        ON CONFLICT(slug) DO UPDATE SET
-        subscription_status = 'active',
+        subscription_status = CASE WHEN organizations.stripe_subscription_id IS NULL THEN 'active' ELSE organizations.subscription_status END,
         updated_at = excluded.updated_at`,
     )
     .bind(
@@ -439,22 +443,30 @@ async function persistReadyInstance(
     .run();
 
   const orgRow = await deps.db
-    .prepare("SELECT id FROM organizations WHERE slug = ?")
+    .prepare("SELECT id, owner_email, subscription_status FROM organizations WHERE slug = ?")
     .bind(initial.org_slug)
-    .first<{ id: string }>();
+    .first<{ id: string; owner_email: string; subscription_status: SubscriptionStatus }>();
 
-  if (orgRow) {
-    await deps.db
-      .prepare(
-        `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
-         VALUES (?, ?, ?, 'owner', ?)`,
-      )
-      .bind(crypto.randomUUID(), orgRow.id, initial.owner_email.trim().toLowerCase(), now)
-      .run();
+  if (!orgRow || !isSubscriptionEntitled(orgRow.subscription_status)) {
+    throw new Error("Check your subscription in the dashboard before resuming setup.");
+  }
+  await deps.db
+    .prepare(
+      `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      orgRow.id,
+      initial.owner_email.trim().toLowerCase(),
+      orgRow.owner_email === initial.owner_email ? "owner" : "member",
+      now,
+    )
+    .run();
 
-    await deps.db
-      .prepare(
-        `INSERT INTO instances
+  await deps.db
+    .prepare(
+      `INSERT INTO instances
           (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
          ON CONFLICT(handle) DO UPDATE SET
@@ -465,24 +477,23 @@ async function persistReadyInstance(
           last_checkpoint_id = excluded.last_checkpoint_id,
           t3_version = excluded.t3_version,
           updated_at = excluded.updated_at`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        orgRow.id,
-        initial.owner_email,
-        initial.handle,
-        initial.display_name,
-        ready.provider ?? "fly-sprite",
-        ready.spriteName,
-        ready.spriteUrl,
-        ready.publicUrl,
-        ready.checkpointId,
-        ready.t3Version,
-        now,
-        now,
-      )
-      .run();
-  }
+    )
+    .bind(
+      crypto.randomUUID(),
+      orgRow.id,
+      initial.owner_email,
+      initial.handle,
+      initial.display_name,
+      ready.provider ?? "fly-sprite",
+      ready.spriteName,
+      ready.spriteUrl,
+      ready.publicUrl,
+      ready.checkpointId,
+      ready.t3Version,
+      now,
+      now,
+    )
+    .run();
 
   const routeRecord: TenantRouteRecord = {
     handle: initial.handle,
@@ -522,6 +533,14 @@ async function persistReadyInstance(
     )
     .run();
 
+  if (initial.stripe_session_id) {
+    await deps.db
+      .prepare(
+        "UPDATE subscription_checkouts SET ready_at = ? WHERE stripe_session_id = ? AND ready_at IS NULL",
+      )
+      .bind(now, initial.stripe_session_id)
+      .run();
+  }
   return reloadSession(deps.db, initial.id);
 }
 
@@ -547,7 +566,8 @@ export async function runFullProvisioning(
     // Sprites 2 path: fork straight from one golden checkpoint (up to 10,000 forks, no warm pool needed).
     if (sprites instanceof Sprites2Client) {
       const golden = await ensureGoldenSprites2Checkpoint(deps.db, sprites, "t3code");
-      const targetName = initial.sprite_name ?? spriteNameForHandle(initial.handle);
+      const targetName =
+        initial.sprite_name ?? `${spriteNameForHandle(initial.handle)}-${initial.id.slice(0, 8)}`;
 
       const forked =
         (await sprites.getSprite(targetName)) ??
@@ -817,13 +837,15 @@ export async function runOnboardingAction(
   const publicUrl = `https://${session.handle}.${deps.baseDomain}`;
 
   if (action === "retry") {
+    if (session.status !== "failed") throw new Error("Only failed setups can be retried.");
     const now = new Date().toISOString();
-    await deps.db
+    const claim = await deps.db
       .prepare(
-        "UPDATE onboarding_sessions SET status = 'creating_sprite', error_detail = NULL, updated_at = ? WHERE id = ?",
+        "UPDATE onboarding_sessions SET status = 'creating_sprite', error_detail = NULL, updated_at = ? WHERE id = ? AND status = 'failed'",
       )
       .bind(now, session.id)
       .run();
+    if (!claim.meta.changes) throw new Error("Setup is already running.");
     const refreshed = await reloadSession(deps.db, session.id);
     if (scheduleBackground) {
       scheduleBackground(runFullProvisioning(session.id, deps));
@@ -934,137 +956,4 @@ export async function runOnboardingAction(
     latencyMs: Date.now() - startedAt,
     session,
   };
-}
-
-async function resolveStripeStarterPriceId(
-  stripeApiKey: string,
-  explicitPriceId?: string,
-): Promise<string> {
-  if (explicitPriceId && explicitPriceId.trim().length > 0) {
-    return explicitPriceId.trim();
-  }
-  const res = await fetch("https://api.stripe.com/v1/prices?active=true&type=recurring&limit=20", {
-    headers: { authorization: `Bearer ${stripeApiKey}` },
-  });
-  if (!res.ok) {
-    throw new Error(`Stripe price lookup failed (${res.status})`);
-  }
-  const payload = (await res.json()) as {
-    readonly data?: ReadonlyArray<{
-      readonly id: string;
-      readonly unit_amount?: number | null;
-      readonly metadata?: Record<string, string>;
-    }>;
-  };
-  const match =
-    payload.data?.find((p) => p.metadata?.tier === "starter" && p.unit_amount === 900) ??
-    payload.data?.find((p) => p.metadata?.tier === "starter") ??
-    payload.data?.find((p) => p.unit_amount === 900) ??
-    payload.data?.[0];
-  if (!match) {
-    throw new Error("No active Stripe recurring price found.");
-  }
-  return match.id;
-}
-
-export async function createStripeCheckoutSession(input: {
-  readonly stripeApiKey: string;
-  readonly stripePriceId?: string;
-  readonly onboardingId: string;
-  readonly accessToken: string;
-  readonly handle: string;
-  readonly orgSlug: string;
-  readonly ownerEmail: string;
-  readonly returnOrigin: string;
-  readonly quantity?: number;
-  readonly successUrl?: string;
-  readonly cancelUrl?: string;
-  readonly customerId?: string | null;
-}): Promise<{ readonly sessionId: string; readonly checkoutUrl: string }> {
-  const priceId = await resolveStripeStarterPriceId(input.stripeApiKey, input.stripePriceId);
-  const quantity = Math.max(1, Math.min(10, Math.round(input.quantity ?? 1)));
-  const successUrl =
-    input.successUrl ??
-    `${input.returnOrigin}/onboarding?id=${encodeURIComponent(input.onboardingId)}&token=${encodeURIComponent(input.accessToken)}&session_id={CHECKOUT_SESSION_ID}`;
-  const cancelUrl = input.cancelUrl ?? `${input.returnOrigin}/?canceled=1`;
-
-  const params: Record<string, string> = {
-    mode: "subscription",
-    "line_items[0][price]": priceId,
-    "line_items[0][quantity]": String(quantity),
-    allow_promotion_codes: "true",
-    success_url: successUrl,
-    cancel_url: cancelUrl,
-    "metadata[onboardingId]": input.onboardingId,
-    "metadata[handle]": input.handle,
-    "metadata[orgSlug]": input.orgSlug,
-    "metadata[quantity]": String(quantity),
-    "subscription_data[metadata][orgSlug]": input.orgSlug,
-    "subscription_data[metadata][handle]": input.handle,
-  };
-  if (input.customerId) {
-    params.customer = input.customerId;
-  } else {
-    params.customer_email = input.ownerEmail;
-  }
-
-  const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${input.stripeApiKey}`,
-      "content-type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams(params),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Stripe Checkout creation failed (${res.status}): ${text.slice(0, 200)}`);
-  }
-  const data = (await res.json()) as { readonly id?: string; readonly url?: string };
-  if (!data.id || !data.url) {
-    throw new Error("Stripe Checkout returned no URL");
-  }
-  return { sessionId: data.id, checkoutUrl: data.url };
-}
-
-export async function inspectStripeCheckoutSession(
-  stripeApiKey: string,
-  stripeSessionId: string,
-): Promise<{
-  readonly paid: boolean;
-  readonly customerId: string | null;
-  readonly subscriptionId: string | null;
-  readonly orgSlug: string | null;
-}> {
-  const res = await fetch(
-    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(stripeSessionId)}`,
-    { headers: { authorization: `Bearer ${stripeApiKey}` } },
-  );
-  if (!res.ok) {
-    return { paid: false, customerId: null, subscriptionId: null, orgSlug: null };
-  }
-  const data = (await res.json()) as {
-    readonly payment_status?: string;
-    readonly status?: string;
-    readonly customer?: string | null;
-    readonly subscription?: string | null;
-    readonly metadata?: Record<string, string>;
-  };
-  const paid =
-    data.status === "complete" &&
-    (data.payment_status === "paid" || data.payment_status === "no_payment_required");
-  return {
-    paid,
-    customerId: typeof data.customer === "string" ? data.customer : null,
-    subscriptionId: typeof data.subscription === "string" ? data.subscription : null,
-    orgSlug: data.metadata?.orgSlug ?? null,
-  };
-}
-
-export async function verifyStripeCheckoutPaid(
-  stripeApiKey: string,
-  stripeSessionId: string,
-): Promise<boolean> {
-  const info = await inspectStripeCheckoutSession(stripeApiKey, stripeSessionId);
-  return info.paid;
 }

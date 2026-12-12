@@ -14,7 +14,7 @@
     "FLY_API_TOKEN",
     "ROUTER_ADMIN_TOKEN",
     "STRIPE_API_KEY",
-    "STRIPE_WEBHOOK_SECRET",
+    "STRIPE_TEST_EMAILS",
     "TURBOSTART_API_URL"
   ],
   "tasks": {

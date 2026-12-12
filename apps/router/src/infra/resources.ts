@@ -132,27 +132,16 @@ export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName:
     return { webRoute, apiRoute };
   });
 
-/**
- * Simple v1 Stripe catalog: one Starter monthly plan ($9/mo) + webhook endpoint.
- * Skipped cleanly until `STRIPE_API_KEY` is provided so Cloudflare-only deploys work immediately.
- */
+/** Personal and business hosting share a monthly rate and have separate Stripe tax codes. */
 export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>) =>
   Effect.gen(function* () {
     const apiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
-    const rawKey = Option.isSome(apiKey) ? Redacted.value(apiKey.value).trim() : "";
-    if (rawKey.length === 0) {
-      return undefined;
-    }
-
-    const { production, stage } = yield* StageSettings;
-    const isTestKey = rawKey.startsWith("rk_test_") || rawKey.startsWith("sk_test_");
-    // Never attach test-mode Stripe resources to prod, or live-mode Stripe keys to non-prod stages.
-    if (production && isTestKey) {
-      return undefined;
-    }
-    if (!production && !isTestKey) {
-      return undefined;
-    }
+    const { production, stage, attachCustomDomains } = yield* StageSettings;
+    if (!attachCustomDomains || Option.isNone(apiKey)) return undefined;
+    const mode = Redacted.value(apiKey.value)
+      .trim()
+      .match(/^[rs]k_(live|test)_\w+$/)?.[1];
+    if (mode !== (production ? "live" : "test")) return undefined;
 
     const suffix = production ? "" : ` (${stage})`;
 
@@ -161,6 +150,7 @@ export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>)
       description:
         "Unofficial managed cloud hosting for official T3 Code on Fly.io Sprites by Clutchd, LLC.",
       unitLabel: "server",
+      taxCode: "txcd_10010001", // Personal infrastructure hosting
       statementDescriptor: "turbostart.dev",
       metadata: {
         tier: "starter",
@@ -181,21 +171,50 @@ export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>)
       },
     });
 
+    const teamProduct = yield* Stripe.Product("TeamProduct", {
+      name: `turbostart Hosted T3 Code for teams${suffix}`,
+      description: "Private T3 Code hosting for your team. Each server is billed monthly.",
+      unitLabel: "server",
+      taxCode: "txcd_10101000", // Business infrastructure hosting
+      statementDescriptor: "turbostart.dev",
+    });
+    const teamPrice = yield* Stripe.Price("TeamMonthlyPrice", {
+      product: teamProduct,
+      currency: "usd",
+      unitAmount: MACHINE_TIER_SPECS.starter.monthlyPriceUsdCents,
+      recurring: { interval: "month", usageType: "licensed" },
+    });
+
+    const portal = yield* Stripe.BillingPortalConfiguration("BillingPortal", {
+      name: `turbostart${suffix}`,
+      features: {
+        invoiceHistory: { enabled: true },
+        paymentMethodUpdate: { enabled: true },
+        subscriptionCancel: { enabled: true, mode: "at_period_end" },
+      },
+    });
+
     const webhook = yield* Stripe.WebhookEndpoint("BillingWebhook", {
       url: Output.interpolate`${webhookBaseUrl}/api/webhooks/stripe`,
       description: `turbostart billing lifecycle webhook (${stage})`,
       enabledEvents: [
         "checkout.session.completed",
-        "customer.subscription.created",
+        "checkout.session.async_payment_succeeded",
+        "checkout.session.async_payment_failed",
+        "checkout.session.expired",
         "customer.subscription.updated",
         "customer.subscription.deleted",
+        "invoice.paid",
         "invoice.payment_failed",
       ],
     });
 
     return {
+      apiKey: apiKey.value,
       productId: product.id,
       monthlyPriceId: monthlyPrice.id,
+      teamPriceId: teamPrice.id,
+      portalId: portal.id,
       webhookId: webhook.id,
       webhookSecret: webhook.secret,
     };

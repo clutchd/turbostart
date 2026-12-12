@@ -1,4 +1,12 @@
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import {
+  index,
+  primaryKey,
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 
 export const organizations = sqliteTable(
   "organizations",
@@ -149,6 +157,7 @@ export const onboardingSessions = sqliteTable(
   },
   (table) => [
     index("idx_onboarding_handle").on(table.handle),
+    uniqueIndex("idx_onboarding_reserved_handle").on(table.handle),
     index("idx_onboarding_stripe_session").on(table.stripeSessionId),
   ],
 );
@@ -223,3 +232,37 @@ export type WarmSpriteDbRow = typeof warmSprites.$inferSelect;
 export type AccountRow = typeof accounts.$inferSelect;
 export type AccountSessionRow = typeof accountSessions.$inferSelect;
 export type GoldenCheckpointRow = typeof goldenCheckpoints.$inferSelect;
+
+export const subscriptionCheckouts = sqliteTable(
+  "subscription_checkouts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull(),
+    stripeSessionId: text("stripe_session_id").notNull().unique(),
+    createdAt: text("created_at").notNull(),
+    paidAt: text("paid_at"),
+    readyAt: text("ready_at"),
+    connectedAt: text("connected_at"),
+    expiredAt: text("expired_at"),
+  },
+  (table) => [
+    uniqueIndex("idx_open_checkout")
+      .on(table.orgId)
+      .where(sql`${table.paidAt} IS NULL AND ${table.expiredAt} IS NULL`),
+  ],
+);
+
+export const signupCounts = sqliteTable(
+  "signup_counts",
+  {
+    day: text("day").notNull(),
+    event: text("event").notNull(),
+    total: integer("total").notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.day, table.event] })],
+);
+
+export const launchRequests = sqliteTable("launch_requests", {
+  email: text("email").primaryKey(),
+  createdAt: text("created_at").notNull(),
+});

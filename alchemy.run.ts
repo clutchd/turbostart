@@ -70,9 +70,20 @@ export default Alchemy.Stack(
     // Onboard native Cloudflare Email Sending subdomain (mail.turbostart.dev) when enabled.
     const emailSending = yield* OptionalCloudflareEmailSending;
 
-    // Provision Stripe Starter product, monthly price, and webhook when a stage-appropriate STRIPE_API_KEY is set.
+    // Bind the managed catalog and signing secret only when the key matches this stage.
     const webhookBaseUrl = attachCustomDomains && apiDomain ? `https://${apiDomain}` : router.url;
     const stripe = yield* OptionalStripeBilling(webhookBaseUrl);
+    if (stripe) {
+      yield* router.bind("StripeBilling", {
+        env: {
+          STRIPE_API_KEY: stripe.apiKey,
+          STRIPE_PRICE_ID: stripe.monthlyPriceId,
+          STRIPE_TEAM_PRICE_ID: stripe.teamPriceId,
+          STRIPE_PORTAL_CONFIG_ID: stripe.portalId,
+          STRIPE_WEBHOOK_SECRET: stripe.webhookSecret,
+        },
+      });
+    }
 
     return {
       stage,
@@ -118,7 +129,7 @@ export default Alchemy.Stack(
             stripeProductId: stripe.productId,
             stripeMonthlyPriceId: stripe.monthlyPriceId,
             stripeWebhookId: stripe.webhookId,
-            stripeWebhookSecret: stripe.webhookSecret,
+            stripePortalConfigId: stripe.portalId,
           }
         : {}),
     };

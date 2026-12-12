@@ -13,22 +13,24 @@ import {
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
+import { normalizeEmail, resolveAppHost, resolveAuthenticatedAccount } from "./auth.ts";
 import {
-  isEmailTransportConfigured,
-  normalizeEmail,
-  resolveAppHost,
-  resolveAuthenticatedAccount,
-  sendTeammateOnboardingEmail,
-} from "./auth.ts";
-import { corsHeadersForRequest, handleDashboardRequest } from "./dashboard-api.ts";
+  checkoutEnabled,
+  fulfillCheckout,
+  releaseExpiredCheckout,
+  startCheckout,
+} from "./checkout.ts";
+import {
+  type DashboardDeps,
+  corsHeadersForRequest,
+  handleDashboardRequest,
+} from "./dashboard-api.ts";
 import {
   type OnboardingSessionRow,
-  createStripeCheckoutSession,
   ensureGoldenSprites2Checkpoint,
   runFullProvisioning,
   runOnboardingAction,
   toPublicOnboardingView,
-  verifyStripeCheckoutPaid,
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
@@ -40,7 +42,10 @@ export interface ControlPlaneDeps {
   readonly adminToken: string;
   readonly stripeWebhookSecret?: string;
   readonly stripeApiKey?: string;
+  readonly testEmails?: readonly string[];
   readonly stripePriceId?: string;
+  readonly stripeTeamPriceId?: string;
+  readonly stripePortalConfigId?: string;
   readonly flyApiToken?: string;
   readonly sprites2ApiToken?: string;
   readonly sendEmailBinding?: cf.SendEmail;
@@ -98,7 +103,6 @@ const PublicSignupPayload = Schema.Struct({
   displayName: Schema.optional(Schema.String),
   plan: Schema.optional(Schema.Literals(["personal", "business"])),
   promoCode: Schema.optional(Schema.String),
-  returnOrigin: Schema.optional(Schema.String),
 });
 
 const PublicActionPayload = Schema.Struct({
@@ -182,23 +186,11 @@ const randomHex = (bytes = 24): string => {
     .join("");
 };
 
-const resolveSafeReturnOrigin = (raw: string | undefined, baseDomain: string): string => {
-  const fallback = `https://${baseDomain}`;
-  if (!raw) return fallback;
-  try {
-    const parsed = new URL(raw);
-    const host = parsed.hostname.toLowerCase();
-    const allowed =
-      host === baseDomain.toLowerCase() ||
-      host.endsWith(`.${baseDomain.toLowerCase()}`) ||
-      host.endsWith(".workers.dev") ||
-      host === "localhost" ||
-      host === "127.0.0.1";
-    return allowed ? parsed.origin : fallback;
-  } catch {
-    return fallback;
-  }
-};
+const SignupCount = Schema.Struct({
+  event: Schema.Literals(["visit", "signup", "verify", "demo"]),
+});
+const LaunchRequest = Schema.Struct({ email: Schema.String });
+const SubscriptionState = Schema.Struct({ status: Schema.String, customer: Schema.String });
 
 export const constantTimeEqual = (a: string, b: string): boolean => {
   const left = new TextEncoder().encode(a);
@@ -347,6 +339,8 @@ export const handleControlRequest = async (
   const url = new URL(request.url);
   const { pathname } = url;
   const method = request.method.toUpperCase();
+  const billingDeps: DashboardDeps = { ...deps, flyOrg: deps.flyOrg ?? "turbostart" };
+  const appOrigin = `https://${resolveAppHost(deps.baseDomain, deps.stage)}`;
 
   const json = (data: unknown, status = 200, cors = false): Response =>
     new Response(JSON.stringify(data), {
@@ -365,7 +359,7 @@ export const handleControlRequest = async (
         service: "turbostart-router",
         stage: deps.stage,
         domain: deps.baseDomain,
-        checkoutEnabled: Boolean(deps.stripeApiKey),
+        checkoutEnabled: checkoutEnabled(billingDeps),
         spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
         notice:
           "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",
@@ -400,23 +394,48 @@ export const handleControlRequest = async (
   }
 
   // --- Passwordless email auth, dashboard, teams, metrics & billing ---
-  const dashboardResponse = await handleDashboardRequest(request, {
-    kv: deps.kv,
-    db: deps.db,
-    baseDomain: deps.baseDomain,
-    flyApiToken: deps.flyApiToken,
-    sprites2ApiToken: deps.sprites2ApiToken,
-    sendEmailBinding: deps.sendEmailBinding,
-    emailSendingDomain: deps.emailSendingDomain,
-    resendApiKey: deps.resendApiKey,
-    flyOrg: deps.flyOrg ?? "turbostart",
-    stripeApiKey: deps.stripeApiKey,
-    stripePriceId: deps.stripePriceId,
-    stage: deps.stage,
-    scheduleBackground: deps.scheduleBackground,
-  });
+  const origin = request.headers.get("origin");
+  if (
+    origin &&
+    method !== "GET" &&
+    pathname !== "/api/webhooks/stripe" &&
+    origin !== appOrigin &&
+    !(
+      deps.stage !== "prod" &&
+      deps.stage !== "production" &&
+      /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
+    )
+  ) {
+    return json({ error: "Unexpected origin." }, 403);
+  }
+  const dashboardResponse = await handleDashboardRequest(request, billingDeps);
   if (dashboardResponse) {
     return dashboardResponse;
+  }
+
+  if (method === "POST" && pathname === "/api/public/signup-count") {
+    const parsed = await decodeJson(request, SignupCount);
+    if (!parsed.ok || origin !== appOrigin) return json({ error: "Invalid event." }, 400, true);
+    await deps.db
+      .prepare(`INSERT INTO signup_counts (day,event,total) VALUES (?,?,1)
+      ON CONFLICT(day,event) DO UPDATE SET total = total + 1`)
+      .bind(new Date().toISOString().slice(0, 10), parsed.value.event)
+      .run();
+    return json({ ok: true }, 200, true);
+  }
+
+  if (method === "POST" && pathname === "/api/public/launch-request") {
+    const parsed = await decodeJson(request, LaunchRequest);
+    const email = parsed.ok ? normalizeEmail(parsed.value.email) : "";
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      return json({ error: "Enter a valid email address." }, 400, true);
+    if (checkoutEnabled(billingDeps))
+      return json({ error: "Subscriptions are open. Refresh to start checkout." }, 409, true);
+    await deps.db
+      .prepare("INSERT OR IGNORE INTO launch_requests (email,created_at) VALUES (?,?)")
+      .bind(email, new Date().toISOString())
+      .run();
+    return json({ ok: true }, 200, true);
   }
 
   // --- Public self-serve onboarding & checkout endpoints (CORS-enabled) ---
@@ -437,7 +456,16 @@ export const handleControlRequest = async (
       .bind(check.handle)
       .first<{ handle: string }>();
 
-    if (existingRoute || existingInstance) {
+    const reservation = await deps.db
+      .prepare(`SELECT s.status, o.owner_email FROM onboarding_sessions s
+        LEFT JOIN organizations o ON o.slug = s.org_slug WHERE s.handle = ?`)
+      .bind(check.handle)
+      .first<{ status: string; owner_email: string | null }>();
+    const canResume =
+      reservation?.status === "awaiting_payment" &&
+      reservation.owner_email ===
+        (await resolveAuthenticatedAccount(request, deps.db, deps.stage))?.email;
+    if (existingRoute || existingInstance || (reservation && !canResume)) {
       return json(
         {
           available: false,
@@ -508,7 +536,7 @@ export const handleControlRequest = async (
 
     const plan = parsed.value.plan ?? "personal";
     const displayName = parsed.value.displayName?.trim() || handleCheck.handle;
-    const returnOrigin = resolveSafeReturnOrigin(parsed.value.returnOrigin, deps.baseDomain);
+    const returnOrigin = appOrigin;
     const onboardingId = crypto.randomUUID();
     const accessToken = randomHex(24);
     const now = new Date().toISOString();
@@ -516,6 +544,13 @@ export const handleControlRequest = async (
 
     // Path A: 100%-off comp / founder invite code stored in D1.
     if (rawPromo.length > 0) {
+      const reserved = await deps.db
+        .prepare(
+          "SELECT id FROM onboarding_sessions WHERE handle = ? UNION ALL SELECT id FROM organizations WHERE slug = ?",
+        )
+        .bind(handleCheck.handle, handleCheck.handle)
+        .first();
+      if (reserved) return json({ error: "This address is already in use." }, 409, true);
       const promo = await deps.db
         .prepare("SELECT * FROM promo_codes WHERE code = ?")
         .bind(rawPromo)
@@ -583,8 +618,6 @@ export const handleControlRequest = async (
             flyApiToken: deps.flyApiToken,
             sprites2ApiToken: deps.sprites2ApiToken,
             flyOrg: deps.flyOrg ?? "turbostart",
-            stripeApiKey: deps.stripeApiKey,
-            stripePriceId: deps.stripePriceId,
           }),
         );
       }
@@ -593,76 +626,36 @@ export const handleControlRequest = async (
       return json({ mode: "comp", onboardingId, accessToken, onboardingUrl }, 201, true);
     }
 
-    // Path B: Stripe Checkout (supports Stripe promotion codes like early-bird discounts).
-    if (!deps.stripeApiKey) {
+    if (!checkoutEnabled(billingDeps)) {
       return json(
-        {
-          error:
-            "Public card checkout is not enabled yet. Enter an invite code to spin up a server now.",
-        },
+        { error: "Subscriptions aren’t open yet. Request a launch email or enter an invite code." },
         503,
         true,
       );
     }
-
-    await deps.db
+    if (authedAccount?.email !== email)
+      return json({ error: "Verify your email to continue to checkout." }, 401, true);
+    const personal = await deps.db
       .prepare(
-        `INSERT INTO onboarding_sessions
-          (id, access_token, handle, display_name, owner_email, org_slug, plan, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
+        "SELECT * FROM organizations WHERE owner_email = ? AND kind = 'personal' ORDER BY created_at LIMIT 1",
       )
-      .bind(
-        onboardingId,
-        accessToken,
-        handleCheck.handle,
-        displayName,
-        email,
-        handleCheck.handle,
-        plan,
-        now,
-        now,
-      )
-      .run();
-
-    try {
-      const checkout = await createStripeCheckoutSession({
-        stripeApiKey: deps.stripeApiKey,
-        stripePriceId: deps.stripePriceId,
-        onboardingId,
-        accessToken,
-        handle: handleCheck.handle,
-        orgSlug: handleCheck.handle,
-        ownerEmail: email,
-        returnOrigin,
-      });
-
-      await deps.db
-        .prepare(
-          "UPDATE onboarding_sessions SET stripe_session_id = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(checkout.sessionId, new Date().toISOString(), onboardingId)
-        .run();
-
-      return json(
-        {
-          mode: "checkout",
-          onboardingId,
-          checkoutUrl: checkout.checkoutUrl,
-        },
-        201,
-        true,
-      );
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      return json({ error: detail }, 502, true);
-    }
+      .bind(email)
+      .first<OrgRow>();
+    if (!personal)
+      return json({ error: "Choose a workspace in your dashboard to add a server." }, 409, true);
+    const result = await startCheckout(
+      billingDeps,
+      personal,
+      [{ handle: handleCheck.handle, displayName, ownerEmail: email }],
+      true,
+    );
+    return json(result.body, result.status, true);
   }
 
   const onboardingMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)$/.exec(pathname);
   if (onboardingMatch && method === "GET") {
     const id = onboardingMatch[1]!;
     const token = url.searchParams.get("token") ?? "";
-    const stripeSessionId = url.searchParams.get("session_id") ?? undefined;
 
     let session = await deps.db
       .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
@@ -672,35 +665,17 @@ export const handleControlRequest = async (
       return json({ error: "Onboarding session not found." }, 404, true);
     }
 
-    let shouldKickoff = false;
-    if (session.status === "awaiting_payment" && deps.stripeApiKey) {
-      const checkSessionId = stripeSessionId ?? session.stripe_session_id ?? undefined;
-      if (checkSessionId && (await verifyStripeCheckoutPaid(deps.stripeApiKey, checkSessionId))) {
-        const now = new Date().toISOString();
-        const claimed = await deps.db
-          .prepare(
-            "UPDATE onboarding_sessions SET status = 'creating_sprite', stripe_session_id = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
-          )
-          .bind(checkSessionId, now, session.id)
-          .run();
-        if ((claimed.meta?.changes ?? 0) > 0) {
-          shouldKickoff = true;
-        }
-        session =
-          (await deps.db
-            .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
-            .bind(id)
-            .first<OnboardingSessionRow>()) ?? session;
-      }
+    if (session.status === "awaiting_payment") {
+      return json({ error: "Finish checkout to open this workspace." }, 402, true);
     }
-
+    let shouldKickoff = false;
     // If background setup has not updated in >35s while still in-progress, safely resume once.
     const inProgress =
       session.status === "creating_sprite" ||
       session.status === "bootstrapping" ||
       session.status === "starting_t3";
     const staleMs = Date.now() - Date.parse(session.updated_at);
-    if (!shouldKickoff && inProgress && staleMs > 35_000) {
+    if (inProgress && staleMs > 35_000) {
       const touch = await deps.db
         .prepare("UPDATE onboarding_sessions SET updated_at = ? WHERE id = ? AND updated_at = ?")
         .bind(new Date().toISOString(), session.id, session.updated_at)
@@ -718,8 +693,6 @@ export const handleControlRequest = async (
         flyApiToken: deps.flyApiToken,
         sprites2ApiToken: deps.sprites2ApiToken,
         flyOrg: deps.flyOrg ?? "turbostart",
-        stripeApiKey: deps.stripeApiKey,
-        stripePriceId: deps.stripePriceId,
       };
       if (deps.scheduleBackground) {
         deps.scheduleBackground(runFullProvisioning(session.id, onboardingDeps));
@@ -747,6 +720,18 @@ export const handleControlRequest = async (
       return json({ error: "Onboarding session not found." }, 404, true);
     }
 
+    if (session.status !== (parsed.value.action === "retry" ? "failed" : "ready")) {
+      return json({ error: "This action is unavailable during setup." }, 409, true);
+    }
+    const org = await deps.db
+      .prepare(
+        "SELECT subscription_status, stripe_subscription_id FROM organizations WHERE slug = ?",
+      )
+      .bind(session.org_slug)
+      .first<OrgRow>();
+    if (org?.stripe_subscription_id && !isSubscriptionEntitled(org.subscription_status)) {
+      return json({ error: "Check your subscription in the dashboard." }, 402, true);
+    }
     try {
       const result = await runOnboardingAction(
         session,
@@ -758,8 +743,6 @@ export const handleControlRequest = async (
           flyApiToken: deps.flyApiToken,
           sprites2ApiToken: deps.sprites2ApiToken,
           flyOrg: deps.flyOrg ?? "turbostart",
-          stripeApiKey: deps.stripeApiKey,
-          stripePriceId: deps.stripePriceId,
         },
         deps.scheduleBackground,
       );
@@ -802,6 +785,7 @@ export const handleControlRequest = async (
           readonly id?: string;
           readonly customer?: string;
           readonly subscription?: string;
+          readonly parent?: { readonly subscription_details?: { readonly subscription?: string } };
           readonly status?: string;
           readonly metadata?: Record<string, string>;
         };
@@ -814,148 +798,67 @@ export const handleControlRequest = async (
     }
 
     const obj = event.data?.object;
-    const customerId = obj?.customer;
-    const orgSlugFromMeta = obj?.metadata?.orgSlug;
-    const now = new Date().toISOString();
-
-    let nextStatus: SubscriptionStatus | undefined;
-    if (event.type === "checkout.session.completed") {
-      nextStatus = "active";
-      const stripeSessionId = obj?.id;
-      const onboardingId = obj?.metadata?.onboardingId;
-      const pendingRows = stripeSessionId
-        ? await deps.db
-            .prepare(
-              "SELECT id FROM onboarding_sessions WHERE stripe_session_id = ? AND status = 'awaiting_payment'",
-            )
-            .bind(stripeSessionId)
-            .all<{ readonly id: string }>()
-        : { results: [] as Array<{ readonly id: string }> };
-
-      const targetIds = Array.from(
-        new Set([
-          ...(pendingRows.results ?? []).map((r) => r.id),
-          ...(onboardingId ? [onboardingId] : []),
-        ]),
-      );
-
-      const emailTransport = {
-        sendEmailBinding: deps.sendEmailBinding,
-        sendingDomain: deps.emailSendingDomain,
-        resendApiKey: deps.resendApiKey,
-      };
-      const emailReady = isEmailTransportConfigured(emailTransport);
-      const appHost = resolveAppHost(deps.baseDomain, deps.stage);
-
-      for (const sessionRowId of targetIds) {
-        const claimed = await deps.db
-          .prepare(
-            "UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
-          )
-          .bind(now, sessionRowId)
-          .run();
-        if (
-          (claimed.meta?.changes ?? 0) > 0 &&
-          deps.scheduleBackground &&
-          (deps.sprites2ApiToken || deps.flyApiToken)
-        ) {
-          deps.scheduleBackground(
-            (async () => {
-              const finished = await runFullProvisioning(sessionRowId, {
-                kv: deps.kv,
-                db: deps.db,
-                baseDomain: deps.baseDomain,
-                flyApiToken: deps.flyApiToken,
-                sprites2ApiToken: deps.sprites2ApiToken,
-                flyOrg: deps.flyOrg ?? "turbostart",
-                stripeApiKey: deps.stripeApiKey,
-                stripePriceId: deps.stripePriceId,
-              });
-              if (!emailReady || finished.status !== "ready") return;
-              const teamRow = await deps.db
-                .prepare("SELECT name, owner_email FROM organizations WHERE slug = ?")
-                .bind(finished.org_slug)
-                .first<{ readonly name: string; readonly owner_email: string }>();
-              if (!teamRow) return;
-              const targetEmail = normalizeEmail(finished.owner_email);
-              if (targetEmail === normalizeEmail(teamRow.owner_email)) return;
-              try {
-                const delivered = await sendTeammateOnboardingEmail({
-                  transport: emailTransport,
-                  toEmail: targetEmail,
-                  invitedByEmail: normalizeEmail(teamRow.owner_email),
-                  teamName: teamRow.name,
-                  handle: finished.handle,
-                  publicUrl: `https://${finished.handle}.${deps.baseDomain}`,
-                  baseDomain: deps.baseDomain,
-                  appHost,
-                });
-                await deps.db
-                  .prepare(
-                    "INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at) VALUES (?, ?, 'provision', 200, 0, ?, ?)",
-                  )
-                  .bind(
-                    crypto.randomUUID(),
-                    finished.handle,
-                    `Invite email sent to ${targetEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
-                    new Date().toISOString(),
-                  )
-                  .run()
-                  .catch(() => undefined);
-              } catch (err) {
-                const detail = err instanceof Error ? err.message : String(err);
-                await deps.db
-                  .prepare(
-                    "INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at) VALUES (?, ?, 'provision', 502, 0, ?, ?)",
-                  )
-                  .bind(
-                    crypto.randomUUID(),
-                    finished.handle,
-                    `Invite email failed for ${targetEmail}: ${detail.slice(0, 200)}`,
-                    new Date().toISOString(),
-                  )
-                  .run()
-                  .catch(() => undefined);
-              }
-            })(),
-          );
-        }
+    if (
+      (event.type === "checkout.session.expired" ||
+        event.type === "checkout.session.async_payment_failed") &&
+      obj?.id
+    ) {
+      await releaseExpiredCheckout(deps.db, obj.id);
+    } else if (
+      (event.type === "checkout.session.completed" ||
+        event.type === "checkout.session.async_payment_succeeded") &&
+      obj?.id
+    ) {
+      try {
+        await fulfillCheckout(billingDeps, obj.id);
+      } catch {
+        return json({ error: "Could not confirm checkout." }, 503);
       }
     } else if (
-      event.type === "customer.subscription.created" ||
-      event.type === "customer.subscription.updated"
+      event.type &&
+      [
+        "customer.subscription.updated",
+        "customer.subscription.deleted",
+        "invoice.paid",
+        "invoice.payment_failed",
+      ].includes(event.type) &&
+      obj?.customer &&
+      deps.stripeApiKey
     ) {
-      nextStatus = mapStripeStatus(obj?.status);
-    } else if (event.type === "customer.subscription.deleted") {
-      nextStatus = "canceled";
-    } else if (event.type === "invoice.payment_failed") {
-      nextStatus = "past_due";
-    }
-
-    if (nextStatus && (customerId || orgSlugFromMeta)) {
-      const org = orgSlugFromMeta
+      const subId = event.type.startsWith("customer.subscription.")
+        ? obj.id
+        : (obj.parent?.subscription_details?.subscription ?? obj.subscription);
+      const org = subId
         ? await deps.db
-            .prepare("SELECT * FROM organizations WHERE slug = ?")
-            .bind(normalizeHandle(orgSlugFromMeta))
+            .prepare(
+              "SELECT * FROM organizations WHERE stripe_subscription_id = ? AND stripe_customer_id = ?",
+            )
+            .bind(subId, obj.customer)
             .first<OrgRow>()
-        : await deps.db
-            .prepare("SELECT * FROM organizations WHERE stripe_customer_id = ?")
-            .bind(customerId ?? "")
-            .first<OrgRow>();
-
-      if (org) {
-        const subId = event.type?.startsWith("customer.subscription.")
-          ? (obj?.id ?? org.stripe_subscription_id)
-          : (obj?.subscription ?? org.stripe_subscription_id);
-
+        : null;
+      if (org && subId) {
+        // Stripe can deliver older invoice and subscription events after newer ones.
+        let status: SubscriptionStatus = "canceled";
+        if (event.type !== "customer.subscription.deleted") {
+          const res = await fetch(
+            `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(subId)}`,
+            {
+              headers: { authorization: `Bearer ${deps.stripeApiKey}` },
+            },
+          );
+          if (!res.ok) return json({ error: "Unable to refresh subscription." }, 503);
+          const latest: unknown = await res.json();
+          if (!Schema.is(SubscriptionState)(latest) || latest.customer !== obj.customer)
+            return json({ error: "Invalid subscription." }, 503);
+          status = mapStripeStatus(latest.status);
+        }
         await deps.db
           .prepare(
-            "UPDATE organizations SET subscription_status = ?, stripe_customer_id = COALESCE(?, stripe_customer_id), stripe_subscription_id = COALESCE(?, stripe_subscription_id), updated_at = ? WHERE id = ?",
+            "UPDATE organizations SET subscription_status = ?, updated_at = ? WHERE id = ? AND stripe_subscription_id = ?",
           )
-          .bind(nextStatus, customerId ?? null, subId ?? null, now, org.id)
+          .bind(status, new Date().toISOString(), org.id, subId)
           .run();
-
-        await syncOrgRouteStatus(deps, org.id, org.slug, nextStatus);
+        await syncOrgRouteStatus(deps, org.id, org.slug, status);
       }
     }
 

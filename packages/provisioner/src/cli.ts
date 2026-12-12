@@ -11,6 +11,7 @@ import {
   listPromoCodes,
   mintCliLoginCode,
   runSignupBenchmark,
+  signupFunnel,
   warmPoolSprites,
 } from "./ops.ts";
 import {
@@ -43,6 +44,7 @@ Usage:
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
   bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--stage prod]
   bun run turbostart bench       [--stage prod] [--max-ms 10000] [--keep]
+  bun run turbostart funnel      [--stage prod]
   bun run turbostart auth        code --email <addr> [--stage prod]
   bun run turbostart db          studio [--stage prod] [--port 4983]
 
@@ -110,6 +112,11 @@ async function main() {
     },
     strict: true,
   });
+
+  if (command === "funnel") {
+    console.log(JSON.stringify(await signupFunnel(values.stage), null, 2));
+    return;
+  }
 
   if (command === "pool") {
     const sub = positionals[0] ?? "status";

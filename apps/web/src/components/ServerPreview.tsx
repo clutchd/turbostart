@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { countSignupStep, STUDIO_DEMO_ORIGIN, STUDIO_DEMO_URL } from "../api.ts";
 import { flashPressed, isEditableTarget } from "../keyboard.ts";
 import {
   ArrowRightIcon,
@@ -13,10 +14,6 @@ import {
 } from "./Icons.tsx";
 import { type Provider, ProviderMark } from "./ProviderMark.tsx";
 import { QrCode } from "./QrCode.tsx";
-
-const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
-const STUDIO_DEMO_THREAD_PATH =
-  "/316c4013-b294-408a-9d0e-c31d34ddcd85/11111111-1111-4111-8111-111111111101";
 
 interface ServerPreviewProps {
   readonly handle: string;
@@ -244,8 +241,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
   const copyButtonRef = useRef<HTMLButtonElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const host = `${handle}.turbostart.dev`;
-  const liveDemoUrl = `${STUDIO_DEMO_ORIGIN}${STUDIO_DEMO_THREAD_PATH}`;
-  const iframeSrc = `${liveDemoUrl}?theme=${initialIframeTheme}`;
+  const iframeSrc = `${STUDIO_DEMO_URL}?theme=${initialIframeTheme}`;
 
   useEffect(() => {
     iframeRef.current?.contentWindow?.postMessage(
@@ -365,7 +361,8 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
               {copied ? <CheckIcon /> : <CopyIcon />}
             </button>
             <a
-              href={liveDemoUrl}
+              href={STUDIO_DEMO_URL}
+              onClick={() => countSignupStep("demo")}
               target="_blank"
               rel="noreferrer"
               className="demo-live-link"
@@ -395,7 +392,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
             {activeTab === 1 && (
               <div className="pair-demo">
                 <div aria-hidden="true">
-                  <QrCode value={liveDemoUrl} size={154} />
+                  <QrCode value={STUDIO_DEMO_URL} size={154} />
                 </div>
                 <div>
                   <h3>One scan to connect.</h3>

@@ -1,15 +1,24 @@
 import { validateHandle } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
-import { checkHandleAvailability, startSignup } from "../api.ts";
+import {
+  type AccountInfo,
+  STUDIO_DEMO_URL,
+  checkHandleAvailability,
+  countSignupStep,
+  requestEmailLoginCode,
+  requestLaunchEmail,
+  startSignup,
+  verifyEmailLoginCode,
+} from "../api.ts";
 import { ArrowRightIcon, CloseIcon, GlobeIcon } from "./Icons.tsx";
-
-const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
-const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
 
 interface OnboardingModalProps {
   readonly open: boolean;
   readonly instant: boolean;
-  readonly checkoutEnabled: boolean;
+  readonly checkoutEnabled: boolean | null;
+  readonly offline: boolean;
+  readonly account: AccountInfo | null;
+  readonly onSignedIn: (account: AccountInfo) => void;
   readonly initialHandle: string;
   readonly onClose: () => void;
   readonly onCompProvisionStarted: (input: { readonly id: string; readonly token: string }) => void;
@@ -22,6 +31,9 @@ export function OnboardingModal({
   open,
   instant,
   checkoutEnabled,
+  account,
+  onSignedIn,
+  offline,
   initialHandle,
   onClose,
   onCompProvisionStarted,
@@ -29,11 +41,18 @@ export function OnboardingModal({
   const [handleInput, setHandleInput] = useState(initialHandle);
   const [handleTouched, setHandleTouched] = useState(false);
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
-  const [email, setEmail] = useState("");
-  const [emailError, setEmailError] = useState<string | null>(null);
-  const [showPromoField, setShowPromoField] = useState(!checkoutEnabled);
+  const [enteredEmail, setEmail] = useState<string>();
+  const email = enteredEmail ?? account?.email ?? "";
+  const [step, setStep] = useState<"details" | "verify" | "saved">("details");
+  const [code, setCode] = useState("");
+  const [showPromoField, setShowPromoField] = useState(false);
   const [promoCode, setPromoCode] = useState("");
-  const [promoError, setPromoError] = useState<string | null>(null);
+  const waitingList = checkoutEnabled === false && !showPromoField;
+  const emailField = useRef<HTMLInputElement>(null);
+  const codeField = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (step === "verify") codeField.current?.focus();
+  }, [step]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -49,8 +68,8 @@ export function OnboardingModal({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     if (window.matchMedia("(pointer: fine)").matches) {
-      if (initialHandle) panelRef.current?.querySelector<HTMLInputElement>("#modal-email")?.focus();
-      else handleInputRef.current?.focus();
+      if (initialHandle || !handleInputRef.current) emailField.current?.focus();
+      else handleInputRef.current.focus();
     } else {
       panelRef.current?.focus();
     }
@@ -93,7 +112,7 @@ export function OnboardingModal({
       document.removeEventListener("keydown", onKeyDown, true);
       previousFocusRef.current?.focus();
     };
-  }, [open, onClose, initialHandle]);
+  }, [open, onClose, initialHandle, checkoutEnabled]);
 
   if (!open) return null;
 
@@ -107,68 +126,97 @@ export function OnboardingModal({
           : "Use 3 to 32 lowercase letters, numbers, or hyphens."
         : availabilityError;
   const handleError = handleTouched ? formattedHandleError : null;
-  const hasPromoCode = promoCode.trim().length > 0;
-
-  function validateEmailValue(value: string): string | null {
-    const trimmed = value.trim();
-    if (trimmed.length === 0) {
-      return "Enter your email so we can attach your server.";
-    }
-    if (!trimmed.includes("@") || !trimmed.includes(".")) {
-      return "Enter an email address with an @ symbol and domain.";
-    }
-    return null;
-  }
-
-  async function checkAvailabilityOnBlur() {
-    setHandleTouched(true);
-    if (!check.ok) {
-      setAvailabilityError(null);
-      return;
-    }
-    const res = await checkHandleAvailability(check.handle).catch(() => null);
-    if (res && !res.available) {
-      setAvailabilityError(res.reason ?? `${check.handle}.turbostart.dev is already taken.`);
-    } else {
-      setAvailabilityError(null);
-    }
-  }
+  const redeeming = showPromoField && promoCode.trim().length > 0;
+  const normalizedEmail = email.trim().toLowerCase();
+  const signedIn = account?.email === normalizedEmail;
+  const verifying = step === "verify";
+  const busy = submitting || checkoutEnabled === null;
+  const title =
+    step === "saved"
+      ? "You’re on the list."
+      : verifying
+        ? "Check your email"
+        : waitingList
+          ? "Get a launch email"
+          : showPromoField
+            ? "Use your invite"
+            : "Start your workspace";
+  const description =
+    step === "saved"
+      ? "We’ll email you when you can subscribe. You can explore the live workspace now."
+      : verifying
+        ? `Enter the 6-digit code we sent to ${normalizedEmail}.`
+        : waitingList
+          ? "We’ll email you when $9/month hosting opens. No payment today."
+          : showPromoField
+            ? "Enter the code you received to set up your private server."
+            : signedIn
+              ? "Review your workspace, then subscribe on Stripe."
+              : "Confirm your email, then subscribe on Stripe. We’ll set up T3 Code for you.";
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (submitting) return;
-    setHandleTouched(true);
+    if (busy) return;
     setSubmitError(null);
-
-    const nextEmailError = validateEmailValue(email);
-    const nextPromoError =
-      !checkoutEnabled && promoCode.trim().length === 0
-        ? "An invite code is required during the private beta."
-        : null;
-    setEmailError(nextEmailError);
-    setPromoError(nextPromoError);
-    if (!check.ok || nextEmailError || nextPromoError) return;
-
+    if (!waitingList) setHandleTouched(true);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setSubmitError("Enter a valid email address.");
+      emailField.current?.focus();
+      return;
+    }
     setSubmitting(true);
     try {
+      if (waitingList) {
+        await requestLaunchEmail(normalizedEmail);
+        setStep("saved");
+        return;
+      }
+      if (!check.ok) {
+        handleInputRef.current?.focus();
+        return;
+      }
+      if (showPromoField && !redeeming) {
+        setSubmitError("Enter your invite code.");
+        return;
+      }
+      if (!verifying) {
+        const available = await checkHandleAvailability(check.handle);
+        if (!available.available) {
+          setAvailabilityError(available.reason ?? "This address is already in use.");
+          handleInputRef.current?.focus();
+          return;
+        }
+      }
+      if (!signedIn && !redeeming) {
+        if (!verifying) {
+          await requestEmailLoginCode(normalizedEmail);
+          countSignupStep("verify");
+          setStep("verify");
+          return;
+        }
+        if (code.length !== 6) {
+          setSubmitError("Enter all six digits.");
+          return;
+        }
+        const signedInAccount = await verifyEmailLoginCode(normalizedEmail, code);
+        onSignedIn(signedInAccount);
+        setStep("details");
+        setCode("");
+      }
       const result = await startSignup({
         handle: check.handle,
-        email: email.trim(),
-        displayName: check.handle,
-        promoCode: promoCode.trim() || undefined,
+        email: normalizedEmail,
+        promoCode: redeeming ? promoCode.trim() : undefined,
       });
-
       if (result.mode === "checkout") {
         window.location.assign(result.checkoutUrl);
         return;
       }
-
-      onCompProvisionStarted({
-        id: result.onboardingId,
-        token: result.accessToken,
-      });
+      onCompProvisionStarted({ id: result.onboardingId, token: result.accessToken });
     } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : "Could not start server setup.");
+      setSubmitError(
+        error instanceof Error ? error.message : "Couldn’t start setup. Please try again.",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -201,13 +249,13 @@ export function OnboardingModal({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 id="onboarding-title" className="font-display text-[var(--ink-primary)]">
-              Reserve your workspace
+              {title}
             </h2>
-            <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-              {checkoutEnabled
-                ? "We’ll set up your private T3 Code server after checkout."
-                : "Use your invite code to join the private beta."}
-            </p>
+            {checkoutEnabled !== null && (
+              <p className="mt-2 text-sm leading-relaxed wrap-anywhere text-[var(--ink-secondary)]">
+                {description}
+              </p>
+            )}
           </div>
 
           <button
@@ -221,168 +269,211 @@ export function OnboardingModal({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-5" noValidate>
-          <div>
-            <label htmlFor="modal-handle" className="field-label block">
-              Server address
-            </label>
-            <label
-              htmlFor="modal-handle"
-              data-invalid={handleError ? "true" : undefined}
-              className="input-shell mt-1.5 flex h-11 cursor-text items-center px-3"
-            >
-              <GlobeIcon className="mr-2 size-4 text-[var(--ink-muted)]" />
-              <input
-                ref={handleInputRef}
-                id="modal-handle"
-                type="text"
-                value={handleInput}
-                onChange={(e) => {
-                  setHandleInput(e.target.value);
-                  if (availabilityError) setAvailabilityError(null);
-                }}
-                onBlur={() => void checkAvailabilityOnBlur()}
-                spellCheck={false}
-                autoComplete="off"
-                data-lpignore="true"
-                data-1p-ignore=""
-                placeholder="acme"
-                autoCapitalize="none"
-                aria-invalid={handleError !== null}
-                className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"
-              />
-              <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                .turbostart.dev
-              </span>
-            </label>
-            {handleError && (
-              <p
-                role="alert"
-                className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
-                style={{ color: "var(--danger-fg)" }}
-              >
-                <span aria-hidden="true" className="font-semibold">
-                  !
-                </span>
-                <span>{handleError}</span>
-              </p>
-            )}
-          </div>
-
-          <div>
-            <label htmlFor="modal-email" className="field-label block">
-              Email
-            </label>
-            <input
-              id="modal-email"
-              type="email"
-              autoComplete="email"
-              value={email}
-              onChange={(e) => {
-                const next = e.target.value;
-                setEmail(next);
-                if (emailError) setEmailError(validateEmailValue(next));
-              }}
-              onBlur={() => setEmailError(validateEmailValue(email))}
-              placeholder="you@domain.com"
-              aria-invalid={emailError !== null}
-              className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
-            />
-            {emailError && (
-              <p
-                role="alert"
-                className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
-                style={{ color: "var(--danger-fg)" }}
-              >
-                <span aria-hidden="true" className="font-semibold">
-                  !
-                </span>
-                <span>{emailError}</span>
-              </p>
-            )}
-          </div>
-
-          <div className="order-summary">
-            {checkoutEnabled && !hasPromoCode && (
-              <span className="text-sm font-medium">$9 / month</span>
-            )}
-            {!showPromoField ? (
-              <button
-                type="button"
-                onClick={() => setShowPromoField(true)}
-                className="text-link cursor-pointer text-[13px]"
-              >
-                Have an invite code?
-              </button>
-            ) : (
-              <div className="w-full">
-                <label htmlFor="modal-promo" className="field-label block">
-                  Invite code
+        {offline ? (
+          <p role="alert" className="mt-5 text-sm">
+            We couldn’t reach the server.{" "}
+            <a className="text-link" href="/">
+              Reload and try again
+            </a>
+          </p>
+        ) : checkoutEnabled === null ? (
+          <p className="mt-5 text-sm" role="status">
+            Checking availability…
+          </p>
+        ) : step === "saved" ? (
+          <a
+            href={STUDIO_DEMO_URL}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => countSignupStep("demo")}
+            className="btn-primary mt-6 h-11 w-full text-sm"
+          >
+            Explore the demo <ArrowRightIcon />
+          </a>
+        ) : (
+          <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-4" noValidate>
+            {verifying ? (
+              <div>
+                <label htmlFor="modal-code" className="field-label block">
+                  Email code
                 </label>
                 <input
-                  id="modal-promo"
+                  ref={codeField}
+                  id="modal-code"
                   type="text"
-                  value={promoCode}
-                  onChange={(e) => {
-                    setPromoCode(e.target.value.toUpperCase());
-                    if (promoError) setPromoError(null);
-                  }}
-                  spellCheck={false}
-                  autoComplete="off"
-                  data-lpignore="true"
-                  data-1p-ignore=""
-                  aria-invalid={promoError !== null}
-                  placeholder={checkoutEnabled ? "Enter code (optional)" : "Enter invite code"}
-                  className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm text-[var(--ink-primary)]"
+                  value={code}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  className="field-input mt-1.5 h-12 w-full px-3 text-center font-mono text-lg tracking-[.3em]"
+                  placeholder="000000"
                 />
-                {promoError && (
-                  <p
-                    role="alert"
-                    className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
-                    style={{ color: "var(--danger-fg)" }}
-                  >
-                    <span aria-hidden="true" className="font-semibold">
-                      !
-                    </span>
-                    <span>{promoError}</span>
-                  </p>
+                <button
+                  type="button"
+                  className="text-link mt-3 cursor-pointer text-xs"
+                  disabled={submitting}
+                  onClick={() => {
+                    setStep("details");
+                    setCode("");
+                    setSubmitError(null);
+                  }}
+                >
+                  Change email or request a new code
+                </button>
+              </div>
+            ) : (
+              <>
+                {!waitingList && (
+                  <div>
+                    <label htmlFor="modal-handle" className="field-label block">
+                      Server address
+                    </label>
+                    <label
+                      htmlFor="modal-handle"
+                      data-invalid={handleError ? "true" : undefined}
+                      className="input-shell mt-1.5 flex h-11 cursor-text items-center px-3"
+                    >
+                      <GlobeIcon className="mr-2 size-4 text-[var(--ink-muted)]" />
+                      <input
+                        ref={handleInputRef}
+                        id="modal-handle"
+                        type="text"
+                        value={handleInput}
+                        onChange={(e) => {
+                          setHandleInput(e.target.value);
+                          setAvailabilityError(null);
+                        }}
+                        onBlur={() => setHandleTouched(true)}
+                        spellCheck={false}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore=""
+                        placeholder="my-studio"
+                        autoCapitalize="none"
+                        aria-invalid={handleError !== null}
+                        className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"
+                      />
+                      <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                        .turbostart.dev
+                      </span>
+                    </label>
+                    {handleError && (
+                      <p
+                        role="alert"
+                        className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
+                        style={{ color: "var(--danger-fg)" }}
+                      >
+                        <span aria-hidden="true" className="font-semibold">
+                          !
+                        </span>
+                        <span>{handleError}</span>
+                      </p>
+                    )}
+                  </div>
                 )}
+                <div>
+                  <label htmlFor="modal-email" className="field-label block">
+                    Email
+                  </label>
+                  <input
+                    ref={emailField}
+                    id="modal-email"
+                    type="email"
+                    autoComplete="email"
+                    maxLength={254}
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
+                  />
+                </div>
+                {showPromoField && (
+                  <div>
+                    <label htmlFor="modal-promo" className="field-label block">
+                      Invite code
+                    </label>
+                    <input
+                      id="modal-promo"
+                      autoComplete="off"
+                      value={promoCode}
+                      onChange={(e) => setPromoCode(e.target.value.toUpperCase())}
+                      placeholder="Enter code"
+                      className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm"
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            {checkoutEnabled && !showPromoField && (
+              <div className="order-summary">
+                <div className="flex w-full items-baseline justify-between gap-2 text-sm font-medium">
+                  <span>Private T3 Code server</span>
+                  <span className="whitespace-nowrap">$9 / month</span>
+                </div>
+                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
+                  Renews monthly until you cancel in Billing. Bring your own AI account. Applicable
+                  taxes appear at checkout.
+                </p>
               </div>
             )}
-          </div>
+            {submitError && (
+              <p
+                role="alert"
+                className="surface-well flex items-start gap-2 px-3 py-2 text-xs"
+                style={{ color: "var(--danger-fg)" }}
+              >
+                <span aria-hidden="true">!</span>
+                <span>
+                  {submitError}{" "}
+                  {signedIn && (
+                    <a href="/dashboard" className="text-link">
+                      Open dashboard
+                    </a>
+                  )}
+                </span>
+              </p>
+            )}
 
-          {submitError && (
-            <p
-              role="alert"
-              className="surface-well flex items-start gap-2 px-3 py-2 text-xs"
-              style={{ color: "var(--danger-fg)" }}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn-primary min-h-11 w-full cursor-pointer px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <span aria-hidden="true">!</span>
-              <span>{submitError}</span>
-            </p>
-          )}
+              {submitting
+                ? "Just a moment…"
+                : waitingList
+                  ? "Notify me"
+                  : showPromoField
+                    ? "Redeem invite"
+                    : verifying || signedIn
+                      ? "Continue to Stripe"
+                      : "Send verification code"}
+              <ArrowRightIcon />
+            </button>
 
-          <button
-            type="submit"
-            disabled={submitting}
-            className="btn-primary min-h-11 w-full cursor-pointer px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {hasPromoCode || !checkoutEnabled ? "Create workspace" : "Continue to checkout"}{" "}
-            <ArrowRightIcon />
-          </button>
-
-          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-[var(--ink-muted)]">
-            <span>Get T3 Code</span>
-            <div className="flex items-center gap-4">
-              <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                App Store
-              </a>
-              <a href={ANDROID_APP_URL} target="_blank" rel="noreferrer" className="text-link">
-                Google Play
-              </a>
-            </div>
-          </div>
-        </form>
+            {!verifying && (
+              <div className="text-center">
+                <button
+                  type="button"
+                  className="text-link cursor-pointer text-xs"
+                  disabled={submitting}
+                  onClick={() => {
+                    setShowPromoField(!showPromoField);
+                    setPromoCode("");
+                    setSubmitError(null);
+                  }}
+                >
+                  {showPromoField
+                    ? checkoutEnabled
+                      ? "Subscribe without a code"
+                      : "Get a launch email instead"
+                    : "Have an invite code?"}
+                </button>
+              </div>
+            )}
+          </form>
+        )}
       </div>
     </div>
   );

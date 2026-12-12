@@ -2,7 +2,9 @@ import { normalizeHandle, validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
+  STUDIO_DEMO_URL,
   fetchCurrentAccount,
+  countSignupStep,
   getApiBaseUrl,
   isCanaryHost,
   prefetchDashboard,
@@ -44,7 +46,6 @@ type AppRoute =
       readonly kind: "onboarding";
       readonly id: string;
       readonly token: string;
-      readonly stripeSessionId?: string;
     };
 
 function readAppRoute(): AppRoute {
@@ -69,7 +70,6 @@ function readAppRoute(): AppRoute {
         kind: "onboarding",
         id,
         token,
-        stripeSessionId: params.get("session_id") ?? undefined,
       };
     }
   }
@@ -86,14 +86,19 @@ export function App() {
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
-  const [rawHandle, setRawHandle] = useState("");
+  const [rawHandle, setRawHandle] = useState(() =>
+    checkoutCanceled ? (new URLSearchParams(window.location.search).get("handle") ?? "") : "",
+  );
   const [handleTouched, setHandleTouched] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<"unknown" | "online" | "offline">("unknown");
-  const [checkoutEnabled, setCheckoutEnabled] = useState(false);
+  const [checkoutEnabled, setCheckoutEnabled] = useState<boolean | null>(null);
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
     readonly instant: boolean;
-  }>({ open: false, instant: false });
+  }>(() => ({
+    open: route.kind === "home" && new URLSearchParams(window.location.search).get("start") === "1",
+    instant: false,
+  }));
 
   const heroInputRef = useRef<HTMLInputElement>(null);
   const heroSubmitRef = useRef<HTMLButtonElement>(null);
@@ -127,7 +132,7 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    fetch(`${getApiBaseUrl()}/api/health`)
+    fetch(`${getApiBaseUrl()}/api/health`, { signal: AbortSignal.timeout(8000) })
       .then((res) =>
         res.ok
           ? (res.json() as Promise<{ readonly checkoutEnabled?: boolean }>)
@@ -147,6 +152,11 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (route.kind === "home" && !checkoutCanceled) countSignupStep("visit");
+    if (modalState.open) countSignupStep("signup");
+  }, [route.kind, modalState.open, checkoutCanceled]);
+
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
       const next = prev === "dark" ? "light" : "dark";
@@ -158,6 +168,11 @@ export function App() {
   }, []);
 
   const closeModal = useCallback(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("start")) {
+      url.searchParams.delete("start");
+      window.history.replaceState({}, "", url);
+    }
     setModalState((prev) => ({ ...prev, open: false }));
   }, []);
 
@@ -249,6 +264,7 @@ export function App() {
     : normalizeHandle(rawHandle).slice(0, 32) || "studio";
   const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";
   const canary = isCanaryHost();
+  const collectingEmails = checkoutEnabled === false;
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--surface-canvas)] text-[var(--ink-primary)]">
@@ -382,7 +398,6 @@ export function App() {
           <OnboardingPage
             id={route.id}
             token={route.token}
-            stripeSessionId={route.stripeSessionId}
             onBackHome={goHome}
             onOpenDashboard={goDashboard}
           />
@@ -421,7 +436,14 @@ export function App() {
           <>
             {checkoutCanceled && (
               <div className="surface-well mx-auto mt-6 flex max-w-2xl items-center justify-between gap-4 px-4 py-2.5 text-[13.5px] text-[var(--ink-secondary)]">
-                <span>Checkout canceled. Nothing was charged.</span>
+                <span>Checkout canceled. You can pick up where you left off.</span>
+                <button
+                  type="button"
+                  className="text-link cursor-pointer"
+                  onClick={() => setModalState({ open: true, instant: false })}
+                >
+                  Resume
+                </button>
                 <button
                   type="button"
                   onClick={() => setCheckoutCanceled(false)}
@@ -435,17 +457,18 @@ export function App() {
             <section className="hero">
               <Canopy />
               <h1>
-                Your AI workspace, <em>anywhere.</em>
+                T3 Code, <em>anywhere.</em>
               </h1>
               <p className="hero-copy">
-                Run T3 Code in your own private cloud. Start a task with Claude, Codex, or Gemini
-                and pick it up on any device.
+                Close your laptop. Your task keeps running. Check in from your phone with Claude,
+                Codex, or Gemini on your own private server.
               </p>
               <form
                 className="claim"
+                aria-busy={edgeStatus === "unknown"}
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (rawHandle.trim()) {
+                  if (!collectingEmails && rawHandle.trim()) {
                     setHandleTouched(true);
                     if (!handleCheck.ok) return;
                   }
@@ -453,38 +476,55 @@ export function App() {
                 }}
                 noValidate
               >
-                <div className="claim-row">
-                  <label className="input-shell" data-invalid={showHandleError || undefined}>
-                    <GlobeIcon className="size-[18px]" />
-                    <input
-                      ref={heroInputRef}
-                      id="hero-handle"
-                      type="text"
-                      aria-label="Server address"
-                      aria-describedby="address-hint"
-                      value={rawHandle}
-                      onChange={(e) => setRawHandle(e.target.value)}
-                      onBlur={() => {
-                        if (rawHandle.trim()) setHandleTouched(true);
-                      }}
-                      spellCheck={false}
-                      autoComplete="off"
-                      data-lpignore="true"
-                      data-1p-ignore=""
-                      autoCapitalize="none"
-                      placeholder="studio"
-                      aria-invalid={showHandleError}
-                    />
-                    <span>.turbostart.dev</span>
-                  </label>
+                <div
+                  className={
+                    collectingEmails ? "flex items-center justify-center gap-5 py-1.5" : "claim-row"
+                  }
+                >
+                  {!collectingEmails && (
+                    <label className="input-shell" data-invalid={showHandleError || undefined}>
+                      <GlobeIcon className="size-[18px]" />
+                      <input
+                        ref={heroInputRef}
+                        id="hero-handle"
+                        type="text"
+                        aria-label="Server address"
+                        aria-describedby="address-hint"
+                        value={rawHandle}
+                        onChange={(e) => setRawHandle(e.target.value)}
+                        onBlur={() => {
+                          if (rawHandle.trim()) setHandleTouched(true);
+                        }}
+                        spellCheck={false}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore=""
+                        autoCapitalize="none"
+                        placeholder="studio"
+                        aria-invalid={showHandleError}
+                      />
+                      <span>.turbostart.dev</span>
+                    </label>
+                  )}
                   <button
                     ref={heroSubmitRef}
                     type="submit"
-                    title="Reserve (G)"
+                    title={collectingEmails ? "Get notified (G)" : "Get started (G)"}
                     className="btn-primary"
                   >
-                    Reserve <ArrowRightIcon />
+                    {collectingEmails ? "Get notified" : "Get started"} <ArrowRightIcon />
                   </button>
+                  {collectingEmails && (
+                    <a
+                      className="text-link inline-flex items-center gap-1 text-sm"
+                      href={STUDIO_DEMO_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => countSignupStep("demo")}
+                    >
+                      Try the demo <ArrowUpRightIcon />
+                    </a>
+                  )}
                 </div>
                 <div id="address-hint">
                   {showHandleError ? (
@@ -493,7 +533,10 @@ export function App() {
                     </span>
                   ) : (
                     <>
-                      $9/month per server <span aria-hidden="true">·</span> Cancel anytime
+                      {collectingEmails
+                        ? "Coming soon · $9/month per server"
+                        : "$9/month per server · Cancel anytime"}
+                      <span aria-hidden="true">·</span>AI usage separate
                     </>
                   )}
                 </div>
@@ -520,8 +563,8 @@ export function App() {
                   </div>
                   <h3>Pick your address</h3>
                   <p>
-                    Choose a name for your private workspace. We set up the server and install T3
-                    Code for you.
+                    Choose an address, confirm your email, and subscribe. We set up the server and
+                    install T3 Code for you.
                   </p>
                 </li>
                 <li>
@@ -625,7 +668,10 @@ export function App() {
                 <div className="price">
                   <span>$9</span> / month per server
                 </div>
-                <p>Bring your AI account. Cancel anytime.</p>
+                <p>
+                  Hosting renews monthly. Cancel from your dashboard. Claude, Codex, or Gemini usage
+                  is billed separately by your provider.
+                </p>
               </div>
               <div>
                 <ul>
@@ -647,7 +693,11 @@ export function App() {
                   className="btn-primary mt-6 h-11 w-full cursor-pointer px-4 text-sm"
                 >
                   <span className="truncate">
-                    {typedHandle ? `Reserve ${typedHandle}.turbostart.dev` : "Reserve your address"}
+                    {collectingEmails
+                      ? "Email me when subscriptions open"
+                      : typedHandle
+                        ? `Start ${typedHandle}.turbostart.dev`
+                        : "Get started for $9/month"}
                   </span>
                   <ArrowRightIcon />
                 </button>
@@ -697,9 +747,11 @@ export function App() {
 
           {route.kind === "home" && (
             <div className="mt-4 hidden flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-[var(--ink-muted)] pointer-fine:flex">
-              <span className="inline-flex items-center gap-1.5">
-                <kbd className="kbd">/</kbd> Edit address
-              </span>
+              {!collectingEmails && (
+                <span className="inline-flex items-center gap-1.5">
+                  <kbd className="kbd">/</kbd> Edit address
+                </span>
+              )}
               <span className="inline-flex items-center gap-1.5">
                 <kbd className="kbd">1–3</kbd> Views
               </span>
@@ -707,7 +759,7 @@ export function App() {
                 <kbd className="kbd">C</kbd> Copy
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <kbd className="kbd">G</kbd> Reserve
+                <kbd className="kbd">G</kbd> {collectingEmails ? "Get notified" : "Get started"}
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <kbd className="kbd">T</kbd> Theme
@@ -723,7 +775,10 @@ export function App() {
       </footer>
 
       <OnboardingModal
-        key={`${modalState.open}-${typedHandle}-${checkoutEnabled}`}
+        key={String(modalState.open)}
+        account={account}
+        onSignedIn={setAccount}
+        offline={edgeStatus === "offline"}
         open={modalState.open}
         instant={modalState.instant}
         checkoutEnabled={checkoutEnabled}

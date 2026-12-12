@@ -24,7 +24,6 @@ const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3too
 interface OnboardingPageProps {
   readonly id: string;
   readonly token: string;
-  readonly stripeSessionId?: string;
   readonly onBackHome: () => void;
   readonly onOpenDashboard: () => void;
 }
@@ -78,13 +77,7 @@ function formatElapsed(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
-export function OnboardingPage({
-  id,
-  token,
-  stripeSessionId,
-  onBackHome,
-  onOpenDashboard,
-}: OnboardingPageProps) {
+export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: OnboardingPageProps) {
   const [session, setSession] = useState<OnboardingView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollTrigger, setPollTrigger] = useState(0);
@@ -98,7 +91,7 @@ export function OnboardingPage({
 
   const pollOnce = useCallback(async () => {
     try {
-      const next = await fetchOnboardingStatus({ id, token, stripeSessionId });
+      const next = await fetchOnboardingStatus({ id, token });
       setSession(next);
       setLoadError(null);
       return next;
@@ -106,7 +99,7 @@ export function OnboardingPage({
       setLoadError(error instanceof Error ? error.message : "Could not reach turbostart.");
       return null;
     }
-  }, [id, token, stripeSessionId]);
+  }, [id, token]);
 
   useEffect(() => {
     let active = true;

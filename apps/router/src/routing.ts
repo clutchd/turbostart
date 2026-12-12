@@ -119,6 +119,13 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   const targetUrl = new URL(incomingUrl.pathname + incomingUrl.search, upstreamBase);
 
   const headers = new Headers(request.headers);
+  const tenantCookies = headers
+    .get("cookie")
+    ?.split(";")
+    .filter((cookie) => !cookie.trim().startsWith("turbostart_session"))
+    .join(";");
+  if (tenantCookies) headers.set("cookie", tenantCookies);
+  else headers.delete("cookie");
   headers.delete("host");
   headers.delete("x-turbostart-host");
   headers.delete("x-turbostart-origin-same");
@@ -190,6 +197,27 @@ const buildDemoHeadSnippet = (baseDomain: string): string => {
   const origins = JSON.stringify([`https://${baseDomain}`, `https://canary.${baseDomain}`]);
   return [
     "<style data-turbostart-demo>.chat-banner-lane{display:none!important}</style>",
+    `<style data-turbostart-demo>
+      #turbostart-demo-bar {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 16px;height:44px;background:#17141f;color:#d9d5e4;font:500 13px/1.2 system-ui,sans-serif}
+      #turbostart-demo-bar a {display:flex;align-items:center;height:100%;color:#ccb4ff;text-decoration:none;font-weight:600}
+      #turbostart-demo-bar a:hover {text-decoration:underline}
+      #turbostart-demo-bar + #root {height:calc(100dvh - 44px)!important;min-height:0!important;contain:layout paint}
+      #turbostart-demo-bar + #root :is([class~="h-dvh!"], [class~="h-svh"], [class~="h-dvh"]) {max-height:calc(100dvh - 44px)!important;min-height:0!important}
+    </style>
+    <script data-turbostart-demo>
+      if (window.self === window.top) document.addEventListener("DOMContentLoaded", function () {
+        var root = document.getElementById("root");
+        if (!root) return;
+        var bar = document.createElement("aside");
+        bar.id = "turbostart-demo-bar";
+        bar.textContent = "Read-only demo";
+        var link = document.createElement("a");
+        link.href = ${JSON.stringify(`https://${baseDomain}/?start=1`)};
+        link.textContent = "Host yours for $9/mo →";
+        bar.append(link);
+        root.before(bar);
+      });
+    </script>`,
     `<script data-turbostart-demo>(function(){var allowed=${origins};if(window.self!==window.top){var interacted=false;window.addEventListener("pointerdown",function(){interacted=true;},true);var origFocus=HTMLElement.prototype.focus;HTMLElement.prototype.focus=function(){if(!interacted)return;return origFocus.apply(this,arguments);};}function apply(t,notify){if(t!=="dark"&&t!=="light")return;try{localStorage.setItem("t3code:theme",t);localStorage.setItem("t3code:theme-appearance-mode",t);localStorage.setItem("t3code:theme-follow-system","false");}catch(e){}document.documentElement.classList.toggle("dark",t==="dark");document.documentElement.style.colorScheme=t;if(notify){try{window.dispatchEvent(new StorageEvent("storage",{key:"t3code:theme",newValue:t}));window.dispatchEvent(new StorageEvent("storage",{key:"t3code:theme-appearance-mode",newValue:t}));}catch(e){}}}var q=new URLSearchParams(location.search).get("theme");if(q==="dark"||q==="light")apply(q,false);window.addEventListener("message",function(ev){if(!ev.data||ev.data.type!=="turbostart:theme")return;if(allowed.indexOf(ev.origin)===-1&&!/^http:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?$/.test(ev.origin))return;apply(ev.data.theme,true);});})();</script>`,
   ].join("");
 };

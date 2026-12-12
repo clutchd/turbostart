@@ -70,6 +70,9 @@ main:has(.hero, .login) {
   max-width: 468px;
   margin: 28px auto 0;
 }
+.claim[aria-busy="true"] {
+  visibility: hidden;
+}
 .claim-row {
   display: flex;
   align-items: center;
@@ -121,6 +124,7 @@ main:has(.hero, .login) {
 }
 #address-hint {
   font-size: 13px;
+  text-wrap: balance;
   margin-top: 12px;
   color: var(--ink-muted);
 }

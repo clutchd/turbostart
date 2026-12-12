@@ -114,6 +114,27 @@ async function deleteKvKey(env: CfEnv, key: string): Promise<void> {
   );
 }
 
+export async function signupFunnel(stage = "prod") {
+  const env = resolveCfEnv(stage);
+  const since = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+  const [report] = await queryD1(
+    env,
+    `SELECT
+    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'visit') homeLoads,
+    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'demo') demoClicks,
+    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'signup') signupOpens,
+    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'verify') emailCodesRequested,
+    (SELECT count(*) FROM launch_requests WHERE created_at >= ?1) launchRequests,
+    count(*) checkouts, count(paid_at) paid, count(ready_at) ready,
+    count(connected_at) connected, count(expired_at) expired,
+    round(100.0 * count(paid_at) / nullif(count(*),0), 1) checkoutToPaidPercent,
+    round(100.0 * count(connected_at) / nullif(count(paid_at),0), 1) paidToConnectedPercent
+    FROM subscription_checkouts WHERE created_at >= ?1`,
+    [since],
+  );
+  return { stage, sinceUtc: since, ...report };
+}
+
 export async function getPoolStatus(stage = "prod") {
   const env = resolveCfEnv(stage);
   const rows = await queryD1<{

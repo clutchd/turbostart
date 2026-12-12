@@ -64,7 +64,7 @@ export const validateHandle = (
         "Handle must be 3-32 lowercase letters, digits, or hyphens (no leading/trailing hyphen).",
     };
   }
-  if (RESERVED_HANDLES.has(handle)) {
+  if (RESERVED_HANDLES.has(handle) || handle.startsWith("api-")) {
     return {
       ok: false,
       reason: `Handle "${handle}" is reserved by turbostart.`,

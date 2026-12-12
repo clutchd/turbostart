@@ -1,4 +1,5 @@
 import type * as cf from "@cloudflare/workers-types";
+import { escapeHtml } from "./routing.ts";
 
 export const SESSION_COOKIE_NAME = "turbostart_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
@@ -91,11 +92,9 @@ export function buildSessionCookie(
     "Path=/",
     "HttpOnly",
     `Max-Age=${SESSION_TTL_SECONDS}`,
-    // Cross-subdomain prod & canary use SameSite=Lax with Domain=.turbostart.dev and stage-scoped cookie names;
-    // workers.dev origins are cross-site so SameSite=None; Secure is required there.
+    // Keep dashboard credentials on the API host, away from customer workspaces.
     domain ? "SameSite=Lax" : secure ? "SameSite=None" : "SameSite=Lax",
   ];
-  if (domain) parts.push(`Domain=${domain}`);
   if (secure) parts.push("Secure");
   return parts.join("; ");
 }
@@ -116,7 +115,6 @@ export function buildClearSessionCookie(
     "Max-Age=0",
     domain ? "SameSite=Lax" : secure ? "SameSite=None" : "SameSite=Lax",
   ];
-  if (domain) parts.push(`Domain=${domain}`);
   if (secure) parts.push("Secure");
   return parts.join("; ");
 }
@@ -441,10 +439,10 @@ export function buildTeammateShareMessage(input: {
  * Corporate email scanners (Safe Links, Proofpoint, Mimecast) pre-fetch emailed URLs in headless
  * browsers, which would otherwise redeem and invalidate one-time pairing tokens before the user clicks.
  */
-export async function sendTeammateOnboardingEmail(input: {
+export async function sendServerReadyEmail(input: {
   readonly transport: EmailTransport;
   readonly toEmail: string;
-  readonly invitedByEmail: string;
+  readonly invitedByEmail?: string;
   readonly teamName: string;
   readonly handle: string;
   readonly publicUrl: string;
@@ -452,17 +450,27 @@ export async function sendTeammateOnboardingEmail(input: {
   readonly appHost?: string;
 }): Promise<EmailDeliveryResult> {
   const appHost = input.appHost ?? input.baseDomain;
+  const ownServer = input.invitedByEmail === undefined;
   const connectUrl = buildServerConnectUrl({
     appHost,
     handle: input.handle,
-    recipientEmail: input.toEmail,
+    recipientEmail: ownServer ? undefined : input.toEmail,
   });
-  const text = buildTeammateShareMessage({
-    teamName: input.teamName,
-    publicUrl: input.publicUrl,
-    connectUrl,
-    appHost,
-  });
+  const text = ownServer
+    ? [
+        `Your private T3 Code server at ${input.publicUrl} is ready.`,
+        "",
+        `Open your workspace or pair your phone at ${connectUrl}`,
+        "Sign in with your email, then connect your own Claude, Codex, or Gemini account.",
+        "",
+        `Manage your subscription in Billing at https://${appHost}/dashboard`,
+      ].join("\n")
+    : buildTeammateShareMessage({
+        teamName: input.teamName,
+        publicUrl: input.publicUrl,
+        connectUrl,
+        appHost,
+      });
 
   return deliverEmail(input.transport, {
     fromLocal: "onboarding",
@@ -474,14 +482,18 @@ export async function sendTeammateOnboardingEmail(input: {
   <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
   <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">Your private T3 Code server is ready.</h2>
   <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
-    <strong>${input.invitedByEmail}</strong> assigned <code>${input.publicUrl}</code> to you in <strong>${input.teamName}</strong>.
+    ${
+      ownServer
+        ? `Your address is <strong>${escapeHtml(input.publicUrl)}</strong>. You can manage your subscription in Billing on the dashboard.`
+        : `<strong>${escapeHtml(input.invitedByEmail)}</strong> assigned <code>${escapeHtml(input.publicUrl)}</code> to you in <strong>${escapeHtml(input.teamName)}</strong>.`
+    }
   </p>
   <p style="margin:0 0 20px;">
     <a href="${connectUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:6px;">Open &amp; pair server</a>
   </p>
   <ol style="font-size:13px;line-height:1.65;color:#444;padding-left:18px;margin:0 0 18px;">
-    <li>Click the button above and sign in with your email address (${input.toEmail}).</li>
-    <li>Open the T3 Code web app or scan the QR code in the official T3 Code mobile app.</li>
+    <li>Sign in with your email address (${escapeHtml(input.toEmail)}).</li>
+    <li>Open T3 Code in a browser or pair your phone with the mobile app.</li>
     <li>Sign in with your own Claude, Codex, or Gemini account inside T3 Code.</li>
   </ol>
   <p style="font-size:12px;color:#777;margin:0;">This link stays valid anytime you need to pair a new browser or device.</p>

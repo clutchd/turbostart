@@ -17,7 +17,7 @@ import {
   revokeAccountSession,
   sendLoginCodeEmail,
   sendTeamMemberInviteEmail,
-  sendTeammateOnboardingEmail,
+  sendServerReadyEmail,
   verifyLoginCode,
 } from "./auth.ts";
 import {
@@ -28,12 +28,11 @@ import {
   buildMobileAppPairLink,
   shellQuote,
 } from "./blueprint.ts";
+import { checkoutEnabled, fulfillCheckout, startCheckout } from "./checkout.ts";
 import {
   type OnboardingDeps,
   type OnboardingSessionRow,
-  createStripeCheckoutSession,
   getActiveSpritesClient,
-  inspectStripeCheckoutSession,
   runFullProvisioning,
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
@@ -41,6 +40,12 @@ import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
 import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 
 export interface DashboardDeps extends OnboardingDeps {
+  readonly stripeApiKey?: string;
+  readonly stripePriceId?: string;
+  readonly stripePortalConfigId?: string;
+  readonly stripeTeamPriceId?: string;
+  readonly testEmails?: readonly string[];
+  readonly stripeWebhookSecret?: string;
   readonly sendEmailBinding?: cf.SendEmail;
   readonly emailSendingDomain?: string;
   readonly resendApiKey?: string;
@@ -125,12 +130,10 @@ const CreateTeamServerPayload = Schema.Struct({
   sendInvite: Schema.optional(Schema.Boolean),
   promoCode: Schema.optional(Schema.String),
   confirmProration: Schema.optional(Schema.Boolean),
-  returnOrigin: Schema.optional(Schema.String),
 });
 
 const CompleteCheckoutPayload = Schema.Struct({
   sessionId: Schema.String,
-  returnOrigin: Schema.optional(Schema.String),
 });
 
 const ServerActionPayload = Schema.Struct({
@@ -151,7 +154,6 @@ const ServerActionPayload = Schema.Struct({
 
 const BillingPortalPayload = Schema.Struct({
   teamSlug: Schema.String,
-  returnUrl: Schema.String,
 });
 
 export function corsHeadersForRequest(
@@ -159,26 +161,16 @@ export function corsHeadersForRequest(
   baseDomain: string,
 ): Record<string, string> {
   const origin = request.headers.get("origin");
-  const normalizedBase = baseDomain.toLowerCase();
-  let allowOrigin = `https://${normalizedBase}`;
-
-  if (origin) {
-    try {
-      const parsed = new URL(origin);
-      const host = parsed.hostname.toLowerCase();
-      const allowed =
-        host === normalizedBase ||
-        host.endsWith(`.${normalizedBase}`) ||
-        host.endsWith(".workers.dev") ||
-        host === "localhost" ||
-        host === "127.0.0.1";
-      if (allowed) {
-        allowOrigin = parsed.origin;
-      }
-    } catch {
-      // Keep default allowOrigin
-    }
-  }
+  const apiHost = new URL(request.url).hostname;
+  const stage =
+    apiHost.startsWith("api-canary.") || apiHost.startsWith("turbostart-router-staging.")
+      ? "staging"
+      : "prod";
+  const trusted = `https://${resolveAppHost(baseDomain, stage)}`;
+  const allowOrigin =
+    origin && stage === "staging" && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
+      ? origin
+      : trusted;
 
   return {
     "access-control-allow-origin": allowOrigin,
@@ -200,6 +192,7 @@ function jsonWithCors(
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
       ...corsHeadersForRequest(request, baseDomain),
       ...extraHeaders,
     },
@@ -257,6 +250,17 @@ interface InstanceDbRow {
   readonly t3_version: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+async function billableServerCount(db: cf.D1Database, slug: string) {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS total FROM onboarding_sessions
+     WHERE org_slug = ? AND promo_code IS NULL AND status != 'awaiting_payment'`,
+    )
+    .bind(slug)
+    .first<{ total: number }>();
+  return row?.total ?? 0;
 }
 
 async function loadTeamsForEmail(
@@ -583,6 +587,10 @@ export async function handleDashboardRequest(
           subscriptionStatus: team.subscription_status,
           hasStripeCustomer: Boolean(team.stripe_customer_id),
           hasStripeSubscription: Boolean(team.stripe_subscription_id),
+          billableServers:
+            team.stripe_subscription_id && team.subscription_status !== "canceled"
+              ? await billableServerCount(deps.db, team.slug)
+              : 0,
           members,
           servers: [
             ...instList.map((inst) => {
@@ -620,8 +628,9 @@ export async function handleDashboardRequest(
               specs: { cpus: 4, ramGb: 4 },
               t3Version: sess.t3_version,
               baselineCheckpointId: sess.baseline_checkpoint_id,
-              onboardingId: sess.id,
-              onboardingToken: sess.access_token,
+              ...(callerRole !== "member" || sess.owner_email === account.email
+                ? { onboardingId: sess.id, onboardingToken: sess.access_token }
+                : {}),
               createdAt: sess.created_at,
             })),
           ],
@@ -631,7 +640,7 @@ export async function handleDashboardRequest(
 
     return jsonWithCors(request, deps.baseDomain, {
       account: { id: account.id, email: account.email },
-      checkoutEnabled: Boolean(deps.stripeApiKey),
+      checkoutEnabled: checkoutEnabled(deps),
       emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
       spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
       teams: hydratedTeams,
@@ -768,12 +777,38 @@ export async function handleDashboardRequest(
       );
     }
 
-    if (team.stripe_subscription_id && deps.stripeApiKey) {
-      await syncTeamStripeQuantity({
-        stripeApiKey: deps.stripeApiKey,
-        stripeSubscriptionId: team.stripe_subscription_id,
-        nextQuantity: 0,
-      }).catch(() => undefined);
+    const pending = await deps.db
+      .prepare(
+        "SELECT id FROM onboarding_sessions WHERE org_slug = ? AND status IN ('awaiting_payment','creating_sprite','bootstrapping','starting_t3')",
+      )
+      .bind(team.slug)
+      .first();
+    if (pending)
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Finish setup or let checkout expire before deleting this workspace." },
+        409,
+      );
+    if (team.stripe_subscription_id && team.subscription_status !== "canceled") {
+      try {
+        const result = await syncTeamStripeQuantity({
+          stripeApiKey: deps.stripeApiKey,
+          stripeSubscriptionId: team.stripe_subscription_id,
+          nextQuantity: 0,
+        });
+        if (result.action !== "canceled") throw new Error("Cancellation unavailable.");
+      } catch {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error:
+              "We couldn’t confirm cancellation. Your workspace was kept. Try again in Billing.",
+          },
+          502,
+        );
+      }
     }
 
     await deps.db
@@ -1097,14 +1132,23 @@ export async function handleDashboardRequest(
       }
       seenHandles.add(check.handle);
 
-      const [existingInstance, existingRoute] = await Promise.all([
+      const [existingInstance, existingRoute, reservation] = await Promise.all([
         deps.db
           .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
           .bind(check.handle)
           .first(),
         deps.kv.get(routeKeyForHandle(check.handle)),
+        deps.db
+          .prepare("SELECT org_slug, status FROM onboarding_sessions WHERE handle = ?")
+          .bind(check.handle)
+          .first<{ org_slug: string; status: string }>(),
       ]);
-      if (existingInstance || existingRoute) {
+      const canResume =
+        !parsed.data.promoCode &&
+        !team.stripe_subscription_id &&
+        reservation?.org_slug === team.slug &&
+        reservation.status === "awaiting_payment";
+      if (existingInstance || existingRoute || (reservation && !canResume)) {
         return jsonWithCors(
           request,
           deps.baseDomain,
@@ -1175,14 +1219,107 @@ export async function handleDashboardRequest(
           400,
         );
       }
-      if (promo.percent_off >= 100) {
+      if (promo.percent_off < 100) {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error: "This field is for invites. Enter discount codes during Stripe Checkout.",
+          },
+          400,
+        );
+      }
+      isComped = true;
+    }
+
+    const returnOrigin = `https://${appHost}`;
+    if (!isComped && !team.stripe_subscription_id) {
+      if (callerRole !== "owner") {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          { error: "Only the workspace owner can start a subscription." },
+          403,
+        );
+      }
+      const result = await startCheckout(deps, team, validatedItems, false);
+      return jsonWithCors(request, deps.baseDomain, result.body, result.status);
+    }
+    if (
+      !isComped &&
+      (!deps.stripeApiKey ||
+        !parsed.data.confirmProration ||
+        !["active", "trialing"].includes(team.subscription_status))
+    ) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        {
+          error:
+            "Check your subscription and confirm the additional monthly charge before adding a server.",
+        },
+        409,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const canProrateExistingSub = !isComped;
+    let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>> | undefined;
+    const reservations = validatedItems.map((item) => ({
+      ...item,
+      id: crypto.randomUUID(),
+      accessToken: crypto.randomUUID().replaceAll("-", ""),
+    }));
+    try {
+      await deps.db.batch(
+        reservations.map((item) =>
+          deps.db
+            .prepare(
+              `INSERT INTO onboarding_sessions
+            (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'business', ?, 'awaiting_payment', ?, ?)`,
+            )
+            .bind(
+              item.id,
+              item.accessToken,
+              item.handle,
+              item.displayName,
+              item.ownerEmail,
+              team.slug,
+              promoCode,
+              now,
+              now,
+            ),
+        ),
+      );
+    } catch {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        {
+          error: "We couldn’t reserve these addresses. Check availability and try again.",
+        },
+        409,
+      );
+    }
+    const release = () =>
+      deps.db.batch(
+        reservations.map(({ id }) =>
+          deps.db
+            .prepare("DELETE FROM onboarding_sessions WHERE id = ? AND status = 'awaiting_payment'")
+            .bind(id),
+        ),
+      );
+    try {
+      if (isComped) {
         const updated = await deps.db
           .prepare(
             "UPDATE promo_codes SET redeemed_count = redeemed_count + ? WHERE code = ? AND (max_redemptions IS NULL OR redeemed_count + ? <= max_redemptions)",
           )
-          .bind(validatedItems.length, promo.code, validatedItems.length)
+          .bind(validatedItems.length, promoCode, validatedItems.length)
           .run();
         if ((updated.meta?.changes ?? 0) === 0) {
+          await release();
           return jsonWithCors(
             request,
             deps.baseDomain,
@@ -1190,56 +1327,34 @@ export async function handleDashboardRequest(
             409,
           );
         }
-        isComped = true;
-      }
-    }
-
-    const canProrateExistingSub = Boolean(
-      !isComped &&
-      deps.stripeApiKey &&
-      team.stripe_subscription_id &&
-      parsed.data.confirmProration !== false,
-    );
-
-    if (!isComped && !deps.stripeApiKey) {
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          error:
-            "Payment is required before spinning up a server. Enter a valid invite code during private beta, or use Stripe Checkout once live billing is enabled.",
-        },
-        403,
-      );
-    }
-
-    const now = new Date().toISOString();
-    const isImmediate = isComped || canProrateExistingSub;
-    const initialStatus = isImmediate ? "creating_sprite" : "awaiting_payment";
-    const returnOrigin = parsed.data.returnOrigin?.trim() || `https://${deps.baseDomain}`;
-
-    let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>> | undefined;
-    if (canProrateExistingSub) {
-      const countRow = await deps.db
-        .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
-        .bind(team.id)
-        .first<{ readonly total: number }>();
-      const nextQuantity = (countRow?.total ?? 0) + validatedItems.length;
-      try {
+      } else {
+        const nextQuantity = (await billableServerCount(deps.db, team.slug)) + reservations.length;
         proration = await syncTeamStripeQuantity({
           stripeApiKey: deps.stripeApiKey,
           stripeSubscriptionId: team.stripe_subscription_id,
           nextQuantity,
         });
-      } catch (err) {
-        return jsonWithCors(
-          request,
-          deps.baseDomain,
-          { error: err instanceof Error ? err.message : "Stripe payment update failed." },
-          502,
-        );
       }
+    } catch {
+      await release();
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        {
+          error: "We couldn’t confirm the billing update. Check Billing before retrying.",
+        },
+        502,
+      );
     }
+    await deps.db.batch(
+      reservations.map(({ id }) =>
+        deps.db
+          .prepare(
+            "UPDATE onboarding_sessions SET status = 'creating_sprite' WHERE id = ? AND status = 'awaiting_payment'",
+          )
+          .bind(id),
+      ),
+    );
 
     const createdSessions: Array<{
       readonly id: string;
@@ -1252,14 +1367,13 @@ export async function handleDashboardRequest(
       readonly shareText?: string;
     }> = [];
 
-    for (const item of validatedItems) {
-      const id = crypto.randomUUID();
-      const accessToken = crypto.randomUUID().replaceAll("-", "");
+    for (const item of reservations) {
+      const { id, accessToken } = item;
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(id)}&token=${encodeURIComponent(accessToken)}`;
       const publicUrl = `https://${item.handle}.${deps.baseDomain}`;
       const shouldInvite = parsed.data.sendInvite === true || item.ownerEmail !== account.email;
 
-      if (isImmediate && item.ownerEmail !== account.email) {
+      if (item.ownerEmail !== account.email) {
         await ensureAccountForEmail(deps.db, item.ownerEmail);
         await deps.db
           .prepare(
@@ -1269,26 +1383,6 @@ export async function handleDashboardRequest(
           .bind(crypto.randomUUID(), team.id, item.ownerEmail, now)
           .run();
       }
-
-      await deps.db
-        .prepare(
-          `INSERT INTO onboarding_sessions
-            (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'business', ?, ?, ?, ?)`,
-        )
-        .bind(
-          id,
-          accessToken,
-          item.handle,
-          item.displayName,
-          item.ownerEmail,
-          team.slug,
-          promoCode,
-          initialStatus,
-          now,
-          now,
-        )
-        .run();
 
       const connectUrl = buildServerConnectUrl({
         appHost,
@@ -1317,117 +1411,70 @@ export async function handleDashboardRequest(
 
     const first = createdSessions[0]!;
 
-    if (isImmediate) {
-      const transport = getEmailTransport(deps);
-      const emailReady = isEmailTransportConfigured(transport);
-      const runBatch = Promise.all(
-        createdSessions.map(async (sess) => {
-          const finished = await runFullProvisioning(sess.id, deps);
-          if (sess.shouldInvite && emailReady && finished.status === "ready") {
-            try {
-              const delivered = await sendTeammateOnboardingEmail({
-                transport,
-                toEmail: sess.ownerEmail,
-                invitedByEmail: account.email,
-                teamName: team.name,
-                handle: sess.handle,
-                publicUrl: sess.publicUrl,
-                baseDomain: deps.baseDomain,
-                appHost,
-              });
-              await recordEmailTelemetry(
-                deps.db,
-                sess.handle,
-                true,
-                `Invite email sent to ${sess.ownerEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
-              );
-            } catch (err) {
-              const detail = err instanceof Error ? err.message : String(err);
-              await recordEmailTelemetry(
-                deps.db,
-                sess.handle,
-                false,
-                `Invite email failed for ${sess.ownerEmail}: ${detail}`,
-              );
-            }
+    const transport = getEmailTransport(deps);
+    const emailReady = isEmailTransportConfigured(transport);
+    const runBatch = Promise.all(
+      createdSessions.map(async (sess) => {
+        const finished = await runFullProvisioning(sess.id, deps);
+        if (sess.shouldInvite && emailReady && finished.status === "ready") {
+          try {
+            const delivered = await sendServerReadyEmail({
+              transport,
+              toEmail: sess.ownerEmail,
+              invitedByEmail: account.email,
+              teamName: team.name,
+              handle: sess.handle,
+              publicUrl: sess.publicUrl,
+              baseDomain: deps.baseDomain,
+              appHost,
+            });
+            await recordEmailTelemetry(
+              deps.db,
+              sess.handle,
+              true,
+              `Invite email sent to ${sess.ownerEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
+            );
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            await recordEmailTelemetry(
+              deps.db,
+              sess.handle,
+              false,
+              `Invite email failed for ${sess.ownerEmail}: ${detail}`,
+            );
           }
-        }),
-      );
+        }
+      }),
+    );
 
-      if (deps.scheduleBackground) {
-        deps.scheduleBackground(runBatch);
-      } else {
-        await runBatch;
-      }
-
-      const teammateShares = createdSessions.filter((s) => s.shareText);
-      const combinedShareText =
-        teammateShares.length === 1
-          ? teammateShares[0]!.shareText
-          : teammateShares.length > 1
-            ? teammateShares.map((s) => `${s.ownerEmail}\n${s.shareText}`).join("\n\n---\n\n")
-            : undefined;
-
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          mode: canProrateExistingSub ? "prorated" : "comp",
-          count: createdSessions.length,
-          onboardingId: first.id,
-          accessToken: first.accessToken,
-          onboardingUrl: first.onboardingUrl,
-          assigneeEmail: first.ownerEmail,
-          inviteEmailQueued: Boolean(teammateShares.length > 0 && emailReady),
-          servers: createdSessions,
-          ...(proration ? { proration } : {}),
-          ...(combinedShareText ? { shareText: combinedShareText } : {}),
-        },
-        201,
-      );
+    if (deps.scheduleBackground) {
+      deps.scheduleBackground(runBatch);
+    } else {
+      await runBatch;
     }
 
-    const returnToDashboard =
-      createdSessions.length > 1 || createdSessions.some((s) => s.ownerEmail !== account.email);
-    const checkout = await createStripeCheckoutSession({
-      stripeApiKey: deps.stripeApiKey!,
-      stripePriceId: deps.stripePriceId,
-      onboardingId: first.id,
-      accessToken: first.accessToken,
-      handle: first.handle,
-      orgSlug: team.slug,
-      ownerEmail: account.email,
-      returnOrigin,
-      quantity: createdSessions.length,
-      customerId: team.stripe_customer_id,
-      ...(returnToDashboard
-        ? {
-            successUrl: `${returnOrigin}/dashboard?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-            cancelUrl: `${returnOrigin}/dashboard?canceled=1`,
-          }
-        : {
-            cancelUrl: `${returnOrigin}/dashboard?canceled=1`,
-          }),
-    });
-
-    const stamp = new Date().toISOString();
-    for (const sess of createdSessions) {
-      await deps.db
-        .prepare(
-          "UPDATE onboarding_sessions SET stripe_session_id = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(checkout.sessionId, stamp, sess.id)
-        .run();
-    }
+    const teammateShares = createdSessions.filter((s) => s.shareText);
+    const combinedShareText =
+      teammateShares.length === 1
+        ? teammateShares[0]!.shareText
+        : teammateShares.length > 1
+          ? teammateShares.map((s) => `${s.ownerEmail}\n${s.shareText}`).join("\n\n---\n\n")
+          : undefined;
 
     return jsonWithCors(
       request,
       deps.baseDomain,
       {
-        mode: "checkout",
+        mode: canProrateExistingSub ? "prorated" : "comp",
         count: createdSessions.length,
         onboardingId: first.id,
-        checkoutUrl: checkout.checkoutUrl,
+        accessToken: first.accessToken,
+        onboardingUrl: first.onboardingUrl,
+        assigneeEmail: first.ownerEmail,
+        inviteEmailQueued: Boolean(teammateShares.length > 0 && emailReady),
+        servers: createdSessions,
+        ...(proration ? { proration } : {}),
+        ...(combinedShareText ? { shareText: combinedShareText } : {}),
       },
       201,
     );
@@ -1446,6 +1493,21 @@ export async function handleDashboardRequest(
       return jsonWithCors(request, deps.baseDomain, { error: "Server not found." }, 404);
     }
 
+    const billing = await deps.db
+      .prepare("SELECT stripe_subscription_id, subscription_status FROM organizations WHERE id = ?")
+      .bind(instance.org_id)
+      .first<TeamRow>();
+    if (
+      billing?.stripe_subscription_id &&
+      !["active", "trialing"].includes(billing.subscription_status)
+    ) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Update your subscription in Billing to resume access." },
+        402,
+      );
+    }
     const parsed = await parseJson(request, ServerActionPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
@@ -1689,7 +1751,7 @@ export async function handleDashboardRequest(
         let emailError: string | undefined;
         if (isEmailTransportConfigured(transport)) {
           try {
-            const delivered = await sendTeammateOnboardingEmail({
+            const delivered = await sendServerReadyEmail({
               transport,
               toEmail: recipientEmail,
               invitedByEmail: account.email,
@@ -1868,14 +1930,21 @@ export async function handleDashboardRequest(
       .first<{ readonly total: number }>();
     const remainingCount = remainingRow?.total ?? 0;
 
+    const remainingBillable = await billableServerCount(deps.db, team.slug);
     let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>>;
     try {
-      proration = await syncTeamStripeQuantity({
-        stripeApiKey: deps.stripeApiKey,
-        stripeSubscriptionId: team.stripe_subscription_id,
-        nextQuantity: remainingCount,
-      });
-      if (proration.action === "canceled") {
+      proration =
+        team.subscription_status === "canceled"
+          ? { action: "skipped", quantity: 0, detail: "This subscription has ended." }
+          : await syncTeamStripeQuantity({
+              stripeApiKey: deps.stripeApiKey,
+              stripeSubscriptionId: team.stripe_subscription_id,
+              nextQuantity: remainingBillable,
+            });
+      if (
+        proration.action === "canceled" ||
+        (team.subscription_status === "canceled" && remainingBillable === 0)
+      ) {
         await deps.db
           .prepare(
             "UPDATE organizations SET subscription_status = 'canceled', stripe_subscription_id = NULL, updated_at = ? WHERE id = ?",
@@ -1886,7 +1955,7 @@ export async function handleDashboardRequest(
     } catch (err) {
       proration = {
         action: "skipped",
-        quantity: remainingCount,
+        quantity: remainingBillable,
         detail:
           err instanceof Error
             ? `Server deleted, but Stripe proration failed: ${err.message}`
@@ -1920,130 +1989,27 @@ export async function handleDashboardRequest(
     const parsed = await parseJson(request, CompleteCheckoutPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
-    const checkoutInfo = await inspectStripeCheckoutSession(
-      deps.stripeApiKey,
-      parsed.data.sessionId,
-    );
-    if (!checkoutInfo.paid) {
+    try {
+      const result = await fulfillCheckout(deps, parsed.data.sessionId, account.email);
+      if (!result)
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error:
+              "Payment hasn’t been confirmed for this account. Check your dashboard before paying again.",
+          },
+          402,
+        );
+      return jsonWithCors(request, deps.baseDomain, { ok: true, ...result });
+    } catch {
       return jsonWithCors(
         request,
         deps.baseDomain,
-        { error: "Stripe payment has not completed yet." },
-        402,
+        { error: "We couldn’t confirm your payment yet. Refresh your dashboard in a moment." },
+        502,
       );
     }
-
-    const sessionsResult = await deps.db
-      .prepare(
-        "SELECT * FROM onboarding_sessions WHERE stripe_session_id = ? ORDER BY created_at ASC",
-      )
-      .bind(parsed.data.sessionId)
-      .all<OnboardingSessionRow>();
-    const sessions = sessionsResult.results ?? [];
-    if (sessions.length === 0) {
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        { error: "No pending servers found for this checkout session." },
-        404,
-      );
-    }
-
-    const orgSlug = sessions[0]!.org_slug;
-    const teams = await loadTeamsForEmail(deps.db, account.email);
-    const team = teams.find((t) => t.slug === orgSlug);
-    if (!team) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Team access denied." }, 403);
-    }
-
-    const now = new Date().toISOString();
-    await deps.db
-      .prepare(
-        `UPDATE organizations
-         SET subscription_status = 'active',
-             stripe_customer_id = COALESCE(?, stripe_customer_id),
-             stripe_subscription_id = COALESCE(?, stripe_subscription_id),
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .bind(checkoutInfo.customerId, checkoutInfo.subscriptionId, now, team.id)
-      .run();
-
-    const transport = getEmailTransport(deps);
-    const emailReady = isEmailTransportConfigured(transport);
-
-    const launched: OnboardingSessionRow[] = [];
-    for (const sess of sessions) {
-      if (normalizeEmail(sess.owner_email) !== account.email) {
-        await ensureAccountForEmail(deps.db, sess.owner_email);
-        await deps.db
-          .prepare(
-            "INSERT OR IGNORE INTO members (id, org_id, email, role, created_at) VALUES (?, ?, ?, 'member', ?)",
-          )
-          .bind(crypto.randomUUID(), team.id, normalizeEmail(sess.owner_email), now)
-          .run();
-      }
-
-      const claimed = await deps.db
-        .prepare(
-          "UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ? WHERE id = ? AND status = 'awaiting_payment'",
-        )
-        .bind(now, sess.id)
-        .run();
-      if ((claimed.meta?.changes ?? 0) > 0) {
-        launched.push(sess);
-      }
-    }
-
-    if (launched.length > 0 && (deps.sprites2ApiToken || deps.flyApiToken)) {
-      const runBatch = Promise.all(
-        launched.map(async (sess) => {
-          const finished = await runFullProvisioning(sess.id, deps);
-          const targetEmail = normalizeEmail(sess.owner_email);
-          if (targetEmail !== account.email && emailReady && finished.status === "ready") {
-            const publicUrl = `https://${sess.handle}.${deps.baseDomain}`;
-            try {
-              const delivered = await sendTeammateOnboardingEmail({
-                transport,
-                toEmail: targetEmail,
-                invitedByEmail: account.email,
-                teamName: team.name,
-                handle: sess.handle,
-                publicUrl,
-                baseDomain: deps.baseDomain,
-                appHost,
-              });
-              await recordEmailTelemetry(
-                deps.db,
-                sess.handle,
-                true,
-                `Invite email sent to ${targetEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
-              );
-            } catch (err) {
-              const detail = err instanceof Error ? err.message : String(err);
-              await recordEmailTelemetry(
-                deps.db,
-                sess.handle,
-                false,
-                `Invite email failed for ${targetEmail}: ${detail}`,
-              );
-            }
-          }
-        }),
-      );
-      if (deps.scheduleBackground) {
-        deps.scheduleBackground(runBatch);
-      } else {
-        await runBatch;
-      }
-    }
-
-    return jsonWithCors(request, deps.baseDomain, {
-      ok: true,
-      count: sessions.length,
-      handles: sessions.map((s) => s.handle),
-      teamSlug: team.slug,
-    });
   }
 
   if (pathname === "/api/billing/portal" && request.method === "POST") {
@@ -2068,7 +2034,15 @@ export async function handleDashboardRequest(
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
     }
-    if (!team.stripe_customer_id) {
+    if (team.owner_email !== account.email) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Only the workspace owner can manage billing." },
+        403,
+      );
+    }
+    if (!team.stripe_customer_id || !deps.stripePortalConfigId) {
       return jsonWithCors(
         request,
         deps.baseDomain,
@@ -2085,15 +2059,15 @@ export async function handleDashboardRequest(
       },
       body: new URLSearchParams({
         customer: team.stripe_customer_id,
-        return_url: parsed.data.returnUrl,
+        configuration: deps.stripePortalConfigId,
+        return_url: `https://${appHost}/dashboard`,
       }),
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
       return jsonWithCors(
         request,
         deps.baseDomain,
-        { error: `Could not open Stripe billing portal (${res.status}): ${text.slice(0, 160)}` },
+        { error: "Could not open Stripe billing. Please try again." },
         502,
       );
     }

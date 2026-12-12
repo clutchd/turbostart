@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { TenantRouteRecord, routeKeyForHandle } from "@turbostart/core";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
@@ -22,6 +23,10 @@ import {
 } from "./routing.ts";
 
 const decodeRoute = Schema.decodeUnknownOption(TenantRouteRecord);
+
+function readSecret(value: string | Redacted.Redacted<string> | undefined) {
+  return typeof value === "string" ? value : value && Redacted.value(value);
+}
 
 const toEffectResponse = (webResponse: Response): HttpServerResponse.HttpServerResponse => {
   // Preserve 101 Switching Protocols raw responses untouched so Cloudflare's WebSocket upgrade passes through.
@@ -46,13 +51,18 @@ export const layer = Router.make(
     })),
   ),
   Effect.gen(function* () {
-    const { stage, production, baseDomain } = yield* StageSettings;
+    const { stage, baseDomain, production } = yield* StageSettings;
+    const testEmails = production
+      ? undefined
+      : (yield* Config.String("STRIPE_TEST_EMAILS").pipe(Config.withDefault("")))
+          .split(",")
+          .map((email) => email.trim().toLowerCase())
+          .filter(Boolean);
     const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
     const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
     const mailClient = yield* Cloudflare.Email.Send(yield* MailSender);
     const randomAdminSecret = yield* RouterAdminSecret;
     const adminSecret = yield* randomAdminSecret;
-    const stripeWebhookSecret = yield* Config.option(Config.Redacted("STRIPE_WEBHOOK_SECRET"));
     const flyApiTokenConfig = yield* Config.option(Config.Redacted("FLY_API_TOKEN"));
     const sprites2ApiTokenConfig = yield* Config.option(Config.Redacted("SPRITES2_API_TOKEN"));
     const resendApiKeyConfig = yield* Config.option(Config.Redacted("RESEND_API_KEY"));
@@ -61,8 +71,6 @@ export const layer = Router.make(
       "",
     );
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
-    const rawStripeApiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
-    const stripePriceIdConfig = yield* Config.option(Config.String("STRIPE_PRICE_ID"));
 
     return {
       fetch: Effect.gen(function* () {
@@ -74,9 +82,6 @@ export const layer = Router.make(
         const cfEmailEnabled =
           emailSendingFlag === "1" || emailSendingFlag.toLowerCase() === "true";
         const adminToken = Redacted.value(yield* adminSecret);
-        const webhookSecret = Option.isSome(stripeWebhookSecret)
-          ? Redacted.value(stripeWebhookSecret.value)
-          : undefined;
         const flyApiToken = Option.isSome(flyApiTokenConfig)
           ? Redacted.value(flyApiTokenConfig.value)
           : undefined;
@@ -85,19 +90,6 @@ export const layer = Router.make(
           : undefined;
         const resendApiKey = Option.isSome(resendApiKeyConfig)
           ? Redacted.value(resendApiKeyConfig.value)
-          : undefined;
-        const candidateStripeKey = Option.isSome(rawStripeApiKey)
-          ? Redacted.value(rawStripeApiKey.value).trim()
-          : "";
-        const isTestStripeKey =
-          candidateStripeKey.startsWith("rk_test_") || candidateStripeKey.startsWith("sk_test_");
-        const stripeApiKey =
-          candidateStripeKey.length > 0 &&
-          ((production && !isTestStripeKey) || (!production && isTestStripeKey))
-            ? candidateStripeKey
-            : undefined;
-        const stripePriceId = Option.isSome(stripePriceIdConfig)
-          ? stripePriceIdConfig.value
           : undefined;
 
         const incomingUrl = new URL(request.url);
@@ -109,14 +101,31 @@ export const layer = Router.make(
         const target = classifyHost(incomingUrl.host, baseDomain);
 
         if (target.kind === "control") {
+          const runtime = yield* RuntimeContext;
+          const stripeKey = readSecret(
+            yield* runtime.get<string | Redacted.Redacted<string>>("STRIPE_API_KEY"),
+          );
+          const stripeApiKey =
+            stripeKey?.match(/^[rs]k_(live|test)_/)?.[1] === (production ? "live" : "test")
+              ? stripeKey
+              : undefined;
+          const stripePriceId = yield* runtime.get<string>("STRIPE_PRICE_ID");
+          const stripeTeamPriceId = yield* runtime.get<string>("STRIPE_TEAM_PRICE_ID");
+          const stripePortalConfigId = yield* runtime.get<string>("STRIPE_PORTAL_CONFIG_ID");
+          const stripeWebhookSecret = readSecret(
+            yield* runtime.get<string | Redacted.Redacted<string>>("STRIPE_WEBHOOK_SECRET"),
+          );
           const response = yield* Effect.promise(() =>
             handleControlRequest(request, {
               kv,
               db,
               adminToken,
-              stripeWebhookSecret: webhookSecret,
+              stripeWebhookSecret,
               stripeApiKey,
+              testEmails,
               stripePriceId,
+              stripeTeamPriceId,
+              stripePortalConfigId,
               flyApiToken,
               sprites2ApiToken,
               sendEmailBinding: cfEmailEnabled ? rawMailSender : undefined,
@@ -234,6 +243,17 @@ export const layer = Router.make(
             decoratePublicDemoResponse(upstreamResponse, request, baseDomain),
           );
           return toEffectResponse(decorated);
+        }
+
+        if (upstreamResponse.status === 101 && incomingUrl.pathname === "/ws") {
+          execCtx.raw.waitUntil(
+            db
+              .prepare(`UPDATE subscription_checkouts SET connected_at = ?
+              WHERE connected_at IS NULL AND paid_at IS NOT NULL AND stripe_session_id =
+                (SELECT stripe_session_id FROM onboarding_sessions WHERE handle = ? AND status = 'ready')`)
+              .bind(new Date().toISOString(), route.handle)
+              .run(),
+          );
         }
 
         return toEffectResponse(upstreamResponse);

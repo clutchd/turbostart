@@ -318,9 +318,13 @@ export function DashboardPage({
     const canceled = params.get("canceled");
     if (checkout === "success" && sessionId) {
       window.history.replaceState({}, "", "/dashboard");
-      setBanner({ ok: true, text: "Payment confirmed. Spinning up your servers." });
+      setBanner({ ok: true, text: "Confirming payment with Stripe…" });
       void completeCheckout(sessionId)
         .then(async (res) => {
+          if (res.setup) {
+            onOpenOnboarding(res.setup);
+            return;
+          }
           if (res.teamSlug) setSelectedTeamSlug(res.teamSlug);
           setBanner({
             ok: true,
@@ -341,7 +345,7 @@ export function DashboardPage({
         text: "Checkout canceled. No servers were created and nothing was charged.",
       });
     }
-  }, [reload]);
+  }, [reload, onOpenOnboarding]);
 
   useEffect(() => {
     if (!copiedKey) return;
@@ -953,7 +957,7 @@ export function DashboardPage({
 
   const runningCount = activeTeam.servers.filter((s) => s.status === "running").length;
   const sleepingCount = activeTeam.servers.filter((s) => s.status === "sleeping").length;
-  const monthlyTotal = activeTeam.servers.length * 9;
+  const monthlyTotal = (activeTeam.billableServers ?? 0) * 9;
   const canUseCheckout = data.checkoutEnabled || activeTeam.hasStripeSubscription;
   const usingPromo = newPromo.trim().length > 0 || !canUseCheckout;
   const promoFieldVisible = !canUseCheckout || showNewPromo || newPromo.length > 0;
@@ -1014,17 +1018,19 @@ export function DashboardPage({
           <span className="mr-2 hidden max-w-[18rem] truncate text-[13px] text-[var(--ink-muted)] sm:inline">
             {data.account.email}
           </span>
-          <button
-            type="button"
-            aria-label="Billing"
-            title="Billing"
-            disabled={billingBusy}
-            onClick={() => void handleBillingPortal()}
-            className="btn-ghost inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-[13px] disabled:opacity-60 max-[380px]:px-2"
-          >
-            <CreditCardIcon className="h-3.5 w-3.5" />
-            <span className="hidden min-[380px]:inline">Billing</span>
-          </button>
+          {isTeamOwner && activeTeam.hasStripeCustomer && (
+            <button
+              type="button"
+              aria-label="Billing"
+              title="Billing"
+              disabled={billingBusy}
+              onClick={() => void handleBillingPortal()}
+              className="btn-ghost inline-flex h-8 cursor-pointer items-center gap-1.5 px-2.5 text-[13px] disabled:opacity-60 max-[380px]:px-2"
+            >
+              <CreditCardIcon className="h-3.5 w-3.5" />
+              <span className="hidden min-[380px]:inline">Billing</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleSignOut()}
@@ -1037,6 +1043,16 @@ export function DashboardPage({
         </div>
       </div>
 
+      {activeTeam.hasStripeSubscription &&
+        !["active", "trialing"].includes(activeTeam.subscriptionStatus) && (
+          <p role="status" className="surface-well mt-5 px-4 py-3 text-sm">
+            {activeTeam.subscriptionStatus === "canceled"
+              ? "This subscription has ended. Contact support to restart your workspace."
+              : isTeamOwner
+                ? "Your workspace is paused. Check your payment method in Billing."
+                : "Your workspace is paused. Contact your workspace owner."}
+          </p>
+        )}
       <div className="mt-8 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 sm:mt-10">
         <h1
           className="font-display truncate text-3xl leading-tight sm:text-[40px]"
@@ -1055,7 +1071,7 @@ export function DashboardPage({
                 {runningCount} running
               </span>
               {sleepingCount > 0 && <span>{sleepingCount} sleeping</span>}
-              <span>${monthlyTotal}/mo</span>
+              {monthlyTotal > 0 && <span>${monthlyTotal}/mo before discounts and tax</span>}
             </>
           )}
           {isTeamAdmin ? (

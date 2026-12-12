@@ -1,3 +1,7 @@
+export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
+export const STUDIO_DEMO_URL =
+  STUDIO_DEMO_ORIGIN + "/316c4013-b294-408a-9d0e-c31d34ddcd85/11111111-1111-4111-8111-111111111101";
+
 export type OnboardingStatus =
   | "awaiting_payment"
   | "creating_sprite"
@@ -93,6 +97,7 @@ export interface DashboardTeam {
   readonly subscriptionStatus: string;
   readonly hasStripeCustomer: boolean;
   readonly hasStripeSubscription?: boolean;
+  readonly billableServers?: number;
   readonly members: ReadonlyArray<DashboardMember>;
   readonly servers: ReadonlyArray<DashboardServer>;
 }
@@ -203,6 +208,34 @@ export function prefetchDashboard(): void {
   void fetchDashboard().catch(() => undefined);
 }
 
+const counted = new Set<string>();
+
+export function countSignupStep(event: "visit" | "signup" | "verify" | "demo") {
+  if (counted.has(event)) return;
+  counted.add(event);
+  void fetch(`${getApiBaseUrl()}/api/public/signup-count`, {
+    method: "POST",
+    body: JSON.stringify({ event }),
+    keepalive: true,
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+  }).catch(() => undefined);
+}
+
+export async function requestLaunchEmail(email: string) {
+  const response = await fetch(`${getApiBaseUrl()}/api/public/launch-request`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!response.ok)
+    throw new Error(
+      response.status === 409
+        ? "Subscriptions are open. Refresh to start checkout."
+        : "Couldn’t save your email. Please try again.",
+    );
+}
+
 export async function checkHandleAvailability(handle: string): Promise<{
   readonly available: boolean;
   readonly handle: string;
@@ -210,6 +243,7 @@ export async function checkHandleAvailability(handle: string): Promise<{
 }> {
   const res = await fetch(
     `${getApiBaseUrl()}/api/public/availability?handle=${encodeURIComponent(handle)}`,
+    { credentials: "include" },
   );
   if (!res.ok) {
     return { available: true, handle };
@@ -254,7 +288,6 @@ export async function startSignup(input: {
     body: JSON.stringify({
       ...input,
       plan: input.plan ?? "personal",
-      returnOrigin: window.location.origin,
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
@@ -269,10 +302,8 @@ export async function startSignup(input: {
 export async function fetchOnboardingStatus(input: {
   readonly id: string;
   readonly token: string;
-  readonly stripeSessionId?: string;
 }): Promise<OnboardingView> {
   const params = new URLSearchParams({ token: input.token });
-  if (input.stripeSessionId) params.set("session_id", input.stripeSessionId);
 
   const res = await fetch(
     `${getApiBaseUrl()}/api/public/onboarding/${encodeURIComponent(input.id)}?${params.toString()}`,
@@ -575,7 +606,6 @@ export async function createTeamServer(
       sendInvite: input.sendInvite,
       promoCode: input.promoCode,
       confirmProration: input.confirmProration,
-      returnOrigin: window.location.origin,
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
@@ -591,6 +621,7 @@ export async function completeCheckout(sessionId: string): Promise<{
   readonly count: number;
   readonly handles: ReadonlyArray<string>;
   readonly teamSlug: string;
+  readonly setup?: { readonly id: string; readonly token: string };
 }> {
   const res = await fetch(`${getApiBaseUrl()}/api/billing/checkout-complete`, {
     method: "POST",
@@ -598,13 +629,13 @@ export async function completeCheckout(sessionId: string): Promise<{
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       sessionId,
-      returnOrigin: window.location.origin,
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
     readonly count?: number;
     readonly handles?: ReadonlyArray<string>;
     readonly teamSlug?: string;
+    readonly setup?: { readonly id: string; readonly token: string };
     readonly error?: string;
   };
   if (!res.ok) {
@@ -614,6 +645,7 @@ export async function completeCheckout(sessionId: string): Promise<{
     count: payload.count ?? 1,
     handles: payload.handles ?? [],
     teamSlug: payload.teamSlug ?? "",
+    setup: payload.setup,
   };
 }
 
@@ -733,7 +765,6 @@ export async function openBillingPortal(teamSlug: string): Promise<string> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       teamSlug,
-      returnUrl: `${window.location.origin}/dashboard`,
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
