@@ -254,14 +254,16 @@ main:has(.hero, .login) {
 }
 .demo-brand {
   font-size: 16px;
-  font-weight: 550;
-  letter-spacing: -0.04em;
+  font-weight: 500;
+  letter-spacing: -0.025em;
   color: var(--ink-primary);
   margin: 0 8px 22px;
 }
-.demo-brand b {
-  font-weight: 820;
-  letter-spacing: -0.1em;
+.t3-wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  line-height: 1;
 }
 .project,
 .online {
@@ -434,12 +436,15 @@ main:has(.hero, .login) {
   justify-content: space-between;
   align-items: center;
   padding: 4px 14px 2px;
-  font-weight: 600;
+  font-weight: 550;
   font-size: 13px;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.025em;
 }
-.phone-header span {
+.phone-header .phone-chrome {
   font-size: 11px;
+}
+.phone-header .t3-wordmark {
+  gap: 4px;
 }
 .phone-host {
   font-size: 9px;
