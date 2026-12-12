@@ -980,7 +980,7 @@ export function DashboardPage({
                   setBanner(null);
                   setMemberInviteShare(null);
                 }}
-                className={`inline-flex h-8 max-w-full cursor-pointer items-center gap-2 rounded-full px-3 text-[13px] font-medium ${
+                className={`inline-flex h-8 max-w-full cursor-pointer items-center gap-2 rounded-[6px] px-3 text-[13px] font-medium ${
                   selected
                     ? "bg-[var(--surface-recessed)] text-[var(--ink-primary)]"
                     : "text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"

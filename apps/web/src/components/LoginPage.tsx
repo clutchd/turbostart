@@ -83,7 +83,7 @@ export function LoginPage({
     <section className="login">
       <Canopy />
       <div className="login-panel">
-        <BrandMark className="mx-auto mb-5 size-10 text-[var(--accent)]" />
+        <BrandMark className="mx-auto mb-5 size-10 text-[var(--ink-primary)]" />
         <h1 className="font-display text-[32px] leading-tight">
           {step === "email" ? (
             <>

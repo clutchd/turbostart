@@ -23,39 +23,39 @@ main:has(.hero, .login) {
   height: 100%;
 }
 .canopy {
-  opacity: 0.44;
+  opacity: 0.3;
   mask-image: linear-gradient(transparent, black 35%, black 68%, transparent 98%);
 }
 [data-theme="dark"] .canopy {
-  opacity: 0.74;
+  opacity: 0.5;
 }
 .hero::before,
 .login::before {
   content: "";
   background:
-    radial-gradient(ellipse 49% 29% at 50% 65%, rgb(144 146 157 / 0.42), transparent),
-    radial-gradient(ellipse 68% 42% at 50% 65%, rgb(154 156 164 / 0.24), transparent);
+    radial-gradient(ellipse 49% 29% at 50% 65%, rgb(134 148 176 / 0.28), transparent),
+    radial-gradient(ellipse 68% 42% at 50% 65%, rgb(148 156 174 / 0.16), transparent);
 }
 [data-theme="dark"] :is(.hero, .login)::before {
   background:
-    radial-gradient(ellipse 48% 30% at 50% 67%, rgb(198 192 185 / 0.5), transparent),
-    radial-gradient(ellipse 58% 33% at 50% 64%, rgb(180 183 196 / 0.24), transparent);
+    radial-gradient(ellipse 48% 30% at 50% 67%, rgb(118 148 204 / 0.22), transparent),
+    radial-gradient(ellipse 58% 33% at 50% 64%, rgb(150 162 190 / 0.12), transparent);
 }
 .hero h1,
 .home-section h2,
 .pricing h2 {
   font-size: clamp(56px, 6vw, 104px);
   letter-spacing: -0.056em;
-  font-weight: 520;
+  font-weight: 560;
   line-height: 1.06;
   text-wrap: initial;
 }
 .hero em,
 .home-section em,
 .login em {
-  font: italic 1.1em/0.91 var(--font-editorial);
-  letter-spacing: -0.035em;
-  color: var(--ink-secondary);
+  font-style: normal;
+  font-weight: inherit;
+  color: var(--ink-muted);
 }
 .hero-copy {
   max-width: 570px;
@@ -75,7 +75,7 @@ main:has(.hero, .login) {
   align-items: center;
   background-color: var(--surface-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: 15px;
+  border-radius: 10px;
   box-shadow:
     0 4px 16px -6px rgb(0 0 0 / 0.1),
     inset 0 1px rgb(255 255 255 / 0.06);
@@ -115,7 +115,7 @@ main:has(.hero, .login) {
   height: 44px;
   font-size: 14px;
   font-weight: 560;
-  border-radius: 10px;
+  border-radius: 6px;
   cursor: pointer;
   gap: 14px;
 }
@@ -154,7 +154,7 @@ main:has(.hero, .login) {
   white-space: nowrap;
   font-weight: 500;
   padding-inline: 14px;
-  border-radius: 100px;
+  border-radius: 7px;
 }
 .view-tabs button:hover {
   color: var(--ink-primary);
@@ -186,7 +186,7 @@ main:has(.hero, .login) {
 .browser {
   width: 89%;
   position: relative;
-  border-radius: 18px;
+  border-radius: 14px;
   background: var(--shell);
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 0.24),
@@ -327,7 +327,7 @@ main:has(.hero, .login) {
 }
 .report {
   background: var(--panel);
-  border-radius: 12px;
+  border-radius: 9px;
   border: 1px solid var(--border-subtle);
   padding: 15px 19px 13px;
   font-size: 12px;
@@ -373,7 +373,7 @@ main:has(.hero, .login) {
   align-items: center;
   gap: 7px;
   padding: 6px 10px;
-  border-radius: 8px;
+  border-radius: 6px;
   font-size: 13px;
   font-weight: 450;
   color: var(--ink-secondary);
@@ -578,7 +578,7 @@ main:has(.hero, .login) {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 16px;
+  border-radius: 12px;
   height: 170px;
   margin-bottom: 24px;
   overflow: hidden;
@@ -590,7 +590,7 @@ main:has(.hero, .login) {
     0 0 0 1px var(--border-subtle),
     inset 0 1px var(--border-subtle);
   background: var(--surface-elevated);
-  border-radius: 12px;
+  border-radius: 9px;
 }
 .step-host {
   display: flex;
@@ -670,7 +670,7 @@ main:has(.hero, .login) {
   align-items: center;
   gap: 40px;
   padding: 64px clamp(36px, 7vw, 100px);
-  border-radius: 24px;
+  border-radius: 14px;
   margin-block: 12px 90px;
 }
 .price {
@@ -773,8 +773,6 @@ main:has(.hero, .login) {
   }
   .hero em {
     display: block;
-    font-size: 1.35em;
-    line-height: 1.1;
   }
   .hero-copy {
     margin-top: 16px;
@@ -846,7 +844,7 @@ main:has(.hero, .login) {
 }
 @media (max-width: 590px) {
   .claim-row {
-    border-radius: 13px;
+    border-radius: 9px;
     padding: 4px;
   }
   .claim .input-shell {
@@ -866,7 +864,7 @@ main:has(.hero, .login) {
     gap: 7px;
     height: 42px;
     font-size: 13px;
-    border-radius: 9px;
+    border-radius: 6px;
   }
   #address-hint {
     font-size: 12px;

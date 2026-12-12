@@ -206,7 +206,7 @@ function Phone({ host, ...thread }: ThreadProps & { readonly host: string }) {
 
 export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) {
   const [activeTab, setActiveTab] = useState(0);
-  const [provider, setProvider] = useState<Provider>("Claude");
+  const [provider, setProvider] = useState<Provider>("Codex");
   const [report, setReport] = useState<Report>(reports[0]);
   const [day, setDay] = useState<number | null>(null);
   const thread = { report, provider, onSelect: setProvider, day, onDay: setDay };

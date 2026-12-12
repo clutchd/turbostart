@@ -12,18 +12,12 @@
   font-weight: 100 900;
   font-display: swap;
 }
-@font-face {
-  font-family: "Instrument Serif";
-  src: url("/fonts/instrument-serif-latin-400-italic.woff2") format("woff2");
-  font-style: italic;
-  font-display: swap;
-}
 
 :root {
   color-scheme: light;
 
-  --r-control: 9px;
-  --r-card: 18px;
+  --r-control: 6px;
+  --r-card: 12px;
 
   --surface-canvas: #fbfbfc;
   --surface-elevated: #fff;
@@ -43,7 +37,7 @@
   --btn-fg: var(--surface-canvas);
   --btn-hover: color-mix(in srgb, var(--btn-bg) 86%, var(--btn-fg));
 
-  --accent: #d94a0c;
+  --accent: #2563eb;
   --signal: #138457;
   --signal-bg: oklch(0.95 0.035 150);
   --signal-fg: oklch(0.34 0.11 150);
@@ -66,7 +60,6 @@
 
   --font-display: var(--font-sans);
   --font-sans: Geist, ui-sans-serif, system-ui, sans-serif;
-  --font-editorial: "Instrument Serif", Georgia, serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -90,7 +83,7 @@
   --btn-fg: var(--surface-canvas);
   --btn-hover: color-mix(in srgb, var(--btn-bg) 86%, var(--btn-fg));
 
-  --accent: #ff8049;
+  --accent: #5294ff;
   --signal: #66c993;
   --signal-bg: oklch(0.24 0.05 150);
   --signal-fg: oklch(0.78 0.13 150);
@@ -272,14 +265,14 @@
 
   .surface-well {
     background-color: color-mix(in srgb, var(--surface-recessed) 65%, var(--surface-canvas));
-    border-radius: 14px;
+    border-radius: 10px;
   }
 
   .badge {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    border-radius: 6px;
+    border-radius: 5px;
     background-color: var(--surface-recessed);
     padding: 2px 6px;
     font-family: var(--font-mono);
@@ -429,7 +422,7 @@
     min-width: 18px;
     height: 18px;
     padding-inline: 4px;
-    border-radius: 6px;
+    border-radius: 4px;
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1;
@@ -666,7 +659,7 @@
   width: min(100%, 424px);
   margin: auto;
   background: var(--surface-elevated);
-  border-radius: 20px;
+  border-radius: 14px;
   padding: clamp(24px, 5vw, 40px);
   box-shadow:
     0 0 0 1px var(--border-subtle),
@@ -697,7 +690,7 @@
 }
 .pairing-code {
   background: radial-gradient(ellipse at center, var(--surface-elevated), var(--surface-hover));
-  border-radius: 20px;
+  border-radius: 14px;
   display: grid;
   place-items: center;
   min-height: 248px;
