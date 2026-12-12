@@ -66,13 +66,15 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
   const cookie = request.headers.get("cookie") ?? "";
   if (cookie.includes("t3_session_")) return true;
 
-  if (request.headers.has("authorization")) return true;
+  if (request.headers.has("authorization") || request.headers.has("dpop")) return true;
 
   const url = new URL(request.url);
   const path = url.pathname;
   if (
     request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
-    url.searchParams.has("token")
+    (url.searchParams.has("token") ||
+      url.searchParams.has("wsTicket") ||
+      url.searchParams.has("dpop"))
   ) {
     return true;
   }
@@ -80,6 +82,7 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
     path === "/pair" ||
     path === "/pair/" ||
     path.startsWith("/api/auth/") ||
+    path.startsWith("/oauth/") ||
     path.startsWith("/.well-known/") ||
     path.startsWith("/assets/") ||
     path.startsWith("/favicon") ||
@@ -117,15 +120,19 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
 
   const headers = new Headers(request.headers);
   headers.delete("host");
+  headers.delete("x-turbostart-host");
+  headers.delete("x-turbostart-origin-same");
   headers.set("x-forwarded-host", incomingUrl.host);
+  headers.set("x-turbostart-host", incomingUrl.host);
   headers.set("x-forwarded-proto", incomingUrl.protocol.replace(":", "") || "https");
 
-  // Fly.io overwrites Host and X-Forwarded-Host with *.sprites.app before T3 Code sees them.
-  // Translate Origin ONLY when it strictly matches the tenant's own public origin so same-origin
-  // browser cookies & WebSockets pass T3 Code's CSRF check while cross-origin sites still fail.
+  // Fly.io overwrites Host and X-Forwarded-Host with *.sprites.app before reaching the Sprite.
+  // Translate Origin ONLY when it strictly matches the tenant's public origin so legacy Sprites
+  // without host-proxy still pass CSRF, and signal host-proxy to restore the real public Origin.
   const incomingOrigin = headers.get("origin");
   if (incomingOrigin && incomingOrigin.toLowerCase() === incomingUrl.origin.toLowerCase()) {
     headers.set("origin", upstreamBase.origin);
+    headers.set("x-turbostart-origin-same", "1");
   }
 
   const init: RequestInit = {

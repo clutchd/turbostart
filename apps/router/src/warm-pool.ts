@@ -1,13 +1,17 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
   DEFAULT_AGENTS_MD,
+  REMOTE_HOST_PROXY_SRC,
   REMOTE_LOG_PATH,
+  REMOTE_RUN_T3_PATH,
   REMOTE_SETUP_PATH,
   REMOTE_WRAPPER_PATH,
   T3_HEALTH_PATH,
   T3_SERVICE_NAME,
   T3_SERVICE_PORT,
   T3_SETUP_SCRIPT,
+  TURBOSTART_HOST_PROXY_GO,
+  TURBOSTART_RUN_T3_SCRIPT,
   buildBootstrapWrapper,
 } from "./blueprint.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
@@ -77,6 +81,18 @@ export async function createWarmStandbySprite(deps: WarmPoolDeps): Promise<WarmS
     }),
     sprites.writeFile({
       name: sprite.name,
+      path: REMOTE_HOST_PROXY_SRC,
+      content: TURBOSTART_HOST_PROXY_GO,
+      mode: "0644",
+    }),
+    sprites.writeFile({
+      name: sprite.name,
+      path: REMOTE_RUN_T3_PATH,
+      content: TURBOSTART_RUN_T3_SCRIPT,
+      mode: "0755",
+    }),
+    sprites.writeFile({
+      name: sprite.name,
       path: "/home/sprite/workspace/AGENTS.md",
       content: DEFAULT_AGENTS_MD,
       mode: "0644",
@@ -98,10 +114,7 @@ export async function createWarmStandbySprite(deps: WarmPoolDeps): Promise<WarmS
     name: sprite.name,
     serviceName: T3_SERVICE_NAME,
     cmd: "bash",
-    args: [
-      "-c",
-      `export HOME=/home/sprite PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}`,
-    ],
+    args: [REMOTE_RUN_T3_PATH],
     dir: "/home/sprite/workspace",
     httpPort: T3_SERVICE_PORT,
   });

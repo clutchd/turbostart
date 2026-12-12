@@ -55,6 +55,7 @@ describe("edge host classification & proxying", () => {
       headers: {
         host: "jake.turbostart.dev",
         origin: "https://jake.turbostart.dev",
+        "x-turbostart-host": "spoofed.example",
         upgrade: "websocket",
         connection: "Upgrade",
         "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
@@ -65,6 +66,8 @@ describe("edge host classification & proxying", () => {
     expect(upstream.headers.get("upgrade")).toBe("websocket");
     expect(upstream.headers.get("origin")).toBe("https://ts-jake-xyz.sprites.app");
     expect(upstream.headers.get("x-forwarded-host")).toBe("jake.turbostart.dev");
+    expect(upstream.headers.get("x-turbostart-host")).toBe("jake.turbostart.dev");
+    expect(upstream.headers.get("x-turbostart-origin-same")).toBe("1");
     expect(upstream.headers.get("x-forwarded-proto")).toBe("https");
     expect(upstream.headers.get("host")).toBeNull();
 
@@ -73,10 +76,13 @@ describe("edge host classification & proxying", () => {
       headers: {
         host: "jake.turbostart.dev",
         origin: "https://evil.example",
+        "x-turbostart-origin-same": "1",
       },
     });
     const crossUpstream = buildUpstreamRequest(crossOrigin, "https://ts-jake-xyz.sprites.app");
     expect(crossUpstream.headers.get("origin")).toBe("https://evil.example");
+    expect(crossUpstream.headers.get("x-turbostart-host")).toBe("jake.turbostart.dev");
+    expect(crossUpstream.headers.get("x-turbostart-origin-same")).toBeNull();
   });
 
   test("enforces read-only public demo guard, bearer injection, and framing headers", async () => {
@@ -410,6 +416,18 @@ describe("control API auth & routes", () => {
     expect(shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/pair"))).toBe(true);
     expect(
       shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/oauth/token", { method: "POST" }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/api/auth/session", {
+          headers: { dpop: "eyJ0eXAiOiJkcG9wK2p3dCJ9.e30.sig" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/.well-known/t3/environment"),
       ),
     ).toBe(true);
@@ -437,6 +455,16 @@ describe("control API auth & routes", () => {
         new Request("https://clutchd.turbostart.dev/ws?token=ws-ticket-123", {
           headers: { upgrade: "websocket" },
         }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request(
+          "https://clutchd.turbostart.dev/ws?wsTicket=ws-ticket-123&orchestrationProtocol=2",
+          {
+            headers: { upgrade: "websocket" },
+          },
+        ),
       ),
     ).toBe(true);
     expect(

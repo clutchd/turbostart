@@ -7,10 +7,14 @@
 
 export const T3_SERVICE_NAME = "t3code";
 export const T3_SERVICE_PORT = 3773;
+export const T3_UPSTREAM_PORT = 3774;
 export const T3_HEALTH_PATH = "/.well-known/t3/environment";
 export const KEEPALIVE_SERVICE_NAME = "turbostart-keepalive";
 export const REMOTE_SETUP_PATH = "/home/sprite/.turbostart/setup.sh";
 export const REMOTE_WRAPPER_PATH = "/home/sprite/.turbostart/run-bootstrap.sh";
+export const REMOTE_HOST_PROXY_SRC = "/home/sprite/.turbostart/host-proxy.go";
+export const REMOTE_HOST_PROXY_BIN = "/home/sprite/.turbostart/host-proxy";
+export const REMOTE_RUN_T3_PATH = "/home/sprite/.turbostart/run-t3.sh";
 export const REMOTE_KEEPALIVE_PATH = "/home/sprite/.turbostart/keepalive.py";
 export const REMOTE_DONE_PATH = "/home/sprite/.turbostart/bootstrap.done";
 export const REMOTE_ERR_PATH = "/home/sprite/.turbostart/bootstrap.err";
@@ -41,6 +45,7 @@ IGNORE_COMMS = frozenset({
     "dbus-daemon",
     "t3-resource-mon",
     "keepalive.py",
+    "host-proxy",
 })
 
 
@@ -172,11 +177,220 @@ You are working inside a private, managed cloud workspace running official T3 Co
 - Never print or exfiltrate local secrets, OAuth tokens, or API keys.
 `;
 
+/**
+ * Tiny stdlib Go loopback reverse proxy + process supervisor for `t3 serve`.
+ * Fly.io Sprites rewrites `Host` and `X-Forwarded-Host` to `*.sprites.app` before
+ * traffic reaches port 3773, which breaks T3 Code's DPoP `htu` validation on iOS.
+ * This shim listens on 0.0.0.0:3773, runs `t3 serve` on 127.0.0.1:3774 (with Linux
+ * Pdeathsig so it can never orphan), and restores `Host` + same-origin `Origin`
+ * from the edge router's validated `X-Turbostart-Host` header.
+ */
+export const TURBOSTART_HOST_PROXY_GO = `package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func validTenantHost(raw, baseDomain string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	suffix := "." + strings.ToLower(strings.TrimSpace(baseDomain))
+	if !strings.HasSuffix(h, suffix) {
+		return ""
+	}
+	label := strings.TrimSuffix(h, suffix)
+	if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return ""
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return ""
+		}
+	}
+	return h
+}
+
+func waitForTCP(addr string, childDone <-chan error, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-childDone:
+			return fmt.Errorf("t3 serve exited early: %w", err)
+		default:
+		}
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for t3 serve on %s", addr)
+}
+
+func main() {
+	listenAddr := envOr("TURBOSTART_LISTEN_ADDR", "0.0.0.0:${T3_SERVICE_PORT}")
+	upstreamPort := envOr("TURBOSTART_UPSTREAM_PORT", "${T3_UPSTREAM_PORT}")
+	baseDomain := envOr("TURBOSTART_BASE_DOMAIN", "turbostart.dev")
+	upstreamAddr := "127.0.0.1:" + upstreamPort
+
+	cmd := exec.Command("t3", "serve", "--host", "127.0.0.1", "--port", upstreamPort)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "host-proxy: failed to start t3 serve: %v\\n", err)
+		os.Exit(1)
+	}
+
+	childDone := make(chan error, 1)
+	go func() {
+		childDone <- cmd.Wait()
+	}()
+
+	stopChild := func() {
+		if cmd.Process == nil {
+			return
+		}
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-childDone:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-childDone
+		}
+	}
+
+	if err := waitForTCP(upstreamAddr, childDone, 15*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "host-proxy: %v\\n", err)
+		stopChild()
+		os.Exit(1)
+	}
+
+	target, err := url.Parse("http://" + upstreamAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "host-proxy: invalid upstream url: %v\\n", err)
+		stopChild()
+		os.Exit(1)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
+	proxy.Transport = &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  true,
+	}
+
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		publicHost := validTenantHost(req.Header.Get("X-Turbostart-Host"), baseDomain)
+		sameOrigin := req.Header.Get("X-Turbostart-Origin-Same") == "1"
+		req.Header.Del("X-Turbostart-Host")
+		req.Header.Del("X-Turbostart-Origin-Same")
+
+		if publicHost != "" {
+			req.Host = publicHost
+			req.Header.Set("X-Forwarded-Host", publicHost)
+			req.Header.Set("X-Forwarded-Proto", "https")
+			if sameOrigin {
+				req.Header.Set("Origin", "https://"+publicHost)
+			}
+		}
+	}
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           proxy,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "host-proxy: listen %s failed: %v\\n", listenAddr, err)
+		stopChild()
+		os.Exit(1)
+	}
+
+	srvErr := make(chan error, 1)
+	go func() {
+		srvErr <- srv.Serve(ln)
+	}()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
+	select {
+	case <-sigCh:
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+		stopChild()
+	case err := <-childDone:
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				os.Exit(exitErr.ExitCode())
+			}
+			os.Exit(1)
+		}
+	case err := <-srvErr:
+		stopChild()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "host-proxy: server error: %v\\n", err)
+			os.Exit(1)
+		}
+	}
+}
+`;
+
+export const TURBOSTART_RUN_T3_SCRIPT = `#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME="\${HOME:-/home/sprite}"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/share/mise/shims:/usr/local/bin:$PATH"
+
+PROXY_BIN="${REMOTE_HOST_PROXY_BIN}"
+if [ -x "$PROXY_BIN" ]; then
+  exec "$PROXY_BIN"
+fi
+
+exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}
+`;
+
 export const T3_SETUP_SCRIPT = `#!/usr/bin/env bash
 set -euo pipefail
 
 export HOME="\${HOME:-/home/sprite}"
-export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/share/mise/shims:/usr/local/bin:$PATH"
 
 DISPLAY_NAME="\${DISPLAY_NAME:-$(hostname)}"
 PUBLIC_URL="\${PUBLIC_URL:-}"
@@ -191,7 +405,15 @@ if ! command -v t3 >/dev/null 2>&1; then
 fi
 export PATH="$HOME/.local/bin:$PATH"
 
-# 2. Prepare default workspace as a Git repo so checkpoints and undo work out of the box
+# 2. Build loopback host-proxy shim if source is present (restores Host for iOS DPoP auth)
+if [ -f "${REMOTE_HOST_PROXY_SRC}" ] && command -v go >/dev/null 2>&1; then
+  if [ ! -x "${REMOTE_HOST_PROXY_BIN}" ] || [ "${REMOTE_HOST_PROXY_SRC}" -nt "${REMOTE_HOST_PROXY_BIN}" ]; then
+    GOCACHE="\${TMPDIR:-/tmp}/turbostart-go-build" go build -ldflags="-s -w" -o "${REMOTE_HOST_PROXY_BIN}" "${REMOTE_HOST_PROXY_SRC}"
+    rm -rf "\${TMPDIR:-/tmp}/turbostart-go-build"
+  fi
+fi
+
+# 3. Prepare default workspace as a Git repo so checkpoints and undo work out of the box
 mkdir -p "$WORKSPACE_DIR"
 if [ ! -d "$WORKSPACE_DIR/.git" ]; then
   git init -b main "$WORKSPACE_DIR" >/dev/null
@@ -208,12 +430,19 @@ Your managed T3 Code cloud workspace is ready.
 EOF
 fi
 
-# 3. Persist T3 Code service environment and register the environment + workspace
+# 4. Persist T3 Code service environment and register the environment + workspace
 mkdir -p "$HOME/.t3"
-cat <<EOF > "$HOME/.t3/service.env"
+if [ -x "${REMOTE_HOST_PROXY_BIN}" ]; then
+  cat <<EOF > "$HOME/.t3/service.env"
+T3CODE_HOST=127.0.0.1
+T3CODE_PORT=${T3_UPSTREAM_PORT}
+EOF
+else
+  cat <<EOF > "$HOME/.t3/service.env"
 T3CODE_HOST=0.0.0.0
 T3CODE_PORT=\${T3_PORT}
 EOF
+fi
 
 t3 environment name "$DISPLAY_NAME" || true
 t3 project add "$WORKSPACE_DIR" || true
