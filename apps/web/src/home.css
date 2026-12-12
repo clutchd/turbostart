@@ -129,7 +129,7 @@ main:has(.hero, .login) {
 }
 
 .showcase {
-  max-width: 932px;
+  max-width: 980px;
   margin: 38px auto 0;
   position: relative;
 }
@@ -234,13 +234,64 @@ main:has(.hero, .login) {
 .url-copy[data-pressed] {
   background: var(--surface-hover);
 }
-.demo-label {
-  color: var(--ink-muted);
+.devices-live {
+  padding-bottom: 0;
+}
+.devices-live .browser {
+  width: 100%;
+}
+.demo-live-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-secondary);
   font-size: 12px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 6px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.demo-live-link:hover {
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+}
+.demo-live-link i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-bg);
 }
 .preview-content {
   display: flex;
   min-height: 404px;
+}
+.preview-content-live {
+  min-height: 540px;
+}
+.live-frame-shell {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 540px;
+  background: var(--glass);
+}
+.live-frame-shell[hidden] {
+  display: none;
+}
+.live-frame {
+  display: block;
+  width: 100%;
+  height: 540px;
+  border: 0;
+  background: var(--glass);
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+.live-frame.is-ready {
+  opacity: 1;
 }
 .sidebar {
   width: 23%;
@@ -882,8 +933,10 @@ main:has(.hero, .login) {
     width: 6px;
     height: 6px;
   }
-  .demo-label {
-    font-size: 10px;
+  .demo-live-link {
+    font-size: 11px;
+    padding: 3px 6px;
+    gap: 4px;
   }
   .browser-bar {
     height: 40px;
@@ -896,6 +949,12 @@ main:has(.hero, .login) {
   }
   .preview-content {
     min-height: 375px;
+  }
+  .preview-content-live,
+  .live-frame-shell,
+  .live-frame {
+    min-height: 470px;
+    height: 470px;
   }
   .sidebar {
     display: none;

@@ -246,7 +246,7 @@ export function OnboardingModal({
                 autoComplete="off"
                 data-lpignore="true"
                 data-1p-ignore=""
-                placeholder="studio"
+                placeholder="acme"
                 autoCapitalize="none"
                 aria-invalid={handleError !== null}
                 className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"

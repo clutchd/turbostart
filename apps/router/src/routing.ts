@@ -14,6 +14,9 @@ const CONTROL_SUBDOMAINS = new Set([
   "dashboard",
 ]);
 
+/** Reserved handles that intentionally route to a read-only public demo Sprite. */
+const PUBLIC_DEMO_HANDLES = new Set(["studio"]);
+
 /** Classify an incoming request host as control-plane vs customer tenant `<handle>.<baseDomain>`. */
 export const classifyHost = (rawHost: string, baseDomain: string): HostClassification => {
   const host = rawHost.toLowerCase().split(":")[0]?.trim() ?? "";
@@ -36,6 +39,10 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
   }
 
   const label = host.slice(0, -suffix.length);
+  if (PUBLIC_DEMO_HANDLES.has(label)) {
+    return { kind: "tenant", handle: label };
+  }
+
   if (
     label.includes(".") ||
     CONTROL_SUBDOMAINS.has(label) ||
@@ -132,6 +139,112 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   }
 
   return new Request(targetUrl.toString(), init);
+};
+
+/**
+ * Edge method/path guard for a read-only public demo Sprite (e.g. `studio.turbostart.dev`).
+ * Only read requests and T3 Code's short-lived WebSocket ticket mint are allowed; T3 Code's
+ * scoped `orchestration:read` + `filesystem:read` token enforces read-only on the WS itself.
+ */
+export const isAllowedPublicDemoRequest = (request: Request): boolean => {
+  const method = request.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    return true;
+  }
+  const url = new URL(request.url);
+  if (method === "POST" && url.pathname === "/api/auth/websocket-ticket") {
+    return true;
+  }
+  return false;
+};
+
+/** Build an upstream request for a read-only demo Sprite with edge-injected bearer auth. */
+export const buildPublicDemoUpstreamRequest = (
+  request: Request,
+  spriteUrl: string,
+  bearerToken: string,
+): Request => {
+  const upstream = buildUpstreamRequest(request, spriteUrl);
+  const headers = new Headers(upstream.headers);
+  headers.delete("cookie");
+  headers.set("authorization", `Bearer ${bearerToken}`);
+  const init: RequestInit = {
+    method: upstream.method,
+    headers,
+    redirect: "manual",
+  };
+  if (upstream.method !== "GET" && upstream.method !== "HEAD") {
+    init.body = upstream.body;
+  }
+  return new Request(upstream.url, init);
+};
+
+const buildDemoHeadSnippet = (baseDomain: string): string => {
+  const origins = JSON.stringify([`https://${baseDomain}`, `https://canary.${baseDomain}`]);
+  return [
+    "<style data-turbostart-demo>.chat-banner-lane{display:none!important}</style>",
+    `<script data-turbostart-demo>(function(){var allowed=${origins};if(window.self!==window.top){var interacted=false;window.addEventListener("pointerdown",function(){interacted=true;},true);var origFocus=HTMLElement.prototype.focus;HTMLElement.prototype.focus=function(){if(!interacted)return;return origFocus.apply(this,arguments);};}function apply(t,notify){if(t!=="dark"&&t!=="light")return;try{localStorage.setItem("t3code:theme",t);localStorage.setItem("t3code:theme-appearance-mode",t);localStorage.setItem("t3code:theme-follow-system","false");}catch(e){}document.documentElement.classList.toggle("dark",t==="dark");document.documentElement.style.colorScheme=t;if(notify){try{window.dispatchEvent(new StorageEvent("storage",{key:"t3code:theme",newValue:t}));window.dispatchEvent(new StorageEvent("storage",{key:"t3code:theme-appearance-mode",newValue:t}));}catch(e){}}}var q=new URLSearchParams(location.search).get("theme");if(q==="dark"||q==="light")apply(q,false);window.addEventListener("message",function(ev){if(!ev.data||ev.data.type!=="turbostart:theme")return;if(allowed.indexOf(ev.origin)===-1&&!/^http:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?$/.test(ev.origin))return;apply(ev.data.theme,true);});})();</script>`,
+  ].join("");
+};
+
+/**
+ * Allow framing of the read-only demo workspace strictly from turbostart origins,
+ * strip upstream cookies, and inject demo banner hiding + theme sync into the SPA HTML.
+ */
+export const decoratePublicDemoResponse = async (
+  response: Response,
+  request: Request,
+  baseDomain: string,
+): Promise<Response> => {
+  if (response.status === 101) {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  headers.delete("x-frame-options");
+  headers.delete("set-cookie");
+
+  const frameAncestors = `frame-ancestors 'self' https://${baseDomain} https://canary.${baseDomain} http://localhost:* http://127.0.0.1:*`;
+  const existingCsp = headers.get("content-security-policy");
+  if (existingCsp) {
+    headers.set(
+      "content-security-policy",
+      /frame-ancestors\s+[^;]+/i.test(existingCsp)
+        ? existingCsp.replace(/frame-ancestors\s+[^;]+/i, frameAncestors)
+        : `${existingCsp}; ${frameAncestors}`,
+    );
+  } else {
+    headers.set("content-security-policy", frameAncestors);
+  }
+
+  const contentType = headers.get("content-type") ?? "";
+  const pathname = new URL(request.url).pathname;
+  const isSpaHtml =
+    contentType.toLowerCase().includes("text/html") &&
+    !pathname.startsWith("/api/") &&
+    !pathname.startsWith("/attachments/");
+
+  if (!isSpaHtml) {
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  const html = await response.text();
+  const snippet = buildDemoHeadSnippet(baseDomain);
+  const patched = html.includes("<head>")
+    ? html.replace("<head>", `<head>${snippet}`)
+    : `${snippet}${html}`;
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+
+  return new Response(patched, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 };
 
 export const escapeHtml = (value: string): string =>

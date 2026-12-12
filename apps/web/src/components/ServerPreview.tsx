@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { flashPressed, isEditableTarget } from "../keyboard.ts";
 import {
   ArrowRightIcon,
+  ArrowUpRightIcon,
   CheckIcon,
-  ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
   PhoneIcon,
@@ -14,8 +14,13 @@ import {
 import { type Provider, ProviderMark } from "./ProviderMark.tsx";
 import { QrCode } from "./QrCode.tsx";
 
+const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
+const STUDIO_DEMO_THREAD_PATH =
+  "/316c4013-b294-408a-9d0e-c31d34ddcd85/11111111-1111-4111-8111-111111111101";
+
 interface ServerPreviewProps {
   readonly handle: string;
+  readonly theme: "light" | "dark";
   readonly shortcutsEnabled: boolean;
 }
 
@@ -225,17 +230,29 @@ function Phone({ host, ...thread }: ThreadProps & { readonly host: string }) {
   );
 }
 
-export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) {
+export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreviewProps) {
   const [activeTab, setActiveTab] = useState(0);
   const [provider, setProvider] = useState<Provider>("Codex");
-  const [report, setReport] = useState<Report>(reports[0]);
+  const [report] = useState<Report>(reports[0]);
   const [day, setDay] = useState<number | null>(null);
+  const [initialIframeTheme] = useState<"light" | "dark">(theme);
+  const [iframeReady, setIframeReady] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
   const thread = { report, provider, onSelect: setProvider, day, onDay: setDay };
   const [copied, setCopied] = useState(false);
   const [action, setAction] = useState<(typeof actions)[number]>();
   const copyButtonRef = useRef<HTMLButtonElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const host = `${handle}.turbostart.dev`;
+  const liveDemoUrl = `${STUDIO_DEMO_ORIGIN}${STUDIO_DEMO_THREAD_PATH}`;
+  const iframeSrc = `${liveDemoUrl}?theme=${initialIframeTheme}`;
+
+  useEffect(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: "turbostart:theme", theme },
+      STUDIO_DEMO_ORIGIN,
+    );
+  }, [theme]);
 
   useEffect(() => {
     if (!copied) return;
@@ -313,7 +330,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
         ))}
       </div>
       <div
-        className="devices"
+        className={`devices ${activeTab === 0 ? "devices-live" : ""}`}
         role="tabpanel"
         id="preview-panel"
         aria-labelledby={`view-${activeTab}`}
@@ -347,58 +364,38 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
               <span className="truncate">{host}</span>
               {copied ? <CheckIcon /> : <CopyIcon />}
             </button>
-            <span className="demo-label">Preview</span>
+            <a
+              href={liveDemoUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="demo-live-link"
+              title="Open live read-only T3 Code server at studio.turbostart.dev"
+            >
+              <i aria-hidden="true" />
+              <span>Live</span>
+              <ArrowUpRightIcon className="size-3" />
+            </a>
           </div>
-          <div className="preview-content" key={activeTab}>
-            {activeTab === 0 && (
-              <>
-                <div className="sidebar">
-                  <div className="demo-brand">
-                    <T3CodeWordmark />
-                  </div>
-                  <div className="project">
-                    <ChevronDownIcon /> <span className="truncate">{handle}</span>
-                  </div>
-                  {reports.map((item) => (
-                    <button
-                      type="button"
-                      key={item.title}
-                      aria-pressed={item === report}
-                      onClick={() => setReport(item)}
-                    >
-                      {item.title}
-                    </button>
-                  ))}
-                  <div className="online">
-                    <i />
-                    Connected
-                  </div>
-                </div>
-                <div className="workspace">
-                  <label className="mobile-thread">
-                    <select
-                      value={report.title}
-                      onChange={(e) =>
-                        setReport(
-                          reports.find((item) => item.title === e.target.value) ?? reports[0],
-                        )
-                      }
-                      aria-label="Preview task"
-                    >
-                      {reports.map((item) => (
-                        <option key={item.title}>{item.title}</option>
-                      ))}
-                    </select>
-                    <ChevronDownIcon />
-                  </label>
-                  <Thread {...thread} />
-                </div>
-              </>
-            )}
+          <div className={`preview-content ${activeTab === 0 ? "preview-content-live" : ""}`}>
+            <div className="live-frame-shell" hidden={activeTab !== 0}>
+              <iframe
+                ref={iframeRef}
+                src={iframeSrc}
+                title="Live T3 Code workspace at studio.turbostart.dev"
+                className={`live-frame ${iframeReady ? "is-ready" : ""}`}
+                onLoad={() => {
+                  setIframeReady(true);
+                  iframeRef.current?.contentWindow?.postMessage(
+                    { type: "turbostart:theme", theme },
+                    STUDIO_DEMO_ORIGIN,
+                  );
+                }}
+              />
+            </div>
             {activeTab === 1 && (
               <div className="pair-demo">
                 <div aria-hidden="true">
-                  <QrCode value="https://turbostart.dev/#how-it-works" size={154} />
+                  <QrCode value={liveDemoUrl} size={154} />
                 </div>
                 <div>
                   <h3>One scan to connect.</h3>
@@ -406,7 +403,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
                     Once your workspace is ready, scan its private QR code in T3 Code. Your files
                     and conversations will be there.
                   </p>
-                  <small>This sample code opens the setup guide.</small>
+                  <small>This sample code opens the live studio workspace.</small>
                 </div>
               </div>
             )}
@@ -435,7 +432,7 @@ export function ServerPreview({ handle, shortcutsEnabled }: ServerPreviewProps) 
             )}
           </div>
         </div>
-        <Phone host={host} {...thread} />
+        {activeTab !== 0 && <Phone host={host} {...thread} />}
       </div>
     </div>
   );

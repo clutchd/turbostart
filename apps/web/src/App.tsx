@@ -498,7 +498,11 @@ export function App() {
                   )}
                 </div>
               </form>
-              <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
+              <ServerPreview
+                handle={previewHandle}
+                theme={theme}
+                shortcutsEnabled={!modalState.open}
+              />
             </section>
 
             <section id="how-it-works" className="home-section">

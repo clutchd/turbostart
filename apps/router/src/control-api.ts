@@ -1429,9 +1429,13 @@ export const handleControlRequest = async (
     }
 
     if (method === "GET") {
-      const value = await deps.kv.get(routeKeyForHandle(handleCheck.handle), "json");
+      const value = await deps.kv.get<TenantRouteRecord>(
+        routeKeyForHandle(handleCheck.handle),
+        "json",
+      );
       if (!value) return json({ error: "Route not found" }, 404);
-      return json({ route: value });
+      const { demoBearerToken: _redacted, ...safeRoute } = value;
+      return json({ route: safeRoute });
     }
 
     if (method === "PUT") {

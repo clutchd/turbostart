@@ -139,6 +139,8 @@ export interface TenantRouteRecord {
   readonly spriteName: string;
   readonly spriteUrl: string;
   readonly status: "active" | "suspended";
+  readonly publicDemo?: boolean;
+  readonly demoBearerToken?: string;
   readonly updatedAt: string;
 }
 
@@ -148,6 +150,8 @@ export const TenantRouteRecord = Schema.Struct({
   spriteName: Schema.String,
   spriteUrl: Schema.String,
   status: Schema.Literals(["active", "suspended"]),
+  publicDemo: Schema.optional(Schema.Boolean),
+  demoBearerToken: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });
 

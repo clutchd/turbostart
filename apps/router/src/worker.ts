@@ -12,8 +12,11 @@ import { handleControlRequest } from "./control-api.ts";
 import { ControlPlaneDb, MailSender, RouterAdminSecret, TenantRoutes } from "./infra/resources.ts";
 import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
 import {
+  buildPublicDemoUpstreamRequest,
   buildUpstreamRequest,
   classifyHost,
+  decoratePublicDemoResponse,
+  isAllowedPublicDemoRequest,
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
@@ -160,8 +163,19 @@ export const layer = Router.make(
           );
         }
 
-        // Edge wake-protection gate: block unauthenticated bots/scanners before waking the Sprite.
-        if (!shouldAllowTenantRequest(request)) {
+        const isPublicDemo = route.publicDemo === true && Boolean(route.demoBearerToken);
+
+        if (isPublicDemo) {
+          if (!isAllowedPublicDemoRequest(request)) {
+            return toEffectResponse(
+              new Response(JSON.stringify({ error: "Read-only demo server" }), {
+                status: 403,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              }),
+            );
+          }
+        } else if (!shouldAllowTenantRequest(request)) {
+          // Edge wake-protection gate: block unauthenticated bots/scanners before waking the Sprite.
           return toEffectResponse(
             renderStatusPage({
               status: 401,
@@ -176,7 +190,10 @@ export const layer = Router.make(
         }
 
         const startedAt = Date.now();
-        const upstreamRequest = buildUpstreamRequest(request, route.spriteUrl);
+        const upstreamRequest =
+          isPublicDemo && route.demoBearerToken
+            ? buildPublicDemoUpstreamRequest(request, route.spriteUrl, route.demoBearerToken)
+            : buildUpstreamRequest(request, route.spriteUrl);
 
         const upstreamResponse = yield* Effect.tryPromise({
           try: () => fetch(upstreamRequest),
@@ -211,6 +228,13 @@ export const layer = Router.make(
             );
           }),
         );
+
+        if (isPublicDemo) {
+          const decorated = yield* Effect.promise(() =>
+            decoratePublicDemoResponse(upstreamResponse, request, baseDomain),
+          );
+          return toEffectResponse(decorated);
+        }
 
         return toEffectResponse(upstreamResponse);
       }),

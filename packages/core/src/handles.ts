@@ -26,6 +26,7 @@ export const RESERVED_HANDLES = new Set([
   "staging",
   "static",
   "status",
+  "studio",
   "support",
   "turbostart",
   "webhooks",

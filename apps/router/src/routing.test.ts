@@ -6,7 +6,14 @@ import type * as cf from "@cloudflare/workers-types";
 import { validateHandle } from "@turbostart/core";
 import { buildSessionCookie, createLoginCodeRecord, sessionCookieName } from "./auth.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
-import { buildUpstreamRequest, classifyHost, shouldAllowTenantRequest } from "./routing.ts";
+import {
+  buildPublicDemoUpstreamRequest,
+  buildUpstreamRequest,
+  classifyHost,
+  decoratePublicDemoResponse,
+  isAllowedPublicDemoRequest,
+  shouldAllowTenantRequest,
+} from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
 import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
@@ -31,6 +38,11 @@ describe("edge host classification & proxying", () => {
     });
     expect(validateHandle("canary").ok).toBe(false);
     expect(validateHandle("api-canary").ok).toBe(false);
+    expect(validateHandle("studio").ok).toBe(false);
+    expect(classifyHost("studio.turbostart.dev", "turbostart.dev")).toEqual({
+      kind: "tenant",
+      handle: "studio",
+    });
     expect(classifyHost("turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
     expect(classifyHost("turbostart-router.clutchd.workers.dev", "turbostart.dev")).toEqual({
       kind: "control",
@@ -65,6 +77,72 @@ describe("edge host classification & proxying", () => {
     });
     const crossUpstream = buildUpstreamRequest(crossOrigin, "https://ts-jake-xyz.sprites.app");
     expect(crossUpstream.headers.get("origin")).toBe("https://evil.example");
+  });
+
+  test("enforces read-only public demo guard, bearer injection, and framing headers", async () => {
+    expect(isAllowedPublicDemoRequest(new Request("https://studio.turbostart.dev/"))).toBe(true);
+    expect(
+      isAllowedPublicDemoRequest(
+        new Request("https://studio.turbostart.dev/api/auth/websocket-ticket", { method: "POST" }),
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedPublicDemoRequest(
+        new Request("https://studio.turbostart.dev/api/auth/browser-session", { method: "POST" }),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedPublicDemoRequest(
+        new Request("https://studio.turbostart.dev/api/projects", { method: "DELETE" }),
+      ),
+    ).toBe(false);
+
+    const upstream = buildPublicDemoUpstreamRequest(
+      new Request("https://studio.turbostart.dev/api/auth/session", {
+        headers: {
+          cookie: "evil=1",
+          authorization: "Bearer client-forged",
+        },
+      }),
+      "https://ts-studio-xyz.sprites.app",
+      "demo-ro-secret",
+    );
+    expect(upstream.headers.get("cookie")).toBeNull();
+    expect(upstream.headers.get("authorization")).toBe("Bearer demo-ro-secret");
+
+    const htmlRes = await decoratePublicDemoResponse(
+      new Response("<!doctype html><html><head><title>T3</title></head><body>ok</body></html>", {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "x-frame-options": "DENY",
+          "content-security-policy": "frame-ancestors 'none'",
+          "set-cookie": "t3_session_abc=secret; HttpOnly",
+        },
+      }),
+      new Request("https://studio.turbostart.dev/"),
+      "turbostart.dev",
+    );
+    expect(htmlRes.headers.get("x-frame-options")).toBeNull();
+    expect(htmlRes.headers.get("set-cookie")).toBeNull();
+    expect(htmlRes.headers.get("content-security-policy")).toContain(
+      "frame-ancestors 'self' https://turbostart.dev https://canary.turbostart.dev",
+    );
+    const body = await htmlRes.text();
+    expect(body).toContain(".chat-banner-lane{display:none!important}");
+    expect(body).toContain("turbostart:theme");
+    expect(body).toContain("HTMLElement.prototype.focus");
+
+    const assetHtml = await decoratePublicDemoResponse(
+      new Response("<html><head></head><body>chart</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html", "x-frame-options": "DENY" },
+      }),
+      new Request("https://studio.turbostart.dev/api/assets/abc/chart.html"),
+      "turbostart.dev",
+    );
+    expect(assetHtml.headers.get("x-frame-options")).toBeNull();
+    expect(await assetHtml.text()).not.toContain("data-turbostart-demo");
   });
 });
 
