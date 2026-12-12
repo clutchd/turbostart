@@ -568,7 +568,7 @@ describe("control API auth & routes", () => {
 
     const dashRes = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/dashboard", {
-        headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+        headers: { cookie: `promo=50%; ${cookiePair}`, origin: "https://turbostart.dev" },
       }),
       deps,
     );

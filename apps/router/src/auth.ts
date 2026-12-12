@@ -63,7 +63,13 @@ export function parseCookieHeader(cookieHeader: string | null): Record<string, s
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) result[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      // Cookie values need not be percent-encoded (`promo=50%`), so keep what the browser sent.
+      result[key] = val;
+    }
   }
   return result;
 }
