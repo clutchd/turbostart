@@ -1,7 +1,7 @@
 import { validateHandle } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
 import { checkHandleAvailability, startSignup } from "../api.ts";
-import { CloseIcon } from "./Icons.tsx";
+import { ArrowRightIcon, CloseIcon, GlobeIcon } from "./Icons.tsx";
 
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
 const ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
@@ -49,7 +49,8 @@ export function OnboardingModal({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     if (window.matchMedia("(pointer: fine)").matches) {
-      handleInputRef.current?.focus();
+      if (initialHandle) panelRef.current?.querySelector<HTMLInputElement>("#modal-email")?.focus();
+      else handleInputRef.current?.focus();
     } else {
       panelRef.current?.focus();
     }
@@ -92,7 +93,7 @@ export function OnboardingModal({
       document.removeEventListener("keydown", onKeyDown, true);
       previousFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open, onClose, initialHandle]);
 
   if (!open) return null;
 
@@ -200,12 +201,12 @@ export function OnboardingModal({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 id="onboarding-title" className="font-display text-[var(--ink-primary)]">
-              Start your server
+              Reserve your workspace
             </h2>
-            <p className="mt-2 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+            <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
               {checkoutEnabled
-                ? "Your private T3 Code server starts after checkout. Hosting is $9 a month. Cancel anytime."
-                : "Enter your invitation code to start a private T3 Code server during the beta."}
+                ? "We’ll set up your private T3 Code server after checkout."
+                : "Use your invite code to join the private beta."}
             </p>
           </div>
 
@@ -214,7 +215,7 @@ export function OnboardingModal({
             onClick={onClose}
             aria-label="Close dialog (Escape)"
             title="Close (Esc)"
-            className="btn-ghost relative -mt-1 -mr-1 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center before:absolute before:-inset-1.5"
+            className="btn-ghost size-8 cursor-pointer"
           >
             <CloseIcon />
           </button>
@@ -228,11 +229,9 @@ export function OnboardingModal({
             <label
               htmlFor="modal-handle"
               data-invalid={handleError ? "true" : undefined}
-              className="input-shell mt-1.5 flex h-10 cursor-text items-center px-3"
+              className="input-shell mt-1.5 flex h-11 cursor-text items-center px-3"
             >
-              <span className="hidden select-none font-mono text-[13px] text-[var(--ink-muted)] min-[400px]:inline">
-                https://
-              </span>
+              <GlobeIcon className="mr-2 size-4 text-[var(--ink-muted)]" />
               <input
                 ref={handleInputRef}
                 id="modal-handle"
@@ -247,7 +246,8 @@ export function OnboardingModal({
                 autoComplete="off"
                 data-lpignore="true"
                 data-1p-ignore=""
-                placeholder="clutchd"
+                placeholder="studio"
+                autoCapitalize="none"
                 aria-invalid={handleError !== null}
                 className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"
               />
@@ -286,7 +286,7 @@ export function OnboardingModal({
               onBlur={() => setEmailError(validateEmailValue(email))}
               placeholder="you@domain.com"
               aria-invalid={emailError !== null}
-              className="field-input mt-1.5 h-10 w-full px-3 text-sm text-[var(--ink-primary)]"
+              className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
             />
             {emailError && (
               <p
@@ -302,7 +302,10 @@ export function OnboardingModal({
             )}
           </div>
 
-          <div>
+          <div className="order-summary">
+            {checkoutEnabled && !hasPromoCode && (
+              <span className="text-sm font-medium">$9 / month</span>
+            )}
             {!showPromoField ? (
               <button
                 type="button"
@@ -312,7 +315,7 @@ export function OnboardingModal({
                 Have an invite code?
               </button>
             ) : (
-              <div>
+              <div className="w-full">
                 <label htmlFor="modal-promo" className="field-label block">
                   Invite code
                 </label>
@@ -330,7 +333,7 @@ export function OnboardingModal({
                   data-1p-ignore=""
                   aria-invalid={promoError !== null}
                   placeholder={checkoutEnabled ? "Enter code (optional)" : "Enter invite code"}
-                  className="field-input mt-1.5 h-10 w-full px-3 font-mono text-sm text-[var(--ink-primary)]"
+                  className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm text-[var(--ink-primary)]"
                 />
                 {promoError && (
                   <p
@@ -364,11 +367,8 @@ export function OnboardingModal({
             disabled={submitting}
             className="btn-primary min-h-11 w-full cursor-pointer px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {hasPromoCode || !checkoutEnabled
-              ? check.ok
-                ? `Spin up ${check.handle}.turbostart.dev`
-                : "Spin up server"
-              : "Continue to checkout"}
+            {hasPromoCode || !checkoutEnabled ? "Create workspace" : "Continue to checkout"}{" "}
+            <ArrowRightIcon />
           </button>
 
           <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-[var(--ink-muted)]">

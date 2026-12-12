@@ -1,4 +1,4 @@
-import { validateHandle } from "@turbostart/core";
+import { normalizeHandle, validateHandle } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
@@ -8,21 +8,28 @@ import {
   prefetchDashboard,
   readCachedAccount,
 } from "./api.ts";
+import { Canopy } from "./components/Canopy.tsx";
 import { DashboardPage } from "./components/DashboardPage.tsx";
 import {
   ArrowRightIcon,
   ArrowUpRightIcon,
   CheckIcon,
+  GlobeIcon,
   QrIcon,
-  ServerIcon,
+  PhoneIcon,
+  CodeIcon,
+  BoltIcon,
+  ShieldIcon,
+  RewindIcon,
   UsersIcon,
 } from "./components/Icons.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
-import { TurbostartMark } from "./components/Mark.tsx";
+import { BrandMark } from "./components/Mark.tsx";
 import { OnboardingModal } from "./components/OnboardingModal.tsx";
 import { OnboardingPage } from "./components/OnboardingPage.tsx";
+import { ProviderMark } from "./components/ProviderMark.tsx";
 import { ServerPreview } from "./components/ServerPreview.tsx";
-import { ServerStack } from "./components/ServerStack.tsx";
+import "./home.css";
 import { flashPressed, isEditableTarget } from "./keyboard.ts";
 
 const GITHUB_URL = "https://github.com/clutchd/turbostart";
@@ -157,6 +164,7 @@ export function App() {
   const navigateTo = useCallback((nextPath: string, nextRoute: AppRoute) => {
     window.history.pushState({}, "", nextPath);
     setRoute(nextRoute);
+    window.scrollTo(0, 0);
   }, []);
 
   const openOnboarding = useCallback(
@@ -236,8 +244,9 @@ export function App() {
 
   const handleCheck = validateHandle(rawHandle);
   const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
-  const previewHandle =
-    rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "clutchd";
+  const previewHandle = handleCheck.ok
+    ? handleCheck.handle
+    : normalizeHandle(rawHandle).slice(0, 32) || "studio";
   const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";
   const canary = isCanaryHost();
 
@@ -247,11 +256,10 @@ export function App() {
         Skip to content
       </a>
 
-      <header
-        className="hairline-b sticky top-0 bg-[var(--surface-header)]"
-        style={{ zIndex: "var(--z-sticky)" }}
-      >
-        <div className="page-width flex h-16 items-center justify-between">
+      <header className="site-header hairline-b sticky top-0 bg-[var(--surface-header)]">
+        <div
+          className={`page-width relative flex h-16 items-center justify-between sm:h-[72px] ${route.kind === "home" ? "home-width" : ""}`}
+        >
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
             <a
               href="/"
@@ -263,8 +271,8 @@ export function App() {
               }}
               className="flex items-center gap-2 text-[var(--ink-primary)] no-underline"
             >
-              <TurbostartMark className="h-6 w-6" />
-              <span className="font-display text-[18px] leading-none whitespace-nowrap max-[360px]:text-base">
+              <BrandMark className="size-7 text-[var(--accent)]" />
+              <span className="text-[21px] font-[650] tracking-[-.055em] leading-none whitespace-nowrap max-[360px]:text-base">
                 turbostart
               </span>
             </a>
@@ -275,15 +283,21 @@ export function App() {
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-4">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-4">
             {route.kind === "home" && (
               <nav
                 aria-label="Primary"
-                className="mr-2 hidden items-center gap-6 text-[13px] font-medium sm:flex"
+                className="absolute left-1/2 hidden -translate-x-1/2 items-center gap-8 whitespace-nowrap text-sm text-[var(--ink-secondary)] min-[860px]:flex"
               >
+                <a href="#how-it-works" className="hover:text-[var(--ink-primary)]">
+                  How it works
+                </a>
+                <a href="#features" className="hover:text-[var(--ink-primary)]">
+                  Features
+                </a>
                 <a
                   href="#pricing"
-                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  className="inline-flex items-center gap-0.5 hover:text-[var(--ink-primary)]"
                 >
                   Pricing
                 </a>
@@ -291,14 +305,14 @@ export function App() {
                   href={GITHUB_URL}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  className="inline-flex items-center gap-0.5 hover:text-[var(--ink-primary)]"
                 >
-                  GitHub
+                  GitHub <ArrowUpRightIcon />
                 </a>
               </nav>
             )}
 
-            {route.kind !== "dashboard" && (
+            {route.kind !== "dashboard" && route.kind !== "login" && (
               <a
                 href={account ? "/dashboard" : "/login"}
                 onMouseEnter={() => {
@@ -312,7 +326,7 @@ export function App() {
                   if (account) goDashboard();
                   else goLogin();
                 }}
-                className="btn-secondary h-9 px-3 no-underline"
+                className="btn-secondary order-last h-9 px-4 no-underline"
               >
                 {account ? "Dashboard" : "Sign in"}
               </a>
@@ -326,7 +340,7 @@ export function App() {
                 theme === "dark" ? "Switch to light theme (T)" : "Switch to dark theme (T)"
               }
               title="Toggle theme (T)"
-              className="btn-ghost relative flex h-8 w-8 cursor-pointer items-center justify-center before:absolute before:-inset-1"
+              className="btn-ghost size-9 cursor-pointer"
             >
               {theme === "dark" ? (
                 <svg
@@ -360,7 +374,10 @@ export function App() {
         </div>
       </header>
 
-      <main id="main-content" className="page-width flex-1">
+      <main
+        id="main-content"
+        className={`page-width flex-1 ${route.kind === "home" ? "home-width" : ""}`}
+      >
         {route.kind === "onboarding" ? (
           <OnboardingPage
             id={route.id}
@@ -403,7 +420,7 @@ export function App() {
         ) : (
           <>
             {checkoutCanceled && (
-              <div className="surface-well mt-6 flex items-center justify-between gap-4 px-4 py-2.5 text-[13.5px] text-[var(--ink-secondary)]">
+              <div className="surface-well mx-auto mt-6 flex max-w-2xl items-center justify-between gap-4 px-4 py-2.5 text-[13.5px] text-[var(--ink-secondary)]">
                 <span>Checkout canceled. Nothing was charged.</span>
                 <button
                   type="button"
@@ -415,203 +432,221 @@ export function App() {
               </div>
             )}
 
-            <section className="grid items-center gap-6 pt-12 pb-10 md:grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] md:gap-2 md:py-16 lg:py-20">
-              <div className="min-w-0">
-                <h1 className="font-display text-[clamp(2.6rem,6vw,4.25rem)] leading-[1.04] tracking-[-.055em]">
-                  T3 Code,
-                  <br />
-                  hosted for you<span className="text-[var(--signal)]">.</span>
-                </h1>
-                <p className="mt-5 max-w-[45ch] text-[16px] leading-[1.6] text-[var(--ink-secondary)] sm:text-[17px]">
-                  Get a private server for the official T3 Code app. Scan one QR code and sign in
-                  with your Claude, Codex, or Gemini account.
-                </p>
+            <section className="hero">
+              <Canopy />
+              <h1>
+                Your AI workspace, <em>anywhere.</em>
+              </h1>
+              <p className="hero-copy">
+                Run T3 Code in your own private cloud. Start a task with Claude, Codex, or Gemini
+                and pick it up on any device.
+              </p>
+              <form
+                className="claim"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (rawHandle.trim()) {
+                    setHandleTouched(true);
+                    if (!handleCheck.ok) return;
+                  }
+                  setModalState({ open: true, instant: false });
+                }}
+                noValidate
+              >
+                <div className="claim-row">
+                  <label className="input-shell" data-invalid={showHandleError || undefined}>
+                    <GlobeIcon className="size-[18px]" />
+                    <input
+                      ref={heroInputRef}
+                      id="hero-handle"
+                      type="text"
+                      aria-label="Server address"
+                      aria-describedby="address-hint"
+                      value={rawHandle}
+                      onChange={(e) => setRawHandle(e.target.value)}
+                      onBlur={() => {
+                        if (rawHandle.trim()) setHandleTouched(true);
+                      }}
+                      spellCheck={false}
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore=""
+                      autoCapitalize="none"
+                      placeholder="studio"
+                      aria-invalid={showHandleError}
+                    />
+                    <span>.turbostart.dev</span>
+                  </label>
+                  <button
+                    ref={heroSubmitRef}
+                    type="submit"
+                    title="Reserve (G)"
+                    className="btn-primary"
+                  >
+                    Reserve <ArrowRightIcon />
+                  </button>
+                </div>
+                <div id="address-hint">
+                  {showHandleError ? (
+                    <span role="alert" className="text-[var(--danger)]">
+                      {handleCheck.reason}
+                    </span>
+                  ) : (
+                    <>
+                      $9/month per server <span aria-hidden="true">·</span> Cancel anytime
+                    </>
+                  )}
+                </div>
+              </form>
+              <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
+            </section>
 
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (rawHandle.trim().length > 0) {
-                      setHandleTouched(true);
-                      if (!handleCheck.ok) return;
-                    }
-                    setModalState({ open: true, instant: false });
-                  }}
-                  className="mt-8 max-w-[536px]"
-                  noValidate
-                >
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end md:flex-col md:items-stretch lg:flex-row lg:items-end">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="hero-handle" className="field-label block">
-                          Server address
-                        </label>
-                        <span className="hidden items-center gap-1.5 text-xs text-[var(--ink-muted)] sm:pointer-fine:inline-flex">
-                          <kbd className="kbd">/</kbd>
-                          <span>to edit</span>
-                        </span>
-                      </div>
-
-                      <label
-                        htmlFor="hero-handle"
-                        data-invalid={showHandleError ? "true" : undefined}
-                        className="input-shell mt-2 flex h-11 cursor-text items-center px-3.5"
-                      >
-                        <span className="hidden select-none font-mono text-sm text-[var(--ink-muted)] min-[390px]:inline">
-                          https://
-                        </span>
-                        <input
-                          ref={heroInputRef}
-                          id="hero-handle"
-                          type="text"
-                          value={rawHandle}
-                          onChange={(e) => setRawHandle(e.target.value)}
-                          onBlur={() => {
-                            if (rawHandle.trim().length > 0) setHandleTouched(true);
-                          }}
-                          spellCheck={false}
-                          autoComplete="off"
-                          data-lpignore="true"
-                          data-1p-ignore=""
-                          placeholder="clutchd"
-                          aria-invalid={showHandleError}
-                          className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)] "
-                        />
-                        <span className="select-none font-mono text-sm text-[var(--ink-muted)]">
-                          .turbostart.dev
-                        </span>
-                      </label>
+            <section id="how-it-works" className="home-section">
+              <h2>
+                From address to <em>first prompt.</em>
+              </h2>
+              <ol className="steps">
+                <li>
+                  <div className="step-art">
+                    <span className="step-host">
+                      <GlobeIcon />
+                      <span className="truncate">{previewHandle}</span>
+                      <span>.turbostart.dev</span>
+                    </span>
+                  </div>
+                  <h3>Pick your address</h3>
+                  <p>
+                    Choose a name for your private workspace. We set up the server and install T3
+                    Code for you.
+                  </p>
+                </li>
+                <li>
+                  <div className="step-art">
+                    <div className="scan-icon">
+                      <QrIcon className="size-[66px]" />
                     </div>
-
-                    <button
-                      ref={heroSubmitRef}
-                      type="submit"
-                      title="Start hosting (G)"
-                      className="btn-primary h-11 shrink-0 cursor-pointer gap-2.5 whitespace-nowrap px-4 text-sm"
+                  </div>
+                  <h3>Scan once to pair</h3>
+                  <p>
+                    Open your link in a browser or pair in seconds with T3 Code on{" "}
+                    <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
+                      iPhone
+                    </a>{" "}
+                    or{" "}
+                    <a
+                      href={ANDROID_APP_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-link"
                     >
-                      Start hosting <ArrowRightIcon />
-                    </button>
+                      Android
+                    </a>
+                    .
+                  </p>
+                </li>
+                <li>
+                  <div className="step-art">
+                    {(["Claude", "Codex", "Gemini"] as const).map((name) => (
+                      <span className="step-provider" key={name}>
+                        <ProviderMark name={name} />
+                      </span>
+                    ))}
                   </div>
+                  <h3>Bring your AI</h3>
+                  <p>
+                    Sign in with your existing Claude, Codex, or Gemini account. Keep the
+                    subscription you already pay for.
+                  </p>
+                </li>
+              </ol>
+            </section>
 
-                  <div className="mt-3 flex min-h-[22px] flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[13px]">
-                    <div>
-                      {showHandleError ? (
-                        <span
-                          role="alert"
-                          className="flex items-center gap-1.5"
-                          style={{ color: "var(--danger)" }}
-                        >
-                          <span aria-hidden="true">!</span>
-                          <span>{handleCheck.reason}</span>
-                        </span>
-                      ) : (
-                        <span className="tabular-nums text-[var(--ink-muted)]">
-                          $9/month per server. Cancel anytime.
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-3.5 text-[var(--ink-muted)]">
-                      <a
-                        href={IOS_APP_URL}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-link inline-flex items-center gap-0.5"
-                      >
-                        App Store <ArrowUpRightIcon />
-                      </a>
-                      <a
-                        href={ANDROID_APP_URL}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-link inline-flex items-center gap-0.5"
-                      >
-                        Google Play <ArrowUpRightIcon />
-                      </a>
-                    </div>
+            <section id="features" className="home-section">
+              <h2>
+                Your tools. <em>Fully hosted.</em>
+              </h2>
+              <div className="features">
+                {[
+                  {
+                    icon: PhoneIcon,
+                    title: "Pick up where you left off",
+                    text: "Ask for a chart at your desk. Review the results and send a follow-up from your phone.",
+                  },
+                  {
+                    icon: ShieldIcon,
+                    title: "A private space for your work",
+                    text: "Your files and credentials live on a private disk in an isolated Firecracker microVM.",
+                  },
+                  {
+                    icon: UsersIcon,
+                    title: "Bring the whole team",
+                    text: "Invite teammates, assign servers, and manage access and billing in one place.",
+                  },
+                  {
+                    icon: CodeIcon,
+                    title: "Official T3 Code",
+                    text: "Run the unmodified server. Connect your tools via MCP and choose when to update. OpenCode is next.",
+                  },
+                  {
+                    icon: RewindIcon,
+                    title: "One-click recovery",
+                    text: "Restore your disk from a snapshot in about 300 ms. Restart and update from the same dashboard.",
+                  },
+                  {
+                    icon: BoltIcon,
+                    title: "Ready when you are",
+                    text: (
+                      <>
+                        Your server wakes on demand. See how requests reach it in our{" "}
+                        <a href={GITHUB_URL} className="text-link" target="_blank" rel="noreferrer">
+                          open-source router
+                        </a>
+                        .
+                      </>
+                    ),
+                  },
+                ].map(({ icon: Icon, title, text }) => (
+                  <div key={title}>
+                    <Icon className="size-[22px]" />
+                    <h3>{title}</h3>
+                    <p>{text}</p>
                   </div>
-                </form>
-              </div>
-
-              <div className="hidden md:block">
-                <ServerStack />
+                ))}
               </div>
             </section>
 
-            <ServerPreview handle={previewHandle} shortcutsEnabled={!modalState.open} />
-
-            <section className="grid gap-8 py-14 sm:grid-cols-3 sm:gap-10 sm:py-20">
+            <section id="pricing" className="pricing">
               <div>
-                <QrIcon className="mb-4 h-5 w-5 text-[var(--ink-secondary)]" />
-                <h2 className="text-[17px] font-semibold">The official app</h2>
-                <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  We run the unmodified T3 Code server. Connect from your phone or browser and
-                  update on your schedule.
-                </p>
+                <h2>One simple price.</h2>
+                <div className="price">
+                  <span>$9</span> / month per server
+                </div>
+                <p>Bring your AI account. Cancel anytime.</p>
               </div>
               <div>
-                <ServerIcon className="mb-4 h-5 w-5 text-[var(--ink-secondary)]" />
-                <h2 className="text-[17px] font-semibold">Private by default</h2>
-                <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  Each server has its own disk. We monitor uptime without reading your prompts or
-                  code. See how it works on{" "}
-                  <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-link">
-                    GitHub
-                  </a>
-                  .
-                </p>
-              </div>
-              <div>
-                <UsersIcon className="mb-4 h-5 w-5 text-[var(--ink-secondary)]" />
-                <h2 className="text-[17px] font-semibold">Room for your team</h2>
-                <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  Invite teammates, assign servers, and manage billing in one place. Keep projects
-                  separate with workspaces.
-                </p>
-              </div>
-            </section>
-
-            <section
-              id="pricing"
-              className="hairline-t grid items-center gap-8 py-14 sm:grid-cols-2 sm:gap-12 sm:py-20"
-            >
-              <div>
-                <h2 className="tui-label">Pricing</h2>
-                <p className="mt-3 flex items-baseline gap-3 text-[var(--ink-secondary)]">
-                  <span className="font-display text-5xl leading-none text-[var(--ink-primary)]">
-                    $9
-                  </span>
-                  per server, per month
-                </p>
-                <p className="mt-4 text-sm text-[var(--ink-secondary)]">
-                  Use your own AI accounts. No token markup.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setModalState({ open: true, instant: false })}
-                  className="btn-primary mt-6 min-h-11 max-w-full cursor-pointer px-4 py-2 text-sm"
-                >
-                  <span>Reserve {previewHandle}.turbostart.dev</span>
-                  <ArrowRightIcon />
-                </button>
-              </div>
-              <div>
-                <ul className="space-y-3.5 text-sm text-[var(--ink-secondary)]">
+                <ul>
                   {[
                     "Your own turbostart.dev address",
-                    "T3 Code on iOS, Android, and the web",
-                    "Persistent storage with snapshot recovery",
-                    "One-click restarts and updates",
-                    "Separate workspaces with no plan upgrade",
+                    "T3 Code on mobile and web",
+                    "Private storage and snapshot recovery",
+                    "Team access and centralized billing",
                   ].map((item) => (
-                    <li key={item} className="flex items-center gap-3">
-                      <CheckIcon className="h-4 w-4 text-[var(--signal)]" />
+                    <li key={item}>
+                      <CheckIcon className="size-4 text-[var(--accent)]" />
                       {item}
                     </li>
                   ))}
                 </ul>
-                <p className="mt-6 text-xs text-[var(--ink-muted)]">
-                  OpenCode and more agent tools are coming next.
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setModalState({ open: true, instant: false })}
+                  className="btn-primary mt-6 h-11 w-full cursor-pointer px-4 text-sm"
+                >
+                  <span className="truncate">
+                    {typedHandle ? `Reserve ${typedHandle}.turbostart.dev` : "Reserve your address"}
+                  </span>
+                  <ArrowRightIcon />
+                </button>
               </div>
             </section>
           </>
@@ -622,16 +657,16 @@ export function App() {
         className="hairline-t mt-auto"
         style={{ paddingBottom: "max(2rem, env(safe-area-inset-bottom))" }}
       >
-        <div className="page-width pt-6">
+        <div className={`page-width pt-6 ${route.kind === "home" ? "home-width" : ""}`}>
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
             <div className="flex flex-wrap items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
-              <TurbostartMark className="h-4 w-4" />
+              <BrandMark className="h-4 w-4" />
               <span className="font-display text-sm text-[var(--ink-primary)]">turbostart</span>
               <span className="text-[var(--ink-muted)]">by Clutchd, LLC</span>
               {edgeStatus !== "unknown" && (
                 <span className="inline-flex items-center gap-1.5 text-[var(--ink-muted)]">
                   <span
-                    className={`h-1.5 w-1.5 ${edgeStatus === "online" ? "bg-[var(--signal)]" : "bg-[var(--danger)]"}`}
+                    className={`size-1.5 rounded-full ${edgeStatus === "online" ? "bg-[var(--signal)]" : "bg-[var(--danger)]"}`}
                   />
                   {edgeStatus === "online" ? "Systems online" : "Status unavailable"}
                 </span>

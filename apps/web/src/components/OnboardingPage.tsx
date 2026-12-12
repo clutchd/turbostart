@@ -6,7 +6,16 @@ import {
   fetchOnboardingStatus,
   triggerOnboardingAction,
 } from "../api.ts";
-import { CheckIcon, CopyIcon } from "./Icons.tsx";
+import {
+  ArrowUpRightIcon,
+  CheckIcon,
+  CopyIcon,
+  DownloadIcon,
+  HeartPulseIcon,
+  PhoneIcon,
+  RefreshIcon,
+  RewindIcon,
+} from "./Icons.tsx";
 import { QrCode } from "./QrCode.tsx";
 
 const IOS_APP_URL = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
@@ -180,7 +189,7 @@ export function OnboardingPage({
         : Math.max(0, Math.min(0.92, (currentRank + 0.5) / PROGRESS_STEPS.length));
 
   return (
-    <section className="mx-auto max-w-[880px] pt-8 pb-14 sm:pt-12">
+    <section className="mx-auto max-w-[870px] pt-5 pb-14 sm:pt-10">
       <div className="flex items-center justify-between gap-4">
         <button
           type="button"
@@ -322,13 +331,16 @@ export function OnboardingPage({
       )}
 
       {session && session.status === "ready" && (
-        <div className="mt-6 space-y-10">
+        <div className="ready mt-5 space-y-10">
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2.5">
-                <span className="badge badge-success">Live</span>
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--signal-fg)]">
+                  <i className="size-1.5 rounded-full bg-[var(--signal)]" />
+                  Live
+                </span>
                 <span className="truncate font-mono text-[13px] font-medium text-[var(--ink-primary)]">
-                  {session.publicUrl}
+                  {session.publicUrl.replace(/^https?:\/\//, "")}
                 </span>
                 <button
                   type="button"
@@ -349,8 +361,8 @@ export function OnboardingPage({
               </span>
             </div>
 
-            <div className="mt-6 grid items-center gap-7 md:grid-cols-[auto_minmax(0,1fr)] md:gap-10">
-              <div className="flex flex-col items-center justify-center rounded-[8px] bg-[var(--surface-recessed)] p-5">
+            <div className="pairing-panel">
+              <div className="pairing-code">
                 {session.pairing ? (
                   <QrCode value={session.pairing.pairUrl} size={208} />
                 ) : (
@@ -361,22 +373,22 @@ export function OnboardingPage({
               <div className="flex min-w-0 flex-col justify-between">
                 <div>
                   <h1 className="font-display text-[28px] leading-tight text-[var(--ink-primary)]">
-                    Your server is live.
+                    Your workspace is ready.
                   </h1>
                   <p className="mt-2 max-w-[48ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
                     {session.pairing
-                      ? "Scan the QR code in T3 Code or open an app below. Then sign in with Claude, Codex, or Gemini."
+                      ? "Scan the code with your phone or open T3 Code below. Sign in with Claude, Codex, or Gemini to start your first task."
                       : "Generate a pairing code to connect T3 Code on your phone or in your browser."}
                   </p>
 
-                  <div className="mt-5 flex flex-wrap gap-2">
+                  <div className="pairing-actions">
                     {session.pairing && (
                       <>
                         <a
                           href={session.pairing.mobileAppLink}
                           className="btn-primary inline-flex h-9 items-center px-3.5 text-xs no-underline"
                         >
-                          Open mobile app
+                          <PhoneIcon /> Mobile app
                         </a>
                         <a
                           href={session.pairing.pairUrl}
@@ -384,21 +396,21 @@ export function OnboardingPage({
                           rel="noreferrer"
                           className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs no-underline"
                         >
-                          Open web app
+                          Web app <ArrowUpRightIcon />
                         </a>
                         <button
                           type="button"
                           onClick={() => copyValue(session.pairing!.pairUrl, "pair")}
-                          className="btn-secondary h-9 cursor-pointer px-3.5 text-xs"
+                          className="btn-ghost h-9 cursor-pointer gap-1.5 px-2 text-xs"
                         >
-                          {copiedKey === "pair" ? "Copied pair link" : "Copy pair link"}
+                          <CopyIcon /> {copiedKey === "pair" ? "Copied" : "Copy link"}
                         </button>
                       </>
                     )}
                   </div>
                 </div>
 
-                <div className="mt-6 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--ink-muted)]">
+                <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[var(--ink-muted)]">
                   <div className="flex items-center gap-3.5">
                     <span>Get T3 Code</span>
                     <a href={IOS_APP_URL} target="_blank" rel="noreferrer" className="text-link">
@@ -418,9 +430,9 @@ export function OnboardingPage({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void runAction("pair")}
-                    className="btn-ghost h-8 cursor-pointer px-2.5 text-xs disabled:opacity-60"
+                    className="btn-ghost h-8 cursor-pointer gap-1.5 text-xs disabled:opacity-60"
                   >
-                    New QR code
+                    <RefreshIcon /> New QR code
                   </button>
                 </div>
               </div>
@@ -452,13 +464,13 @@ export function OnboardingPage({
               )}
             </div>
 
-            <div className="mt-4 flex flex-wrap gap-2">
+            <div className="mt-5 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
               {(
                 [
-                  { id: "health", label: "Check health" },
-                  { id: "restart", label: "Restart T3" },
-                  { id: "update", label: "Update T3" },
-                  { id: "rollback", label: "Rewind to baseline" },
+                  { id: "health", icon: HeartPulseIcon, label: "Check health" },
+                  { id: "restart", icon: RefreshIcon, label: "Restart T3" },
+                  { id: "update", icon: DownloadIcon, label: "Update T3" },
+                  { id: "rollback", icon: RewindIcon, label: "Restore snapshot" },
                 ] as const
               ).map((item) => (
                 <button
@@ -466,8 +478,9 @@ export function OnboardingPage({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void runAction(item.id)}
-                  className="btn-secondary h-8 cursor-pointer px-3 text-xs disabled:opacity-60"
+                  className="btn-secondary h-9 cursor-pointer px-1 text-xs disabled:opacity-60 sm:px-3"
                 >
+                  <item.icon />
                   {item.label}
                 </button>
               ))}

@@ -206,3 +206,56 @@ export function ArrowRightIcon({ className = "h-4 w-4" }: IconProps) {
     </svg>
   );
 }
+
+export function GlobeIcon({ className = "size-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <circle cx="8" cy="8" r="6.25" />
+      <ellipse cx="8" cy="8" rx="2.8" ry="6.25" />
+      <path d="M2 8h12" />
+    </svg>
+  );
+}
+
+export function WindowIcon({ className = "size-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+      <path d="M2 6h12M6 6v7" />
+    </svg>
+  );
+}
+
+export function PhoneIcon({ className = "size-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <rect x="4" y="1.5" width="8" height="13" rx="2" />
+      <path d="M7.5 12.25h1" />
+    </svg>
+  );
+}
+
+export function ShieldIcon({ className = "size-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <path d="M8 1.5 13.5 4v3c0 4-3 6.4-5.5 7.5C5.5 13.4 2.5 11 2.5 7V4Z" />
+      <path d="m5.65 7.8 1.6 1.6 3.1-3.1" />
+    </svg>
+  );
+}
+
+export function BoltIcon({ className = "size-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <path d="m9 1-6.5 8H7l-.4 6 6.9-8H9Z" />
+    </svg>
+  );
+}
+
+export function CodeIcon({ className = "size-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={cx(className)}>
+      <path d="M4.2 4.6 1 8l3.2 3.4m7.6-6.8L15 8l-3.2 3.4M9.7 2 6.3 14" />
+    </svg>
+  );
+}

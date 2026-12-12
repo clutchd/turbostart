@@ -5,6 +5,9 @@ import {
   requestEmailLoginCode,
   verifyEmailLoginCode,
 } from "../api.ts";
+import { Canopy } from "./Canopy.tsx";
+import { ArrowRightIcon } from "./Icons.tsx";
+import { BrandMark } from "./Mark.tsx";
 
 interface LoginPageProps {
   readonly emailDeliveryConfigured: boolean;
@@ -77,23 +80,25 @@ export function LoginPage({
   }
 
   return (
-    <section className="mx-auto max-w-[376px] pt-10 pb-16 sm:pt-[10vh]">
-      <button
-        type="button"
-        onClick={onBackHome}
-        className="btn-ghost -ml-2 h-8 cursor-pointer px-2 text-xs"
-      >
-        ← Back
-      </button>
-
-      <div className="mt-6">
-        <h1 className="font-display text-[28px] leading-tight">
-          {step === "email" ? "Sign in to turbostart" : "Enter your sign-in code"}
+    <section className="login">
+      <Canopy />
+      <div className="login-panel">
+        <BrandMark className="mx-auto mb-5 size-10 text-[var(--accent)]" />
+        <h1 className="font-display text-[32px] leading-tight">
+          {step === "email" ? (
+            <>
+              Welcome <em>back.</em>
+            </>
+          ) : (
+            <>
+              Enter your <em>code.</em>
+            </>
+          )}
         </h1>
         {!notice && (
           <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
             {step === "email"
-              ? "We’ll send a six-digit code to the email address you use for your workspace."
+              ? "Enter your workspace email to get a six-digit sign-in code."
               : "Use the code for your email address to open your dashboard."}
           </p>
         )}
@@ -105,7 +110,11 @@ export function LoginPage({
         )}
 
         {step === "email" ? (
-          <form onSubmit={(e) => void handleRequestCode(e)} className="mt-7 space-y-5" noValidate>
+          <form
+            onSubmit={(e) => void handleRequestCode(e)}
+            className="mt-7 space-y-5 text-left"
+            noValidate
+          >
             <div>
               <label htmlFor="login-email" className="field-label block">
                 Email
@@ -142,7 +151,7 @@ export function LoginPage({
               disabled={busy}
               className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
-              Send sign-in code
+              Send sign-in code <ArrowRightIcon />
             </button>
 
             <div className="pt-1 text-center">
@@ -161,7 +170,11 @@ export function LoginPage({
             </div>
           </form>
         ) : (
-          <form onSubmit={(e) => void handleVerifyCode(e)} className="mt-7 space-y-5" noValidate>
+          <form
+            onSubmit={(e) => void handleVerifyCode(e)}
+            className="mt-7 space-y-5 text-left"
+            noValidate
+          >
             <div>
               <label htmlFor="verify-email" className="field-label block">
                 Email
@@ -238,6 +251,13 @@ export function LoginPage({
           </form>
         )}
       </div>
+      <button
+        type="button"
+        onClick={onBackHome}
+        className="btn-ghost mt-6 h-9 cursor-pointer gap-2 px-3 text-[13px]"
+      >
+        <ArrowRightIcon className="size-4 rotate-180" /> Back to home
+      </button>
     </section>
   );
 }
