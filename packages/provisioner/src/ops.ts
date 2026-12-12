@@ -394,7 +394,6 @@ export async function deprovisionHandle(input: {
   await queryD1(env, "DELETE FROM onboarding_sessions WHERE handle = ?", [handle]);
   await queryD1(env, "DELETE FROM warm_sprites WHERE claimed_by_handle = ?", [handle]);
   await queryD1(env, "DELETE FROM health_events WHERE instance_handle = ?", [handle]);
-  await queryD1(env, "DELETE FROM organizations WHERE slug = ?", [handle]);
 
   return {
     ok: true,
