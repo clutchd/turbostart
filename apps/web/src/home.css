@@ -33,13 +33,13 @@ main:has(.hero, .login) {
 .login::before {
   content: "";
   background:
-    radial-gradient(ellipse 49% 29% at 50% 65%, rgb(134 148 176 / 0.28), transparent),
-    radial-gradient(ellipse 68% 42% at 50% 65%, rgb(148 156 174 / 0.16), transparent);
+    radial-gradient(ellipse 49% 29% at 50% 65%, rgb(132 122 178 / 0.24), transparent),
+    radial-gradient(ellipse 68% 42% at 50% 65%, rgb(148 144 176 / 0.14), transparent);
 }
 [data-theme="dark"] :is(.hero, .login)::before {
   background:
-    radial-gradient(ellipse 48% 30% at 50% 67%, rgb(118 148 204 / 0.22), transparent),
-    radial-gradient(ellipse 58% 33% at 50% 64%, rgb(150 162 190 / 0.12), transparent);
+    radial-gradient(ellipse 48% 30% at 50% 67%, rgb(142 122 224 / 0.22), transparent),
+    radial-gradient(ellipse 58% 33% at 50% 64%, rgb(154 148 194 / 0.11), transparent);
 }
 .hero h1,
 .home-section h2,

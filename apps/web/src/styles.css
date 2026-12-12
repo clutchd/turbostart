@@ -37,7 +37,7 @@
   --btn-fg: var(--surface-canvas);
   --btn-hover: color-mix(in srgb, var(--btn-bg) 86%, var(--btn-fg));
 
-  --accent: #2563eb;
+  --accent: #7c3aed;
   --signal: #138457;
   --signal-bg: oklch(0.95 0.035 150);
   --signal-fg: oklch(0.34 0.11 150);
@@ -83,7 +83,7 @@
   --btn-fg: var(--surface-canvas);
   --btn-hover: color-mix(in srgb, var(--btn-bg) 86%, var(--btn-fg));
 
-  --accent: #5294ff;
+  --accent: #9b7bff;
   --signal: #66c993;
   --signal-bg: oklch(0.24 0.05 150);
   --signal-fg: oklch(0.78 0.13 150);

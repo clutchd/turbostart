@@ -271,7 +271,7 @@ export function App() {
               }}
               className="flex items-center gap-2 text-[var(--ink-primary)] no-underline"
             >
-              <BrandMark className="size-7 text-[var(--ink-primary)]" />
+              <BrandMark className="size-6 text-[var(--ink-primary)]" />
               <span className="text-[21px] font-[650] tracking-[-.055em] leading-none whitespace-nowrap max-[360px]:text-base">
                 turbostart
               </span>
