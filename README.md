@@ -1,6 +1,10 @@
 # turbostart
 
-Managed cloud hosting infrastructure for **official T3 Code** on Fly.io Sprites and Cloudflare, wired declaratively with [Alchemy v2](https://alchemy.run) and Effect v4.
+**turbostart hosts official T3 Code for everyday agent tasks.** Connect compatible tools through MCP and ask your agent to chart sales, summarize open tickets, or draft replies from your phone. Your laptop can stay closed.
+
+To work with your laptop off, connect a remote MCP server or run one inside your hosted workspace. Active tasks can keep the server awake. Idle workspaces sleep and wake when you reconnect. Files and tool settings persist between sessions.
+
+Small code changes are a good fit. For large builds, full development environments, CI pipelines, or processes that need to run around the clock, we recommend dedicated compute.
 
 > **Unofficial hosting notice:** turbostart is an independent, unofficial managed hosting service built by Clutchd, LLC for the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. Customers run official unmodified `t3` on isolated cloud VMs, manage their own updates, and pair with the official T3 Code mobile and desktop apps.
 

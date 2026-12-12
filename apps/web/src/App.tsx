@@ -13,6 +13,7 @@ import {
 import { Canopy } from "./components/Canopy.tsx";
 import { DashboardPage } from "./components/DashboardPage.tsx";
 import {
+  ActivityIcon,
   ArrowRightIcon,
   ArrowUpRightIcon,
   CheckIcon,
@@ -22,7 +23,6 @@ import {
   CodeIcon,
   BoltIcon,
   ShieldIcon,
-  RewindIcon,
   UsersIcon,
 } from "./components/Icons.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
@@ -309,7 +309,7 @@ export function App() {
                   How it works
                 </a>
                 <a href="#features" className="hover:text-[var(--ink-primary)]">
-                  Features
+                  Use cases
                 </a>
                 <a
                   href="#pricing"
@@ -457,11 +457,11 @@ export function App() {
             <section className="hero">
               <Canopy />
               <h1>
-                T3 Code, <em>anywhere.</em>
+                Your AI agent, <em>anywhere.</em>
               </h1>
               <p className="hero-copy">
-                Close your laptop. Your task keeps running. Check in from your phone with Claude,
-                Codex, or Gemini on your own private server.
+                Check sales or draft a reply from your phone, even with your laptop closed. Connect
+                your tools to T3 Code through MCP.
               </p>
               <form
                 className="claim"
@@ -550,7 +550,7 @@ export function App() {
 
             <section id="how-it-works" className="home-section">
               <h2>
-                From address to <em>first prompt.</em>
+                From signup to <em>first task.</em>
               </h2>
               <ol className="steps">
                 <li>
@@ -563,8 +563,8 @@ export function App() {
                   </div>
                   <h3>Pick your address</h3>
                   <p>
-                    Choose an address, confirm your email, and subscribe. We set up the server and
-                    install T3 Code for you.
+                    Choose an address and confirm your email. When you subscribe, we install
+                    official T3 Code on your private server.
                   </p>
                 </li>
                 <li>
@@ -599,10 +599,10 @@ export function App() {
                       </span>
                     ))}
                   </div>
-                  <h3>Bring your AI</h3>
+                  <h3>Connect your tools</h3>
                   <p>
-                    Sign in with your existing Claude, Codex, or Gemini account. Keep the
-                    subscription you already pay for.
+                    Sign in with your own Claude, Codex, or Gemini account. Use MCP to give your
+                    agent access to the apps you choose.
                   </p>
                 </li>
               </ol>
@@ -610,47 +610,39 @@ export function App() {
 
             <section id="features" className="home-section">
               <h2>
-                Your tools. <em>Fully hosted.</em>
+                Your agent <em>at work.</em>
               </h2>
               <div className="features">
                 {[
                   {
-                    icon: PhoneIcon,
-                    title: "Pick up where you left off",
-                    text: "Ask for a chart at your desk. Review the results and send a follow-up from your phone.",
-                  },
-                  {
-                    icon: ShieldIcon,
-                    title: "A private space for your work",
-                    text: "Your files and credentials live on a private disk in an isolated Firecracker microVM.",
+                    icon: ActivityIcon,
+                    title: "How did sales change?",
+                    text: "Ask for a chart of last week’s revenue, then find out which orders drove Sunday’s jump.",
                   },
                   {
                     icon: UsersIcon,
-                    title: "Bring the whole team",
-                    text: "Invite teammates, assign servers, and manage access and billing in one place.",
+                    title: "Who’s waiting on us?",
+                    text: "Find support tickets that need a reply and have your agent draft a response for each one.",
+                  },
+                  {
+                    icon: PhoneIcon,
+                    title: "What’s my next meeting?",
+                    text: "Check your calendar and pull up the notes from your last call before you walk in.",
                   },
                   {
                     icon: CodeIcon,
-                    title: "Official T3 Code",
-                    text: "Run the unmodified server. Connect your tools via MCP and choose when to update. OpenCode is next.",
+                    title: "Where your tools run",
+                    text: "Connect a remote MCP server or run one in your workspace. Tools that run only on your laptop need it to stay online.",
                   },
                   {
-                    icon: RewindIcon,
-                    title: "One-click recovery",
-                    text: "Restore your disk from a snapshot in about 300 ms. Restart and update from the same dashboard.",
+                    icon: ShieldIcon,
+                    title: "Your private workspace",
+                    text: "Your files and tool settings stay on your private disk between sessions. Restore a snapshot from your dashboard.",
                   },
                   {
                     icon: BoltIcon,
-                    title: "Ready when you are",
-                    text: (
-                      <>
-                        Your server wakes on demand. See how requests reach it in our{" "}
-                        <a href={GITHUB_URL} className="text-link" target="_blank" rel="noreferrer">
-                          open-source router
-                        </a>
-                        .
-                      </>
-                    ),
+                    title: "Away from your desk",
+                    text: "Active tasks can keep running when you close your laptop. Your server sleeps when idle and wakes when you reconnect.",
                   },
                 ].map(({ icon: Icon, title, text }) => (
                   <div key={title}>
@@ -664,11 +656,16 @@ export function App() {
 
             <section id="pricing" className="pricing">
               <div>
-                <h2>One simple price.</h2>
+                <h2>Agent hosting</h2>
                 <div className="price">
                   <span>$9</span> / month per server
                 </div>
                 <p>
+                  A good fit for MCP connections, reports, and quick code edits. Your server sleeps
+                  when idle. For large builds, CI pipelines, or continuous monitoring, we recommend
+                  a dedicated machine.
+                </p>
+                <p className="mt-3">
                   Hosting renews monthly. Cancel from your dashboard. Claude, Codex, or Gemini usage
                   is billed separately by your provider.
                 </p>
@@ -678,6 +675,7 @@ export function App() {
                   {[
                     "Your own turbostart.dev address",
                     "T3 Code on mobile and web",
+                    "Support for your MCP tools",
                     "Private storage and snapshot recovery",
                     "Team access and centralized billing",
                   ].map((item) => (
@@ -694,7 +692,7 @@ export function App() {
                 >
                   <span className="truncate">
                     {collectingEmails
-                      ? "Email me when subscriptions open"
+                      ? "Notify me at launch"
                       : typedHandle
                         ? `Start ${typedHandle}.turbostart.dev`
                         : "Get started for $9/month"}

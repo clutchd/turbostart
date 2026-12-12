@@ -24,6 +24,7 @@ import {
   writeCachedDashboard,
 } from "../api.ts";
 import { isEditableTarget } from "../keyboard.ts";
+import { HOSTING_FIT } from "../plan.ts";
 import {
   ActivityIcon,
   ArrowUpRightIcon,
@@ -2354,6 +2355,9 @@ export function DashboardPage({
                 )}
 
                 <div className="hairline-t space-y-3 pt-4">
+                  <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                    {HOSTING_FIT}
+                  </p>
                   <div className="flex min-h-10 flex-wrap items-center justify-between gap-2">
                     <span className="text-sm font-medium tabular-nums">
                       {serverDrafts.length} {serverDrafts.length === 1 ? "server" : "servers"}

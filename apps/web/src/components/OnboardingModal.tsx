@@ -10,6 +10,7 @@ import {
   startSignup,
   verifyEmailLoginCode,
 } from "../api.ts";
+import { HOSTING_FIT } from "../plan.ts";
 import { ArrowRightIcon, CloseIcon, GlobeIcon } from "./Icons.tsx";
 
 interface OnboardingModalProps {
@@ -147,12 +148,12 @@ export function OnboardingModal({
       : verifying
         ? `Enter the 6-digit code we sent to ${normalizedEmail}.`
         : waitingList
-          ? "We’ll email you when $9/month hosting opens. No payment today."
+          ? "We’ll email you when $9/month agent hosting opens. No payment today."
           : showPromoField
             ? "Enter the code you received to set up your private server."
             : signedIn
               ? "Review your workspace, then subscribe on Stripe."
-              : "Confirm your email, then subscribe on Stripe. We’ll set up T3 Code for you.";
+              : "Verify your email, then subscribe on Stripe.";
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -291,7 +292,11 @@ export function OnboardingModal({
             Explore the demo <ArrowRightIcon />
           </a>
         ) : (
-          <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-4" noValidate>
+          <form
+            onSubmit={(e) => void handleSubmit(e)}
+            className="mt-4 space-y-3 sm:mt-6 sm:space-y-4"
+            noValidate
+          >
             {verifying ? (
               <div>
                 <label htmlFor="modal-code" className="field-label block">
@@ -405,16 +410,23 @@ export function OnboardingModal({
               </>
             )}
 
-            {checkoutEnabled && !showPromoField && (
-              <div className="order-summary">
-                <div className="flex w-full items-baseline justify-between gap-2 text-sm font-medium">
-                  <span>Private T3 Code server</span>
-                  <span className="whitespace-nowrap">$9 / month</span>
-                </div>
-                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-                  Renews monthly until you cancel in Billing. Bring your own AI account. Applicable
-                  taxes appear at checkout.
+            {!showPromoField && (
+              <div className={checkoutEnabled ? "order-summary" : undefined}>
+                {checkoutEnabled && (
+                  <div className="flex w-full items-baseline justify-between gap-2 text-sm font-medium">
+                    <span>Private T3 Code server</span>
+                    <span className="whitespace-nowrap">$9 / month</span>
+                  </div>
+                )}
+                <p className="text-[13px] leading-normal text-[var(--ink-secondary)]">
+                  {HOSTING_FIT}
                 </p>
+                {checkoutEnabled && (
+                  <p className="text-xs leading-normal text-[var(--ink-secondary)]">
+                    Renews monthly. Cancel in Billing. AI usage is separate. Taxes appear at
+                    checkout.
+                  </p>
+                )}
               </div>
             )}
             {submitError && (
