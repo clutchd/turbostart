@@ -33,6 +33,9 @@ export const RESERVED_HANDLES = new Set([
   "ws",
 ]);
 
+/** The router serves every `api-<stage>` host as control plane, so no tenant can live there. */
+const RESERVED_HANDLE_PREFIX = "api-";
+
 const HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])?$/;
 
 export class InvalidHandleError extends Schema.TaggedError<InvalidHandleError>()(
@@ -64,7 +67,7 @@ export const validateHandle = (
         "Handle must be 3-32 lowercase letters, digits, or hyphens (no leading/trailing hyphen).",
     };
   }
-  if (RESERVED_HANDLES.has(handle)) {
+  if (RESERVED_HANDLES.has(handle) || handle.startsWith(RESERVED_HANDLE_PREFIX)) {
     return {
       ok: false,
       reason: `Handle "${handle}" is reserved by turbostart.`,

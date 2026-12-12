@@ -14,6 +14,14 @@ describe("handles", () => {
     expect(validateHandle("ab").ok).toBe(false);
     expect(spriteNameForHandle("jake-ops")).toBe("ts-jake-ops");
   });
+
+  test("blocks api- handles because the router serves api-<stage> hosts as control plane", () => {
+    expect(validateHandle("api-team")).toEqual({
+      ok: false,
+      reason: 'Handle "api-team" is reserved by turbostart.',
+    });
+    expect(validateHandle("apiary").ok).toBe(true);
+  });
 });
 
 describe("org instance capacity", () => {
