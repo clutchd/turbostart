@@ -1,3 +1,5 @@
+import type { MachineTier } from "@turbostart/core";
+
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
 export const STUDIO_DEMO_URL =
   STUDIO_DEMO_ORIGIN + "/316c4013-b294-408a-9d0e-c31d34ddcd85/11111111-1111-4111-8111-111111111101";
@@ -62,6 +64,7 @@ export interface ServerMetrics {
 }
 
 export interface DashboardServer {
+  readonly machineTier?: MachineTier;
   readonly id: string;
   readonly handle: string;
   readonly displayName: string;
@@ -76,6 +79,7 @@ export interface DashboardServer {
   readonly t3Version: string | null;
   readonly baselineCheckpointId: string | null;
   readonly onboardingId?: string;
+  readonly deletionPending?: boolean;
   readonly onboardingToken?: string;
   readonly createdAt: string;
 }
@@ -99,6 +103,7 @@ export interface DashboardTeam {
   readonly hasStripeCustomer: boolean;
   readonly hasStripeSubscription?: boolean;
   readonly billableServers?: number;
+  readonly monthlyUsd?: number;
   readonly members: ReadonlyArray<DashboardMember>;
   readonly servers: ReadonlyArray<DashboardServer>;
 }
@@ -280,6 +285,7 @@ export async function startSignup(input: {
   readonly email: string;
   readonly displayName?: string;
   readonly plan?: "personal" | "business";
+  readonly machineTier?: MachineTier;
   readonly promoCode?: string;
 }): Promise<SignupResponse | { readonly mode: "verify" }> {
   const res = await fetch(`${getApiBaseUrl()}/api/public/signup`, {
@@ -615,6 +621,7 @@ export async function createTeamServer(
     readonly sendInvite?: boolean;
     readonly promoCode?: string;
     readonly confirmProration?: boolean;
+    readonly machineTier?: MachineTier;
   },
 ): Promise<SignupResponse> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/servers`, {
@@ -628,6 +635,7 @@ export async function createTeamServer(
       sendInvite: input.sendInvite,
       promoCode: input.promoCode,
       confirmProration: input.confirmProration,
+      machineTier: input.machineTier,
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {

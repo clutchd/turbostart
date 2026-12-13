@@ -1,5 +1,8 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
+  MACHINE_TIER_SPECS,
+  MachineTier,
+  monthlyPriceUsd,
   T3_ADD_ENVIRONMENT_URL,
   buildDirectPairUrl,
   normalizeHandle,
@@ -27,7 +30,13 @@ import {
   verifyLoginCode,
 } from "./auth.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT, shellQuote } from "./blueprint.ts";
-import { checkoutEnabled, fulfillCheckout, startCheckout } from "./checkout.ts";
+import {
+  checkoutEnabled,
+  fulfillCheckout,
+  priceFor,
+  startCheckout,
+  type StripePrices,
+} from "./checkout.ts";
 import {
   type OnboardingDeps,
   type OnboardingSessionRow,
@@ -36,18 +45,18 @@ import {
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
-import { syncTeamStripeQuantity } from "./stripe-billing.ts";
+import {
+  acquireBillingLock,
+  syncTeamStripeQuantity,
+  type StripeProrationResult,
+} from "./stripe-billing.ts";
 
 export interface DashboardDeps extends OnboardingDeps {
   readonly stripeApiKey?: string;
-  readonly stripePriceId?: string;
+  readonly stripePrices?: StripePrices;
   readonly stripePortalConfigId?: string;
-  readonly stripeTeamPriceId?: string;
   readonly testEmails?: readonly string[];
   readonly stripeWebhookSecret?: string;
-  readonly sendEmailBinding?: cf.SendEmail;
-  readonly emailSendingDomain?: string;
-  readonly resendApiKey?: string;
   readonly stage: string;
   readonly scheduleBackground?: (task: Promise<unknown>) => void;
 }
@@ -122,6 +131,7 @@ const ServerRequestItem = Schema.Struct({
 });
 
 const CreateTeamServerPayload = Schema.Struct({
+  machineTier: Schema.optional(MachineTier),
   handle: Schema.optional(Schema.String),
   displayName: Schema.optional(Schema.String),
   assigneeEmail: Schema.optional(Schema.String),
@@ -241,6 +251,7 @@ interface InstanceDbRow {
   readonly handle: string;
   readonly display_name: string;
   readonly provider: string;
+  readonly machine_tier: MachineTier;
   readonly sprite_name: string;
   readonly sprite_url: string;
   readonly public_url: string;
@@ -251,15 +262,42 @@ interface InstanceDbRow {
   readonly updated_at: string;
 }
 
-async function billableServerCount(db: cf.D1Database, slug: string) {
-  const row = await db
+function billingBusy(request: Request, deps: DashboardDeps) {
+  return jsonWithCors(
+    request,
+    deps.baseDomain,
+    {
+      error: "Billing just changed or another update is in progress. Refresh and try again.",
+    },
+    409,
+  );
+}
+
+async function billableServers(
+  db: cf.D1Database,
+  slug: string,
+  excludingHandle: string | null = null,
+) {
+  const { results } = await db
     .prepare(
-      `SELECT COUNT(*) AS total FROM onboarding_sessions
-     WHERE org_slug = ? AND promo_code IS NULL AND status != 'awaiting_payment'`,
+      "SELECT machine_tier, COUNT(*) AS total FROM onboarding_sessions WHERE org_slug = ? AND promo_code IS NULL AND status NOT IN ('awaiting_payment', 'deleting') AND handle IS NOT ? GROUP BY machine_tier",
     )
-    .bind(slug)
-    .first<{ total: number }>();
-  return row?.total ?? 0;
+    .bind(slug, excludingHandle)
+    .all<{ machine_tier: MachineTier; total: number }>();
+  const counts: Record<MachineTier, number> = { starter: 0, standard: 0, pro: 0 };
+  let total = 0;
+  let monthlyUsd = 0;
+  for (const row of results) {
+    counts[row.machine_tier] = row.total;
+    total += row.total;
+    monthlyUsd += row.total * monthlyPriceUsd(row.machine_tier);
+  }
+  return { counts, total, monthlyUsd };
+}
+
+function serverSpecs(tier: MachineTier) {
+  const { maxCpus, maxRamGb } = MACHINE_TIER_SPECS[tier];
+  return { cpus: maxCpus, ramGb: maxRamGb };
 }
 
 async function loadTeamsForEmail(
@@ -364,6 +402,7 @@ async function canDeleteInstance(
   db: cf.D1Database,
   email: string,
   handle: string,
+  allowRetry = false,
 ): Promise<{ readonly instance: InstanceDbRow; readonly team: TeamRow } | null> {
   const normalized = normalizeEmail(email);
   const instance = await db
@@ -372,11 +411,13 @@ async function canDeleteInstance(
        FROM instances i
        JOIN organizations o ON o.id = i.org_id
        LEFT JOIN members m ON m.org_id = o.id AND lower(m.email) = ?
-       WHERE i.handle = ? AND i.status != 'deleted'
+       WHERE i.handle = ? AND (i.status != 'deleted' OR (? = 1 AND EXISTS (
+          SELECT 1 FROM onboarding_sessions WHERE handle = i.handle AND status = 'deleting'
+       )))
          AND (lower(i.owner_email) = ? OR lower(o.owner_email) = ? OR m.role IN ('owner', 'admin'))
        LIMIT 1`,
     )
-    .bind(normalized, handle, normalized, normalized)
+    .bind(normalized, handle, allowRetry ? 1 : 0, normalized, normalized)
     .first<InstanceDbRow>();
   if (!instance) return null;
 
@@ -576,6 +617,10 @@ export async function handleDashboardRequest(
         const canProvision =
           callerRole === "owner" || callerRole === "admin" || membersCanProvision;
 
+        const billed =
+          team.stripe_subscription_id && team.subscription_status !== "canceled"
+            ? await billableServers(deps.db, team.slug)
+            : undefined;
         return {
           id: team.id,
           slug: team.slug,
@@ -586,10 +631,8 @@ export async function handleDashboardRequest(
           subscriptionStatus: team.subscription_status,
           hasStripeCustomer: Boolean(team.stripe_customer_id),
           hasStripeSubscription: Boolean(team.stripe_subscription_id),
-          billableServers:
-            team.stripe_subscription_id && team.subscription_status !== "canceled"
-              ? await billableServerCount(deps.db, team.slug)
-              : 0,
+          billableServers: billed?.total ?? 0,
+          monthlyUsd: billed?.monthlyUsd ?? 0,
           members,
           servers: [
             ...instList.map((inst) => {
@@ -607,10 +650,10 @@ export async function handleDashboardRequest(
                 publicUrl: inst.public_url,
                 spriteName: inst.sprite_name,
                 status,
-                specs: {
-                  cpus: live?.maxCpus ?? 4,
-                  ramGb: live?.maxRamGb ?? 4,
-                },
+                machineTier: inst.machine_tier,
+                specs: live
+                  ? { cpus: live.maxCpus, ramGb: live.maxRamGb }
+                  : serverSpecs(inst.machine_tier),
                 t3Version: inst.t3_version,
                 baselineCheckpointId: inst.last_checkpoint_id,
                 createdAt: inst.created_at,
@@ -623,13 +666,17 @@ export async function handleDashboardRequest(
               ownerEmail: sess.owner_email,
               publicUrl: `https://${sess.handle}.${deps.baseDomain}`,
               spriteName: sess.sprite_name,
-              status: sess.status === "failed" ? "error" : "provisioning",
-              specs: { cpus: 4, ramGb: 4 },
+              status:
+                sess.status === "failed" || sess.status === "deleting" ? "error" : "provisioning",
+              machineTier: sess.machine_tier,
+              specs: serverSpecs(sess.machine_tier),
               t3Version: sess.t3_version,
               baselineCheckpointId: sess.baseline_checkpoint_id,
-              ...(callerRole !== "member" || sess.owner_email === account.email
-                ? { onboardingId: sess.id, onboardingToken: sess.access_token }
-                : {}),
+              ...(sess.status === "deleting"
+                ? { deletionPending: true }
+                : callerRole !== "member" || sess.owner_email === account.email
+                  ? { onboardingId: sess.id, onboardingToken: sess.access_token }
+                  : {}),
               createdAt: sess.created_at,
             })),
           ],
@@ -760,68 +807,77 @@ export async function handleDashboardRequest(
       );
     }
 
-    const activeServers = await deps.db
-      .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
-      .bind(team.id)
-      .first<{ readonly total: number }>();
-    if ((activeServers?.total ?? 0) > 0) {
-      const count = activeServers?.total ?? 0;
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          error: `Spin down this team's ${count} active ${count === 1 ? "server" : "servers"} before deleting it.`,
-        },
-        409,
-      );
-    }
+    const unlock = await acquireBillingLock(deps.db, team);
+    if (!unlock) return billingBusy(request, deps);
+    try {
+      const activeServers = await deps.db
+        .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
+        .bind(team.id)
+        .first<{ readonly total: number }>();
+      if ((activeServers?.total ?? 0) > 0) {
+        const count = activeServers?.total ?? 0;
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error: `Spin down this team's ${count} active ${count === 1 ? "server" : "servers"} before deleting it.`,
+          },
+          409,
+        );
+      }
 
-    const pending = await deps.db
-      .prepare(
-        "SELECT id FROM onboarding_sessions WHERE org_slug = ? AND status IN ('awaiting_payment','creating_sprite','bootstrapping','starting_t3')",
-      )
-      .bind(team.slug)
-      .first();
-    if (pending)
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        { error: "Finish setup or let checkout expire before deleting this workspace." },
-        409,
-      );
-    if (team.stripe_subscription_id && team.subscription_status !== "canceled") {
-      try {
-        const result = await syncTeamStripeQuantity({
-          stripeApiKey: deps.stripeApiKey,
-          stripeSubscriptionId: team.stripe_subscription_id,
-          nextQuantity: 0,
-        });
-        if (result.action !== "canceled") throw new Error("Cancellation unavailable.");
-      } catch {
+      const pending = await deps.db
+        .prepare(
+          "SELECT id FROM onboarding_sessions WHERE org_slug = ? AND status IN ('awaiting_payment','creating_sprite','bootstrapping','starting_t3','failed','deleting')",
+        )
+        .bind(team.slug)
+        .first();
+      if (pending)
         return jsonWithCors(
           request,
           deps.baseDomain,
           {
             error:
-              "We couldn’t confirm cancellation. Your workspace was kept. Try again in Billing.",
+              "Finish setup or server removal, or let checkout expire before deleting this workspace.",
           },
-          502,
+          409,
         );
+      if (team.stripe_subscription_id && team.subscription_status !== "canceled") {
+        try {
+          const result = await syncTeamStripeQuantity({
+            stripeApiKey: deps.stripeApiKey,
+            stripeSubscriptionId: team.stripe_subscription_id,
+            nextQuantity: 0,
+          });
+          if (result.action !== "canceled") throw new Error("Cancellation unavailable.");
+        } catch {
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            {
+              error:
+                "We couldn’t confirm cancellation. Your workspace was kept. Try again in Billing.",
+            },
+            502,
+          );
+        }
       }
+
+      await deps.db
+        .prepare("DELETE FROM onboarding_sessions WHERE org_slug = ?")
+        .bind(team.slug)
+        .run();
+      await deps.db.prepare("DELETE FROM members WHERE org_id = ?").bind(team.id).run();
+      await deps.db.prepare("DELETE FROM organizations WHERE id = ?").bind(team.id).run();
+
+      return jsonWithCors(request, deps.baseDomain, {
+        ok: true,
+        deleted: true,
+        slug: team.slug,
+      });
+    } finally {
+      await unlock();
     }
-
-    await deps.db
-      .prepare("DELETE FROM onboarding_sessions WHERE org_slug = ?")
-      .bind(team.slug)
-      .run();
-    await deps.db.prepare("DELETE FROM members WHERE org_id = ?").bind(team.id).run();
-    await deps.db.prepare("DELETE FROM organizations WHERE id = ?").bind(team.id).run();
-
-    return jsonWithCors(request, deps.baseDomain, {
-      ok: true,
-      deleted: true,
-      slug: team.slug,
-    });
   }
 
   // --- Team settings & member management ---
@@ -1232,6 +1288,15 @@ export async function handleDashboardRequest(
     }
 
     const returnOrigin = `https://${appHost}`;
+    const tier = parsed.data.machineTier ?? "starter";
+    if (isComped && tier !== "starter") {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Invite codes cover the Agent size." },
+        400,
+      );
+    }
     if (!isComped && !team.stripe_subscription_id) {
       if (callerRole !== "owner") {
         return jsonWithCors(
@@ -1241,12 +1306,14 @@ export async function handleDashboardRequest(
           403,
         );
       }
-      const result = await startCheckout(deps, team, validatedItems, false);
+      const result = await startCheckout(deps, team, validatedItems, false, tier);
       return jsonWithCors(request, deps.baseDomain, result.body, result.status);
     }
     if (
       !isComped &&
       (!deps.stripeApiKey ||
+        !deps.sprites2ApiToken ||
+        !priceFor(deps, team.kind, tier) ||
         !parsed.data.confirmProration ||
         !["active", "trialing"].includes(team.subscription_status))
     ) {
@@ -1263,98 +1330,112 @@ export async function handleDashboardRequest(
 
     const now = new Date().toISOString();
     const canProrateExistingSub = !isComped;
-    let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>> | undefined;
+    let proration: StripeProrationResult | undefined;
     const reservations = validatedItems.map((item) => ({
       ...item,
       id: crypto.randomUUID(),
       accessToken: crypto.randomUUID().replaceAll("-", ""),
     }));
+    const unlock = await acquireBillingLock(deps.db, team);
+    if (!unlock) return billingBusy(request, deps);
     try {
-      await deps.db.batch(
-        reservations.map((item) =>
-          deps.db
+      try {
+        await deps.db.batch(
+          reservations.map((item) =>
+            deps.db
+              .prepare(
+                `INSERT INTO onboarding_sessions
+            (id, access_token, handle, display_name, owner_email, org_slug, plan, machine_tier, promo_code, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
+              )
+              .bind(
+                item.id,
+                item.accessToken,
+                item.handle,
+                item.displayName,
+                item.ownerEmail,
+                team.slug,
+                team.kind,
+                tier,
+                promoCode,
+                now,
+                now,
+              ),
+          ),
+        );
+      } catch {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error: "We couldn’t reserve these addresses. Check availability and try again.",
+          },
+          409,
+        );
+      }
+      const release = () =>
+        deps.db.batch(
+          reservations.map(({ id }) =>
+            deps.db
+              .prepare(
+                "DELETE FROM onboarding_sessions WHERE id = ? AND status = 'awaiting_payment'",
+              )
+              .bind(id),
+          ),
+        );
+      try {
+        if (isComped) {
+          const updated = await deps.db
             .prepare(
-              `INSERT INTO onboarding_sessions
-            (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'business', ?, 'awaiting_payment', ?, ?)`,
+              "UPDATE promo_codes SET redeemed_count = redeemed_count + ? WHERE code = ? AND (max_redemptions IS NULL OR redeemed_count + ? <= max_redemptions)",
             )
-            .bind(
-              item.id,
-              item.accessToken,
-              item.handle,
-              item.displayName,
-              item.ownerEmail,
-              team.slug,
-              promoCode,
-              now,
-              now,
-            ),
-        ),
-      );
-    } catch {
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          error: "We couldn’t reserve these addresses. Check availability and try again.",
-        },
-        409,
-      );
-    }
-    const release = () =>
-      deps.db.batch(
+            .bind(validatedItems.length, promoCode, validatedItems.length)
+            .run();
+          if ((updated.meta?.changes ?? 0) === 0) {
+            await release();
+            return jsonWithCors(
+              request,
+              deps.baseDomain,
+              { error: "Invite code does not have enough remaining redemptions." },
+              409,
+            );
+          }
+        } else {
+          const billed = await billableServers(deps.db, team.slug);
+          proration = await syncTeamStripeQuantity({
+            stripeApiKey: deps.stripeApiKey,
+            stripeSubscriptionId: team.stripe_subscription_id,
+            nextQuantity: billed.total + reservations.length,
+            requireActive: true,
+            line: {
+              priceId: priceFor(deps, team.kind, tier),
+              quantity: billed.counts[tier] + reservations.length,
+            },
+          });
+        }
+      } catch {
+        await release();
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error: "We couldn’t confirm the billing update. Check Billing before retrying.",
+          },
+          502,
+        );
+      }
+      await deps.db.batch(
         reservations.map(({ id }) =>
           deps.db
-            .prepare("DELETE FROM onboarding_sessions WHERE id = ? AND status = 'awaiting_payment'")
+            .prepare(
+              "UPDATE onboarding_sessions SET status = 'creating_sprite' WHERE id = ? AND status = 'awaiting_payment'",
+            )
             .bind(id),
         ),
       );
-    try {
-      if (isComped) {
-        const updated = await deps.db
-          .prepare(
-            "UPDATE promo_codes SET redeemed_count = redeemed_count + ? WHERE code = ? AND (max_redemptions IS NULL OR redeemed_count + ? <= max_redemptions)",
-          )
-          .bind(validatedItems.length, promoCode, validatedItems.length)
-          .run();
-        if ((updated.meta?.changes ?? 0) === 0) {
-          await release();
-          return jsonWithCors(
-            request,
-            deps.baseDomain,
-            { error: "Invite code does not have enough remaining redemptions." },
-            409,
-          );
-        }
-      } else {
-        const nextQuantity = (await billableServerCount(deps.db, team.slug)) + reservations.length;
-        proration = await syncTeamStripeQuantity({
-          stripeApiKey: deps.stripeApiKey,
-          stripeSubscriptionId: team.stripe_subscription_id,
-          nextQuantity,
-        });
-      }
-    } catch {
-      await release();
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          error: "We couldn’t confirm the billing update. Check Billing before retrying.",
-        },
-        502,
-      );
+    } finally {
+      await unlock();
     }
-    await deps.db.batch(
-      reservations.map(({ id }) =>
-        deps.db
-          .prepare(
-            "UPDATE onboarding_sessions SET status = 'creating_sprite' WHERE id = ? AND status = 'awaiting_payment'",
-          )
-          .bind(id),
-      ),
-    );
-
     const createdSessions: Array<{
       readonly id: string;
       readonly accessToken: string;
@@ -1493,8 +1574,11 @@ export async function handleDashboardRequest(
     }
 
     const billing = await deps.db
-      .prepare("SELECT stripe_subscription_id, subscription_status FROM organizations WHERE id = ?")
-      .bind(instance.org_id)
+      .prepare(`SELECT stripe_subscription_id, subscription_status FROM organizations
+        WHERE id = ? AND NOT EXISTS (
+          SELECT 1 FROM onboarding_sessions WHERE handle = ? AND promo_code IS NOT NULL
+        )`)
+      .bind(instance.org_id, instance.handle)
       .first<TeamRow>();
     if (
       billing?.stripe_subscription_id &&
@@ -1879,8 +1963,23 @@ export async function handleDashboardRequest(
     }
 
     const handle = normalizeHandle(decodeURIComponent(serverDeleteMatch[1] ?? ""));
-    const target = await canDeleteInstance(deps.db, account.email, handle);
-    if (!target) {
+    const target = await canDeleteInstance(deps.db, account.email, handle, true);
+    // Provisioning can fail after a charge but before an instance exists.
+    const team =
+      target?.team ??
+      (await deps.db
+        .prepare(
+          `SELECT o.* FROM organizations o
+       JOIN onboarding_sessions s ON s.org_slug = o.slug
+       LEFT JOIN members m ON m.org_id = o.id AND lower(m.email) = ?
+       WHERE s.handle = ? AND s.status IN ('failed','deleting')
+         AND (lower(o.owner_email) = ? OR m.role IN ('owner', 'admin')
+              OR (m.id IS NOT NULL AND lower(s.owner_email) = ?))
+         AND NOT EXISTS (SELECT 1 FROM instances WHERE handle = s.handle)`,
+        )
+        .bind(account.email, handle, account.email, account.email)
+        .first<TeamRow>());
+    if (!team) {
       return jsonWithCors(
         request,
         deps.baseDomain,
@@ -1889,85 +1988,165 @@ export async function handleDashboardRequest(
       );
     }
 
-    const { instance, team } = target;
-    if (deps.sprites2ApiToken || deps.flyApiToken) {
-      const sprites =
-        instance.provider === "fly-sprite" && deps.flyApiToken
-          ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg)
-          : getActiveSpritesClient(deps);
-      try {
-        await sprites.deleteSprite(instance.sprite_name);
-      } catch (err) {
+    const unlock = await acquireBillingLock(deps.db, team);
+    if (!unlock) return billingBusy(request, deps);
+    try {
+      const instance = target?.instance;
+      const setup = await deps.db
+        .prepare("SELECT * FROM onboarding_sessions WHERE org_slug = ? AND handle = ?")
+        .bind(team.slug, handle)
+        .first<OnboardingSessionRow>();
+      if (instance) {
+        const current = await deps.db
+          .prepare("SELECT id FROM instances WHERE id = ? AND handle = ?")
+          .bind(instance.id, handle)
+          .first();
+        if (!current) return billingBusy(request, deps);
+      } else if (setup?.status !== "failed" && setup?.status !== "deleting") {
+        return billingBusy(request, deps);
+      }
+
+      const spriteName = instance?.sprite_name ?? setup?.sprite_name;
+      const providerReady =
+        instance?.provider === "fly-sprite-v2"
+          ? deps.sprites2ApiToken
+          : instance?.provider === "fly-sprite"
+            ? deps.flyApiToken
+            : deps.sprites2ApiToken || deps.flyApiToken;
+      if (spriteName && !providerReady) {
         return jsonWithCors(
           request,
           deps.baseDomain,
-          { error: err instanceof Error ? err.message : "Could not delete Fly Sprite." },
+          {
+            error: "Server removal is temporarily unavailable. Try again later.",
+          },
+          503,
+        );
+      }
+
+      // Compute the target before touching the VM. Stripe failures leave a retryable server.
+      const billed = await billableServers(deps.db, team.slug, handle);
+      let proration: StripeProrationResult;
+      try {
+        if (
+          !setup ||
+          setup.promo_code ||
+          setup.status === "deleting" ||
+          !team.stripe_subscription_id ||
+          team.subscription_status === "canceled"
+        ) {
+          proration = {
+            action: "skipped",
+            quantity: billed.total,
+            detail: "No subscription change was needed.",
+          };
+        } else {
+          proration = await syncTeamStripeQuantity({
+            stripeApiKey: deps.stripeApiKey,
+            stripeSubscriptionId: team.stripe_subscription_id,
+            nextQuantity: billed.total,
+            line: {
+              priceId: priceFor(deps, team.kind, setup.machine_tier),
+              quantity: billed.counts[setup.machine_tier],
+            },
+          });
+        }
+      } catch {
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error:
+              "Stripe couldn’t confirm the billing update. Your server was kept. Try deleting it again.",
+          },
           502,
         );
       }
-    }
 
-    const now = new Date().toISOString();
-    await deps.kv.delete(routeKeyForHandle(instance.handle));
-    await deps.db.prepare("DELETE FROM instances WHERE id = ?").bind(instance.id).run();
-    await deps.db
-      .prepare("DELETE FROM onboarding_sessions WHERE handle = ?")
-      .bind(instance.handle)
-      .run();
-    await deps.db
-      .prepare(
-        `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
-         VALUES (?, ?, 'teardown', 200, 0, ?, ?)`,
-      )
-      .bind(crypto.randomUUID(), instance.handle, `Spun down by ${account.email}`, now)
-      .run();
-
-    const remainingRow = await deps.db
-      .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
-      .bind(team.id)
-      .first<{ readonly total: number }>();
-    const remainingCount = remainingRow?.total ?? 0;
-
-    const remainingBillable = await billableServerCount(deps.db, team.slug);
-    let proration: Awaited<ReturnType<typeof syncTeamStripeQuantity>>;
-    try {
-      proration =
-        team.subscription_status === "canceled"
-          ? { action: "skipped", quantity: 0, detail: "This subscription has ended." }
-          : await syncTeamStripeQuantity({
-              stripeApiKey: deps.stripeApiKey,
-              stripeSubscriptionId: team.stripe_subscription_id,
-              nextQuantity: remainingBillable,
-            });
+      // Once billing has changed, stop access and keep the address reserved until
+      // the provider confirms removal. Retries must not touch a new subscription.
+      const now = new Date().toISOString();
+      const changes: cf.D1PreparedStatement[] = [];
+      if (setup && setup.status !== "deleting") {
+        changes.push(
+          deps.db
+            .prepare(
+              `UPDATE onboarding_sessions SET status = 'deleting', access_token = ?, owner_email = ?,
+             pair_url = NULL, mobile_app_link = NULL, pair_expires_at = NULL, updated_at = ?
+             WHERE id = ?`,
+            )
+            .bind(crypto.randomUUID(), instance?.owner_email ?? setup.owner_email, now, setup.id),
+          deps.db
+            .prepare(
+              "UPDATE instances SET status = 'deleted', updated_at = ? WHERE org_id = ? AND handle = ?",
+            )
+            .bind(now, team.id, handle),
+        );
+      }
       if (
         proration.action === "canceled" ||
-        (team.subscription_status === "canceled" && remainingBillable === 0)
+        (team.subscription_status === "canceled" && billed.total === 0)
       ) {
-        await deps.db
-          .prepare(
-            "UPDATE organizations SET subscription_status = 'canceled', stripe_subscription_id = NULL, updated_at = ? WHERE id = ?",
-          )
-          .bind(now, team.id)
-          .run();
+        changes.push(
+          deps.db
+            .prepare(
+              "UPDATE organizations SET subscription_status = 'canceled', stripe_subscription_id = NULL, updated_at = ? WHERE id = ? AND stripe_subscription_id = ?",
+            )
+            .bind(now, team.id, team.stripe_subscription_id),
+        );
       }
-    } catch (err) {
-      proration = {
-        action: "skipped",
-        quantity: remainingBillable,
-        detail:
-          err instanceof Error
-            ? `Server deleted, but Stripe proration failed: ${err.message}`
-            : "Server deleted, but Stripe proration failed.",
-      };
-    }
+      if (changes.length > 0) await deps.db.batch(changes);
+      await deps.kv.delete(routeKeyForHandle(handle));
 
-    return jsonWithCors(request, deps.baseDomain, {
-      ok: true,
-      deleted: true,
-      handle: instance.handle,
-      remainingServers: remainingCount,
-      proration,
-    });
+      if (spriteName) {
+        const sprites =
+          instance?.provider === "fly-sprite" && deps.flyApiToken
+            ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg)
+            : getActiveSpritesClient(deps);
+        try {
+          await sprites.deleteSprite(spriteName);
+        } catch {
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            {
+              error:
+                "Billing was updated but the server couldn’t be removed. Try deleting it again.",
+            },
+            502,
+          );
+        }
+      }
+
+      await deps.db.batch([
+        deps.db
+          .prepare("DELETE FROM instances WHERE org_id = ? AND handle = ?")
+          .bind(team.id, handle),
+        deps.db
+          .prepare("DELETE FROM onboarding_sessions WHERE org_slug = ? AND handle = ?")
+          .bind(team.slug, handle),
+        deps.db
+          .prepare(
+            `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
+           VALUES (?, ?, 'teardown', 200, 0, ?, ?)`,
+          )
+          .bind(crypto.randomUUID(), handle, `Spun down by ${account.email}`, now),
+      ]);
+      const remaining = await deps.db
+        .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
+        .bind(team.id)
+        .first<{ total: number }>();
+
+      return jsonWithCors(request, deps.baseDomain, {
+        ok: true,
+        deleted: true,
+        handle,
+        remainingServers: remaining?.total ?? 0,
+        proration,
+      });
+    } finally {
+      await unlock();
+    }
   }
 
   if (pathname === "/api/billing/checkout-complete" && request.method === "POST") {

@@ -1,17 +1,14 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
+  MACHINE_TIERS,
   MACHINE_TIER_SPECS,
+  type MachineTier,
+  type OrganizationKind,
   isSubscriptionEntitled,
   type SubscriptionStatus,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
-import {
-  isEmailTransportConfigured,
-  normalizeEmail,
-  randomHex,
-  resolveAppHost,
-  sendServerReadyEmail,
-} from "./auth.ts";
+import { isEmailTransportConfigured, randomHex, resolveAppHost } from "./auth.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
 import { type OnboardingSessionRow, runFullProvisioning } from "./onboarding.ts";
 
@@ -30,14 +27,21 @@ interface ServerOrder {
   readonly ownerEmail: string;
 }
 
+export type StripePrices = Record<MachineTier, Record<OrganizationKind, string | undefined>>;
+export function priceFor(deps: DashboardDeps, kind: string, tier: MachineTier) {
+  return deps.stripePrices?.[tier]?.[kind === "business" ? "business" : "personal"];
+}
+
 export function checkoutEnabled(deps: DashboardDeps) {
   return Boolean(
     deps.stripeApiKey &&
-    deps.stripePriceId &&
+    MACHINE_TIERS.every(
+      (tier) => deps.stripePrices?.[tier]?.personal && deps.stripePrices[tier].business,
+    ) &&
     deps.stripeWebhookSecret &&
     deps.stripePortalConfigId &&
     (!deps.testEmails || deps.testEmails.length > 0) &&
-    (deps.sprites2ApiToken || deps.flyApiToken) &&
+    deps.sprites2ApiToken &&
     isEmailTransportConfigured({
       sendEmailBinding: deps.sendEmailBinding,
       sendingDomain: deps.emailSendingDomain,
@@ -115,9 +119,10 @@ export async function startCheckout(
   team: CheckoutTeam,
   items: readonly ServerOrder[],
   fromHome: boolean,
+  tier: MachineTier = "starter",
 ) {
   const key = deps.stripeApiKey;
-  const price = team.kind === "business" ? deps.stripeTeamPriceId : deps.stripePriceId;
+  const price = priceFor(deps, team.kind, tier);
   if (deps.testEmails && !deps.testEmails.includes(team.owner_email)) {
     return {
       status: 403,
@@ -168,6 +173,7 @@ export async function startCheckout(
         if (
           current.url &&
           pending.results.length === items.length &&
+          pending.results.every((s) => s.machine_tier === tier) &&
           items.every((item) =>
             pending.results.some(
               (s) => s.handle === item.handle && s.owner_email === item.ownerEmail,
@@ -199,9 +205,10 @@ export async function startCheckout(
       expires_at: String(Math.floor(Date.now() / 1000) + 1860),
       success_url: dashboard + "?checkout=success&session_id={CHECKOUT_SESSION_ID}",
       cancel_url: fromHome
-        ? `https://${resolveAppHost(deps.baseDomain, deps.stage)}/?canceled=1&handle=${items[0]?.handle}`
+        ? `https://${resolveAppHost(deps.baseDomain, deps.stage)}/?canceled=1&handle=${items[0]?.handle}&tier=${tier}`
         : dashboard + "?canceled=1",
       "metadata[onboardingId]": id,
+      "metadata[machineTier]": tier,
       "metadata[orgSlug]": team.slug,
       "subscription_data[metadata][orgSlug]": team.slug,
       ...(team.stripe_customer_id
@@ -220,8 +227,8 @@ export async function startCheckout(
         ...items.map((item, index) =>
           db
             .prepare(`INSERT INTO onboarding_sessions
-          (id, access_token, handle, display_name, owner_email, org_slug, plan, stripe_session_id, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`)
+          (id, access_token, handle, display_name, owner_email, org_slug, plan, machine_tier, stripe_session_id, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`)
             .bind(
               index === 0 ? id : crypto.randomUUID(),
               randomHex(24),
@@ -229,7 +236,8 @@ export async function startCheckout(
               item.displayName,
               item.ownerEmail,
               team.slug,
-              fromHome ? "personal" : "business",
+              team.kind,
+              tier,
               checkout.id,
               now,
               now,
@@ -262,7 +270,7 @@ export async function fulfillCheckout(
 ) {
   const { db, stripeApiKey } = deps;
   const order = await db
-    .prepare(`SELECT c.id AS checkout_id, c.paid_at, o.id, o.kind, o.slug, o.name, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
+    .prepare(`SELECT c.id AS checkout_id, c.paid_at, o.id, o.kind, o.slug, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
     FROM subscription_checkouts c JOIN organizations o ON o.id = c.org_id
     WHERE c.stripe_session_id = ? AND c.expired_at IS NULL`)
     .bind(sessionId)
@@ -270,7 +278,6 @@ export async function fulfillCheckout(
       CheckoutTeam & {
         checkout_id: string;
         paid_at: string | null;
-        name: string;
         subscription_status: SubscriptionStatus;
       }
     >();
@@ -279,7 +286,9 @@ export async function fulfillCheckout(
     .prepare("SELECT * FROM onboarding_sessions WHERE stripe_session_id = ?")
     .bind(sessionId)
     .all<OnboardingSessionRow>();
-  if (!sessions.length || sessions.some((s) => s.org_slug !== order.slug)) return null;
+  const tier = sessions[0]?.machine_tier;
+  if (!tier || sessions.some((s) => s.org_slug !== order.slug || s.machine_tier !== tier))
+    return null;
   if (!order.paid_at) {
     if (!stripeApiKey) throw new Error("Stripe is not configured.");
     const raw = await stripeSession(
@@ -297,9 +306,9 @@ export async function fulfillCheckout(
       (order.stripe_subscription_id && order.stripe_subscription_id !== raw.subscription.id) ||
       raw.line_items.data.length !== 1 ||
       line?.quantity !== sessions.length ||
-      line.price.id !== (order.kind === "business" ? deps.stripeTeamPriceId : deps.stripePriceId) ||
+      line.price.id !== priceFor(deps, order.kind, tier) ||
       line.price.currency !== "usd" ||
-      line.price.unit_amount !== MACHINE_TIER_SPECS.starter.monthlyPriceUsdCents
+      line.price.unit_amount !== MACHINE_TIER_SPECS[tier].monthlyPriceUsdCents
     )
       return null;
 
@@ -307,13 +316,14 @@ export async function fulfillCheckout(
     // Only one delivery (the redirect or a webhook) can transition each pending row.
     const [, , ...claimed] = await db.batch([
       db
-        .prepare(`UPDATE organizations SET stripe_customer_id = ?, stripe_subscription_id = ?, subscription_status = ?, updated_at = ?
+        .prepare(`UPDATE organizations SET stripe_customer_id = ?, stripe_subscription_id = ?, subscription_status = ?, default_machine_tier = ?, updated_at = ?
         WHERE id = ? AND stripe_subscription_id IS NULL AND EXISTS
           (SELECT 1 FROM subscription_checkouts WHERE id = ? AND paid_at IS NULL AND expired_at IS NULL)`)
         .bind(
           raw.customer,
           raw.subscription.id,
           raw.subscription.status,
+          tier,
           now,
           order.id,
           order.checkout_id,
@@ -331,33 +341,7 @@ export async function fulfillCheckout(
     ]);
     const assigned = sessions.filter((_, i) => claimed[i]?.meta.changes);
     if (assigned.length && (deps.sprites2ApiToken || deps.flyApiToken)) {
-      const transport = {
-        sendEmailBinding: deps.sendEmailBinding,
-        sendingDomain: deps.emailSendingDomain,
-        resendApiKey: deps.resendApiKey,
-      };
-      const provision = Promise.all(
-        assigned.map(async (session) => {
-          const finished = await runFullProvisioning(session.id, deps);
-          const ownServer = normalizeEmail(session.owner_email) === order.owner_email;
-          if (
-            finished.status !== "ready" ||
-            !isEmailTransportConfigured(transport) ||
-            (sessions.length > 1 && ownServer)
-          )
-            return;
-          await sendServerReadyEmail({
-            transport,
-            toEmail: session.owner_email,
-            invitedByEmail: ownServer ? undefined : order.owner_email,
-            teamName: order.name,
-            handle: session.handle,
-            publicUrl: `https://${session.handle}.${deps.baseDomain}`,
-            baseDomain: deps.baseDomain,
-            appHost: resolveAppHost(deps.baseDomain, deps.stage),
-          });
-        }),
-      );
+      const provision = Promise.all(assigned.map(({ id }) => runFullProvisioning(id, deps)));
       if (deps.scheduleBackground) deps.scheduleBackground(provision);
       else await provision;
     }

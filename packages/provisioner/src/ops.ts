@@ -276,11 +276,22 @@ export async function createPromoCode(input: {
   readonly stage: string;
   readonly code: string;
   readonly percentOff: number;
-  readonly maxRedemptions: number | null;
+  readonly maxRedemptions: number;
   readonly note: string | null;
+  readonly dryRun?: boolean;
 }) {
-  const env = resolveCfEnv(input.stage);
   const code = input.code.trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{3,}$/.test(code)) {
+    throw new Error("Use at least three letters, numbers, hyphens, or underscores for --code.");
+  }
+  if (!Number.isSafeInteger(input.percentOff) || input.percentOff < 1 || input.percentOff > 100) {
+    throw new Error("--percent-off must be an integer from 1 to 100.");
+  }
+  if (!Number.isSafeInteger(input.maxRedemptions) || input.maxRedemptions < 1) {
+    throw new Error("--max-redemptions must be a positive integer.");
+  }
+  if (input.dryRun) return { ...input, code };
+  const env = resolveCfEnv(input.stage);
   const now = new Date().toISOString();
   await queryD1(
     env,
@@ -290,7 +301,6 @@ export async function createPromoCode(input: {
      ON CONFLICT(code) DO UPDATE SET
       percent_off = excluded.percent_off,
       max_redemptions = excluded.max_redemptions,
-      redeemed_count = 0,
       note = excluded.note`,
     [code, input.percentOff, input.maxRedemptions, input.note, now],
   );

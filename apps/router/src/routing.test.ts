@@ -12,6 +12,7 @@ import {
   sessionCookieName,
 } from "./auth.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
+import { runFullProvisioning } from "./onboarding.ts";
 import {
   buildPublicDemoUpstreamRequest,
   buildUpstreamRequest,
@@ -265,30 +266,7 @@ describe("control API auth & routes", () => {
 
   test("redeems a single-use 100% off invite code once and rejects reuse", async () => {
     const { kv } = makeFakeKv();
-    const sqlite = new Database(":memory:");
-    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
-    sqlite.exec(readFileSync(resolve(migrationsDir, "0001_initial.sql"), "utf8"));
-    sqlite.exec(readFileSync(resolve(migrationsDir, "0002_onboarding.sql"), "utf8"));
-    sqlite.exec(readFileSync(resolve(migrationsDir, "0004_accounts_and_sprites2.sql"), "utf8"));
-
-    const d1 = {
-      prepare: (sql: string) => {
-        const makeBound = (args: ReadonlyArray<unknown>) => ({
-          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
-          all: async <T>() => ({
-            results: sqlite.query(sql).all(...(args as never[])) as T[],
-          }),
-          run: async () => {
-            const info = sqlite.query(sql).run(...(args as never[]));
-            return { meta: { changes: info.changes } };
-          },
-        });
-        return {
-          ...makeBound([]),
-          bind: (...args: unknown[]) => makeBound(args),
-        };
-      },
-    } as unknown as cf.D1Database;
+    const { sqlite, d1 } = billingDatabase();
 
     const deps = {
       kv,
@@ -373,6 +351,42 @@ describe("control API auth & routes", () => {
       deps,
     );
     expect(secondSignup.status).toBe(400);
+  });
+
+  test("a reusable invite spends one use per unique Agent server under concurrent signup", async () => {
+    const { sqlite, d1 } = billingDatabase();
+    const { kv } = makeFakeKv();
+    const deps = { kv, db: d1, adminToken: "test", stage: "test", baseDomain: "turbostart.dev" };
+    sqlite.exec(
+      `INSERT INTO promo_codes (code, percent_off, max_redemptions, created_at)
+       VALUES ('PRIVATE-QA', 100, 2, '2026-12-11T00:00:00Z')`,
+    );
+    const signup = (handle: string, machineTier = "starter") =>
+      handleControlRequest(
+        new Request("https://api.turbostart.dev/api/public/signup", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            email: "qa@example.invalid",
+            handle,
+            machineTier,
+            promoCode: "private-qa",
+          }),
+        }),
+        deps,
+      );
+
+    expect((await signup("qa-first", "pro")).status).toBe(400);
+    const duplicate = await Promise.all([signup("qa-first"), signup("qa-first")]);
+    expect(duplicate.map((r) => r.status).sort()).toEqual([201, 409]);
+    const lastUse = await Promise.all([signup("qa-second"), signup("qa-third")]);
+    expect(lastUse.map((r) => r.status).sort()).toEqual([201, 400]);
+    expect(sqlite.query("SELECT redeemed_count FROM promo_codes").get()).toEqual({
+      redeemed_count: 2,
+    });
+    expect(sqlite.query("SELECT COUNT(*) AS total FROM onboarding_sessions").get()).toEqual({
+      total: 2,
+    });
   });
 
   test("parses interleaved Fly Sprites stderr and stdout binary frames cleanly", () => {
@@ -506,36 +520,7 @@ describe("control API auth & routes", () => {
   });
 
   test("passwordless email login issues session cookie, loads dashboard, and creates isolated teams", async () => {
-    const sqlite = new Database(":memory:");
-    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
-    for (const file of [
-      "0001_initial.sql",
-      "0002_onboarding.sql",
-      "0003_warm_pool.sql",
-      "0004_accounts_and_sprites2.sql",
-      "0005_team_permissions.sql",
-    ]) {
-      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
-    }
-
-    const d1 = {
-      prepare: (sql: string) => {
-        const makeBound = (args: ReadonlyArray<unknown>) => ({
-          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
-          all: async <T>() => ({
-            results: sqlite.query(sql).all(...(args as never[])) as T[],
-          }),
-          run: async () => {
-            const info = sqlite.query(sql).run(...(args as never[]));
-            return { meta: { changes: info.changes } };
-          },
-        });
-        return {
-          ...makeBound([]),
-          bind: (...args: unknown[]) => makeBound(args),
-        };
-      },
-    } as unknown as cf.D1Database;
+    const { sqlite, d1 } = billingDatabase();
 
     const kv = {
       get: async () => null,
@@ -683,7 +668,14 @@ describe("control API auth & routes", () => {
 
       if (method === "GET") {
         return new Response(
-          JSON.stringify({ items: { data: [{ id: "si_item_1", quantity: 2 }] } }),
+          JSON.stringify({
+            items: {
+              data: [
+                { id: "si_item_1", quantity: 2, price: { id: "price_personal" } },
+                { id: "si_dev", quantity: 1, price: { id: "price_dev" } },
+              ],
+            },
+          }),
           { status: 200 },
         );
       }
@@ -692,6 +684,7 @@ describe("control API auth & routes", () => {
 
     try {
       const inc = await syncTeamStripeQuantity({
+        line: { priceId: "price_personal", quantity: 3 },
         stripeApiKey: "rk_test_123",
         stripeSubscriptionId: "sub_123",
         nextQuantity: 3,
@@ -702,6 +695,7 @@ describe("control API auth & routes", () => {
       expect(calls[1]?.body).toContain("proration_behavior=create_prorations");
 
       const dec = await syncTeamStripeQuantity({
+        line: { priceId: "price_personal", quantity: 1 },
         stripeApiKey: "rk_test_123",
         stripeSubscriptionId: "sub_123",
         nextQuantity: 1,
@@ -709,6 +703,25 @@ describe("control API auth & routes", () => {
       expect(dec.action).toBe("decremented");
       expect(dec.quantity).toBe(1);
 
+      for (const [priceId, quantity] of [
+        ["price_power", 1],
+        ["price_dev", 0],
+      ] as const) {
+        await syncTeamStripeQuantity({
+          stripeApiKey: "rk_test_123",
+          stripeSubscriptionId: "sub_123",
+          nextQuantity: 2 + quantity,
+          line: { priceId, quantity },
+        });
+        const params = new URLSearchParams(calls.at(-1)?.body);
+        if (quantity) {
+          expect(params.get("items[0][price]")).toBe("price_power");
+          expect(params.has("items[0][id]")).toBe(false);
+        } else {
+          expect(params.get("items[0][id]")).toBe("si_dev");
+          expect(params.get("items[0][deleted]")).toBe("true");
+        }
+      }
       const canceled = await syncTeamStripeQuantity({
         stripeApiKey: "rk_test_123",
         stripeSubscriptionId: "sub_123",
@@ -722,6 +735,12 @@ describe("control API auth & routes", () => {
     }
   });
 
+  const stripePrices = {
+    starter: { personal: "price_personal", business: "price_team" },
+    standard: { personal: "price_dev", business: "price_team_dev" },
+    pro: { personal: "price_power", business: "price_team_power" },
+  };
+
   function billingDatabase() {
     const sqlite = new Database(":memory:");
     const migrationsDir = resolve(import.meta.dir, "../../../migrations");
@@ -733,29 +752,23 @@ describe("control API auth & routes", () => {
       "0005_team_permissions.sql",
       "0006_subscriptions.sql",
       "0007_first_connection.sql",
+      "0008_machine_tiers.sql",
+      "0009_billing_locks.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
 
     const d1 = {
-      batch: async (statements: cf.D1PreparedStatement[]) => {
-        sqlite.exec("BEGIN");
-        try {
-          const results = await Promise.all(statements.map((s) => s.run()));
-          sqlite.exec("COMMIT");
-          return results;
-        } catch (error) {
-          sqlite.exec("ROLLBACK");
-          throw error;
-        }
-      },
+      // Keep a D1 batch atomic even when two signups run concurrently.
+      batch: async (statements: { run: () => unknown }[]) =>
+        sqlite.transaction(() => statements.map((s) => s.run()))(),
       prepare: (sql: string) => {
         const makeBound = (args: ReadonlyArray<unknown>) => ({
           first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
           all: async <T>() => ({
             results: sqlite.query(sql).all(...(args as never[])) as T[],
           }),
-          run: async () => {
+          run: () => {
             const info = sqlite.query(sql).run(...(args as never[]));
             return { meta: { changes: info.changes } };
           },
@@ -766,6 +779,99 @@ describe("control API auth & routes", () => {
 
     return { sqlite, d1 };
   }
+
+  test("a paid setup retry reuses its fork and sends one ready email", async () => {
+    const { sqlite, d1 } = billingDatabase();
+    sqlite.exec(`
+      INSERT INTO organizations
+        (id,slug,name,kind,owner_email,stripe_subscription_id,subscription_status,created_at,updated_at)
+        VALUES ('org','acme','Acme','personal','owner@example.org','sub','active','now','now');
+      INSERT INTO golden_checkpoints VALUES ('t3code','golden','v1','2.5.0','now');
+      INSERT INTO subscription_checkouts (id,org_id,stripe_session_id,created_at,paid_at)
+        VALUES ('paid','org','cs_paid','now','now');
+      INSERT INTO onboarding_sessions
+        (id,access_token,handle,display_name,owner_email,org_slug,machine_tier,stripe_session_id,promo_code,status,created_at,updated_at)
+        VALUES ('paid','token','devbox','Dev','owner@example.org','acme','standard','cs_paid',NULL,'creating_sprite','now','now'),
+               ('gift','token','giftbox','Gift','owner@example.org','acme','starter',NULL,'INVITE','creating_sprite','now','now');
+    `);
+    const deps = {
+      db: d1,
+      kv: { put: async () => undefined } as unknown as cf.KVNamespace,
+      adminToken: "test",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+      sprites2ApiToken: "test",
+      flyOrg: "test",
+      resendApiKey: "test",
+    };
+    const retry = () =>
+      handleControlRequest(
+        new Request("https://api.turbostart.dev/api/public/onboarding/paid/actions", {
+          method: "POST",
+          headers: { origin: "https://turbostart.dev", "content-type": "application/json" },
+          body: JSON.stringify({ token: "token", action: "retry" }),
+        }),
+        deps,
+      );
+    const originalFetch = globalThis.fetch;
+    const emails: string[] = [];
+    const forks: string[] = [];
+    const sprite = (name: string) => ({ id: name, name, url: `https://${name}.sprites.app` });
+    let configurations = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const name = url.pathname.split("/").at(-1)!;
+      if (url.hostname === "api.resend.com") emails.push(String(init?.body));
+      if (name === "fork") {
+        const { new_sprite_name } = JSON.parse(String(init?.body)) as { new_sprite_name: string };
+        forks.push(new_sprite_name);
+        return Response.json({ sprite: sprite(new_sprite_name) });
+      }
+      if (init?.method === "PUT" && ++configurations === 1)
+        return new Response(null, { status: 503 });
+      if (name === "exec")
+        return Response.json({
+          type: "exec",
+          stdout: JSON.stringify({ credential: "fake", expiresAt: "2030-01-01" }),
+        });
+      if (name === "checkpoints") return Response.json([{ id: "v2" }]);
+      if (!init?.method || init.method === "GET") {
+        return forks.includes(name)
+          ? Response.json(sprite(name))
+          : new Response(null, { status: 404 });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+    try {
+      const failed = await runFullProvisioning("paid", deps);
+      expect(failed.status).toBe("failed");
+      expect(failed.sprite_name).toBe(forks[0]!);
+      expect(emails).toHaveLength(0);
+      sqlite.exec("INSERT INTO billing_locks VALUES ('org', 'updating', unixepoch() + 60)");
+      expect((await retry()).status).toBe(409);
+      expect(configurations).toBe(1);
+      sqlite.exec("UPDATE billing_locks SET expires_at = unixepoch() - 1");
+      expect(await (await retry()).json()).toMatchObject({
+        ok: true,
+        session: { status: "ready" },
+      });
+      expect((await retry()).status).toBe(409);
+      expect(forks).toHaveLength(1);
+      expect(configurations).toBe(2);
+      expect(emails).toHaveLength(1);
+      expect(emails[0]).toContain("/dashboard?connect=devbox");
+
+      sqlite.exec("UPDATE organizations SET subscription_status = 'canceled'");
+      expect((await runFullProvisioning("gift", deps)).status).toBe("ready");
+      expect(sqlite.query("SELECT subscription_status FROM organizations").get()).toEqual({
+        subscription_status: "canceled",
+      });
+      expect(emails).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
 
   test("teammate assignment, server spin-down deletion, and Prometheus admin metrics", async () => {
     const { sqlite, d1 } = billingDatabase();
@@ -878,14 +984,24 @@ describe("control API auth & routes", () => {
       'turbostart_servers_total{status="running",provider="fly-sprite-v2"} 1',
     );
 
-    const deleteRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/servers/alex-box", {
-        method: "DELETE",
-        headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
-      }),
-      deps,
-    );
-    expect(deleteRes.status).toBe(200);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("https://api.sprites.dev/v1/sprites/ts-alex-box");
+      expect(init?.method).toBe("DELETE");
+      return Response.json({});
+    }) as typeof fetch;
+    try {
+      const deleteRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/servers/alex-box", {
+          method: "DELETE",
+          headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+        }),
+        { ...deps, sprites2ApiToken: "test" },
+      );
+      expect(deleteRes.status).toBe(200);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
     expect(deletedKvKeys).toContain("route:alex-box");
     const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alex-box'").get();
     expect(remaining).toBeNull();
@@ -1052,7 +1168,7 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
       stripeApiKey: "rk_test_example",
       stripeWebhookSecret: "whsec_example",
-      stripePriceId: "price_900",
+      stripePrices,
       stripePortalConfigId: "bpc_example",
       resendApiKey: "test",
       sprites2ApiToken: "test",
@@ -1076,10 +1192,10 @@ describe("control API auth & routes", () => {
     expect(sqlite.query("SELECT count(*) AS total FROM launch_requests").get()).toEqual({
       total: 1,
     });
-    const signup = (cookie?: string) =>
+    const signup = (cookie?: string, machineTier?: string) =>
       request(
         "public/signup",
-        { email, handle: "my-office", returnOrigin: "https://wrong.example" },
+        { email, machineTier, handle: "my-office", returnOrigin: "https://wrong.example" },
         cookie,
       );
     expect((await handleControlRequest(signup(), closed)).status).toBe(503);
@@ -1095,12 +1211,13 @@ describe("control API auth & routes", () => {
     let created = 0;
     let order = new URLSearchParams();
     globalThis.fetch = (async (_url, init) => {
+      if (String(_url).endsWith("/expire")) return Response.json({ status: "expired" });
       if (init?.method === "POST") {
         created++;
         if (init.body instanceof URLSearchParams) order = init.body;
       }
       return Response.json({
-        id: "cs_test_personal",
+        id: "cs_test_personal_" + created,
         status: "open",
         url: "https://checkout.stripe.com/c/pay/test",
       });
@@ -1110,7 +1227,7 @@ describe("control API auth & routes", () => {
       expect(order.get("success_url")).toBe(
         origin + "/dashboard?checkout=success&session_id={CHECKOUT_SESSION_ID}",
       );
-      expect(order.get("line_items[0][price]")).toBe("price_900");
+      expect(order.get("line_items[0][price]")).toBe("price_personal");
       expect(order.get("customer_email")).toBe(email);
       const availability = (session?: string) =>
         handleControlRequest(
@@ -1121,6 +1238,20 @@ describe("control API auth & routes", () => {
       expect(await (await availability(cookie)).json()).toMatchObject({ available: true });
       expect((await handleControlRequest(signup(cookie), deps)).status).toBe(200);
       expect(created).toBe(1);
+      expect((await handleControlRequest(signup(cookie, "unknown"), deps)).status).toBe(400);
+      for (const [tier, price] of [
+        ["standard", "price_dev"],
+        ["pro", "price_power"],
+      ] as const) {
+        expect((await handleControlRequest(signup(cookie, tier), deps)).status).toBe(201);
+        expect(order.get("line_items[0][price]")).toBe(price);
+        expect(order.get("cancel_url")).toContain("tier=" + tier);
+        expect(
+          sqlite
+            .query("SELECT machine_tier FROM onboarding_sessions WHERE handle='my-office'")
+            .get(),
+        ).toEqual({ machine_tier: tier });
+      }
     } finally {
       globalThis.fetch = originalFetch;
       sqlite.close();
@@ -1129,18 +1260,14 @@ describe("control API auth & routes", () => {
 
   test("enforces payment before multi-server provisioning and protects team deletion", async () => {
     const { sqlite, d1 } = billingDatabase();
+    const { kv, store } = makeFakeKv();
 
     const deps = {
-      kv: {
-        get: async () => null,
-        put: async () => undefined,
-        delete: async () => undefined,
-      } as unknown as cf.KVNamespace,
+      kv,
       db: d1,
       adminToken: "admin-secret",
       stripeApiKey: "rk_test_123",
-      stripePriceId: "price_test_900",
-      stripeTeamPriceId: "price_test_900",
+      stripePrices,
       stripeWebhookSecret: "whsec_test",
       stripePortalConfigId: "bpc_test",
       resendApiKey: "test",
@@ -1203,7 +1330,8 @@ describe("control API auth & routes", () => {
 
     let checkoutBody = "";
     let paymentStatus = "unpaid";
-    let priceId = "price_test_900";
+    let priceId = "price_team_dev";
+    let unitAmount = 3200;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -1217,6 +1345,9 @@ describe("control API auth & routes", () => {
           { status: 200 },
         );
       }
+      if (url.includes("/v1/subscriptions/sub_test_1")) {
+        return Response.json({ status: "active", customer: "cus_test_1" });
+      }
       if (url.includes("/v1/checkout/sessions/cs_test_batch")) {
         return new Response(
           JSON.stringify({
@@ -1227,7 +1358,9 @@ describe("control API auth & routes", () => {
             livemode: false,
             mode: "subscription",
             line_items: {
-              data: [{ quantity: 2, price: { id: priceId, currency: "usd", unit_amount: 900 } }],
+              data: [
+                { quantity: 2, price: { id: priceId, currency: "usd", unit_amount: unitAmount } },
+              ],
             },
             subscription: { id: "sub_test_1", status: "active" },
             metadata: {
@@ -1251,6 +1384,7 @@ describe("control API auth & routes", () => {
             origin: "https://turbostart.dev",
           },
           body: JSON.stringify({
+            machineTier: "standard",
             servers: [
               { handle: "box-one", assigneeEmail: "one@acme.example" },
               { handle: "box-two", assigneeEmail: "two@acme.example" },
@@ -1267,7 +1401,9 @@ describe("control API auth & routes", () => {
       };
       expect(batchJson.mode).toBe("checkout");
       expect(batchJson.count).toBe(2);
-      expect(checkoutBody).toContain("line_items%5B0%5D%5Bquantity%5D=2");
+      const order = new URLSearchParams(checkoutBody);
+      expect(order.get("line_items[0][quantity]")).toBe("2");
+      expect(order.get("line_items[0][price]")).toBe("price_team_dev");
 
       // Zero Sprites started before payment completes.
       const pendingBefore = sqlite
@@ -1300,10 +1436,14 @@ describe("control API auth & routes", () => {
       await webhook("checkout.session.completed", session);
       expect(pendingCount()).toEqual({ count: 2 });
       paymentStatus = "paid";
-      priceId = "price_wrong";
+      priceId = "price_dev";
       await webhook("checkout.session.completed", session);
       expect(pendingCount()).toEqual({ count: 2 });
-      priceId = "price_test_900";
+      priceId = "price_team_dev";
+      unitAmount = 1200;
+      await webhook("checkout.session.completed", session);
+      expect(pendingCount()).toEqual({ count: 2 });
+      unitAmount = 3200;
       expect((await webhook("checkout.session.completed", session)).status).toBe(200);
       expect(pendingCount()).toEqual({ count: 0 });
       // A return from Checkout and a duplicate delivery must not re-run fulfillment.
@@ -1345,15 +1485,32 @@ describe("control API auth & routes", () => {
         deps,
       );
       const workspace = (await dashboard.json()) as {
-        teams: { slug: string; billableServers: number }[];
+        teams: { slug: string; billableServers: number; monthlyUsd: number }[];
       };
-      expect(workspace.teams.find((t) => t.slug === team.slug)?.billableServers).toBe(2);
+      expect(workspace.teams.find((t) => t.slug === team.slug)).toMatchObject({
+        billableServers: 2,
+        monthlyUsd: 64,
+      });
 
       await webhook("customer.subscription.deleted", { id: "sub_old", customer: "cus_test_1" });
       expect(
         sqlite.query("SELECT subscription_status FROM organizations WHERE id = ?").get(team.id),
       ).toEqual({ subscription_status: "active" });
+      for (const handle of ["box-one", "free"]) {
+        sqlite
+          .query(`INSERT INTO instances
+          (id, org_id, owner_email, handle, display_name, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+          VALUES (?, ?, 'owner@acme.example', ?, ?, ?, 'https://sprite.test', 'https://workspace.test', 'running', 'now', 'now')`)
+          .run(handle, team.id, handle, handle, handle);
+      }
       await webhook("customer.subscription.deleted", { id: "sub_test_1", customer: "cus_test_1" });
+      await webhook("invoice.paid", {
+        id: "in_earlier",
+        customer: "cus_test_1",
+        subscription: "sub_test_1",
+      });
+      expect(store.has("route:free")).toBe(false);
+      expect(store.get("route:box-one")).toContain('"status":"suspended"');
       await webhook("checkout.session.completed", session);
       expect(
         sqlite.query("SELECT subscription_status FROM organizations WHERE id = ?").get(team.id),
@@ -1518,5 +1675,155 @@ describe("control API auth & routes", () => {
     };
     expect(memberFail.emailed).toBe(false);
     expect(memberFail.emailError).toContain("Simulated Cloudflare Email error");
+  });
+
+  test("serializes subscription changes and keeps failed setups removable through Stripe retries", async () => {
+    const { sqlite, d1 } = billingDatabase();
+    const deps = {
+      kv: { get: async () => null, delete: async () => undefined } as unknown as cf.KVNamespace,
+      db: d1,
+      stage: "test",
+      baseDomain: "turbostart.dev",
+      adminToken: "test",
+      stripeApiKey: "rk_test_example",
+      stripePrices,
+      sprites2ApiToken: "test",
+    };
+    const email = "billing@example.invalid";
+    const { code } = await createLoginCodeRecord(d1, email);
+    let cookie = "";
+    const request = (path: string, body?: object) =>
+      handleControlRequest(
+        new Request("https://api.turbostart.dev/api/" + path, {
+          method: body ? "POST" : "DELETE",
+          headers: { cookie, origin: "https://turbostart.dev", "content-type": "application/json" },
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+        deps,
+      );
+    const login = await request("auth/verify-code", { email, code });
+    cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    sqlite.exec(`
+      UPDATE organizations SET subscription_status='active', stripe_subscription_id='sub_mock';
+      INSERT INTO onboarding_sessions
+        (id, access_token, handle, display_name, owner_email, org_slug, machine_tier, status, created_at, updated_at)
+        VALUES ('dev','unused','dev-box','Dev','billing@example.invalid','billing','standard','ready','now','now');
+      INSERT INTO instances
+        (id, org_id, handle, display_name, owner_email, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+        SELECT 'dev',id,'dev-box','Dev',owner_email,'fly-sprite-v2','standard','sprite-dev','unused','unused','running','now','now' FROM organizations;
+    `);
+
+    const originalFetch = globalThis.fetch;
+    const started = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const updates: Record<string, string>[] = [];
+    let power = false;
+    let stripeStatus = "past_due";
+    let billingDown = false;
+    let removedSprites = 0;
+    let providerDown = false;
+    let cancellations = 0;
+    globalThis.fetch = (async (url, init) => {
+      if (String(url).startsWith("https://api.sprites.dev/")) {
+        if (init?.method === "DELETE") {
+          if (providerDown) return new Response("Removal unavailable", { status: 503 });
+          removedSprites++;
+          return Response.json({});
+        }
+        return new Response("Provisioning unavailable", { status: 503 });
+      }
+      if (billingDown) return new Response("Stripe unavailable", { status: 503 });
+      if (init?.method === "DELETE") {
+        cancellations++;
+        return Response.json({ status: "canceled" });
+      }
+      if (init?.method === "POST" && init.body instanceof URLSearchParams) {
+        updates.push(Object.fromEntries(init.body));
+        started.resolve();
+        await proceed.promise;
+        power = !init.body.has("items[0][deleted]");
+        // Stripe applied the change, but its HTTP response was lost.
+        throw new Error("Connection closed");
+      }
+      return Response.json({
+        status: stripeStatus,
+        items: {
+          data: [
+            { id: "si_dev", price: { id: "price_dev" }, quantity: 1 },
+            ...(power ? [{ id: "si_power", price: { id: "price_power" }, quantity: 1 }] : []),
+          ],
+        },
+      });
+    }) as typeof fetch;
+    const add = (handle: string) =>
+      request("teams/billing/servers", { handle, machineTier: "pro", confirmProration: true });
+    const rows = () =>
+      sqlite.query("SELECT handle, status FROM onboarding_sessions ORDER BY handle").all();
+    try {
+      expect((await add("power-box")).status).toBe(502);
+      expect(rows()).toHaveLength(1);
+      stripeStatus = "active";
+      const first = add("power-box");
+      await started.promise;
+      expect((await add("second-power")).status).toBe(409);
+      expect((await request("servers/dev-box")).status).toBe(409);
+      proceed.resolve();
+      expect((await first).status).toBe(201);
+      expect(rows()).toEqual([
+        { handle: "dev-box", status: "ready" },
+        { handle: "power-box", status: "failed" },
+      ]);
+      expect(updates).toEqual([
+        {
+          proration_behavior: "create_prorations",
+          "items[0][price]": "price_power",
+          "items[0][quantity]": "1",
+        },
+      ]);
+
+      billingDown = true;
+      expect((await request("servers/power-box")).status).toBe(502);
+      expect((await request("servers/dev-box")).status).toBe(502);
+      expect(rows()).toHaveLength(2);
+      expect(removedSprites).toBe(0);
+
+      billingDown = false;
+      expect((await request("servers/power-box")).status).toBe(200);
+      expect(updates[1]).toEqual({
+        proration_behavior: "create_prorations",
+        "items[0][id]": "si_power",
+        "items[0][deleted]": "true",
+      });
+      expect(rows()).toEqual([{ handle: "dev-box", status: "ready" }]);
+      providerDown = true;
+      expect((await request("servers/dev-box")).status).toBe(502);
+      expect(rows()).toEqual([{ handle: "dev-box", status: "deleting" }]);
+      const dashboard = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard", { headers: { cookie } }),
+        deps,
+      );
+      expect(await dashboard.json()).toMatchObject({
+        teams: [
+          {
+            billableServers: 0,
+            monthlyUsd: 0,
+            servers: [{ deletionPending: true, status: "error" }],
+          },
+        ],
+      });
+      expect((await request("servers/dev-box/actions", { action: "pair" })).status).toBe(404);
+      providerDown = false;
+      expect((await request("servers/dev-box")).status).toBe(200);
+      expect(cancellations).toBe(1);
+      expect(removedSprites).toBe(1);
+      expect(rows()).toHaveLength(0);
+      expect(sqlite.query("SELECT stripe_subscription_id FROM organizations").get()).toEqual({
+        stripe_subscription_id: null,
+      });
+      expect(sqlite.query("SELECT * FROM billing_locks").all()).toHaveLength(0);
+    } finally {
+      proceed.resolve();
+      globalThis.fetch = originalFetch;
+    }
   });
 });

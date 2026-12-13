@@ -720,41 +720,68 @@ main:has(.hero, .login) {
   max-width: 36ch;
 }
 .pricing {
-  background:
-    radial-gradient(ellipse at bottom left, var(--surface-hover), transparent 60%),
-    var(--surface-elevated);
-  box-shadow: 0 0 0 1px var(--border-subtle);
-  border: none;
+  margin-bottom: 16px;
+  text-align: center;
+}
+.pricing > p {
+  margin: 14px auto 0;
+  text-wrap: pretty;
+}
+.machine-grid {
   display: grid;
-  grid-template-columns: 1.25fr minmax(0, 1fr);
-  align-items: center;
-  gap: 40px;
-  padding: 64px clamp(36px, 7vw, 100px);
-  border-radius: 14px;
-  margin-block: 12px 90px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 40px auto 22px;
+  text-align: left;
+}
+.machine-grid article {
+  display: flex;
+  flex-direction: column;
+  padding: clamp(20px, 2.4vw, 32px);
+  border-radius: 18px;
+  background: var(--surface-elevated);
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+.machine-grid article:first-child {
+  background:
+    linear-gradient(145deg, color-mix(in srgb, var(--accent) 9%, transparent), transparent 68%),
+    var(--surface-elevated);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 43%, transparent);
+}
+.machine-grid h3 {
+  font-size: 21px;
+  font-weight: 590;
+  letter-spacing: -0.035em;
 }
 .price {
   display: flex;
   align-items: baseline;
-  gap: 12px;
-  margin: 22px 0 10px;
-  color: var(--ink-muted);
+  gap: 10px;
+  margin: 16px 0;
+  color: var(--ink-secondary);
+  font-size: 14px;
 }
 .price span {
-  font-size: 72px;
+  font-size: clamp(44px, 4.25vw, 58px);
   line-height: 1.1;
   letter-spacing: -0.065em;
   color: var(--ink-primary);
+  font-weight: 510;
+}
+.machine-grid p {
+  margin-bottom: 24px;
+  text-wrap: pretty;
+}
+.machine-specs {
+  margin-top: auto;
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 18px;
+  font-size: 14px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
-.pricing ul {
-  display: grid;
-  gap: 12px;
-}
-.pricing li {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.pricing .pricing-note {
+  font-size: 13px;
 }
 @media (max-width: 980px) {
   .hero h1 {
@@ -779,8 +806,8 @@ main:has(.hero, .login) {
     margin-left: 6%;
     margin-right: 19%;
   }
-  .pricing {
-    padding: 45px;
+  .machine-grid {
+    gap: 12px;
   }
 }
 @media (max-width: 830px) {
@@ -814,9 +841,11 @@ main:has(.hero, .login) {
   .step-host svg {
     display: none;
   }
-  .pricing {
-    grid-template-columns: 1fr 1fr;
-    padding: 28px;
+  .machine-grid {
+    grid-template-columns: 1fr;
+    max-width: 510px;
+    margin-top: 28px;
+    gap: 16px;
   }
 }
 @media (max-width: 720px) {
@@ -868,8 +897,7 @@ main:has(.hero, .login) {
     max-width: 510px;
   }
   .steps,
-  .features,
-  .pricing {
+  .features {
     grid-template-columns: minmax(0, 1fr);
     margin-top: 32px;
   }
@@ -891,12 +919,7 @@ main:has(.hero, .login) {
     margin-top: 0;
   }
   .pricing {
-    padding: 28px 22px;
-    margin-bottom: 52px;
-    gap: 24px;
-  }
-  .price span {
-    font-size: 56px;
+    text-align: left;
   }
   .devices {
     padding-bottom: 0;

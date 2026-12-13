@@ -1,9 +1,34 @@
-/**
- * Stripe seat-quantity proration helper for per-server ($9/mo) team subscriptions.
- * Spinning up a server increments subscription quantity with `create_prorations`;
- * spinning down a server decrements quantity (or cancels with `prorate=true` at 0)
- * so unused time in the current billing period is credited back to the Stripe account.
- */
+import type * as cf from "@cloudflare/workers-types";
+
+// A D1 batch cannot span Stripe requests. Claim the workspace and recheck the
+// subscription snapshot in the same statement, then release before provisioning.
+export async function acquireBillingLock(
+  db: cf.D1Database,
+  team: {
+    readonly id: string;
+    readonly stripe_subscription_id: string | null;
+    readonly subscription_status: string;
+  },
+) {
+  const token = crypto.randomUUID();
+  const claimed = await db
+    .prepare(
+      `INSERT INTO billing_locks (org_id, token, expires_at)
+     SELECT id, ?, unixepoch() + 120 FROM organizations
+     WHERE id = ? AND stripe_subscription_id IS ? AND subscription_status = ?
+     ON CONFLICT(org_id) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at
+     WHERE billing_locks.expires_at <= unixepoch()`,
+    )
+    .bind(token, team.id, team.stripe_subscription_id, team.subscription_status)
+    .run();
+  if (!claimed.meta.changes) return null;
+  return () =>
+    db
+      .prepare("DELETE FROM billing_locks WHERE org_id = ? AND token = ?")
+      .bind(team.id, token)
+      .run();
+}
+
 export interface StripeProrationResult {
   readonly action: "incremented" | "decremented" | "canceled" | "skipped";
   readonly quantity: number;
@@ -14,8 +39,10 @@ export async function syncTeamStripeQuantity(input: {
   readonly stripeApiKey?: string;
   readonly stripeSubscriptionId: string | null;
   readonly nextQuantity: number;
+  readonly requireActive?: boolean;
+  readonly line?: { readonly priceId: string | undefined; readonly quantity: number };
 }): Promise<StripeProrationResult> {
-  if (!input.stripeApiKey || !input.stripeSubscriptionId) {
+  if (!input.stripeSubscriptionId) {
     return {
       action: "skipped",
       quantity: input.nextQuantity,
@@ -23,71 +50,87 @@ export async function syncTeamStripeQuantity(input: {
     };
   }
 
+  if (!input.stripeApiKey) throw new Error("Stripe is not configured.");
+  const url = `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(input.stripeSubscriptionId)}`;
   const headers = {
     authorization: `Bearer ${input.stripeApiKey}`,
     "content-type": "application/x-www-form-urlencoded",
   };
 
+  const readSubscription = async () => {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`Stripe subscription lookup failed (${res.status}).`);
+    const subscription = (await res.json()) as {
+      readonly status: string;
+      readonly items: {
+        readonly data: ReadonlyArray<{
+          readonly id: string;
+          readonly quantity: number;
+          readonly price: { readonly id: string };
+        }>;
+      };
+    };
+    if (input.requireActive && !["active", "trialing"].includes(subscription.status)) {
+      throw new Error("The subscription is not active.");
+    }
+    return subscription;
+  };
+
   if (input.nextQuantity <= 0) {
-    const cancelRes = await fetch(
-      `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(input.stripeSubscriptionId)}?prorate=true`,
-      { method: "DELETE", headers: { authorization: headers.authorization } },
-    );
-    if (!cancelRes.ok) {
-      const text = await cancelRes.text().catch(() => "");
-      throw new Error(`Stripe prorated cancel failed (${cancelRes.status}): ${text.slice(0, 180)}`);
+    const cancel = await fetch(url + "?prorate=true", {
+      method: "DELETE",
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    }).catch(() => null);
+    // A previous request may have succeeded even if its response was lost.
+    if (!cancel?.ok && (await readSubscription()).status !== "canceled") {
+      throw new Error("Stripe did not confirm cancellation.");
     }
     return {
       action: "canceled",
       quantity: 0,
-      detail: "Canceled subscription and credited unused time to your Stripe account.",
+      detail: "Canceled the subscription with proration for unused time.",
     };
   }
 
-  const getRes = await fetch(
-    `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(input.stripeSubscriptionId)}`,
-    { headers: { authorization: headers.authorization } },
-  );
-  if (!getRes.ok) {
-    const text = await getRes.text().catch(() => "");
-    throw new Error(`Stripe subscription lookup failed (${getRes.status}): ${text.slice(0, 180)}`);
-  }
-  const sub = (await getRes.json()) as {
-    readonly items?: {
-      readonly data?: ReadonlyArray<{ readonly id: string; readonly quantity?: number }>;
+  const line = input.line;
+  if (!line?.priceId) throw new Error("Missing price for this server size.");
+  const sub = await readSubscription();
+  const item = sub.items.data.find((row) => row.price.id === line.priceId);
+  if ((item?.quantity ?? 0) === line.quantity) {
+    return {
+      action: "skipped",
+      quantity: input.nextQuantity,
+      detail: "The server count has not changed.",
     };
-  };
-  const item = sub.items?.data?.[0];
-  if (!item) {
-    throw new Error("Stripe subscription has no billable items.");
   }
 
-  const prevQty = item.quantity ?? 1;
-  const updateRes = await fetch(
-    `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(input.stripeSubscriptionId)}`,
-    {
-      method: "POST",
-      headers,
-      body: new URLSearchParams({
-        "items[0][id]": item.id,
-        "items[0][quantity]": String(input.nextQuantity),
-        proration_behavior: "create_prorations",
-      }),
-    },
-  );
-  if (!updateRes.ok) {
-    const text = await updateRes.text().catch(() => "");
-    throw new Error(
-      `Stripe quantity proration failed (${updateRes.status}): ${text.slice(0, 180)}`,
-    );
+  // Only change this size. Stripe leaves the subscription's other items intact.
+  const body = new URLSearchParams({ proration_behavior: "create_prorations" });
+  if (item) body.set("items[0][id]", item.id);
+  else body.set("items[0][price]", line.priceId);
+  if (line.quantity === 0) body.set("items[0][deleted]", "true");
+  else body.set("items[0][quantity]", String(line.quantity));
+  const updateRes = await fetch(url, {
+    method: "POST",
+    headers,
+    body,
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => null);
+  if (!updateRes?.ok) {
+    const latest = await readSubscription();
+    const actual = latest.items.data.find((row) => row.price.id === line.priceId);
+    if ((actual?.quantity ?? 0) !== line.quantity) {
+      throw new Error("Stripe did not confirm the updated quantity.");
+    }
   }
 
-  const incremented = input.nextQuantity > prevQty;
+  const incremented = line.quantity > (item?.quantity ?? 0);
   return {
     action: incremented ? "incremented" : "decremented",
     quantity: input.nextQuantity,
     detail: incremented
       ? `Updated Stripe subscription to ${input.nextQuantity} servers (prorated for the remainder of the month).`
-      : `Reduced Stripe subscription to ${input.nextQuantity} servers and credited remaining time to your Stripe account.`,
+      : `Reduced Stripe subscription to ${input.nextQuantity} servers with proration for unused time.`,
   };
 }

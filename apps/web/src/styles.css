@@ -687,6 +687,46 @@
   border-top: 1px solid var(--border-subtle);
   padding-top: 12px;
 }
+.machine-picker {
+  position: relative;
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 20px;
+  border-radius: 6px;
+}
+.machine-picker strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.machine-picker small {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-secondary);
+}
+.machine-picker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  font-size: 16px;
+  opacity: 0;
+}
+.machine-picker:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.modal-backdrop[data-keyboard] .machine-picker small {
+  display: none;
+}
 .login-panel {
   width: min(100%, 424px);
   margin: auto;

@@ -7,6 +7,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import { MACHINE_TIERS } from "./domain.ts";
 
 export const organizations = sqliteTable(
   "organizations",
@@ -25,7 +26,7 @@ export const organizations = sqliteTable(
       .default("inactive"),
     maxInstances: integer("max_instances"),
     defaultMachineTier: text("default_machine_tier", {
-      enum: ["starter", "standard", "pro"],
+      enum: MACHINE_TIERS,
     })
       .notNull()
       .default("starter"),
@@ -36,6 +37,14 @@ export const organizations = sqliteTable(
   },
   (table) => [index("idx_organizations_stripe_customer").on(table.stripeCustomerId)],
 );
+
+export const billingLocks = sqliteTable("billing_locks", {
+  orgId: text("org_id")
+    .primaryKey()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  token: text("token").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+});
 
 export const members = sqliteTable(
   "members",
@@ -63,7 +72,7 @@ export const instances = sqliteTable(
     displayName: text("display_name").notNull(),
     provider: text("provider").notNull().default("fly-sprite"),
     machineTier: text("machine_tier", {
-      enum: ["starter", "standard", "pro"],
+      enum: MACHINE_TIERS,
     })
       .notNull()
       .default("starter"),
@@ -132,6 +141,7 @@ export const onboardingSessions = sqliteTable(
     ownerEmail: text("owner_email").notNull(),
     orgSlug: text("org_slug").notNull(),
     plan: text("plan").notNull().default("personal"),
+    machineTier: text("machine_tier", { enum: MACHINE_TIERS }).notNull().default("starter"),
     promoCode: text("promo_code"),
     stripeSessionId: text("stripe_session_id"),
     status: text("status", {
@@ -142,6 +152,7 @@ export const onboardingSessions = sqliteTable(
         "starting_t3",
         "ready",
         "failed",
+        "deleting",
       ],
     }).notNull(),
     spriteName: text("sprite_name"),

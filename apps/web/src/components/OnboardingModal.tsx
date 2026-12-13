@@ -1,4 +1,9 @@
-import { validateHandle } from "@turbostart/core";
+import {
+  MACHINE_TIER_SPECS,
+  type MachineTier,
+  monthlyPriceUsd,
+  validateHandle,
+} from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -13,8 +18,8 @@ import {
   verifyEmailLoginCode,
 } from "../api.ts";
 import { readEmailCode } from "../keyboard.ts";
-import { HOSTING_FIT } from "../plan.ts";
 import { ArrowRightIcon, CloseIcon, GlobeIcon } from "./Icons.tsx";
+import { MachinePicker } from "./MachinePicker.tsx";
 
 interface OnboardingModalProps {
   readonly open: boolean;
@@ -26,6 +31,8 @@ interface OnboardingModalProps {
   readonly onSignedIn: (account: AccountInfo) => void;
   readonly initialHandle: string;
   readonly initialInvite?: boolean;
+  readonly tier: MachineTier;
+  readonly onTierChange: (tier: MachineTier) => void;
   readonly onClose: () => void;
   readonly onCompProvisionStarted: (input: { readonly id: string; readonly token: string }) => void;
 }
@@ -43,6 +50,8 @@ export function OnboardingModal({
   onRetry,
   initialHandle,
   initialInvite = false,
+  tier,
+  onTierChange,
   onClose,
   onCompProvisionStarted,
 }: OnboardingModalProps) {
@@ -194,9 +203,9 @@ export function OnboardingModal({
       : verifying
         ? `Enter the ${resent ? "new " : ""}6-digit code we sent to ${normalizedEmail}.`
         : waitingList
-          ? "We’ll email you when $9/month agent hosting opens. No payment today."
+          ? `We’ll email you when ${MACHINE_TIER_SPECS[tier].label} hosting opens at $${monthlyPriceUsd(tier)}/month. No payment today.`
           : showPromoField
-            ? "Enter the code you received to set up your private server."
+            ? "Your invite covers an Agent server with 4 vCPUs and 4 GB of RAM."
             : signedIn
               ? "Review your workspace, then subscribe on Stripe."
               : "Verify your email, then subscribe on Stripe.";
@@ -275,6 +284,7 @@ export function OnboardingModal({
         handle,
         email: normalizedEmail,
         promoCode: redeeming ? promoCode.trim() : undefined,
+        machineTier: redeeming ? "starter" : tier,
       });
       if (result.mode === "verify") {
         setSignInEmail(normalizedEmail);
@@ -548,10 +558,7 @@ export function OnboardingModal({
             {!showPromoField && (
               <div className={checkoutEnabled ? "order-summary" : undefined}>
                 {checkoutEnabled && (
-                  <div className="flex w-full items-baseline justify-between gap-2 text-sm font-medium">
-                    <span>Private T3 Code server</span>
-                    <span className="whitespace-nowrap">$9 / month</span>
-                  </div>
+                  <MachinePicker tier={tier} onChange={onTierChange} disabled={submitting} />
                 )}
                 {verifying ? (
                   <p className="order-context font-mono text-[13px] wrap-anywhere text-[var(--ink-secondary)]">
@@ -559,12 +566,12 @@ export function OnboardingModal({
                   </p>
                 ) : (
                   <p className="order-context text-[13px] leading-normal text-[var(--ink-secondary)]">
-                    {HOSTING_FIT}
+                    {MACHINE_TIER_SPECS[tier].description} Sleeps when idle.
                   </p>
                 )}
                 {checkoutEnabled && (
                   <p className="text-xs leading-normal text-[var(--ink-secondary)]">
-                    Renews monthly. Cancel in Billing. AI usage is separate. Taxes appear at
+                    Renews monthly. Cancel in Billing. AI usage is separate. Review the total at
                     checkout.
                   </p>
                 )}

@@ -1,4 +1,12 @@
-import { OFFICIAL_MOBILE_APPS, normalizeHandle, validateHandle } from "@turbostart/core";
+import {
+  OFFICIAL_MOBILE_APPS,
+  MACHINE_TIERS,
+  MACHINE_TIER_SPECS,
+  type MachineTier,
+  monthlyPriceUsd,
+  normalizeHandle,
+  validateHandle,
+} from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
@@ -16,7 +24,6 @@ import {
   ActivityIcon,
   ArrowRightIcon,
   ArrowUpRightIcon,
-  CheckIcon,
   GlobeIcon,
   QrIcon,
   PhoneIcon,
@@ -82,6 +89,10 @@ export function App() {
   const [handleTouched, setHandleTouched] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<"unknown" | "online" | "offline">("unknown");
   const [checkoutEnabled, setCheckoutEnabled] = useState<boolean | null>(null);
+  const [tier, setTier] = useState<MachineTier>(() => {
+    const value = new URLSearchParams(window.location.search).get("tier");
+    return MACHINE_TIERS.find((size) => size === value) ?? "starter";
+  });
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
     readonly instant: boolean;
@@ -542,8 +553,8 @@ export function App() {
                   ) : (
                     <>
                       {collectingEmails
-                        ? "Coming soon · $9/month per server"
-                        : "$9/month per server · Cancel anytime"}
+                        ? `Coming soon · From $${monthlyPriceUsd("starter")}/month`
+                        : `From $${monthlyPriceUsd("starter")}/month per server · Cancel anytime`}
                       <span aria-hidden="true">·</span>AI usage separate
                     </>
                   )}
@@ -676,52 +687,49 @@ export function App() {
               </div>
             </section>
 
-            <section id="pricing" className="pricing">
-              <div>
-                <h2>Agent hosting</h2>
-                <div className="price">
-                  <span>$9</span> / month per server
-                </div>
-                <p>
-                  A good fit for MCP connections, reports, and quick code edits. Your server sleeps
-                  when idle. For large builds, CI pipelines, or continuous monitoring, we recommend
-                  a dedicated machine.
-                </p>
-                <p className="mt-3">
-                  Hosting renews monthly. Cancel from your dashboard. Claude, Codex, or Gemini usage
-                  is billed separately by your provider.
-                </p>
+            <section id="pricing" className="pricing" aria-labelledby="pricing-title">
+              <h2 id="pricing-title">
+                Choose your <em>server.</em>
+              </h2>
+              <p>
+                Every size includes private T3 Code hosting, mobile access, snapshots, and MCP
+                support.
+              </p>
+              <div className="machine-grid">
+                {MACHINE_TIERS.map((size) => {
+                  const spec = MACHINE_TIER_SPECS[size];
+                  return (
+                    <article key={size}>
+                      <h3>{spec.label}</h3>
+                      <div className="price">
+                        <span>${monthlyPriceUsd(size)}</span> / month
+                      </div>
+                      <p>{spec.description}</p>
+                      <div className="machine-specs">
+                        Up to {spec.maxCpus} vCPUs · {spec.maxRamGb} GB RAM
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTier(size);
+                          setModalState({ open: true, instant: false });
+                        }}
+                        className="btn-primary h-11 w-full cursor-pointer px-4 text-sm"
+                      >
+                        <span>
+                          {collectingEmails ? "Notify me about " : "Choose "}
+                          {spec.label}
+                        </span>
+                        <ArrowRightIcon />
+                      </button>
+                    </article>
+                  );
+                })}
               </div>
-              <div>
-                <ul>
-                  {[
-                    "Your own turbostart.dev address",
-                    "T3 Code on mobile and web",
-                    "Support for your MCP tools",
-                    "Private storage and snapshot recovery",
-                    "Team access and centralized billing",
-                  ].map((item) => (
-                    <li key={item}>
-                      <CheckIcon className="size-4 text-[var(--accent)]" />
-                      {item}
-                    </li>
-                  ))}
-                </ul>
-                <button
-                  type="button"
-                  onClick={() => setModalState({ open: true, instant: false })}
-                  className="btn-primary mt-6 h-11 w-full cursor-pointer px-4 text-sm"
-                >
-                  <span className="truncate">
-                    {collectingEmails
-                      ? "Notify me at launch"
-                      : typedHandle
-                        ? `Start ${typedHandle}.turbostart.dev`
-                        : "Get started for $9/month"}
-                  </span>
-                  <ArrowRightIcon />
-                </button>
-              </div>
+              <p className="pricing-note">
+                Prices are per server. Servers sleep when idle and wake on demand. Bring your own AI
+                account. Cancel anytime in Billing.
+              </p>
             </section>
           </>
         )}
@@ -803,6 +811,8 @@ export function App() {
         open={modalState.open}
         instant={modalState.instant}
         initialInvite={modalState.invite}
+        tier={tier}
+        onTierChange={setTier}
         checkoutEnabled={checkoutEnabled}
         initialHandle={typedHandle}
         onClose={closeModal}

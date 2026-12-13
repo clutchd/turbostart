@@ -42,7 +42,7 @@ Usage:
   bun run turbostart teardown    --handle <slug>
   bun run turbostart deprovision --handle <slug> [--stage prod]
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
-  bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--stage prod]
+  bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--note TEXT] [--stage prod] [--dry-run]
   bun run turbostart bench       [--stage prod] [--max-ms 10000] [--keep]
   bun run turbostart funnel      [--stage prod]
   bun run turbostart auth        code --email <addr> [--stage prod]
@@ -137,6 +137,10 @@ async function main() {
   if (command === "promo") {
     const sub = positionals[0] ?? "list";
     if (sub === "list") {
+      if (values["dry-run"]) {
+        console.log("Dry run: no invite codes read.");
+        return;
+      }
       console.log(JSON.stringify(await listPromoCodes(values.stage), null, 2));
       return;
     }
@@ -145,16 +149,13 @@ async function main() {
         console.error("promo create requires --code <CODE>");
         process.exit(1);
       }
-      const percentOff = Number.parseInt(values["percent-off"] ?? "100", 10);
-      const maxRedemptions = values["max-redemptions"]
-        ? Number.parseInt(values["max-redemptions"], 10)
-        : 1;
       const saved = await createPromoCode({
         stage: values.stage,
         code: values.code,
-        percentOff,
-        maxRedemptions,
+        percentOff: Number(values["percent-off"] ?? "100"),
+        maxRedemptions: Number(values["max-redemptions"] ?? "1"),
         note: values.note ?? null,
+        dryRun: values["dry-run"],
       });
       console.log(JSON.stringify(saved, null, 2));
       return;

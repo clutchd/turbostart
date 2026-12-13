@@ -1,4 +1,4 @@
-import { RESERVED_HANDLES, normalizeHandle } from "@turbostart/core";
+import { RESERVED_HANDLES, monthlyPriceUsd, normalizeHandle } from "@turbostart/core";
 
 export type HostClassification =
   | { readonly kind: "control" }
@@ -213,7 +213,7 @@ const buildDemoHeadSnippet = (baseDomain: string): string => {
         bar.textContent = "Read-only demo";
         var link = document.createElement("a");
         link.href = ${JSON.stringify(`https://${baseDomain}/?start=1`)};
-        link.textContent = "Host yours for $9/mo →";
+        link.textContent = "Host yours from $${monthlyPriceUsd("starter")}/mo →";
         bar.append(link);
         root.before(bar);
       });

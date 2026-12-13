@@ -3,6 +3,8 @@ import {
   HealthEventInput,
   MachineTier,
   OrganizationKind,
+  MACHINE_TIER_SPECS,
+  monthlyPriceUsd,
   SubscriptionStatus,
   TenantRouteRecord,
   canOrgProvisionAnotherInstance,
@@ -27,6 +29,7 @@ import {
 } from "./dashboard-api.ts";
 import {
   type OnboardingSessionRow,
+  SetupBusyError,
   ensureGoldenSprites2Checkpoint,
   runFullProvisioning,
   runOnboardingAction,
@@ -43,8 +46,7 @@ export interface ControlPlaneDeps {
   readonly stripeWebhookSecret?: string;
   readonly stripeApiKey?: string;
   readonly testEmails?: readonly string[];
-  readonly stripePriceId?: string;
-  readonly stripeTeamPriceId?: string;
+  readonly stripePrices?: DashboardDeps["stripePrices"];
   readonly stripePortalConfigId?: string;
   readonly flyApiToken?: string;
   readonly sprites2ApiToken?: string;
@@ -102,6 +104,7 @@ const PublicSignupPayload = Schema.Struct({
   email: Schema.String,
   displayName: Schema.optional(Schema.String),
   plan: Schema.optional(Schema.Literals(["personal", "business"])),
+  machineTier: Schema.optional(MachineTier),
   promoCode: Schema.optional(Schema.String),
 });
 
@@ -312,7 +315,10 @@ const syncOrgRouteStatus = async (
   const entitled = isSubscriptionEntitled(status);
   const rows = await deps.db
     .prepare(
-      "SELECT handle, sprite_name, sprite_url FROM instances WHERE org_id = ? AND status != 'deleted'",
+      `SELECT i.handle, i.sprite_name, i.sprite_url FROM instances i
+       WHERE i.org_id = ? AND i.status != 'deleted'
+         AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.handle = i.handle
+                         AND (s.promo_code IS NOT NULL OR s.status = 'deleting'))`,
     )
     .bind(orgId)
     .all<{ handle: string; sprite_name: string; sprite_url: string }>();
@@ -544,13 +550,25 @@ export const handleControlRequest = async (
 
     // Path A: 100%-off comp / founder invite code stored in D1.
     if (rawPromo.length > 0) {
+      if (parsed.value.machineTier && parsed.value.machineTier !== "starter") {
+        return json({ error: "Invite codes cover the Agent size." }, 400, true);
+      }
       const reserved = await deps.db
-        .prepare(
-          "SELECT id FROM onboarding_sessions WHERE handle = ? UNION ALL SELECT id FROM organizations WHERE slug = ?",
-        )
-        .bind(handleCheck.handle, handleCheck.handle)
+        .prepare("SELECT id FROM onboarding_sessions WHERE handle = ?")
+        .bind(handleCheck.handle)
         .first();
       if (reserved) return json({ error: "This address is already in use." }, 409, true);
+      // Workspace slugs and public server addresses have separate owners.
+      const owned =
+        authedAccount?.email === email
+          ? await deps.db
+              .prepare(
+                "SELECT slug FROM organizations WHERE owner_email = ? AND kind = ? ORDER BY created_at LIMIT 1",
+              )
+              .bind(email, plan)
+              .first<{ slug: string }>()
+          : null;
+      const orgSlug = owned?.slug ?? `invite-${randomHex(10)}`;
       const promo = await deps.db
         .prepare("SELECT * FROM promo_codes WHERE code = ?")
         .bind(rawPromo)
@@ -576,37 +594,49 @@ export const handleControlRequest = async (
         );
       }
 
-      const claim = await deps.db
-        .prepare(
-          `UPDATE promo_codes
-           SET redeemed_count = redeemed_count + 1
-           WHERE code = ? AND (max_redemptions IS NULL OR redeemed_count < max_redemptions)`,
-        )
-        .bind(promo.code)
-        .run();
-      if ((claim.meta?.changes ?? 0) === 0) {
-        return json({ error: "That invite code has already been used." }, 400, true);
+      // D1 commits both statements together. Only a newly reserved address spends a use.
+      try {
+        const [claim] = await deps.db.batch([
+          deps.db
+            .prepare(
+              `INSERT INTO onboarding_sessions
+                (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
+               SELECT ?, ?, ?, ?, ?, ?, ?, code, 'creating_sprite', ?, ?
+               FROM promo_codes
+               WHERE code = ? AND percent_off = 100
+                 AND (max_redemptions IS NULL OR redeemed_count < max_redemptions)`,
+            )
+            .bind(
+              onboardingId,
+              accessToken,
+              handleCheck.handle,
+              displayName,
+              email,
+              orgSlug,
+              plan,
+              now,
+              now,
+              promo.code,
+            ),
+          deps.db
+            .prepare(
+              `UPDATE promo_codes SET redeemed_count = redeemed_count + 1
+               WHERE code = ? AND EXISTS (SELECT 1 FROM onboarding_sessions WHERE id = ?)`,
+            )
+            .bind(promo.code, onboardingId),
+        ]);
+        if (!claim?.meta.changes) {
+          return json({ error: "That invite code has already been used." }, 400, true);
+        }
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes("UNIQUE constraint failed: onboarding_sessions.handle")
+        ) {
+          return json({ error: "This address is already in use." }, 409, true);
+        }
+        throw error;
       }
-
-      await deps.db
-        .prepare(
-          `INSERT INTO onboarding_sessions
-            (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'creating_sprite', ?, ?)`,
-        )
-        .bind(
-          onboardingId,
-          accessToken,
-          handleCheck.handle,
-          displayName,
-          email,
-          handleCheck.handle,
-          plan,
-          promo.code,
-          now,
-          now,
-        )
-        .run();
 
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(onboardingId)}&token=${encodeURIComponent(accessToken)}`;
       if (deps.scheduleBackground && (deps.sprites2ApiToken || deps.flyApiToken)) {
@@ -648,6 +678,7 @@ export const handleControlRequest = async (
       personal,
       [{ handle: handleCheck.handle, displayName, ownerEmail: email }],
       true,
+      parsed.value.machineTier,
     );
     return json(result.body, result.status, true);
   }
@@ -661,7 +692,11 @@ export const handleControlRequest = async (
       .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
       .bind(id)
       .first<OnboardingSessionRow>();
-    if (!session || !constantTimeEqual(session.access_token, token)) {
+    if (
+      !session ||
+      session.status === "deleting" ||
+      !constantTimeEqual(session.access_token, token)
+    ) {
       return json({ error: "Onboarding session not found." }, 404, true);
     }
 
@@ -686,18 +721,10 @@ export const handleControlRequest = async (
     }
 
     if (shouldKickoff && (deps.sprites2ApiToken || deps.flyApiToken)) {
-      const onboardingDeps = {
-        kv: deps.kv,
-        db: deps.db,
-        baseDomain: deps.baseDomain,
-        flyApiToken: deps.flyApiToken,
-        sprites2ApiToken: deps.sprites2ApiToken,
-        flyOrg: deps.flyOrg ?? "turbostart",
-      };
       if (deps.scheduleBackground) {
-        deps.scheduleBackground(runFullProvisioning(session.id, onboardingDeps));
+        deps.scheduleBackground(runFullProvisioning(session.id, billingDeps));
       } else {
-        session = await runFullProvisioning(session.id, onboardingDeps);
+        session = await runFullProvisioning(session.id, billingDeps);
       }
     }
 
@@ -729,21 +756,18 @@ export const handleControlRequest = async (
       )
       .bind(session.org_slug)
       .first<OrgRow>();
-    if (org?.stripe_subscription_id && !isSubscriptionEntitled(org.subscription_status)) {
+    if (
+      !session.promo_code &&
+      org?.stripe_subscription_id &&
+      !isSubscriptionEntitled(org.subscription_status)
+    ) {
       return json({ error: "Check your subscription in the dashboard." }, 402, true);
     }
     try {
       const result = await runOnboardingAction(
         session,
         parsed.value.action,
-        {
-          kv: deps.kv,
-          db: deps.db,
-          baseDomain: deps.baseDomain,
-          flyApiToken: deps.flyApiToken,
-          sprites2ApiToken: deps.sprites2ApiToken,
-          flyOrg: deps.flyOrg ?? "turbostart",
-        },
+        billingDeps,
         deps.scheduleBackground,
       );
       return json(
@@ -759,7 +783,7 @@ export const handleControlRequest = async (
     } catch (error) {
       return json(
         { ok: false, error: error instanceof Error ? error.message : String(error) },
-        500,
+        error instanceof SetupBusyError ? 409 : 500,
         true,
       );
     }
@@ -852,13 +876,17 @@ export const handleControlRequest = async (
             return json({ error: "Invalid subscription." }, 503);
           status = mapStripeStatus(latest.status);
         }
-        await deps.db
+        // A canceled subscription cannot resume. Ignore any earlier lookup that
+        // finishes after deletion, but allow Stripe to retry a failed KV write.
+        const updated = await deps.db
           .prepare(
-            "UPDATE organizations SET subscription_status = ?, updated_at = ? WHERE id = ? AND stripe_subscription_id = ?",
+            `UPDATE organizations SET subscription_status = ?, updated_at = ?
+             WHERE id = ? AND stripe_subscription_id = ?
+               AND (subscription_status != 'canceled' OR ? = 'canceled')`,
           )
-          .bind(status, new Date().toISOString(), org.id, subId)
+          .bind(status, new Date().toISOString(), org.id, subId, status)
           .run();
-        await syncOrgRouteStatus(deps, org.id, org.slug, status);
+        if (updated.meta.changes) await syncOrgRouteStatus(deps, org.id, org.slug, status);
       }
     }
 
@@ -906,6 +934,12 @@ export const handleControlRequest = async (
       );
     }
 
+    const sizes = await deps.db
+      .prepare(
+        "SELECT i.sprite_name, i.machine_tier FROM instances i JOIN onboarding_sessions s ON s.handle = i.handle JOIN organizations o ON i.org_id = o.id WHERE i.status != 'deleted' AND s.promo_code IS NULL AND o.stripe_subscription_id IS NOT NULL",
+      )
+      .all<{ sprite_name: string; machine_tier: MachineTier }>();
+    const tiers = new Map(sizes.results.map((row) => [row.sprite_name, row.machine_tier]));
     lines.push(
       "# HELP turbostart_sprite_cpu_seconds_mtd Month-to-date CPU seconds per Fly Sprite 2.",
       "# TYPE turbostart_sprite_cpu_seconds_mtd gauge",
@@ -915,14 +949,16 @@ export const handleControlRequest = async (
       "# TYPE turbostart_sprite_storage_gb_avg gauge",
       "# HELP turbostart_sprite_estimated_monthly_usd Estimated month-to-date Fly COGS in USD.",
       "# TYPE turbostart_sprite_estimated_monthly_usd gauge",
-      "# HELP turbostart_sprite_margin_percent_at_9usd Estimated gross margin percent at $9/mo ($8.44 net after Stripe).",
-      "# TYPE turbostart_sprite_margin_percent_at_9usd gauge",
+      "# HELP turbostart_sprite_margin_percent Estimated full-month list margin after US card and Billing fees and month-to-date hosting costs.",
+      "# TYPE turbostart_sprite_margin_percent gauge",
+      "# HELP turbostart_sprite_margin_headroom_usd Remaining hosting budget against the 40% monthly list margin target.",
+      "# TYPE turbostart_sprite_margin_headroom_usd gauge",
     );
 
     let totalEstimatedUsd = 0;
     for (const s of spriteUsage) {
       const spriteLabel = esc(s.spriteName);
-      const marginPct = Math.round(((8.44 - s.estimatedMonthlyUsd) / 8.44) * 1000) / 10;
+      const tier = tiers.get(s.spriteName);
       totalEstimatedUsd += s.estimatedMonthlyUsd;
       lines.push(`turbostart_sprite_cpu_seconds_mtd{sprite="${spriteLabel}"} ${s.cpuSeconds}`);
       lines.push(`turbostart_sprite_ram_gb_hours_mtd{sprite="${spriteLabel}"} ${s.ramGbHours}`);
@@ -930,7 +966,19 @@ export const handleControlRequest = async (
       lines.push(
         `turbostart_sprite_estimated_monthly_usd{sprite="${spriteLabel}"} ${s.estimatedMonthlyUsd}`,
       );
-      lines.push(`turbostart_sprite_margin_percent_at_9usd{sprite="${spriteLabel}"} ${marginPct}`);
+      if (tier) {
+        const cents = MACHINE_TIER_SPECS[tier].monthlyPriceUsdCents;
+        const price = monthlyPriceUsd(tier);
+        const fees = (Math.round(cents * 0.029) + Math.round(cents * 0.007) + 30) / 100;
+        const contribution = price - fees - s.estimatedMonthlyUsd;
+        const labels = `sprite="${spriteLabel}",tier="${tier}"`;
+        lines.push(
+          `turbostart_sprite_margin_percent{${labels}} ${((contribution / price) * 100).toFixed(1)}`,
+        );
+        lines.push(
+          `turbostart_sprite_margin_headroom_usd{${labels}} ${(contribution - price * 0.4).toFixed(2)}`,
+        );
+      }
     }
 
     lines.push(

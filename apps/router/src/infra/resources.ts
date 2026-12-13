@@ -1,7 +1,7 @@
 import * as NodeURL from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Stripe from "@alchemy.run/stripe";
-import { MACHINE_TIER_SPECS } from "@turbostart/core";
+import { MACHINE_TIER_SPECS, type MachineTier } from "@turbostart/core";
 import * as Alchemy from "alchemy";
 import { adopt } from "alchemy/AdoptPolicy";
 import type { Input } from "alchemy/Input";
@@ -132,58 +132,55 @@ export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName:
     return { webRoute, apiRoute };
   });
 
-/** Personal and business hosting share a monthly rate and have separate Stripe tax codes. */
+/** Each server size has the same price for personal and business use, with separate tax codes. */
 export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>) =>
   Effect.gen(function* () {
     const apiKey = yield* Config.option(Config.Redacted("STRIPE_API_KEY"));
     const { production, stage, attachCustomDomains } = yield* StageSettings;
-    if (!attachCustomDomains || Option.isNone(apiKey)) return undefined;
-    const mode = Redacted.value(apiKey.value)
-      .trim()
-      .match(/^[rs]k_(live|test)_\w+$/)?.[1];
-    if (mode !== (production ? "live" : "test")) return undefined;
+    if (!attachCustomDomains) return undefined;
+    const mode = Option.isSome(apiKey)
+      ? Redacted.value(apiKey.value)
+          .trim()
+          .match(/^[rs]k_(live|test)_\w+$/)?.[1]
+      : undefined;
+    if (production && mode !== "live") {
+      return yield* Effect.die(
+        new Error(
+          "Production deploys require a live STRIPE_API_KEY to preserve billing resources.",
+        ),
+      );
+    }
+    if (Option.isNone(apiKey) || (!production && mode !== "test")) return undefined;
 
     const suffix = production ? "" : ` (${stage})`;
 
-    const product = yield* Stripe.Product("StarterProduct", {
-      name: `turbostart Hosted T3 Code${suffix}`,
-      description:
-        "Unofficial managed cloud hosting for official T3 Code on Fly.io Sprites by Clutchd, LLC.",
-      unitLabel: "server",
-      taxCode: "txcd_10010001", // Personal infrastructure hosting
-      statementDescriptor: "turbostart.dev",
-      metadata: {
-        tier: "starter",
-        provider: "fly-sprite",
-      },
-    });
+    const createPlan = (tier: MachineTier, id: string, team: boolean) =>
+      Effect.gen(function* () {
+        const spec = MACHINE_TIER_SPECS[tier];
+        const product = yield* Stripe.Product(id + "Product", {
+          name: `TurboStart ${spec.label}${team ? " for teams" : ""}${suffix}`,
+          description: `Managed T3 Code hosting · Up to ${spec.maxCpus} vCPUs and ${spec.maxRamGb} GB RAM per server. AI usage is separate.`,
+          unitLabel: "server",
+          taxCode: team ? "txcd_10101000" : "txcd_10010001",
+          statementDescriptor: "turbostart.dev",
+          metadata: { tier, provider: "fly-sprite" },
+        });
+        const price = yield* Stripe.Price(`${id}MonthlyPrice${spec.monthlyPriceUsdCents}`, {
+          product,
+          currency: "usd",
+          unitAmount: spec.monthlyPriceUsdCents,
+          recurring: { interval: "month", usageType: "licensed" },
+          metadata: { tier },
+        });
+        return { productId: product.id, priceId: price.id };
+      });
 
-    const monthlyPrice = yield* Stripe.Price("StarterMonthlyPrice", {
-      product,
-      currency: "usd",
-      unitAmount: MACHINE_TIER_SPECS.starter.monthlyPriceUsdCents,
-      recurring: {
-        interval: "month",
-        usageType: "licensed",
-      },
-      metadata: {
-        tier: "starter",
-      },
-    });
-
-    const teamProduct = yield* Stripe.Product("TeamProduct", {
-      name: `turbostart Hosted T3 Code for teams${suffix}`,
-      description: "Private T3 Code hosting for your team. Each server is billed monthly.",
-      unitLabel: "server",
-      taxCode: "txcd_10101000", // Business infrastructure hosting
-      statementDescriptor: "turbostart.dev",
-    });
-    const teamPrice = yield* Stripe.Price("TeamMonthlyPrice", {
-      product: teamProduct,
-      currency: "usd",
-      unitAmount: MACHINE_TIER_SPECS.starter.monthlyPriceUsdCents,
-      recurring: { interval: "month", usageType: "licensed" },
-    });
+    const starter = yield* createPlan("starter", "Starter", false);
+    const teamStarter = yield* createPlan("starter", "Team", true);
+    const developer = yield* createPlan("standard", "Developer", false);
+    const teamDeveloper = yield* createPlan("standard", "TeamDeveloper", true);
+    const power = yield* createPlan("pro", "Power", false);
+    const teamPower = yield* createPlan("pro", "TeamPower", true);
 
     const portal = yield* Stripe.BillingPortalConfiguration("BillingPortal", {
       name: `turbostart${suffix}`,
@@ -211,9 +208,13 @@ export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>)
 
     return {
       apiKey: apiKey.value,
-      productId: product.id,
-      monthlyPriceId: monthlyPrice.id,
-      teamPriceId: teamPrice.id,
+      productId: starter.productId,
+      monthlyPriceId: starter.priceId,
+      teamPriceId: teamStarter.priceId,
+      developerPriceId: developer.priceId,
+      teamDeveloperPriceId: teamDeveloper.priceId,
+      powerPriceId: power.priceId,
+      teamPowerPriceId: teamPower.priceId,
       portalId: portal.id,
       webhookId: webhook.id,
       webhookSecret: webhook.secret,

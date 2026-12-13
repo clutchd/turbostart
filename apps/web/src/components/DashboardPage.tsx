@@ -1,4 +1,10 @@
-import { normalizeHandle, validateHandle } from "@turbostart/core";
+import {
+  MACHINE_TIER_SPECS,
+  type MachineTier,
+  monthlyPriceUsd,
+  normalizeHandle,
+  validateHandle,
+} from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DashboardMember,
@@ -25,7 +31,6 @@ import {
   writeCachedDashboard,
 } from "../api.ts";
 import { isEditableTarget } from "../keyboard.ts";
-import { HOSTING_FIT } from "../plan.ts";
 import {
   ActivityIcon,
   ArrowUpRightIcon,
@@ -50,6 +55,7 @@ import {
   TrashIcon,
   UsersIcon,
 } from "./Icons.tsx";
+import { MachinePicker } from "./MachinePicker.tsx";
 import { PairingPanel } from "./PairingPanel.tsx";
 
 interface DashboardPageProps {
@@ -226,6 +232,7 @@ export function DashboardPage({
   const [serverDrafts, setServerDrafts] = useState<ReadonlyArray<ServerDraftRow>>(() => [
     makeDraftRow(),
   ]);
+  const [newTier, setNewTier] = useState<MachineTier>("starter");
   const [newPromo, setNewPromo] = useState("");
   const [showNewPromo, setShowNewPromo] = useState(false);
   const [serverCreateBusy, setServerCreateBusy] = useState(false);
@@ -380,6 +387,7 @@ export function DashboardPage({
     (prefill?: { readonly mode?: "self" | "teammate"; readonly email?: string }) => {
       const mode = prefill?.mode ?? "self";
       const email = prefill?.email ?? "";
+      setNewTier("starter");
       setNewServerMode(mode);
       setServerDrafts([makeDraftRow(email)]);
       setNewPromo("");
@@ -547,6 +555,7 @@ export function DashboardPage({
         sendInvite: newServerMode === "teammate",
         promoCode: newPromo.trim() || undefined,
         confirmProration: Boolean(activeTeam.hasStripeSubscription),
+        machineTier: newPromo.trim() ? "starter" : newTier,
       });
       if (res.mode === "checkout") {
         window.location.assign(res.checkoutUrl);
@@ -737,13 +746,13 @@ export function DashboardPage({
       const result = await spinDownServer(handle);
       setBanner({
         ok: true,
-        text: `Spun down ${result.handle}.turbostart.dev. ${result.proration.detail}`,
+        text: `Deleted ${result.handle}.turbostart.dev. ${result.proration.detail}`,
       });
       void reload();
     } catch (err) {
       setBanner({
         ok: false,
-        text: err instanceof Error ? err.message : "Could not spin down server.",
+        text: err instanceof Error ? err.message : "Could not delete server.",
       });
       void reload();
     } finally {
@@ -995,7 +1004,9 @@ export function DashboardPage({
 
   const runningCount = activeTeam.servers.filter((s) => s.status === "running").length;
   const sleepingCount = activeTeam.servers.filter((s) => s.status === "sleeping").length;
-  const monthlyTotal = (activeTeam.billableServers ?? 0) * 9;
+  const monthlyTotal =
+    activeTeam.monthlyUsd ?? (activeTeam.billableServers ?? 0) * monthlyPriceUsd("starter");
+  const newServersTotal = serverDrafts.length * monthlyPriceUsd(newTier);
   const canUseCheckout = data.checkoutEnabled || activeTeam.hasStripeSubscription;
   const usingPromo = newPromo.trim().length > 0 || !canUseCheckout;
   const promoFieldVisible = !canUseCheckout || showNewPromo || newPromo.length > 0;
@@ -1257,9 +1268,11 @@ export function DashboardPage({
                 const isRunning = server.status === "running";
                 const isLive = isRunning || isSleeping;
                 const menuOpen = openMenuHandle === server.handle;
-                const statusMeta = serverStatusMeta(server.status);
+                const statusMeta = server.deletionPending
+                  ? { label: "Deletion incomplete", color: "var(--danger)" }
+                  : serverStatusMeta(server.status);
                 const specsLabel = server.specs
-                  ? `${server.specs.cpus} vCPU · ${server.specs.ramGb} GB`
+                  ? `${MACHINE_TIER_SPECS[server.machineTier ?? "starter"].label} · ${server.specs.cpus} vCPU · ${server.specs.ramGb} GB`
                   : "4 vCPU · 4 GB";
                 const assignedEmail = server.ownerEmail ?? data.account.email;
                 const isAssignedToMe =
@@ -1344,20 +1357,33 @@ export function DashboardPage({
                         )}
                       </div>
 
-                      {!isLive && server.onboardingId && server.onboardingToken ? (
-                        <div className="flex items-center justify-start max-[52rem]:col-span-2 min-[52rem]:justify-end">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenOnboarding({
-                                id: server.onboardingId!,
-                                token: server.onboardingToken!,
-                              })
-                            }
-                            className="btn-primary h-8 cursor-pointer px-3 text-xs"
-                          >
-                            View setup
-                          </button>
+                      {server.deletionPending ||
+                      (!isLive && server.onboardingId && server.onboardingToken) ? (
+                        <div className="flex items-center justify-start gap-2 max-[52rem]:col-span-2 min-[52rem]:justify-end">
+                          {!server.deletionPending && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenOnboarding({
+                                  id: server.onboardingId!,
+                                  token: server.onboardingToken!,
+                                })
+                              }
+                              className="btn-primary h-8 cursor-pointer px-3 text-xs"
+                            >
+                              View setup
+                            </button>
+                          )}
+                          {server.status === "error" && (isTeamAdmin || isAssignedToMe) && (
+                            <button
+                              type="button"
+                              disabled={!!busy}
+                              onClick={() => setSpinDownTarget(server)}
+                              className="btn-secondary h-8 cursor-pointer px-3 text-xs text-[var(--danger)]"
+                            >
+                              {server.deletionPending ? "Retry deletion" : "Delete server"}
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div
@@ -1521,7 +1547,7 @@ export function DashboardPage({
                                 style={{ color: "var(--danger)" }}
                               >
                                 <TrashIcon />
-                                <span>Spin down…</span>
+                                <span>Delete server…</span>
                               </button>
                             </div>
                           )}
@@ -2059,7 +2085,7 @@ export function DashboardPage({
                       {data.teams.length <= 1
                         ? "You need at least one workspace on your account."
                         : activeTeam.servers.length > 0
-                          ? `Spin down ${activeTeam.servers.length} ${activeTeam.servers.length === 1 ? "server" : "servers"} before deleting this workspace.`
+                          ? `Delete ${activeTeam.servers.length} ${activeTeam.servers.length === 1 ? "server" : "servers"} before deleting this workspace.`
                           : "Permanently remove this workspace and its member list."}
                     </p>
                   </div>
@@ -2098,9 +2124,7 @@ export function DashboardPage({
                       : "New T3 Code servers"}
                 </h2>
                 <p className="unbroken mt-1.5 text-[13px] text-[var(--ink-muted)]">
-                  {handoff
-                    ? `Setting up access for ${handoff.assigneeEmail}`
-                    : `${activeTeam.name} · $9/mo per server`}
+                  {handoff ? `Setting up access for ${handoff.assigneeEmail}` : activeTeam.name}
                 </p>
               </div>
               <button
@@ -2349,13 +2373,21 @@ export function DashboardPage({
                 )}
 
                 <div className="hairline-t space-y-3 pt-4">
-                  <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
-                    {HOSTING_FIT}
-                  </p>
+                  {usingPromo ? (
+                    <p className="text-[13px] text-[var(--ink-secondary)]">
+                      Invite codes cover Agent servers.
+                    </p>
+                  ) : (
+                    <MachinePicker
+                      tier={newTier}
+                      onChange={setNewTier}
+                      disabled={serverCreateBusy}
+                    />
+                  )}
                   <div className="flex min-h-10 flex-wrap items-center justify-between gap-2">
                     <span className="text-sm font-medium tabular-nums">
                       {serverDrafts.length} {serverDrafts.length === 1 ? "server" : "servers"}
-                      {!usingPromo && ` · $${serverDrafts.length * 9}/mo`}
+                      {!usingPromo && ` · $${newServersTotal}/mo`}
                     </span>
                     {!promoFieldVisible && (
                       <button
@@ -2392,7 +2424,7 @@ export function DashboardPage({
                         ? "Redeem your invite to start this server."
                         : "This code applies to every server in this order."
                       : activeTeam.hasStripeSubscription
-                        ? "We’ll prorate the first charge to your card on file."
+                        ? `Your total will be $${monthlyTotal + newServersTotal}/mo before discounts and tax. Stripe will prorate the added cost for this month.`
                         : "Complete Stripe checkout to start hosting."}
                   </p>
                   {serverCreateError && (
@@ -2408,7 +2440,7 @@ export function DashboardPage({
                     {usingPromo
                       ? "Redeem invite code"
                       : activeTeam.hasStripeSubscription
-                        ? `Confirm $${serverDrafts.length * 9}/mo`
+                        ? `Confirm $${newServersTotal}/mo`
                         : "Continue to checkout"}
                   </button>
                 </div>
@@ -2573,7 +2605,8 @@ export function DashboardPage({
           <div className="modal-panel surface-modal w-full max-w-[444px]">
             <div className="flex items-start justify-between gap-3">
               <h2 id="spindown-modal-title" className="font-display text-[var(--ink-primary)]">
-                Spin down {spinDownTarget.handle}.turbostart.dev?
+                {spinDownTarget.deletionPending ? "Finish deleting" : "Delete"}{" "}
+                {spinDownTarget.handle}.turbostart.dev?
               </h2>
               <button
                 type="button"
@@ -2586,8 +2619,9 @@ export function DashboardPage({
               </button>
             </div>
             <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-              This permanently deletes the server and its disk. Any unused paid time is credited to
-              your Stripe account.
+              {spinDownTarget.deletionPending
+                ? "Billing has already stopped for this server. Retry removing its files and disk."
+                : "This permanently deletes the server and its disk. If this server is on a paid plan, we’ll update your subscription."}
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
               <button
@@ -2602,7 +2636,7 @@ export function DashboardPage({
                 onClick={() => void handleConfirmSpinDown()}
                 className="btn-danger h-10 cursor-pointer px-4 text-xs"
               >
-                Spin down server
+                {spinDownTarget.deletionPending ? "Retry deletion" : "Delete server"}
               </button>
             </div>
           </div>

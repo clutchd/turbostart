@@ -1,5 +1,7 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
+  MACHINE_TIER_SPECS,
+  type MachineTier,
   type SubscriptionStatus,
   T3_ADD_ENVIRONMENT_URL,
   buildDirectPairUrl,
@@ -8,6 +10,12 @@ import {
   routeKeyForHandle,
   spriteNameForHandle,
 } from "@turbostart/core";
+import {
+  isEmailTransportConfigured,
+  normalizeEmail,
+  resolveAppHost,
+  sendServerReadyEmail,
+} from "./auth.ts";
 import {
   DEFAULT_AGENTS_MD,
   KEEPALIVE_SERVICE_NAME,
@@ -42,6 +50,7 @@ export type OnboardingStatus =
   | "creating_sprite"
   | "bootstrapping"
   | "starting_t3"
+  | "deleting"
   | "ready"
   | "failed";
 
@@ -53,6 +62,7 @@ export interface OnboardingSessionRow {
   readonly owner_email: string;
   readonly org_slug: string;
   readonly plan: string;
+  readonly machine_tier: MachineTier;
   readonly promo_code: string | null;
   readonly stripe_session_id: string | null;
   readonly status: OnboardingStatus;
@@ -75,6 +85,10 @@ export interface OnboardingDeps {
   readonly flyApiToken?: string;
   readonly sprites2ApiToken?: string;
   readonly flyOrg: string;
+  readonly stage?: string;
+  readonly sendEmailBinding?: cf.SendEmail;
+  readonly emailSendingDomain?: string;
+  readonly resendApiKey?: string;
 }
 
 export interface PublicOnboardingView {
@@ -424,7 +438,9 @@ async function persistReadyInstance(
         (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 'active', ?, 'starter', ?, ?)
        ON CONFLICT(slug) DO UPDATE SET
-        subscription_status = CASE WHEN organizations.stripe_subscription_id IS NULL THEN 'active' ELSE organizations.subscription_status END,
+        subscription_status = CASE
+          WHEN organizations.stripe_subscription_id IS NULL AND organizations.subscription_status = 'inactive' THEN 'active'
+          ELSE organizations.subscription_status END,
         updated_at = excluded.updated_at`,
     )
     .bind(
@@ -441,11 +457,21 @@ async function persistReadyInstance(
     .run();
 
   const orgRow = await deps.db
-    .prepare("SELECT id, owner_email, subscription_status FROM organizations WHERE slug = ?")
-    .bind(initial.org_slug)
-    .first<{ id: string; owner_email: string; subscription_status: SubscriptionStatus }>();
+    .prepare(
+      `SELECT id, name, owner_email, subscription_status,
+              (SELECT COUNT(*) FROM onboarding_sessions WHERE stripe_session_id = ?) AS checkout_size
+       FROM organizations WHERE slug = ?`,
+    )
+    .bind(initial.stripe_session_id, initial.org_slug)
+    .first<{
+      id: string;
+      name: string;
+      owner_email: string;
+      subscription_status: SubscriptionStatus;
+      checkout_size: number;
+    }>();
 
-  if (!orgRow || !isSubscriptionEntitled(orgRow.subscription_status)) {
+  if (!orgRow || (!initial.promo_code && !isSubscriptionEntitled(orgRow.subscription_status))) {
     throw new Error("Check your subscription in the dashboard before resuming setup.");
   }
   await deps.db
@@ -466,9 +492,10 @@ async function persistReadyInstance(
     .prepare(
       `INSERT INTO instances
           (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'starter', ?, ?, ?, 'running', ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
          ON CONFLICT(handle) DO UPDATE SET
           provider = excluded.provider,
+          machine_tier = excluded.machine_tier,
           sprite_name = excluded.sprite_name,
           sprite_url = excluded.sprite_url,
           status = 'running',
@@ -483,6 +510,7 @@ async function persistReadyInstance(
       initial.handle,
       initial.display_name,
       ready.provider ?? "fly-sprite",
+      initial.machine_tier,
       ready.spriteName,
       ready.spriteUrl,
       ready.publicUrl,
@@ -503,7 +531,7 @@ async function persistReadyInstance(
   };
   await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
 
-  await deps.db
+  const transition = await deps.db
     .prepare(
       `UPDATE onboarding_sessions
        SET status = 'ready',
@@ -516,7 +544,7 @@ async function persistReadyInstance(
            pair_expires_at = ?,
            error_detail = NULL,
            updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND status != 'ready'`,
     )
     .bind(
       ready.spriteName,
@@ -531,13 +559,33 @@ async function persistReadyInstance(
     )
     .run();
 
-  if (initial.stripe_session_id) {
+  if (initial.stripe_session_id && transition.meta.changes) {
     await deps.db
       .prepare(
         "UPDATE subscription_checkouts SET ready_at = ? WHERE stripe_session_id = ? AND ready_at IS NULL",
       )
       .bind(now, initial.stripe_session_id)
       .run();
+
+    // The first successful setup may be a retry after the original webhook returned.
+    const transport = {
+      sendEmailBinding: deps.sendEmailBinding,
+      sendingDomain: deps.emailSendingDomain,
+      resendApiKey: deps.resendApiKey,
+    };
+    const ownServer = normalizeEmail(initial.owner_email) === orgRow.owner_email;
+    if (isEmailTransportConfigured(transport) && (!ownServer || orgRow.checkout_size === 1)) {
+      await sendServerReadyEmail({
+        transport,
+        toEmail: initial.owner_email,
+        invitedByEmail: ownServer ? undefined : orgRow.owner_email,
+        teamName: orgRow.name,
+        handle: initial.handle,
+        publicUrl: ready.publicUrl,
+        baseDomain: deps.baseDomain,
+        appHost: resolveAppHost(deps.baseDomain, deps.stage),
+      }).catch(() => console.warn("Server ready email delivery failed", initial.id));
+    }
   }
   return reloadSession(deps.db, initial.id);
 }
@@ -553,7 +601,11 @@ export async function runFullProvisioning(
   deps: OnboardingDeps,
 ): Promise<OnboardingSessionRow> {
   const initial = await reloadSession(deps.db, sessionId);
-  if (initial.status === "ready" || initial.status === "awaiting_payment") {
+  if (
+    initial.status === "ready" ||
+    initial.status === "awaiting_payment" ||
+    initial.status === "deleting"
+  ) {
     return initial;
   }
 
@@ -567,21 +619,23 @@ export async function runFullProvisioning(
       const targetName =
         initial.sprite_name ?? `${spriteNameForHandle(initial.handle)}-${initial.id.slice(0, 8)}`;
 
+      const labels = [
+        "turbostart",
+        "org-" + initial.org_slug,
+        "handle-" + initial.handle,
+        "tier-" + initial.machine_tier,
+      ];
       const forked =
         (await sprites.getSprite(targetName)) ??
         (await sprites.forkFromCheckpoint({
           sourceName: golden.spriteName,
           checkpointId: golden.checkpointId,
           newSpriteName: targetName,
-          labels: [
-            "turbostart",
-            `org-${initial.org_slug}`,
-            `handle-${initial.handle}`,
-            "tier-starter",
-          ],
+          labels,
           publicUrl: true,
         }));
 
+      // Persist the fork before configuration so cleanup can remove a partially set up VM.
       await deps.db
         .prepare(
           "UPDATE onboarding_sessions SET status = 'starting_t3', sprite_name = ?, sprite_url = ?, t3_version = ?, baseline_checkpoint_id = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
@@ -595,6 +649,15 @@ export async function runFullProvisioning(
           sessionId,
         )
         .run();
+
+      // The fork inherits the golden image's limits until its first boot.
+      if (initial.machine_tier !== "starter") {
+        await sprites.updateSpriteConfig(
+          forked.name,
+          labels,
+          MACHINE_TIER_SPECS[initial.machine_tier],
+        );
+      }
 
       const pairing = await personalizeAndMintOnWarmSprite(sprites, {
         spriteName: forked.name,
@@ -636,6 +699,7 @@ export async function runFullProvisioning(
       return readySession;
     }
 
+    if (initial.machine_tier !== "starter") throw new Error("This server size requires Sprites 2.");
     // Sprites 1 fast path: claim an already-bootstrapped standby Sprite from the warm pool (~2-3s).
     if (!initial.sprite_name) {
       const warm = await claimWarmSprite(deps.db, initial.handle, "t3code");
@@ -818,6 +882,8 @@ export async function runFullProvisioning(
   }
 }
 
+export class SetupBusyError extends Error {}
+
 export async function runOnboardingAction(
   session: OnboardingSessionRow,
   action: "health" | "restart" | "update" | "rollback" | "pair" | "retry",
@@ -839,11 +905,16 @@ export async function runOnboardingAction(
     const now = new Date().toISOString();
     const claim = await deps.db
       .prepare(
-        "UPDATE onboarding_sessions SET status = 'creating_sprite', error_detail = NULL, updated_at = ? WHERE id = ? AND status = 'failed'",
+        `UPDATE onboarding_sessions SET status = 'creating_sprite', error_detail = NULL, updated_at = ?
+         WHERE id = ? AND status = 'failed' AND NOT EXISTS (
+           SELECT 1 FROM billing_locks l JOIN organizations o ON o.id = l.org_id
+           WHERE o.slug = onboarding_sessions.org_slug AND l.expires_at > unixepoch()
+         )`,
       )
       .bind(now, session.id)
       .run();
-    if (!claim.meta.changes) throw new Error("Setup is already running.");
+    if (!claim.meta.changes)
+      throw new SetupBusyError("Setup or billing is already updating. Try again shortly.");
     const refreshed = await reloadSession(deps.db, session.id);
     if (scheduleBackground) {
       scheduleBackground(runFullProvisioning(session.id, deps));

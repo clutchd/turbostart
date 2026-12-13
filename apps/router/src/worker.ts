@@ -109,8 +109,20 @@ export const layer = Router.make(
             stripeKey?.match(/^[rs]k_(live|test)_/)?.[1] === (production ? "live" : "test")
               ? stripeKey
               : undefined;
-          const stripePriceId = yield* runtime.get<string>("STRIPE_PRICE_ID");
-          const stripeTeamPriceId = yield* runtime.get<string>("STRIPE_TEAM_PRICE_ID");
+          const stripePrices = {
+            starter: {
+              personal: yield* runtime.get<string>("STRIPE_PRICE_ID"),
+              business: yield* runtime.get<string>("STRIPE_TEAM_PRICE_ID"),
+            },
+            standard: {
+              personal: yield* runtime.get<string>("STRIPE_DEVELOPER_PRICE_ID"),
+              business: yield* runtime.get<string>("STRIPE_TEAM_DEVELOPER_PRICE_ID"),
+            },
+            pro: {
+              personal: yield* runtime.get<string>("STRIPE_POWER_PRICE_ID"),
+              business: yield* runtime.get<string>("STRIPE_TEAM_POWER_PRICE_ID"),
+            },
+          };
           const stripePortalConfigId = yield* runtime.get<string>("STRIPE_PORTAL_CONFIG_ID");
           const stripeWebhookSecret = readSecret(
             yield* runtime.get<string | Redacted.Redacted<string>>("STRIPE_WEBHOOK_SECRET"),
@@ -123,8 +135,7 @@ export const layer = Router.make(
               stripeWebhookSecret,
               stripeApiKey,
               testEmails,
-              stripePriceId,
-              stripeTeamPriceId,
+              stripePrices,
               stripePortalConfigId,
               flyApiToken,
               sprites2ApiToken,

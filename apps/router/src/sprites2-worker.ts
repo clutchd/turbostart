@@ -1,3 +1,4 @@
+import { MACHINE_TIER_SPECS } from "@turbostart/core";
 import {
   type WorkerCheckpoint,
   type WorkerExecResult,
@@ -7,8 +8,8 @@ import {
 
 const SPRITES_API_BASE = "https://api.sprites.dev/v1";
 export const SPRITES2_BETA_HEADER = "2026-12-01";
-export const DEFAULT_SPRITE_MAX_CPUS = 4;
-export const DEFAULT_SPRITE_MAX_RAM_GB = 4;
+export const DEFAULT_SPRITE_MAX_CPUS = MACHINE_TIER_SPECS.starter.maxCpus;
+export const DEFAULT_SPRITE_MAX_RAM_GB = MACHINE_TIER_SPECS.starter.maxRamGb;
 export const DEFAULT_SPRITE_IDLE_TIMEOUT_MS = 180_000;
 
 export interface Sprites2UsageBucketPoint {

@@ -12,7 +12,8 @@ export const SubscriptionStatus = Schema.Literals([
 ]);
 export type SubscriptionStatus = typeof SubscriptionStatus.Type;
 
-export const MachineTier = Schema.Literals(["starter", "standard", "pro"]);
+export const MACHINE_TIERS = ["starter", "standard", "pro"] as const;
+export const MachineTier = Schema.Literals(MACHINE_TIERS);
 export type MachineTier = typeof MachineTier.Type;
 
 export const InstanceStatus = Schema.Literals([
@@ -41,28 +42,40 @@ export type HealthEventType = typeof HealthEventType.Type;
 /** Tier metadata kept in one place so future machine sizes require no schema rewrite. */
 export const MACHINE_TIER_SPECS = {
   starter: {
-    label: "Starter",
-    description: "Dedicated Fly Sprite, sleeps to $0 idle, wakes in ~300ms.",
-    monthlyPriceUsdCents: 900,
+    label: "Agent",
+    description: "Connect MCP tools, run reports, and make quick edits from your phone.",
+    maxCpus: 4,
+    maxRamGb: 4,
+    monthlyPriceUsdCents: 1200,
   },
   standard: {
-    label: "Standard",
-    description: "Higher concurrency & memory headroom for daily multi-repo workflows.",
-    monthlyPriceUsdCents: 2900,
+    label: "Developer",
+    description: "Run a dev server, build an app, and test changes alongside your agent.",
+    maxCpus: 8,
+    maxRamGb: 16,
+    monthlyPriceUsdCents: 3200,
   },
   pro: {
-    label: "Pro",
-    description: "Dedicated high-memory compute for heavy builds and large teams.",
-    monthlyPriceUsdCents: 5900,
+    label: "Power",
+    description: "Work across large repos, run parallel builds, and test with multiple agents.",
+    maxCpus: 16,
+    maxRamGb: 32,
+    monthlyPriceUsdCents: 6400,
   },
 } as const satisfies Record<
   MachineTier,
   {
     readonly label: string;
     readonly description: string;
+    readonly maxCpus: number;
+    readonly maxRamGb: number;
     readonly monthlyPriceUsdCents: number;
   }
 >;
+
+export function monthlyPriceUsd(tier: MachineTier) {
+  return MACHINE_TIER_SPECS[tier].monthlyPriceUsdCents / 100;
+}
 
 export interface Organization {
   readonly id: string;
