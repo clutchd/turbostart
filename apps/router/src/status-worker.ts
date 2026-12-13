@@ -6,19 +6,21 @@ type Incident = { service: string; start: number; end?: number };
 const minute = 60_000;
 const day = 1440 * minute;
 const bucket = 30 * minute;
+const historyKey = "v1:samples";
+const summaryKey = "v1:summary";
 
 async function checkApp(origin: string, title: string, signal: AbortSignal) {
-  const response = await fetch(origin, { redirect: "error", signal });
+  const response = await fetch(origin, { redirect: "manual", signal });
   if (!response.ok) return false;
   const html = await response.text();
   const path = html.match(/<script\b[^>]*\bsrc="(\/assets\/[\w.-]+\.js)"/)?.[1];
   if (!html.includes("<title>" + title) || !path) return false;
-  const asset = await fetch(origin + path, { method: "HEAD", redirect: "error", signal });
+  const asset = await fetch(origin + path, { method: "HEAD", redirect: "manual", signal });
   return asset.ok && !!asset.headers.get("content-type")?.includes("javascript");
 }
 
 async function getJson(url: string, signal: AbortSignal) {
-  const response = await fetch(url, { signal, redirect: "error" });
+  const response = await fetch(url, { signal, redirect: "manual" });
   if (!response.ok) throw new Error("Unsuccessful health check");
   return (await response.json()) as Record<string, unknown>;
 }
@@ -123,7 +125,7 @@ export function summarize(samples: Sample[], domain: string) {
 export default {
   async scheduled(_event: unknown, { HISTORY, DOMAIN }: Env) {
     const [previous, results] = await Promise.all([
-      HISTORY.get<Sample[]>("samples", "json"),
+      HISTORY.get<Sample[]>(historyKey, "json"),
       Promise.all(
         services(DOMAIN).map(async ({ id, check }) => [id, await measure(check)] as const),
       ),
@@ -131,8 +133,8 @@ export default {
     const at = Date.now();
     const samples = (previous ?? []).filter((item) => item.at > at - 30 * day);
     samples.push({ at, times: Object.fromEntries(results) });
-    await HISTORY.put("samples", JSON.stringify(samples));
-    await HISTORY.put("summary", JSON.stringify(summarize(samples, DOMAIN)));
+    await HISTORY.put(historyKey, JSON.stringify(samples));
+    await HISTORY.put(summaryKey, JSON.stringify(summarize(samples, DOMAIN)));
   },
 
   async fetch(request: Request, { HISTORY }: Env) {
@@ -140,7 +142,7 @@ export default {
       return new Response("Not found", { status: 404 });
     if (request.method !== "GET")
       return new Response(null, { status: 405, headers: { Allow: "GET" } });
-    const data = await HISTORY.get<ReturnType<typeof summarize>>("summary", "json");
+    const data = await HISTORY.get<ReturnType<typeof summarize>>(summaryKey, "json");
     if (!data) return Response.json({ status: "pending" }, { status: 503 });
     const down = data.components.filter((component) => component.ms === null).length;
     const status =
