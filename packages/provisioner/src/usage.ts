@@ -12,7 +12,7 @@ import { queryD1, resolveCfEnv } from "./ops.ts";
 interface Registration {
   readonly name: string;
   readonly tier: MachineTier | null;
-  readonly kind: "paid" | "invite" | "unpaid" | "setup" | "failed" | "deleting" | "template";
+  readonly kind: "paid" | "nonbillable" | "unpaid" | "setup" | "failed" | "deleting" | "template";
 }
 
 async function registrations(stage: string) {
@@ -20,7 +20,7 @@ async function registrations(stage: string) {
     resolveCfEnv(stage),
     `
     SELECT i.sprite_name name, i.machine_tier tier,
-      CASE WHEN s.promo_code IS NOT NULL THEN 'invite'
+      CASE WHEN s.promo_code IS NOT NULL THEN 'nonbillable'
            WHEN o.subscription_status IN ('active','trialing') AND o.stripe_subscription_id IS NOT NULL THEN 'paid'
            ELSE 'unpaid' END kind
     FROM instances i JOIN organizations o ON i.org_id = o.id
@@ -64,7 +64,7 @@ export function auditUsage(
       if (today > 1.5) flag("demo cost exceeded $1.50 over 24 hours");
     } else {
       if (kind === "untracked") flag("no registration in production or staging");
-      if (kind === "unpaid" && running) flag("running without a subscription or invite");
+      if (kind === "unpaid" && running) flag("running without a subscription or billing exemption");
       if (kind === "failed" || kind === "deleting") flag("incomplete server cleanup");
       if (
         auto_idle !== "suspend" ||
@@ -97,7 +97,7 @@ export function auditUsage(
   for (const row of owners.values()) {
     if (
       !present.has(row.name) &&
-      (row.kind === "paid" || row.kind === "invite" || row.kind === "template")
+      (row.kind === "paid" || row.kind === "nonbillable" || row.kind === "template")
     ) {
       alerts.push(row.name + ": registered VM missing from Fly");
     }

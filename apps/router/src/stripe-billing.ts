@@ -46,7 +46,7 @@ export async function syncTeamStripeQuantity(input: {
     return {
       action: "skipped",
       quantity: input.nextQuantity,
-      detail: "No Stripe subscription attached to this team (invite / comped server).",
+      detail: "No Stripe subscription is attached to this workspace.",
     };
   }
 

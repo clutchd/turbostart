@@ -98,13 +98,11 @@ export function App() {
   const [modalState, setModalState] = useState<{
     readonly open: boolean;
     readonly instant: boolean;
-    readonly invite?: boolean;
   }>(() => {
     const start = new URLSearchParams(window.location.search).get("start");
     return {
       open: route.kind === "home" && (start === "1" || start === "invite"),
       instant: false,
-      invite: start === "invite",
     };
   });
 
@@ -566,15 +564,6 @@ export function App() {
                     </>
                   )}
                 </div>
-                {collectingEmails && (
-                  <button
-                    type="button"
-                    className="text-link min-h-11 cursor-pointer text-[13px]"
-                    onClick={() => setModalState({ open: true, instant: false, invite: true })}
-                  >
-                    Redeem an invite
-                  </button>
-                )}
               </form>
               <ServerPreview
                 handle={previewHandle}
@@ -804,13 +793,11 @@ export function App() {
         onRetry={() => setEdgeStatus("unknown")}
         open={modalState.open}
         instant={modalState.instant}
-        initialInvite={modalState.invite}
         tier={tier}
         onTierChange={setTier}
         checkoutEnabled={checkoutEnabled}
         initialHandle={typedHandle}
         onClose={closeModal}
-        onCompProvisionStarted={openOnboarding}
       />
     </div>
   );

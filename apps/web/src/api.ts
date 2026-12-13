@@ -259,7 +259,7 @@ export async function checkHandleAvailability(handle: string): Promise<{
 
 export type SignupResponse =
   | {
-      readonly mode: "comp" | "prorated";
+      readonly mode: "prorated";
       readonly count?: number;
       readonly onboardingId: string;
       readonly accessToken: string;
@@ -282,8 +282,7 @@ export async function startSignup(input: {
   readonly displayName?: string;
   readonly plan?: "personal" | "business";
   readonly machineTier?: MachineTier;
-  readonly promoCode?: string;
-}): Promise<SignupResponse | { readonly mode: "verify" }> {
+}): Promise<Extract<SignupResponse, { mode: "checkout" }>> {
   const res = await fetch(`${getApiBaseUrl()}/api/public/signup`, {
     method: "POST",
     credentials: "include",
@@ -295,13 +294,14 @@ export async function startSignup(input: {
   });
   const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
     readonly error?: string;
-    readonly signInRequired?: boolean;
   };
-  if (res.status === 409 && payload.signInRequired) return { mode: "verify" };
   if (!res.ok) {
     throw new Error(payload.error ?? `Signup failed (${res.status}).`);
   }
-  return payload as SignupResponse;
+  if (payload.mode !== "checkout" || !payload.checkoutUrl || !payload.onboardingId) {
+    throw new Error("Couldn’t start checkout. Refresh and try again.");
+  }
+  return { mode: "checkout", checkoutUrl: payload.checkoutUrl, onboardingId: payload.onboardingId };
 }
 
 export class PendingCheckoutError extends Error {}
@@ -375,13 +375,15 @@ export async function triggerOnboardingAction(input: {
 
 export async function fetchCurrentAccount(): Promise<{
   readonly workosConfigured?: boolean;
+  readonly workosSession?: boolean;
   readonly account: AccountInfo | null;
   readonly emailDeliveryConfigured: boolean;
 }> {
   const res = await fetch(`${getApiBaseUrl()}/api/auth/me`, { credentials: "include" });
-  if (!res.ok) return { account: null, emailDeliveryConfigured: false };
+  if (!res.ok) throw new Error("Couldn’t check your sign-in.");
   const data = (await res.json()) as {
     readonly workosConfigured?: boolean;
+    readonly workosSession?: boolean;
     readonly account: AccountInfo | null;
     readonly emailDeliveryConfigured: boolean;
   };
@@ -418,6 +420,22 @@ export async function requestEmailLoginCode(
 }
 
 export class InvalidEmailCodeError extends Error {}
+export class SessionConfirmationError extends Error {}
+
+export async function confirmEmailSession(email: string): Promise<AccountInfo> {
+  const current = await fetchCurrentAccount().catch(() => null);
+  if (!current) {
+    throw new SessionConfirmationError(
+      "Your email was verified. We couldn’t confirm your session. Check your connection and try again.",
+    );
+  }
+  if (!current.workosSession || current.account?.email !== email.trim().toLowerCase()) {
+    throw new SessionConfirmationError(
+      "Your email was verified, but this browser didn’t keep you signed in. Allow cookies for turbostart.dev or open this page in your browser, then try again.",
+    );
+  }
+  return current.account;
+}
 
 export async function verifyEmailLoginCode(email: string, code: string): Promise<AccountInfo> {
   const res = await fetch(`${getApiBaseUrl()}/api/auth/verify-code`, {
@@ -438,7 +456,8 @@ export async function verifyEmailLoginCode(email: string, code: string): Promise
   if (!res.ok || !payload.account) {
     throw new Error(payload.error ?? `Could not verify code (${res.status}).`);
   }
-  return payload.account;
+  // Only continue once the browser sends the new HTTP-only cookie back to the API.
+  return confirmEmailSession(email);
 }
 
 export async function logoutAccount(): Promise<void> {
@@ -617,7 +636,6 @@ export async function createTeamServer(
       readonly assigneeEmail?: string;
     }>;
     readonly sendInvite?: boolean;
-    readonly promoCode?: string;
     readonly confirmProration?: boolean;
     readonly machineTier?: MachineTier;
   },
@@ -631,7 +649,6 @@ export async function createTeamServer(
       assigneeEmail: input.assigneeEmail,
       servers: input.servers,
       sendInvite: input.sendInvite,
-      promoCode: input.promoCode,
       confirmProration: input.confirmProration,
       machineTier: input.machineTier,
     }),

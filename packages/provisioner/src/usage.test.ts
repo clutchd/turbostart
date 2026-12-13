@@ -15,7 +15,7 @@ const server: InventorySprite = {
 };
 
 test("ignores the always-on demo, accounts for deleted VMs and flags runaway compute", () => {
-  const registered = [{ name: server.name, kind: "invite", tier: "starter" }] as const;
+  const registered = [{ name: server.name, kind: "nonbillable", tier: "starter" }] as const;
   const costs = new Map([
     [studio.name, { costUsd: 0.634 }],
     [server.name, { costUsd: 0.003 }],

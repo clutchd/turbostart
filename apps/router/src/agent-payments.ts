@@ -3,9 +3,8 @@ import * as Schema from "effect/Schema";
 import {
   type AuthenticatedAccount,
   normalizeEmail,
-  parseCookieHeader,
+  readSessionCookie,
   resolveAppHost,
-  sessionCookieName,
 } from "./auth.ts";
 import { checkoutEnabled, priceFor } from "./checkout.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
@@ -232,13 +231,12 @@ export async function handleAgentApproval(
   const decision = match[2];
   if (!decision) return { status: 200, body: summary };
 
-  const cookieName = sessionCookieName(deps.stage);
-  const token = parseCookieHeader(request.headers.get("cookie"))[cookieName];
+  const session = readSessionCookie(request, deps.stage);
   const origin = `https://${resolveAppHost(deps.baseDomain, deps.stage)}`;
   if (
     account.agent ||
     request.headers.has("authorization") ||
-    !token ||
+    !session?.value ||
     request.headers.get("origin") !== origin ||
     request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json"
   ) {
@@ -298,7 +296,7 @@ export async function handleAgentApproval(
       headers: {
         "content-type": "application/json",
         origin,
-        cookie: `${cookieName}=${encodeURIComponent(token)}`,
+        cookie: `${session.name}=${encodeURIComponent(session.value)}`,
       },
       body: JSON.stringify({
         machineTier: order.tier,

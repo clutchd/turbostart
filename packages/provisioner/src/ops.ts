@@ -17,7 +17,6 @@ interface CfEnv {
   readonly accountId: string;
   readonly apiToken: string;
   readonly stage: string;
-  readonly baseDomain: string;
   readonly apiBaseUrl: string;
 }
 
@@ -34,7 +33,7 @@ export function resolveCfEnv(stage = "prod"): CfEnv {
       : stage === "staging" || stage === "canary"
         ? `https://api.canary.${baseDomain}`
         : `https://turbostart-router-${stage}.clutchd-llc-da9.workers.dev`;
-  return { accountId, apiToken, stage, baseDomain, apiBaseUrl };
+  return { accountId, apiToken, stage, apiBaseUrl };
 }
 
 async function resolveD1DatabaseId(env: CfEnv): Promise<string> {
@@ -282,47 +281,6 @@ export async function warmPoolSprites(input: {
   return Promise.all(Array.from({ length: input.count }, () => warmOne()));
 }
 
-export async function createPromoCode(input: {
-  readonly stage: string;
-  readonly code: string;
-  readonly percentOff: number;
-  readonly maxRedemptions: number;
-  readonly note: string | null;
-  readonly dryRun?: boolean;
-}) {
-  const code = input.code.trim().toUpperCase();
-  if (!/^[A-Z0-9_-]{3,}$/.test(code)) {
-    throw new Error("Use at least three letters, numbers, hyphens, or underscores for --code.");
-  }
-  if (!Number.isSafeInteger(input.percentOff) || input.percentOff < 1 || input.percentOff > 100) {
-    throw new Error("--percent-off must be an integer from 1 to 100.");
-  }
-  if (!Number.isSafeInteger(input.maxRedemptions) || input.maxRedemptions < 1) {
-    throw new Error("--max-redemptions must be a positive integer.");
-  }
-  if (input.dryRun) return { ...input, code };
-  const env = resolveCfEnv(input.stage);
-  const now = new Date().toISOString();
-  await queryD1(
-    env,
-    `INSERT INTO promo_codes
-      (code, percent_off, max_redemptions, redeemed_count, note, created_at)
-     VALUES (?, ?, ?, 0, ?, ?)
-     ON CONFLICT(code) DO UPDATE SET
-      percent_off = excluded.percent_off,
-      max_redemptions = excluded.max_redemptions,
-      note = excluded.note`,
-    [code, input.percentOff, input.maxRedemptions, input.note, now],
-  );
-  const rows = await queryD1(env, "SELECT * FROM promo_codes WHERE code = ?", [code]);
-  return rows[0];
-}
-
-export async function listPromoCodes(stage = "prod") {
-  const env = resolveCfEnv(stage);
-  return queryD1(env, "SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 50");
-}
-
 export async function requestLoginEmail(input: { readonly email: string; readonly stage: string }) {
   const { apiBaseUrl } = resolveCfEnv(input.stage);
   const response = await fetch(apiBaseUrl + "/api/auth/request-code", {
@@ -448,155 +406,4 @@ export async function launchDrizzleStudio(input: {
     child.on("error", rejectExit);
     child.on("exit", (code) => resolveExit(code ?? 0));
   });
-}
-
-export async function runSignupBenchmark(input: {
-  readonly stage: string;
-  readonly keep?: boolean;
-}) {
-  const env = resolveCfEnv(input.stage);
-  const headers = new Headers({ "content-type": "application/json" });
-  if (input.stage === "staging" || input.stage === "canary") {
-    const jwt = process.env.TURBOSTART_CF_ACCESS_TOKEN?.trim();
-    if (!jwt || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(jwt))
-      throw new Error("Set TURBOSTART_CF_ACCESS_TOKEN for the Canary API.");
-    headers.set("cookie", "CF_Authorization=" + jwt);
-  }
-  const suffix = Math.random().toString(36).slice(2, 7);
-  const handle = `bench${suffix}`;
-  const code = `BENCH-${suffix.toUpperCase()}`;
-
-  await createPromoCode({
-    stage: input.stage,
-    code,
-    percentOff: 100,
-    maxRedemptions: 1,
-    note: "CLI end-to-end latency benchmark",
-  });
-
-  const t0 = Date.now();
-  let spriteName: string | undefined;
-  let onboardingId: string | undefined;
-
-  try {
-    const signupRes = await fetch(`${env.apiBaseUrl}/api/public/signup`, {
-      method: "POST",
-      headers,
-      redirect: "error",
-      body: JSON.stringify({
-        handle,
-        email: `bench-${suffix}@turbostart.dev`,
-        displayName: handle,
-        plan: "personal",
-        promoCode: code,
-        returnOrigin: `https://${env.baseDomain}`,
-      }),
-    });
-    const signupJson = (await signupRes.json()) as {
-      readonly onboardingId?: string;
-      readonly accessToken?: string;
-      readonly error?: string;
-    };
-    if (!signupRes.ok || !signupJson.onboardingId || !signupJson.accessToken) {
-      throw new Error(`Signup failed (${signupRes.status}): ${signupJson.error ?? "unknown"}`);
-    }
-    const signupMs = Date.now() - t0;
-    onboardingId = signupJson.onboardingId;
-
-    let readySession:
-      | {
-          readonly status: string;
-          readonly spriteName: string | null;
-          readonly publicUrl: string;
-          readonly t3Version: string | null;
-          readonly baselineCheckpointId: string | null;
-          readonly pairing: { readonly pairUrl: string } | null;
-          readonly errorDetail: string | null;
-        }
-      | undefined;
-
-    while (Date.now() - t0 < 60_000) {
-      const pollRes = await fetch(
-        `${env.apiBaseUrl}/api/public/onboarding/${encodeURIComponent(signupJson.onboardingId)}?token=${encodeURIComponent(signupJson.accessToken)}`,
-        { headers, redirect: "error" },
-      );
-      const pollJson = (await pollRes.json()) as { readonly session?: typeof readySession };
-      const s = pollJson.session;
-      if (s?.spriteName) spriteName = s.spriteName;
-      if (s?.status === "ready") {
-        readySession = s;
-        break;
-      }
-      if (s?.status === "failed") {
-        throw new Error(`Provisioning failed: ${s.errorDetail ?? "unknown"}`);
-      }
-      await new Promise((r) => setTimeout(r, 400));
-    }
-
-    if (!readySession) {
-      throw new Error("Timed out waiting 60s for onboarding session to reach ready");
-    }
-    const readyMs = Date.now() - t0;
-
-    let edgeStatus = 0;
-    let edgeMs = 0;
-    let edgeLabel: string | null = null;
-    if (input.stage === "prod") {
-      const edgeStart = Date.now();
-      const edgeRes = await fetch(`${readySession.publicUrl}${T3_HEALTH_PATH}`);
-      edgeStatus = edgeRes.status;
-      if (edgeRes.ok) {
-        const edgeJson = (await edgeRes.json().catch(() => null)) as {
-          readonly label?: string;
-        } | null;
-        edgeLabel = edgeJson?.label ?? null;
-      }
-      edgeMs = Date.now() - edgeStart;
-    }
-
-    return {
-      ok: true,
-      stage: input.stage,
-      handle,
-      spriteName: readySession.spriteName,
-      publicUrl: readySession.publicUrl,
-      t3Version: readySession.t3Version,
-      baselineCheckpointId: readySession.baselineCheckpointId,
-      hasPairingUrl: Boolean(readySession.pairing?.pairUrl),
-      timingsMs: {
-        signup: signupMs,
-        ready: readyMs,
-        edgeProbe: edgeMs,
-        total: Date.now() - t0,
-      },
-      edgeStatus,
-      edgeLabel,
-      underTenSeconds: readyMs <= 10_000,
-    };
-  } finally {
-    if (!input.keep) {
-      if (spriteName) {
-        await deleteSpriteAnyBackend(spriteName);
-      }
-      await deleteKvKey(env, routeKeyForHandle(handle)).catch(() => undefined);
-      await queryD1(env, "DELETE FROM instances WHERE handle = ?", [handle]).catch(() => undefined);
-      if (onboardingId) {
-        await queryD1(env, "DELETE FROM onboarding_sessions WHERE id = ?", [onboardingId]).catch(
-          () => undefined,
-        );
-      }
-      await queryD1(env, "DELETE FROM organizations WHERE slug = ?", [handle]).catch(
-        () => undefined,
-      );
-      if (spriteName) {
-        await queryD1(env, "DELETE FROM warm_sprites WHERE sprite_name = ?", [spriteName]).catch(
-          () => undefined,
-        );
-      }
-      await queryD1(env, "DELETE FROM promo_codes WHERE code = ?", [code]).catch(() => undefined);
-      await queryD1(env, "DELETE FROM accounts WHERE email = ?", [
-        `bench-${suffix}@turbostart.dev`,
-      ]).catch(() => undefined);
-    }
-  }
 }

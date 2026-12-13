@@ -48,19 +48,7 @@ async function mockApi(input: string, init?: RequestInit) {
     });
   }
   if (request.method === "POST" && pathname === "/api/teams/sample/servers") {
-    const body = (await request.json()) as { promoCode?: string; servers: { handle: string }[] };
-    if (body.promoCode === "EXAMPLE_INVITE") {
-      return Response.json(
-        {
-          mode: "comp",
-          count: 1,
-          servers: [{ handle: "studio12", ownerEmail: "example@example.invalid" }],
-          inviteEmailQueued: false,
-          accessToken: "private-onboarding-credential",
-        },
-        { status: 201 },
-      );
-    }
+    const body = (await request.json()) as { servers: { handle: string }[] };
     if (body.servers[0]?.handle === "misdirected") {
       return Response.json(
         { ...approval, servers: body.servers, approvalUrl: "https://checkout.stripe.com/private" },

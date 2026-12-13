@@ -38,7 +38,7 @@ async function legacyCookie(db: cf.D1Database, email: string, stage = "test") {
     )
     .bind(crypto.randomUUID(), account.id, await sha256Hex(token))
     .run();
-  return sessionCookieName(stage) + "=" + token;
+  return sessionCookieName(stage, false) + "=" + token;
 }
 
 describe("edge host classification & proxying", () => {
@@ -287,129 +287,72 @@ describe("control API auth & routes", () => {
     expect(store.has("route:jake")).toBe(true);
   });
 
-  test("redeems a single-use 100% off invite code once and rejects reuse", async () => {
-    const { kv } = makeFakeKv();
+  test("retired server invites cannot create a server or start a charge", async () => {
     const { sqlite, d1 } = billingDatabase();
-
     const deps = {
-      kv,
+      kv: makeFakeKv().kv,
       db: d1,
-      adminToken: "secret-admin-token",
+      adminToken: "test",
       stage: "test",
       baseDomain: "turbostart.dev",
+      stripeApiKey: "rk_test_example",
+      stripePrices,
+      stripePortalConfigId: "bpc_test",
+      stripeWebhookSecret: "whsec_test",
+      sprites2ApiToken: "test",
+      resendApiKey: "test",
     };
-
-    const createCode = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/promo-codes", {
-        method: "POST",
-        headers: {
-          authorization: "Bearer secret-admin-token",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          code: "TEST-FOUNDER",
-          percentOff: 100,
-          maxRedemptions: 1,
-          note: "Founder test",
-        }),
-      }),
-      deps,
-    );
-    expect(createCode.status).toBe(201);
-
-    const firstSignup = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/public/signup", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          handle: "acmebox",
-          email: "owner@acme.example",
-          promoCode: "test-founder",
-          returnOrigin: "https://turbostart.dev",
-        }),
-      }),
-      deps,
-    );
-    expect(firstSignup.status).toBe(201);
-    const body = (await firstSignup.json()) as {
-      readonly mode: string;
-      readonly onboardingId: string;
-      readonly accessToken: string;
-    };
-    expect(body.mode).toBe("comp");
-    expect(body.onboardingId.length).toBeGreaterThan(10);
-
-    const pairUrl = "https://acmebox.turbostart.dev/pair#token=test-code";
-    sqlite
-      .query(
-        "UPDATE onboarding_sessions SET status = 'ready', pair_url = ?, mobile_app_link = ?, pair_expires_at = ? WHERE id = ?",
-      )
-      .run(
-        pairUrl,
-        `t3code://pair?pairingUrl=${encodeURIComponent(pairUrl)}`,
-        new Date(Date.now() + 60000).toISOString(),
-        body.onboardingId,
-      );
-    const setup = await handleControlRequest(
-      new Request(
-        `https://api.turbostart.dev/api/public/onboarding/${body.onboardingId}?token=${body.accessToken}`,
-      ),
-      deps,
-    );
-    expect(await setup.json()).toMatchObject({
-      session: { pairing: { pairUrl, mobileAppLink: "t3code://connections/new" } },
-    });
-
-    const secondSignup = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/public/signup", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          handle: "acmebox2",
-          email: "other@acme.example",
-          promoCode: "TEST-FOUNDER",
-          returnOrigin: "https://turbostart.dev",
-        }),
-      }),
-      deps,
-    );
-    expect(secondSignup.status).toBe(400);
-  });
-
-  test("a reusable invite spends one use per unique Agent server under concurrent signup", async () => {
-    const { sqlite, d1 } = billingDatabase();
-    const { kv } = makeFakeKv();
-    const deps = { kv, db: d1, adminToken: "test", stage: "test", baseDomain: "turbostart.dev" };
-    sqlite.exec(
-      `INSERT INTO promo_codes (code, percent_off, max_redemptions, created_at)
-       VALUES ('PRIVATE-QA', 100, 2, '2026-12-11T00:00:00Z')`,
-    );
-    const signup = (handle: string, machineTier = "starter") =>
+    const cookie = await legacyCookie(d1, "owner@example.com");
+    const request = (path: string, body?: object, admin = false) =>
       handleControlRequest(
-        new Request("https://api.turbostart.dev/api/public/signup", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            email: "qa@example.invalid",
-            handle,
-            machineTier,
-            promoCode: "private-qa",
-          }),
+        new Request("https://api.turbostart.dev/api/" + path, {
+          method: body ? "POST" : "GET",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://turbostart.dev",
+            ...(admin ? { authorization: "Bearer test" } : { cookie }),
+          },
+          body: body && JSON.stringify(body),
         }),
         deps,
       );
-
-    expect((await signup("qafirst", "pro")).status).toBe(400);
-    const duplicate = await Promise.all([signup("qafirst"), signup("qafirst")]);
-    expect(duplicate.map((r) => r.status).sort()).toEqual([201, 409]);
-    const lastUse = await Promise.all([signup("qasecond"), signup("qathird")]);
-    expect(lastUse.map((r) => r.status).sort()).toEqual([201, 400]);
-    expect(sqlite.query("SELECT redeemed_count FROM promo_codes").get()).toEqual({
-      redeemed_count: 2,
-    });
-    expect(sqlite.query("SELECT COUNT(*) AS total FROM onboarding_sessions").get()).toEqual({
-      total: 2,
-    });
+    const original = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL) => {
+      requests++;
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
+    try {
+      for (const body of [undefined, { code: "OLD", percentOff: 100 }]) {
+        expect((await request("promo-codes", body, true)).status).toBe(404);
+      }
+      const { slug: team } = sqlite.query("SELECT slug FROM organizations").get() as {
+        slug: string;
+      };
+      sqlite.exec(
+        "UPDATE organizations SET stripe_subscription_id='sub_existing',subscription_status='active'",
+      );
+      for (const old of [{ promoCode: "OLD" }, { useInvite: true }]) {
+        expect(
+          (await request("public/signup", { handle: "former", email: "owner@example.com", ...old }))
+            .status,
+        ).toBe(400);
+        expect(
+          (
+            await request("teams/" + team + "/servers", {
+              handle: "former",
+              confirmProration: true,
+              ...old,
+            })
+          ).status,
+        ).toBe(400);
+      }
+      expect(requests).toBe(0);
+      expect(sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
+    } finally {
+      globalThis.fetch = original;
+      sqlite.close();
+    }
   });
 
   test("parses interleaved Fly Sprites stderr and stdout binary frames cleanly", () => {
@@ -560,8 +503,8 @@ describe("control API auth & routes", () => {
     };
 
     const cookiePair = await legacyCookie(d1, "owner@acme.example");
-    expect(sessionCookieName("prod")).toBe("turbostart_session");
-    expect(sessionCookieName("staging")).toBe("turbostart_session_staging");
+    expect(sessionCookieName("prod")).toBe("__Host-turbostart_session");
+    expect(sessionCookieName("staging")).toBe("__Host-turbostart_session_staging");
     expect(
       buildSessionCookie(
         new Request("https://api.canary.turbostart.dev/api/auth/verify-code"),
@@ -610,42 +553,7 @@ describe("control API auth & routes", () => {
     expect(dashAfter.teams.length).toBe(2);
     expect(dashAfter.teams.some((t) => t.name === "Acme Inc")).toBe(true);
 
-    // Security regression: unauthenticated signup must NEVER issue a session cookie or attach to an existing email.
-    sqlite.exec(
-      `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, created_at)
-       VALUES ('TEST-SEC', 100, 5, 0, '2026-12-11T00:00:00Z')`,
-    );
-
-    const hijackAttempt = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/public/signup", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({
-          handle: "evilbox",
-          email: "owner@acme.example",
-          promoCode: "TEST-SEC",
-        }),
-      }),
-      deps,
-    );
-    expect(hijackAttempt.status).toBe(409);
-    expect(hijackAttempt.headers.get("set-cookie")).toBeNull();
-    expect(await hijackAttempt.json()).toMatchObject({ signInRequired: true });
-
-    const freshSignup = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/public/signup", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({
-          handle: "brandnew",
-          email: "brandnew@example.com",
-          promoCode: "TEST-SEC",
-        }),
-      }),
-      deps,
-    );
-    expect(freshSignup.status).toBe(201);
-    expect(freshSignup.headers.get("set-cookie")).toBeNull();
+    sqlite.close();
   });
 
   test("Stripe proration helper increments, decrements, and prorate-cancels at zero servers", async () => {
@@ -922,27 +830,37 @@ describe("control API auth & routes", () => {
     };
     expect(team.slug).toBe("acmeinc");
 
-    sqlite.exec(
-      `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, created_at)
-       VALUES ('TEAM-COMP', 100, 10, 0, '2026-12-11T00:00:00Z')`,
+    const placeOrder = async (cookie: string, handle: string, assigneeEmail?: string) => {
+      const original = globalThis.fetch;
+      globalThis.fetch = (async (url) => {
+        if (!String(url).startsWith("https://api.stripe.com/v1/subscriptions/sub_example"))
+          throw new Error("Offline VM");
+        return Response.json({ id: "sub_example", status: "active", items: { data: [] } });
+      }) as typeof fetch;
+      try {
+        const res = await handleControlRequest(
+          new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie,
+              origin: "https://turbostart.dev",
+            },
+            body: JSON.stringify({ handle, assigneeEmail, confirmProration: true }),
+          }),
+          { ...deps, stripeApiKey: "rk_test_example", stripePrices, sprites2ApiToken: "test" },
+        );
+        await Promise.all(scheduled);
+        return res;
+      } finally {
+        globalThis.fetch = original;
+      }
+    };
+    sqlite.run(
+      "UPDATE organizations SET stripe_subscription_id='sub_example',subscription_status='active' WHERE id=?",
+      [team.id],
     );
-
-    const assignRes = await handleControlRequest(
-      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: cookiePair,
-          origin: "https://turbostart.dev",
-        },
-        body: JSON.stringify({
-          handle: "alexbox",
-          assigneeEmail: "alex@acme.example",
-          promoCode: "TEAM-COMP",
-        }),
-      }),
-      deps,
-    );
+    const assignRes = await placeOrder(cookiePair, "alexbox", "alex@acme.example");
     expect(assignRes.status).toBe(201);
     const assignPayload = (await assignRes.json()) as {
       readonly assigneeEmail: string;
@@ -955,6 +873,10 @@ describe("control API auth & routes", () => {
       .get(team.id, "alex@acme.example") as { readonly role: string } | null;
     expect(memberRow?.role).toBe("member");
 
+    // Previously comped servers remain removable without changing a subscription.
+    sqlite.exec(
+      "UPDATE onboarding_sessions SET promo_code='LEGACY',status='ready',sprite_name='ts-alexbox' WHERE handle='alexbox'",
+    );
     // Seed a live instance and verify Prometheus metrics + spin-down deletion.
     sqlite.exec(
       `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
@@ -1020,18 +942,7 @@ describe("control API auth & routes", () => {
 
     const alexCookie = await legacyCookie(d1, "alex@acme.example", deps.stage);
 
-    const blockedMemberProvision = await handleControlRequest(
-      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: alexCookie,
-          origin: "https://turbostart.dev",
-        },
-        body: JSON.stringify({ handle: "alexself", promoCode: "TEAM-COMP" }),
-      }),
-      deps,
-    );
+    const blockedMemberProvision = await placeOrder(alexCookie, "alexself");
     expect(blockedMemberProvision.status).toBe(403);
 
     // Re-enabling self-serve lets the member spin up their own server.
@@ -1049,18 +960,7 @@ describe("control API auth & routes", () => {
     );
     expect(policyOn.status).toBe(200);
 
-    const allowedMemberProvision = await handleControlRequest(
-      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: alexCookie,
-          origin: "https://turbostart.dev",
-        },
-        body: JSON.stringify({ handle: "alexself", promoCode: "TEAM-COMP" }),
-      }),
-      deps,
-    );
+    const allowedMemberProvision = await placeOrder(alexCookie, "alexself");
     expect(allowedMemberProvision.status).toBe(201);
   });
 
@@ -1184,8 +1084,11 @@ describe("control API auth & routes", () => {
         cookie,
       );
     expect((await handleControlRequest(signup(), closed)).status).toBe(503);
-    expect((await handleControlRequest(signup(), deps)).status).toBe(401);
+    const beforeSignIn = await handleControlRequest(signup(), deps);
+    expect(beforeSignIn.status).toBe(401);
+    expect(beforeSignIn.headers.has("set-cookie")).toBe(false);
     const cookie = await legacyCookie(d1, email, deps.stage);
+    expect((await handleControlRequest(signup(), deps)).status).toBe(401);
     const ownerHandle = "loro";
     const lookup = await handleControlRequest(
       request("public/availability?handle=" + ownerHandle),
@@ -1198,7 +1101,6 @@ describe("control API auth & routes", () => {
     for (const entry of [
       request("teams", { name: "Loro", slug: ownerHandle }, cookie),
       request("public/signup", { email, handle: ownerHandle }, cookie),
-      request("public/signup", { email, handle: ownerHandle, promoCode: "INVITE" }, cookie),
       request(
         "teams/first/servers",
         { servers: [{ handle: "otherbox" }, { handle: ownerHandle }] },

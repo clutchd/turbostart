@@ -3,15 +3,16 @@ import { serverReadyEmail, teamInviteEmail } from "./emails.tsx";
 
 export const SESSION_COOKIE_NAME = "turbostart_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
-export function sessionCookieName(stage?: string): string {
+export function sessionCookieName(stage?: string, secure = true): string {
+  const name = secure ? `__Host-${SESSION_COOKIE_NAME}` : SESSION_COOKIE_NAME;
   if (!stage || stage === "prod" || stage === "production") {
-    return SESSION_COOKIE_NAME;
+    return name;
   }
   const safe = stage
     .toLowerCase()
     .replaceAll(/[^a-z0-9_]+/g, "_")
     .replace(/^_+|_+$/g, "");
-  return safe ? `${SESSION_COOKIE_NAME}_${safe}` : SESSION_COOKIE_NAME;
+  return safe ? `${name}_${safe}` : name;
 }
 
 export function resolveAppHost(baseDomain: string, stage?: string): string {
@@ -92,23 +93,24 @@ export function randomHex(bytes: number): string {
     .join("");
 }
 
-export function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
-  if (!cookieHeader) return {};
-  const result: Record<string, string> = {};
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    if (key) {
-      try {
-        result[key] = decodeURIComponent(val);
-      } catch {
-        continue;
-      }
+export function readSessionCookie(request: Request, stage?: string) {
+  const parts = request.headers.get("cookie")?.split(";");
+  if (!parts) return;
+  // Legacy parent-domain and API cookies had the same name. The request
+  // doesn't tell us their scope, so never pick a winner based on header order.
+  for (const name of [sessionCookieName(stage), sessionCookieName(stage, false)]) {
+    const matches = parts.filter((part) => part.split("=", 1)[0]?.trim() === name);
+    if (!matches.length) continue;
+    const match = matches[0]!;
+    const eq = match.indexOf("=");
+    if (matches.length !== 1 || eq < 0) return;
+    try {
+      const value = decodeURIComponent(match.slice(eq + 1).trim());
+      return value ? { name, value } : undefined;
+    } catch {
+      return;
     }
   }
-  return result;
 }
 
 export function resolveCookieDomain(request: Request, baseDomain: string): string | undefined {
@@ -122,19 +124,20 @@ export function resolveCookieDomain(request: Request, baseDomain: string): strin
 
 export function buildSessionCookie(
   request: Request,
-  token: string,
+  token: string | null,
   baseDomain: string,
   stage?: string,
+  legacy = false,
 ): string {
   const url = new URL(request.url);
   const secure = url.protocol === "https:";
   const domain = resolveCookieDomain(request, baseDomain);
-  const cookieName = sessionCookieName(stage);
+  const cookieName = sessionCookieName(stage, secure && !legacy);
   const parts = [
-    `${cookieName}=${encodeURIComponent(token)}`,
+    `${cookieName}=${encodeURIComponent(token ?? "")}`,
     "Path=/",
     "HttpOnly",
-    `Max-Age=${SESSION_TTL_SECONDS}`,
+    `Max-Age=${token ? SESSION_TTL_SECONDS : 0}`,
     // Keep dashboard credentials on the API host, away from customer workspaces.
     domain ? "SameSite=Lax" : secure ? "SameSite=None" : "SameSite=Lax",
   ];
@@ -142,24 +145,20 @@ export function buildSessionCookie(
   return parts.join("; ");
 }
 
-export function buildClearSessionCookie(
+export function withSessionCookies(
+  response: Response,
   request: Request,
+  token: string | null,
   baseDomain: string,
   stage?: string,
-): string {
-  const url = new URL(request.url);
-  const secure = url.protocol === "https:";
+): Response {
+  response.headers.append("set-cookie", buildSessionCookie(request, token, baseDomain, stage));
+  const clearLegacy = buildSessionCookie(request, null, baseDomain, stage, true);
+  if (new URL(request.url).protocol === "https:")
+    response.headers.append("set-cookie", clearLegacy);
   const domain = resolveCookieDomain(request, baseDomain);
-  const cookieName = sessionCookieName(stage);
-  const parts = [
-    `${cookieName}=`,
-    "Path=/",
-    "HttpOnly",
-    "Max-Age=0",
-    domain ? "SameSite=Lax" : secure ? "SameSite=None" : "SameSite=Lax",
-  ];
-  if (secure) parts.push("Secure");
-  return parts.join("; ");
+  if (domain) response.headers.append("set-cookie", `${clearLegacy}; Domain=${domain}`);
+  return response;
 }
 
 export async function ensureAccountForEmail(
@@ -231,8 +230,7 @@ export async function resolveAuthenticatedAccount(
   db: cf.D1Database,
   stage?: string,
 ): Promise<AuthenticatedAccount | null> {
-  const cookies = parseCookieHeader(request.headers.get("cookie"));
-  const cookieToken = cookies[sessionCookieName(stage)];
+  const cookieToken = readSessionCookie(request, stage)?.value;
   const authHeader = request.headers.get("authorization");
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
   // An explicit agent credential must never inherit a browser cookie's privileges.
@@ -306,7 +304,7 @@ export async function resolveAuthenticatedAccount(
 }
 
 export async function revokeAccountSession(request: Request, db: cf.D1Database, stage?: string) {
-  const rawToken = parseCookieHeader(request.headers.get("cookie"))[sessionCookieName(stage)];
+  const rawToken = readSessionCookie(request, stage)?.value;
   if (!rawToken) return;
   const row = await db
     .prepare("DELETE FROM account_sessions WHERE token_hash = ? RETURNING workos_session_id")

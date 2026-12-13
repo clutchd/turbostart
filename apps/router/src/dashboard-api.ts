@@ -18,9 +18,7 @@ import { createAgentApproval, handleAgentApproval } from "./agent-payments.ts";
 import {
   type EmailTransport,
   browserAccount,
-  buildClearSessionCookie,
   buildServerConnectUrl,
-  buildSessionCookie,
   buildTeamInviteMessage,
   buildTeammateShareMessage,
   countSignupEvent,
@@ -32,6 +30,7 @@ import {
   revokeAccountSession,
   sendTeamMemberInviteEmail,
   sendServerReadyEmail,
+  withSessionCookies,
 } from "./auth.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT, shellQuote } from "./blueprint.ts";
 import {
@@ -166,7 +165,9 @@ const CreateTeamServerPayload = Schema.Struct({
   assigneeEmail: Schema.optional(Schema.String),
   servers: Schema.optional(Schema.Array(ServerRequestItem)),
   sendInvite: Schema.optional(Schema.Boolean),
-  promoCode: Schema.optional(Schema.String),
+  // Reject old free-order requests before proration or checkout.
+  promoCode: Schema.optionalKey(Schema.Never),
+  useInvite: Schema.optionalKey(Schema.Never),
   confirmProration: Schema.optional(Schema.Boolean),
 });
 
@@ -458,6 +459,7 @@ export async function handleDashboardRequest(
     const account = await verifiedAccount(request, deps);
     return jsonWithCors(request, deps.baseDomain, {
       workosConfigured: !!deps.workos,
+      workosSession: !!account?.workosSessionId,
       account: account ? browserAccount(account) : null,
       emailDeliveryConfigured: !!deps.workos && isEmailTransportConfigured(getEmailTransport(deps)),
     });
@@ -471,9 +473,13 @@ export async function handleDashboardRequest(
           console.warn("WorkOS logout failed after local session removal");
         });
     }
-    return jsonWithCors(request, deps.baseDomain, { ok: true }, 200, {
-      "set-cookie": buildClearSessionCookie(request, deps.baseDomain, deps.stage),
-    });
+    return withSessionCookies(
+      jsonWithCors(request, deps.baseDomain, { ok: true }),
+      request,
+      null,
+      deps.baseDomain,
+      deps.stage,
+    );
   }
 
   if (
@@ -508,9 +514,13 @@ export async function handleDashboardRequest(
       if (!result) return fail("Try the latest six-digit code in your email.", 401);
       await ensureDefaultTeam(deps.db, result.account.email);
       deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:completed:Email"));
-      return jsonWithCors(request, deps.baseDomain, { ok: true, account: result.account }, 200, {
-        "set-cookie": buildSessionCookie(request, result.token, deps.baseDomain, deps.stage),
-      });
+      return withSessionCookies(
+        jsonWithCors(request, deps.baseDomain, { ok: true, account: result.account }),
+        request,
+        result.token,
+        deps.baseDomain,
+        deps.stage,
+      );
     } catch (error) {
       const status = error instanceof Error && "status" in error ? error.status : null;
       if (status === 429) return fail("Too many requests. Wait a minute and try again.", 429);
@@ -1278,7 +1288,6 @@ export async function handleDashboardRequest(
           .first<{ org_slug: string; status: string }>(),
       ]);
       const canResume =
-        !parsed.data.promoCode &&
         !team.stripe_subscription_id &&
         reservation?.org_slug === team.slug &&
         reservation.status === "awaiting_payment";
@@ -1323,66 +1332,9 @@ export async function handleDashboardRequest(
       });
     }
 
-    const promoCode = parsed.data.promoCode?.trim().toUpperCase() || null;
-    let isComped = false;
-    if (promoCode) {
-      const promo = await deps.db
-        .prepare("SELECT * FROM promo_codes WHERE code = ?")
-        .bind(promoCode)
-        .first<{
-          readonly code: string;
-          readonly percent_off: number;
-          readonly max_redemptions: number | null;
-          readonly redeemed_count: number;
-          readonly expires_at: string | null;
-        }>();
-      if (!promo) {
-        return jsonWithCors(request, deps.baseDomain, { error: "Invalid invite code." }, 400);
-      }
-      if (promo.expires_at && Date.parse(promo.expires_at) < Date.now()) {
-        return jsonWithCors(request, deps.baseDomain, { error: "Invite code expired." }, 400);
-      }
-      if (
-        promo.max_redemptions !== null &&
-        promo.redeemed_count + validatedItems.length > promo.max_redemptions
-      ) {
-        const remaining = Math.max(0, promo.max_redemptions - promo.redeemed_count);
-        return jsonWithCors(
-          request,
-          deps.baseDomain,
-          {
-            error:
-              remaining === 0
-                ? "Invite code has reached its redemption limit."
-                : `Invite code only has ${remaining} ${remaining === 1 ? "use" : "uses"} left.`,
-          },
-          400,
-        );
-      }
-      if (promo.percent_off < 100) {
-        return jsonWithCors(
-          request,
-          deps.baseDomain,
-          {
-            error: "This field is for invites. Enter discount codes during Stripe Checkout.",
-          },
-          400,
-        );
-      }
-      isComped = true;
-    }
-
     const returnOrigin = `https://${appHost}`;
     const tier = parsed.data.machineTier ?? "starter";
-    if (isComped && tier !== "starter") {
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        { error: "Invite codes cover the Agent size." },
-        400,
-      );
-    }
-    if (account.agent && !isComped) {
+    if (account.agent) {
       const result = await createAgentApproval(
         deps,
         account,
@@ -1393,7 +1345,7 @@ export async function handleDashboardRequest(
       );
       return jsonWithCors(request, deps.baseDomain, result.body, result.status);
     }
-    if (!isComped && !team.stripe_subscription_id) {
+    if (!team.stripe_subscription_id) {
       if (callerRole !== "owner") {
         return jsonWithCors(
           request,
@@ -1406,12 +1358,11 @@ export async function handleDashboardRequest(
       return jsonWithCors(request, deps.baseDomain, result.body, result.status);
     }
     if (
-      !isComped &&
-      (!deps.stripeApiKey ||
-        !deps.sprites2ApiToken ||
-        !priceFor(deps, team.kind, tier) ||
-        !parsed.data.confirmProration ||
-        !["active", "trialing"].includes(team.subscription_status))
+      !deps.stripeApiKey ||
+      !deps.sprites2ApiToken ||
+      !priceFor(deps, team.kind, tier) ||
+      !parsed.data.confirmProration ||
+      !["active", "trialing"].includes(team.subscription_status)
     ) {
       return jsonWithCors(
         request,
@@ -1425,7 +1376,6 @@ export async function handleDashboardRequest(
     }
 
     const now = new Date().toISOString();
-    const canProrateExistingSub = !isComped;
     let proration: StripeProrationResult | undefined;
     const reservations = validatedItems.map((item) => ({
       ...item,
@@ -1441,8 +1391,8 @@ export async function handleDashboardRequest(
             deps.db
               .prepare(
                 `INSERT INTO onboarding_sessions
-            (id, access_token, handle, display_name, owner_email, org_slug, plan, machine_tier, promo_code, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
+            (id, access_token, handle, display_name, owner_email, org_slug, plan, machine_tier, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
               )
               .bind(
                 item.id,
@@ -1453,7 +1403,6 @@ export async function handleDashboardRequest(
                 team.slug,
                 team.kind,
                 tier,
-                promoCode,
                 now,
                 now,
               ),
@@ -1480,35 +1429,17 @@ export async function handleDashboardRequest(
           ),
         );
       try {
-        if (isComped) {
-          const updated = await deps.db
-            .prepare(
-              "UPDATE promo_codes SET redeemed_count = redeemed_count + ? WHERE code = ? AND (max_redemptions IS NULL OR redeemed_count + ? <= max_redemptions)",
-            )
-            .bind(validatedItems.length, promoCode, validatedItems.length)
-            .run();
-          if ((updated.meta?.changes ?? 0) === 0) {
-            await release();
-            return jsonWithCors(
-              request,
-              deps.baseDomain,
-              { error: "Invite code does not have enough remaining redemptions." },
-              409,
-            );
-          }
-        } else {
-          const billed = await billableServers(deps.db, team.slug);
-          proration = await syncTeamStripeQuantity({
-            stripeApiKey: deps.stripeApiKey,
-            stripeSubscriptionId: team.stripe_subscription_id,
-            nextQuantity: billed.total + reservations.length,
-            requireActive: true,
-            line: {
-              priceId: priceFor(deps, team.kind, tier),
-              quantity: billed.counts[tier] + reservations.length,
-            },
-          });
-        }
+        const billed = await billableServers(deps.db, team.slug);
+        proration = await syncTeamStripeQuantity({
+          stripeApiKey: deps.stripeApiKey,
+          stripeSubscriptionId: team.stripe_subscription_id,
+          nextQuantity: billed.total + reservations.length,
+          requireActive: true,
+          line: {
+            priceId: priceFor(deps, team.kind, tier),
+            quantity: billed.counts[tier] + reservations.length,
+          },
+        });
       } catch {
         await release();
         return jsonWithCors(
@@ -1630,22 +1561,6 @@ export async function handleDashboardRequest(
     }
 
     const teammateShares = createdSessions.filter((s) => s.shareText);
-    if (account.agent)
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          mode: "comp",
-          count: createdSessions.length,
-          inviteEmailQueued: Boolean(teammateShares.length > 0 && emailReady),
-          servers: createdSessions.map(({ handle, ownerEmail }) => ({
-            handle,
-            ownerEmail,
-            publicUrl: "https://" + handle + "." + deps.baseDomain,
-          })),
-        },
-        201,
-      );
     const combinedShareText =
       teammateShares.length === 1
         ? teammateShares[0]!.shareText
@@ -1657,7 +1572,7 @@ export async function handleDashboardRequest(
       request,
       deps.baseDomain,
       {
-        mode: canProrateExistingSub ? "prorated" : "comp",
+        mode: "prorated",
         count: createdSessions.length,
         onboardingId: first.id,
         accessToken: first.accessToken,

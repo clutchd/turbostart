@@ -106,17 +106,12 @@ const createInput = S.Struct({
         "Email the assigned owner when their server is ready. Teammates receive this automatically.",
     }),
   ),
-  useInvite: S.optionalKey(
-    S.Literal(true).annotate({
-      description: "Apply TURBOSTART_INVITE_CODE to start an Agent server immediately.",
-    }),
-  ),
   confirm,
 });
 
 async function createServers(
   api: Api,
-  { workspace, machineTier, servers, useInvite, sendInvite }: typeof createInput.Type,
+  { workspace, machineTier, servers, sendInvite }: typeof createInput.Type,
 ) {
   if (
     servers.some((item) => !validateHandle(item.handle).ok) ||
@@ -124,16 +119,10 @@ async function createServers(
   ) {
     throw new ClientError("Each server needs its own available, unreserved address.");
   }
-  const promoCode = useInvite ? process.env.TURBOSTART_INVITE_CODE?.trim() : undefined;
-  if (useInvite && (!promoCode || machineTier !== "starter")) {
-    throw new ClientError(
-      "Set TURBOSTART_INVITE_CODE and choose the starter tier to redeem an invite.",
-    );
-  }
   const result = await api.request("/teams/" + workspace + "/servers", {
     method: "POST",
-    body: { machineTier, servers, sendInvite, promoCode },
-    acceptApproval: !useInvite,
+    body: { machineTier, servers, sendInvite },
+    acceptApproval: true,
   });
   if (result.status === 402) {
     const summary = paymentRequest(api, result.data);
@@ -145,16 +134,6 @@ async function createServers(
       servers.every((item) => summary.servers.some((server) => server.handle === item.handle))
     ) {
       return summary;
-    }
-  }
-  if (result.status === 201 && useInvite) {
-    const created = decode(fields.comp, result.data);
-    if (
-      created.count === servers.length &&
-      created.servers.length === servers.length &&
-      servers.every((item) => created.servers.some((server) => server.handle === item.handle))
-    ) {
-      return { ...created, servers: created.servers.map(withAddress) };
     }
   }
   throw new ClientError("Unexpected provisioning response. Check the dashboard before retrying.");
@@ -232,7 +211,7 @@ const catalog = [
   ),
   operation(
     "create_servers",
-    "Request 1–10 servers. Paid requests require owner approval at the returned URL. Never retry automatically. An explicit invite starts provisioning immediately. Assigning teammates may send email.",
+    "Request 1–10 servers. The workspace owner must approve the order at the returned URL. Never retry automatically. Assigning teammates may send email.",
     ["provision"],
     createInput,
     createServers,

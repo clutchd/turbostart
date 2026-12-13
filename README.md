@@ -42,11 +42,11 @@ bun run turbostart provision \
 
 ## Subscription signup
 
-The homepage and [direct signup link](https://turbostart.dev/?start=1) offer three server sizes. Agent is $12 per month (4 vCPUs, 4 GB RAM), Developer is $32 (8 vCPUs, 16 GB), and Power is $64 (16 vCPUs, 32 GB). These are maximum resources. Each size sleeps when idle. A workspace can mix sizes, with one size selected per order. Invite codes cover Agent servers. Customers bring their own AI accounts. They verify their email, pay through Stripe Checkout, and open T3 Code on the web or pair the mobile app. Workspace owners can update payment details, download invoices, or cancel at the end of the billing period from **Dashboard → Billing**.
+The homepage and [direct signup link](https://turbostart.dev/?start=1) offer three server sizes. Agent is $12 per month (4 vCPUs, 4 GB RAM), Developer is $32 (8 vCPUs, 16 GB), and Power is $64 (16 vCPUs, 32 GB). These are maximum resources. Each size sleeps when idle. A workspace can mix sizes, with one size selected per order. Customers bring their own AI accounts. They verify their email, pay through Stripe Checkout, and open T3 Code on the web or pair the mobile app. Workspace owners can update payment details, download invoices, or cancel at the end of the billing period from **Dashboard → Billing**.
 
-Set `STRIPE_API_KEY` in the deploy environment for each stage. Staging accepts test keys and requires a comma-separated `STRIPE_TEST_EMAILS` allowlist. Production deploys stop if a live key is missing, so a staging key cannot take billing offline. Configure email delivery and Sprites before opening checkout. If checkout is unavailable, the site saves launch email requests in `launch_requests` and accepts existing invites. It sends no automatic marketing email.
+Set `STRIPE_API_KEY` in the deploy environment for each stage. Staging accepts test keys and requires a comma-separated `STRIPE_TEST_EMAILS` allowlist. Production deploys stop if a live key is missing, so a staging key cannot take billing offline. Configure email delivery and Sprites before opening checkout. If checkout is unavailable, the site saves launch email requests in `launch_requests`. It sends no automatic marketing email.
 
-Share the [invite form](https://turbostart.dev/?start=invite) with people who already have a code. On a phone, choose **Copy pairing link** and then **Open T3 Code**. Tap **Open** if prompted. The app opens **Add environment**. Paste the link into **Address** below the scanner. On iPhone, tap the field and then tap again to see **Paste**. When **Code** fills in, tap the checkmark at the top right to connect.
+Once the server is ready, choose **Copy pairing link** and then **Open T3 Code**. Tap **Open** if prompted. The app opens **Add environment**. Paste the link into **Address** below the scanner. On iPhone, tap the field and then tap again to see **Paste**. When **Code** fills in, tap the checkmark at the top right to connect.
 
 To pair another device, open **Add environment** on that device and scan the QR code. Choose **New link** if you need another pairing link. Keep the setup URL and pairing link private.
 
@@ -99,25 +99,18 @@ The [page](status/index.html) reads [the status API](https://status.turbostart.d
 
 Run `bun run turbostart usage` from the repo root to check the Fly organization against production and staging. The command reads provider metadata without connecting to a VM. It prints a JSON report and exits with 0 for a clean check, 2 for an alert or 1 on a failed check. Recent Fly readings are provisional. Costs include deleted machines and use [Fly's published rates](https://fly.io/pricing/).
 
-Studio is the always-on public demo. Other servers should suspend after three idle minutes. The report flags missing and untracked VMs, failed cleanup, size or idle-policy mismatches and long runs (six hours for workspaces, 30 minutes for setup and templates). It also flags a demo over $1.50 or deleted machines over $1 in 24 hours. Per-server warnings compare this month's spend and the last day's pace against the hosting budget for a 40% margin at list price. Invites use the same size as a cost reference. Alerts never stop servers or change billing.
+Studio is the always-on public demo. Other servers should suspend after three idle minutes. The report flags missing and untracked VMs, failed cleanup, size or idle-policy mismatches and long runs (six hours for workspaces, 30 minutes for setup and templates). It also flags a demo over $1.50 or deleted machines over $1 in 24 hours. Per-server warnings compare this month's spend and the last day's pace against the hosting budget for a 40% margin at list price. Nonbillable servers use the same budget for their size. Alerts never stop servers or change billing.
 
 Server addresses use 3–32 lowercase ASCII letters or digits. Team slugs use 2–32 of the same characters. The forms lowercase typed addresses and reject punctuation. Team display names can contain spaces. Existing hyphenated addresses still resolve.
 
-Keep brand reservations in `packages/core/src/handles.ts` separate from infrastructure hosts. The public forms and dashboard reject reserved names before billing. Existing tenants and authenticated operator routes remain accessible.
+Keep brand reservations in `packages/core/src/handles.ts` separate from infrastructure hosts. Only an authorized account with a verified WorkOS session can claim a reserved brand name. Infrastructure names remain unavailable. Existing tenants and authenticated operator routes remain accessible.
 
-## Operations CLI (warm pool, invite codes, latency benchmark)
+## Operations CLI
 
 ```bash
 # Inspect and pre-warm standby Fly Sprites ($0 idle compute, ~3-5s customer signup)
 bun run turbostart pool status --stage prod
 bun run turbostart pool warm --count 2 --stage prod
-
-# Create or list invite / promo codes in D1
-bun run turbostart promo create --code EARLY-ACCESS --percent-off 100 --max-redemptions 10 --stage prod
-bun run turbostart promo list --stage prod
-
-# End-to-end signup -> ready -> live HTTPS 200 benchmark (auto-cleans up by default)
-bun run turbostart bench --stage prod --max-ms 10000
 
 # Completely wipe a handle across Fly Sprites, KV, and D1
 bun run turbostart deprovision --handle acme --stage prod

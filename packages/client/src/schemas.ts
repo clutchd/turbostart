@@ -134,10 +134,3 @@ export const approval = S.Struct({
   billing: S.Literals(["checkout", "proration"]),
   expiresAt: S.String,
 });
-
-export const comp = S.Struct({
-  mode: S.Literal("comp"),
-  count: S.Int,
-  servers: S.Array(S.Struct({ handle, ownerEmail: S.String })),
-  inviteEmailQueued: S.Boolean,
-});

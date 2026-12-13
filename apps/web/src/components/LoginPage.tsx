@@ -1,7 +1,10 @@
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   type AccountInfo,
   InvalidEmailCodeError,
+  SessionConfirmationError,
+  confirmEmailSession,
   prefetchDashboard,
   requestEmailLoginCode,
   verifyEmailLoginCode,
@@ -28,6 +31,7 @@ export function LoginPage({
   const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState("");
   const codeField = useRef<HTMLInputElement>(null);
+  const [checkSession, setCheckSession] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -40,7 +44,7 @@ export function LoginPage({
       return;
     }
 
-    setBusy(true);
+    flushSync(() => setBusy(true));
     setError(null);
     setNotice(null);
     try {
@@ -64,20 +68,26 @@ export function LoginPage({
       setError("Enter a valid email address.");
       return;
     }
-    if (code.length !== 6) {
+    if (!checkSession && code.length !== 6) {
       setError("Enter the 6-digit sign-in code.");
       codeField.current?.focus();
       return;
     }
 
-    setBusy(true);
+    flushSync(() => setBusy(true));
     setError(null);
     try {
-      const account = await verifyEmailLoginCode(trimmedEmail, code);
+      const account = checkSession
+        ? await confirmEmailSession(trimmedEmail)
+        : await verifyEmailLoginCode(trimmedEmail, code);
       prefetchDashboard();
       onAuthenticated(account);
     } catch (err) {
-      if (err instanceof InvalidEmailCodeError) {
+      if (err instanceof SessionConfirmationError) {
+        setCheckSession(true);
+        setCode("");
+        setNotice(null);
+      } else if (err instanceof InvalidEmailCodeError) {
         setCode("");
         codeField.current?.focus();
       }
@@ -93,7 +103,9 @@ export function LoginPage({
       <div className="login-panel">
         <BrandMark className="mx-auto mb-5 size-10 text-[var(--ink-primary)]" />
         <h1 className="font-display text-[32px] leading-tight">
-          {step === "email" && verifyServerName ? (
+          {checkSession ? (
+            "Check your sign-in"
+          ) : step === "email" && verifyServerName ? (
             "Verify your email"
           ) : step === "email" ? (
             <>
@@ -105,7 +117,7 @@ export function LoginPage({
             </>
           )}
         </h1>
-        {!notice && (
+        {!notice && !checkSession && (
           <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
             {verifyServerName
               ? "This address is reserved for your account. Verify your email to return to the server details you entered."
@@ -194,51 +206,54 @@ export function LoginPage({
             className="mt-7 space-y-5 text-left"
             noValidate
           >
-            <div>
-              <label htmlFor="verify-email" className="field-label block">
-                Email
-              </label>
-              <input
-                id="verify-email"
-                type="email"
-                readOnly={busy || verifyServerName}
-                autoCapitalize="none"
-                autoCorrect="off"
-                autoComplete="email"
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setNotice(null);
-                  setCode("");
-                  if (error) setError(null);
-                }}
-                placeholder="you@domain.com"
-                className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
-              />
-            </div>
+            {!checkSession && (
+              <>
+                <div>
+                  <label htmlFor="verify-email" className="field-label block">
+                    Email
+                  </label>
+                  <input
+                    id="verify-email"
+                    type="email"
+                    readOnly={busy || verifyServerName}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setNotice(null);
+                      setCode("");
+                      if (error) setError(null);
+                    }}
+                    placeholder="you@domain.com"
+                    className="field-input mt-1.5 h-11 w-full px-3 text-sm text-[var(--ink-primary)]"
+                  />
+                </div>
 
-            <div>
-              <label htmlFor="login-code" className="field-label block">
-                6-digit code
-              </label>
-              <input
-                id="login-code"
-                ref={codeField}
-                type="text"
-                readOnly={busy}
-                autoFocus
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                value={code}
-                onChange={(e) => {
-                  setCode(readEmailCode(e.currentTarget));
-                  if (error) setError(null);
-                }}
-                placeholder="123456"
-                className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm tracking-[0.2em] tabular-nums text-[var(--ink-primary)]"
-              />
-            </div>
-
+                <div>
+                  <label htmlFor="login-code" className="field-label block">
+                    6-digit code
+                  </label>
+                  <input
+                    id="login-code"
+                    ref={codeField}
+                    type="text"
+                    readOnly={busy}
+                    autoFocus
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={code}
+                    onChange={(e) => {
+                      setCode(readEmailCode(e.currentTarget));
+                      if (error) setError(null);
+                    }}
+                    placeholder="123456"
+                    className="field-input mt-1.5 h-11 w-full px-3 font-mono text-sm tracking-[0.2em] tabular-nums text-[var(--ink-primary)]"
+                  />
+                </div>
+              </>
+            )}
             {error && (
               <p
                 role="alert"
@@ -257,19 +272,29 @@ export function LoginPage({
               disabled={busy}
               className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
-              {verifyServerName ? "Verify and return to setup" : "Sign in"}
+              {checkSession
+                ? "Check sign-in again"
+                : verifyServerName
+                  ? "Verify and return to setup"
+                  : "Sign in"}
             </button>
 
             <div className="flex flex-wrap items-center justify-between gap-x-4">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void sendCode()}
+                onClick={() => {
+                  if (checkSession) {
+                    setCheckSession(false);
+                    setError(null);
+                    setStep("email");
+                  } else void sendCode();
+                }}
                 className="text-link min-h-11 cursor-pointer text-[13px]"
               >
-                Resend code
+                {checkSession ? "Start over" : "Resend code"}
               </button>
-              {!verifyServerName && (
+              {!verifyServerName && !checkSession && (
                 <button
                   type="button"
                   disabled={busy}

@@ -7,6 +7,7 @@ import {
   validateManagedHandle,
 } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   type AccountInfo,
   type DashboardPayload,
@@ -225,8 +226,6 @@ export function DashboardPage({
     makeDraftRow(),
   ]);
   const [newTier, setNewTier] = useState<MachineTier>("starter");
-  const [newPromo, setNewPromo] = useState("");
-  const [showNewPromo, setShowNewPromo] = useState(false);
   const [serverCreateBusy, setServerCreateBusy] = useState(false);
   const [serverCreateError, setServerCreateError] = useState<string | null>(null);
   const [handoff, setHandoff] = useState<ProvisionedHandoff | null>(null);
@@ -367,8 +366,6 @@ export function DashboardPage({
       setVerifyServerName(false);
       setNewServerMode(mode);
       setServerDrafts([makeDraftRow(email)]);
-      setNewPromo("");
-      setShowNewPromo(false);
       setServerCreateError(null);
       setHandoff(null);
       setNewServerOpen(true);
@@ -514,20 +511,19 @@ export function DashboardPage({
     }
 
     const canUseCheckout = Boolean(data?.checkoutEnabled || activeTeam.hasStripeSubscription);
-    if (!canUseCheckout && newPromo.trim().length === 0) {
-      setServerCreateError("Enter your invite code to spin up a server during private beta.");
+    if (!canUseCheckout) {
+      setServerCreateError("Checkout is temporarily unavailable.");
       return;
     }
 
-    setServerCreateBusy(true);
+    flushSync(() => setServerCreateBusy(true));
     setServerCreateError(null);
     try {
       const res = await createTeamServer(activeTeam.slug, {
         servers: prepared,
         sendInvite: newServerMode === "teammate",
-        promoCode: newPromo.trim() || undefined,
         confirmProration: Boolean(activeTeam.hasStripeSubscription),
-        machineTier: newPromo.trim() ? "starter" : newTier,
+        machineTier: newTier,
       });
       if (res.mode === "verify") {
         setVerifyServerName(true);
@@ -866,8 +862,6 @@ export function DashboardPage({
     activeTeam.monthlyUsd ?? (activeTeam.billableServers ?? 0) * monthlyPriceUsd("starter");
   const newServersTotal = serverDrafts.length * monthlyPriceUsd(newTier);
   const canUseCheckout = data.checkoutEnabled || activeTeam.hasStripeSubscription;
-  const usingPromo = newPromo.trim().length > 0 || !canUseCheckout;
-  const promoFieldVisible = !canUseCheckout || showNewPromo || newPromo.length > 0;
   const otherMembers = activeTeam.members.filter((m) => m.email !== data.account.email);
 
   return (
@@ -1977,56 +1971,14 @@ export function DashboardPage({
                 )}
 
                 <div className="hairline-t space-y-3 pt-4">
-                  {usingPromo ? (
-                    <p className="text-[13px] text-[var(--ink-secondary)]">
-                      Invite codes cover Agent servers.
-                    </p>
-                  ) : (
-                    <MachinePicker
-                      tier={newTier}
-                      onChange={setNewTier}
-                      disabled={serverCreateBusy}
-                    />
-                  )}
-                  <div className="flex min-h-10 flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-medium tabular-nums">
-                      {serverDrafts.length} {serverDrafts.length === 1 ? "server" : "servers"}
-                      {!usingPromo && ` · $${newServersTotal}/mo`}
-                    </span>
-                    {!promoFieldVisible && (
-                      <button
-                        type="button"
-                        onClick={() => setShowNewPromo(true)}
-                        className="text-link cursor-pointer text-[13px]"
-                      >
-                        <span className="max-[370px]:hidden">Have an invite code?</span>
-                        <span className="min-[370px]:hidden">Invite code?</span>
-                      </button>
-                    )}
-                    {promoFieldVisible && (
-                      <div className="min-w-0 flex-1 max-w-[56%]">
-                        <label htmlFor="modal-new-promo" className="sr-only">
-                          Invite code{canUseCheckout && " (optional)"}
-                        </label>
-                        <input
-                          id="modal-new-promo"
-                          type="text"
-                          {...NO_AUTOFILL}
-                          spellCheck={false}
-                          value={newPromo}
-                          onChange={(e) => setNewPromo(e.target.value.toUpperCase())}
-                          autoFocus={canUseCheckout}
-                          placeholder="Invite code"
-                          className="field-input h-10 w-full px-3 font-mono text-sm"
-                        />
-                      </div>
-                    )}
-                  </div>
+                  <MachinePicker tier={newTier} onChange={setNewTier} disabled={serverCreateBusy} />
+                  <p className="text-sm font-medium tabular-nums">
+                    {serverDrafts.length} {serverDrafts.length === 1 ? "server" : "servers"} · $
+                    {newServersTotal}/mo
+                  </p>
                   <p className="text-[13px] text-[var(--ink-muted)]">
-                    {usingPromo
-                      ? serverDrafts.length === 1
-                        ? "Redeem your invite to start this server."
-                        : "This code applies to every server in this order."
+                    {!canUseCheckout
+                      ? "Checkout is temporarily unavailable."
                       : activeTeam.hasStripeSubscription
                         ? `Your total will be $${monthlyTotal + newServersTotal}/mo before discounts and tax. Stripe will prorate the added cost for this month.`
                         : "Complete Stripe checkout to start hosting."}
@@ -2038,14 +1990,12 @@ export function DashboardPage({
                   )}
                   <button
                     type="submit"
-                    disabled={serverCreateBusy}
+                    disabled={serverCreateBusy || !canUseCheckout}
                     className="btn-primary h-11 w-full cursor-pointer px-3 text-sm disabled:opacity-60"
                   >
-                    {usingPromo
-                      ? "Redeem invite code"
-                      : activeTeam.hasStripeSubscription
-                        ? `Confirm $${newServersTotal}/mo`
-                        : "Continue to checkout"}
+                    {activeTeam.hasStripeSubscription
+                      ? `Confirm $${newServersTotal}/mo`
+                      : "Continue to checkout"}
                   </button>
                 </div>
               </form>

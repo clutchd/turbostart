@@ -123,7 +123,7 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   const tenantCookies = headers
     .get("cookie")
     ?.split(";")
-    .filter((cookie) => !cookie.trim().startsWith("turbostart_session"))
+    .filter((cookie) => !/^(?:__Host-)?turbostart_session/.test(cookie.trim()))
     .join(";");
   if (tenantCookies) headers.set("cookie", tenantCookies);
   else headers.delete("cookie");

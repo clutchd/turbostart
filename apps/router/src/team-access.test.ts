@@ -169,8 +169,8 @@ test("a restricted member sees only their own roster entry, servers and pending 
 
 test("individual allow, deny and inherit are enforced by the server creation route", async () => {
   const { api, dashboard } = await workspace();
-  // An unknown invite exercises validation after the permission gate without creating a server.
-  const create = () => api("member", servers, "POST", { handle: "newbox", promoCode: "MISSING" });
+  // A protected name exercises validation after the permission gate without creating a server.
+  const create = () => api("member", servers, "POST", { handle: "studio" });
   expect((await create()).status).toBe(403);
   for (const [override, canProvision] of [
     [true, true],
@@ -185,7 +185,8 @@ test("individual allow, deny and inherit are enforced by the server creation rou
     expect((await dashboard("member"))[0]).toMatchObject({ canProvision });
     const result = await create();
     expect(result.status).toBe(canProvision ? 400 : 403);
-    if (canProvision) expect(await result.json()).toMatchObject({ error: "Invalid invite code." });
+    if (canProvision)
+      expect(await result.json()).toMatchObject({ error: expect.stringContaining("reserved") });
   }
 });
 

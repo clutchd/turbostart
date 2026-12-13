@@ -4,13 +4,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import QRCode from "qrcode";
 import {
-  createPromoCode,
   deprovisionHandle,
   getPoolStatus,
   launchDrizzleStudio,
-  listPromoCodes,
   requestLoginEmail,
-  runSignupBenchmark,
   signupFunnel,
   warmPoolSprites,
 } from "./ops.ts";
@@ -43,8 +40,6 @@ Usage:
   bun run turbostart teardown    --handle <slug>
   bun run turbostart deprovision --handle <slug> [--stage prod]
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
-  bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--note TEXT] [--stage prod] [--dry-run]
-  bun run turbostart bench       [--stage prod] [--max-ms 10000] [--keep]
   bun run turbostart funnel      [--stage prod]
   bun run turbostart usage       (read-only Fly and D1 audit across production and staging)
   bun run turbostart auth        code --email <addr> [--stage prod]
@@ -54,7 +49,7 @@ Options:
   --org <slug>            Organization slug (defaults to handle; use a business org for multi-VM)
   --tier <tier>           Machine tier: starter | standard | pro (default: starter)
   --domain <domain>       Base domain (default: TURBOSTART_DOMAIN or turbostart.dev)
-  --stage <stage>         Target stage for pool/promo/bench (default: prod)
+  --stage <stage>         Target stage for admin commands (default: prod)
   --skills-repo <url>     Optional Git URL with organization AGENTS.md and .agents/skills/
   --install-executor      Install Bun + Executor CLI on the Sprite
   --connect               Also request a T3 Connect code for --email
@@ -94,13 +89,7 @@ async function main() {
       domain: { type: "string" },
       stage: { type: "string", default: "prod" },
       count: { type: "string" },
-      code: { type: "string" },
-      "percent-off": { type: "string" },
-      "max-redemptions": { type: "string" },
-      note: { type: "string" },
-      "max-ms": { type: "string" },
       port: { type: "string" },
-      keep: { type: "boolean", default: false },
       "skills-repo": { type: "string" },
       "install-executor": { type: "boolean", default: false },
       connect: { type: "boolean", default: false },
@@ -143,36 +132,6 @@ async function main() {
     process.exit(1);
   }
 
-  if (command === "promo") {
-    const sub = positionals[0] ?? "list";
-    if (sub === "list") {
-      if (values["dry-run"]) {
-        console.log("Dry run: no invite codes read.");
-        return;
-      }
-      console.log(JSON.stringify(await listPromoCodes(values.stage), null, 2));
-      return;
-    }
-    if (sub === "create") {
-      if (!values.code) {
-        console.error("promo create requires --code <CODE>");
-        process.exit(1);
-      }
-      const saved = await createPromoCode({
-        stage: values.stage,
-        code: values.code,
-        percentOff: Number(values["percent-off"] ?? "100"),
-        maxRedemptions: Number(values["max-redemptions"] ?? "1"),
-        note: values.note ?? null,
-        dryRun: values["dry-run"],
-      });
-      console.log(JSON.stringify(saved, null, 2));
-      return;
-    }
-    console.error(`Unknown promo subcommand: ${sub}`);
-    process.exit(1);
-  }
-
   if (command === "auth") {
     const sub = positionals[0] ?? "code";
     if (sub === "code") {
@@ -211,17 +170,6 @@ async function main() {
     }
     const report = await deprovisionHandle({ handle: values.handle, stage: values.stage });
     console.log(JSON.stringify(report, null, 2));
-    return;
-  }
-
-  if (command === "bench") {
-    const report = await runSignupBenchmark({ stage: values.stage, keep: values.keep });
-    console.log(JSON.stringify(report, null, 2));
-    const maxMs = values["max-ms"] ? Number.parseInt(values["max-ms"], 10) : undefined;
-    if (maxMs && report.timingsMs.ready > maxMs) {
-      console.error(`Benchmark exceeded --max-ms=${maxMs}: ready in ${report.timingsMs.ready}ms`);
-      process.exit(1);
-    }
     return;
   }
 

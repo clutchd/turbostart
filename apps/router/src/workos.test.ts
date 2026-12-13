@@ -65,8 +65,16 @@ function fixture() {
       },
     },
     adminToken: "unused",
+    stripeApiKey: "rk_test_fixture",
+    stripeWebhookSecret: "whsec_fixture",
+    stripePortalConfigId: "bpc_fixture",
+    stripePrices: {
+      starter: { personal: "price_personal", business: "price_team" },
+      standard: { personal: "price_dev", business: "price_team_dev" },
+      pro: { personal: "price_power", business: "price_team_power" },
+    },
+    sprites2ApiToken: "test",
     kv: { get: async () => null } as unknown as cf.KVNamespace,
-    // Exercise address reservations without configuring Fly for the background job.
     scheduleBackground: (task) => void task.catch(() => undefined),
   };
   const created = new Date().toISOString();
@@ -93,6 +101,11 @@ function fixture() {
   globalThis.fetch = (async (input, init) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
+    if (url.href === "https://api.stripe.com/v1/checkout/sessions" && req.method === "POST")
+      return Response.json({
+        id: "cs_test_reserved",
+        url: "https://checkout.stripe.com/c/pay/test",
+      });
     if (url.origin !== "https://api.workos.com") throw Error("Unexpected request");
     const list = (data: unknown[]) =>
       Response.json({ object: "list", data, list_metadata: { after: null, before: null } });
@@ -219,7 +232,7 @@ test("only WorkOS email codes can sign in and logout revokes the upstream sessio
   f.state.method = "MagicAuth";
   const response = await f.login();
   expect(response.status).toBe(200);
-  const setCookie = response.headers.get("set-cookie")!;
+  const setCookie = response.headers.getSetCookie()[0]!;
   expect(setCookie).toContain(sessionCookieName(stage) + "=");
   expect(setCookie).toContain("HttpOnly");
   expect(setCookie).not.toContain("Domain=");
@@ -255,20 +268,17 @@ test("only the granted WorkOS account can register protected personal and brand 
   using f = fixture();
   await f.sync();
   const login = await f.login();
-  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const cookie = login.headers.getSetCookie()[0]!.split(";")[0]!;
   const lookup = async (handle: string, session = cookie) =>
     (await f.request("public/availability?handle=" + handle, undefined, session)).json();
-  const order = { servers: [{ handle: "loro" }, { handle: "william" }], promoCode: "LOCAL" };
-  const signup = { handle: "tryloro", email: owner.email, promoCode: "LOCAL" };
+  const order = { servers: [{ handle: "loro" }, { handle: "william" }] };
+  const signup = { handle: "tryloro", email: owner.email };
   expect(await lookup("loro")).toMatchObject({ available: false });
   expect(
     (await f.request("teams/acme/servers", { ...order, canUseReservedHandles: true }, cookie))
       .status,
   ).toBe(400);
-  f.sqlite.exec(`
-    UPDATE accounts SET can_use_reserved_handles=1 WHERE id='account';
-    INSERT INTO promo_codes(code,percent_off,max_redemptions,created_at) VALUES ('LOCAL',100,3,'now');
-  `);
+  f.sqlite.exec("UPDATE accounts SET can_use_reserved_handles=1 WHERE id='account'");
   for (const path of ["auth/me", "dashboard"]) {
     expect(await (await f.request(path, undefined, cookie)).json()).toMatchObject({
       account: { canUseReservedHandles: true },
@@ -285,9 +295,13 @@ test("only the granted WorkOS account can register protected personal and brand 
   }
   expect((await f.request("teams", { name: "Loro", slug: "loro" }, cookie)).status).toBe(400);
   expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(201);
-  expect(await lookup("loro")).toMatchObject({ available: false });
-  expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(409);
-  expect((await f.request("public/signup", signup, cookie)).status).toBe(201);
+  expect(await lookup("loro")).toMatchObject({ available: true });
+  expect(await lookup("loro", "")).toMatchObject({ available: false });
+  expect(
+    f.sqlite
+      .query("SELECT count(*) AS n FROM onboarding_sessions WHERE status='awaiting_payment'")
+      .get(),
+  ).toEqual({ n: 2 });
   f.sqlite.exec("UPDATE accounts SET can_use_reserved_handles=0");
   expect(await lookup("formbro")).toMatchObject({ available: false });
 });
@@ -296,27 +310,40 @@ test("a migrated owner can verify again and claim a reserved name with the same 
   using f = fixture();
   await f.sync();
   const token = crypto.randomUUID();
-  const oldCookie = sessionCookieName(stage) + "=" + token;
+  const oldCookie = sessionCookieName(stage, false) + "=" + token;
   f.sqlite.run(
     "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES ('old','account',?,'2099-01-01','now','now')",
     [await sha256Hex(token)],
   );
-  f.sqlite.exec(`
-    UPDATE accounts SET can_use_reserved_handles=1;
-    INSERT INTO promo_codes(code,percent_off,max_redemptions,created_at) VALUES ('LOCAL',100,1,'now');
-  `);
-  const draft = { servers: [{ handle: "loro" }], promoCode: "LOCAL" };
+  f.sqlite.exec(
+    "UPDATE accounts SET can_use_reserved_handles=1; UPDATE organizations SET slug='clutchd', kind='personal'",
+  );
+  const draft = { servers: [{ handle: "clutchd" }] };
   const dashboard = await (await f.request("dashboard", undefined, oldCookie)).json();
   expect(dashboard).toMatchObject({ account: { reservedHandlesRequireSignIn: true } });
   expect(dashboard).not.toHaveProperty("account.canUseReservedHandles");
-  const blocked = await f.request("teams/acme/servers", draft, oldCookie);
+  const blocked = await f.request("teams/clutchd/servers", draft, oldCookie);
   expect(blocked.status).toBe(403);
   expect(await blocked.json()).toMatchObject({ requiresVerification: true });
   expect(f.sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
   const login = await f.login();
-  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const cookie = login.headers.getSetCookie()[0]!.split(";")[0]!;
   expect(await login.json()).toMatchObject({ account: { canUseReservedHandles: true } });
-  expect((await f.request("teams/acme/servers", draft, cookie)).status).toBe(201);
+  for (const header of [cookie + "; " + oldCookie, oldCookie + "; " + cookie]) {
+    expect(await (await f.request("auth/me", undefined, header)).json()).toMatchObject({
+      workosSession: true,
+      account: { canUseReservedHandles: true },
+    });
+    expect(
+      await (await f.request("public/availability?handle=clutchd", undefined, header)).json(),
+    ).toMatchObject({ available: true });
+  }
+  const created = await f.request("teams/clutchd/servers", draft, cookie + "; " + oldCookie);
+  expect(created.status).toBe(201);
+  expect(await created.json()).toMatchObject({ mode: "checkout", count: 1 });
+  expect(f.sqlite.query("SELECT handle, org_slug FROM onboarding_sessions").all()).toEqual([
+    { handle: "clutchd", org_slug: "clutchd" },
+  ]);
 });
 
 test("a migrated email session keeps its expiry and respects WorkOS membership removal", async () => {
@@ -363,7 +390,7 @@ test("sync retries failures, pins identities and only selects a linked WorkOS or
   f.state.choose = true;
   const response = await f.login();
   expect(response.status).toBe(200);
-  const cookie = response.headers.get("set-cookie")!.split(";")[0]!;
+  const cookie = response.headers.getSetCookie()[0]!.split(";")[0]!;
   const teams = async () =>
     ((await (await f.request("dashboard", undefined, cookie)).json()) as { teams: unknown[] })
       .teams;

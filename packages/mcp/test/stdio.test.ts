@@ -8,7 +8,7 @@ const approvalUrl = "https://canary.turbostart.dev/dashboard?approval=" + approv
 const request = { workspace: "sample", machineTier: "starter", servers: [{ handle: "studio12" }] };
 const token = "ts_agent_" + "a".repeat(64);
 
-async function connect(options: { readOnly?: boolean; urls?: string[]; invite?: string } = {}) {
+async function connect(options: { readOnly?: boolean; urls?: string[] } = {}) {
   const client = new Client(
     { name: "turbostart-test", version: "1.0.0" },
     { capabilities: options.urls ? { elicitation: { url: {} } } : {} },
@@ -31,10 +31,7 @@ async function connect(options: { readOnly?: boolean; urls?: string[]; invite?: 
         "--staging",
         ...(options.readOnly ? ["--read-only"] : []),
       ],
-      env: {
-        TURBOSTART_TOKEN: token,
-        ...(options.invite ? { TURBOSTART_INVITE_CODE: options.invite } : {}),
-      },
+      env: { TURBOSTART_TOKEN: token },
     }),
   );
   return client;
@@ -96,22 +93,23 @@ test("only a confirmed request can offer owner review, and declining the link le
   }
 });
 
-test("an invite is opt-in and neither invite nor onboarding credentials reach the agent", async () => {
-  const invite = "EXAMPLE_INVITE";
+test("obsolete invite arguments cannot start a paid request", async () => {
   const urls: string[] = [];
-  const client = await connect({ invite, urls });
+  const client = await connect({ urls });
   try {
     const { tools } = await client.listTools();
     const schema = tools.find((tool) => tool.name === "create_servers")?.inputSchema;
     expect(schema?.required).toContain("confirm");
+    expect(schema?.properties).not.toHaveProperty("useInvite");
     expect(schema?.properties).not.toHaveProperty("promoCode");
-    const created = await client.callTool({
-      name: "create_servers",
-      arguments: { ...request, confirm: true, useInvite: true },
-    });
-    expect(created.structuredContent).toMatchObject({ result: { mode: "comp", count: 1 } });
-    expect(JSON.stringify(created)).not.toContain(invite);
-    expect(JSON.stringify(created)).not.toContain("private-onboarding-credential");
+    for (const legacy of [{ useInvite: true }, { promoCode: "private-code" }]) {
+      const rejected = await client.callTool({
+        name: "create_servers",
+        arguments: { ...request, confirm: true, ...legacy },
+      });
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected)).not.toContain("private-code");
+    }
     expect(urls).toHaveLength(0);
   } finally {
     await client.close();

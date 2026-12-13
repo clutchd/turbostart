@@ -22,12 +22,13 @@ async function parseInput(name: string, parts: string[]) {
       throw new ClientError("Use named flags or a single JSON object.");
     const key = flag.slice(2).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
     if (Object.hasOwn(input, key)) throw new ClientError("Each flag may only be used once.");
-    if (key === "confirm" || key === "useInvite" || key === "sendInvite") {
+    if (key === "confirm" || key === "sendInvite") {
       input[key] = true;
       continue;
     }
     const value = parts[++i];
-    if (!value || value.startsWith("--")) throw new ClientError("Missing flag value.");
+    if (!value || value.startsWith("--"))
+      throw new ClientError("Unknown flag or missing value. Check --help for supported options.");
     input[key] = key === "servers" ? json(value) : value;
   }
   if (name === "create_servers" && "handle" in input) {

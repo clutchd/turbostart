@@ -108,9 +108,7 @@ export function createApi(options: ClientOptions) {
   function guard(result: unknown) {
     const text = JSON.stringify(result);
     if (
-      [token, accessToken, process.env.TURBOSTART_INVITE_CODE].some(
-        (secret) => secret && text.includes(secret),
-      ) ||
+      [token, accessToken].some((secret) => secret && text.includes(secret)) ||
       /ts_agent_[0-9a-f]+|https:\/\/(?:checkout|billing)\.stripe\.com\/|#token=/i.test(text)
     ) {
       throw new ClientError("Sensitive response withheld. Check the TurboStart dashboard.");

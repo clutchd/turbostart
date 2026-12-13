@@ -28,7 +28,7 @@ Use 3–32 lowercase letters or digits for each new server handle. Select `start
 bun run turboctl create-servers --workspace acme --machine-tier starter --handle acmeops --confirm
 ```
 
-Paid requests return an approval ID, monthly increase in USD cents, expiry time and a dashboard URL. The owner signs in at that URL to review the order and approve an existing subscription change or continue to Stripe Checkout. Returning a pending request is a successful CLI operation. Payment still needs approval.
+A server request returns an approval ID, monthly increase in USD cents, expiry time and a dashboard URL. The owner signs in at that URL to review the order and approve an existing subscription change or continue to Stripe Checkout. Returning a pending request is a successful CLI operation. Payment still needs approval.
 
 Check the original request after the owner acts. Avoid resubmitting orders after a timeout. A second request can create a separate order.
 
@@ -43,8 +43,6 @@ To request up to ten servers of the same size, pass a JSON array. A server defau
 bun run turboctl create-servers --workspace acme --machine-tier standard \
   --servers '[{"handle":"acmeweb"},{"handle":"acmebuild","assigneeEmail":"alex@example.com"}]' --confirm
 ```
-
-**Invites can provision immediately.** Set `TURBOSTART_INVITE_CODE` through your secret manager and explicitly add `--use-invite` to a confirmed `starter` request. Each server uses one redemption. Remove the secret after use. Enter ordinary discount codes during Stripe Checkout.
 
 ## Permissions
 

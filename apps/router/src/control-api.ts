@@ -113,31 +113,15 @@ const PublicSignupPayload = Schema.Struct({
   displayName: Schema.optional(Schema.String),
   plan: Schema.optional(Schema.Literals(["personal", "business"])),
   machineTier: Schema.optional(MachineTier),
-  promoCode: Schema.optional(Schema.String),
+  // Requests from older clients must never turn a free order into a paid one.
+  promoCode: Schema.optionalKey(Schema.Never),
+  useInvite: Schema.optionalKey(Schema.Never),
 });
 
 const PublicActionPayload = Schema.Struct({
   token: Schema.String,
   action: Schema.Literals(["health", "restart", "update", "rollback", "pair", "retry"]),
 });
-
-const CreatePromoCodePayload = Schema.Struct({
-  code: Schema.String,
-  percentOff: Schema.Number,
-  maxRedemptions: Schema.optional(Schema.NullOr(Schema.Number)),
-  note: Schema.optional(Schema.NullOr(Schema.String)),
-  expiresAt: Schema.optional(Schema.NullOr(Schema.String)),
-});
-
-interface PromoCodeRow {
-  readonly code: string;
-  readonly percent_off: number;
-  readonly max_redemptions: number | null;
-  readonly redeemed_count: number;
-  readonly note: string | null;
-  readonly expires_at: string | null;
-  readonly created_at: string;
-}
 
 interface OrgRow {
   readonly id: string;
@@ -188,14 +172,6 @@ const json = (data: unknown, status = 200, cors = false): Response =>
         : {}),
     },
   });
-
-const randomHex = (bytes = 24): string => {
-  const buf = new Uint8Array(bytes);
-  crypto.getRandomValues(buf);
-  return Array.from(buf)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-};
 
 const SignupCount = Schema.Struct({
   event: Schema.Literals(["visit", "signup", "verify", "demo"]),
@@ -504,33 +480,13 @@ export const handleControlRequest = async (
       return json({ error: "Enter a valid email address." }, 400, true);
     }
 
-    // Security: never let an unauthenticated signup attach to an email that already
-    // owns an account or server. Existing accounts must sign in first to add servers.
     if (authedAccount?.workosOrgId || authedAccount?.agent)
       return json({ error: "Create a server from your workspace dashboard." }, 403, true);
-    if (!authedAccount || authedAccount.email !== email) {
-      const [existingAccount, existingOrg, existingOwnedInstance] = await Promise.all([
-        deps.db.prepare("SELECT id FROM accounts WHERE lower(email) = ?").bind(email).first(),
-        deps.db
-          .prepare("SELECT id FROM organizations WHERE lower(owner_email) = ?")
-          .bind(email)
-          .first(),
-        deps.db
-          .prepare("SELECT id FROM instances WHERE lower(owner_email) = ? AND status != 'deleted'")
-          .bind(email)
-          .first(),
-      ]);
-      if (existingAccount || existingOrg || existingOwnedInstance) {
-        return json(
-          {
-            signInRequired: true,
-            error: "Sign in with your workspace email to add another server.",
-          },
-          409,
-          true,
-        );
-      }
-    }
+
+    if (!checkoutEnabled(billingDeps))
+      return json({ error: "Subscriptions are temporarily unavailable." }, 503, true);
+    if (authedAccount?.email !== email)
+      return json({ error: "Sign in with this email before starting checkout." }, 401, true);
 
     const existingRoute = await deps.kv.get(routeKeyForHandle(handleCheck.handle));
     const existingInstance = await deps.db
@@ -545,122 +501,7 @@ export const handleControlRequest = async (
       );
     }
 
-    const plan = parsed.value.plan ?? "personal";
     const displayName = parsed.value.displayName?.trim() || handleCheck.handle;
-    const returnOrigin = appOrigin;
-    const onboardingId = crypto.randomUUID();
-    const accessToken = randomHex(24);
-    const now = new Date().toISOString();
-    const rawPromo = parsed.value.promoCode?.trim().toUpperCase() ?? "";
-
-    // Path A: 100%-off comp / founder invite code stored in D1.
-    if (rawPromo.length > 0) {
-      if (parsed.value.machineTier && parsed.value.machineTier !== "starter") {
-        return json({ error: "Invite codes cover the Agent size." }, 400, true);
-      }
-      const reserved = await deps.db
-        .prepare("SELECT id FROM onboarding_sessions WHERE handle = ?")
-        .bind(handleCheck.handle)
-        .first();
-      if (reserved) return json({ error: "This address is already in use." }, 409, true);
-      // Workspace slugs and public server addresses have separate owners.
-      const owned =
-        authedAccount?.email === email
-          ? await deps.db
-              .prepare(
-                "SELECT slug FROM organizations WHERE owner_email = ? AND kind = ? ORDER BY created_at LIMIT 1",
-              )
-              .bind(email, plan)
-              .first<{ slug: string }>()
-          : null;
-      const orgSlug = owned?.slug ?? `invite${randomHex(10)}`;
-      const promo = await deps.db
-        .prepare("SELECT * FROM promo_codes WHERE code = ?")
-        .bind(rawPromo)
-        .first<PromoCodeRow>();
-
-      if (!promo) {
-        return json({ error: "That invite code was not recognized." }, 400, true);
-      }
-      if (promo.expires_at && Date.parse(promo.expires_at) < Date.now()) {
-        return json({ error: "That invite code has expired." }, 400, true);
-      }
-      if (promo.max_redemptions !== null && promo.redeemed_count >= promo.max_redemptions) {
-        return json({ error: "That invite code has already been used." }, 400, true);
-      }
-      if (promo.percent_off < 100) {
-        return json(
-          {
-            error:
-              "Enter this discount code on the Stripe checkout page to apply your percentage discount.",
-          },
-          400,
-          true,
-        );
-      }
-
-      // D1 commits both statements together. Only a newly reserved address spends a use.
-      try {
-        const [claim] = await deps.db.batch([
-          deps.db
-            .prepare(
-              `INSERT INTO onboarding_sessions
-                (id, access_token, handle, display_name, owner_email, org_slug, plan, promo_code, status, created_at, updated_at)
-               SELECT ?, ?, ?, ?, ?, ?, ?, code, 'creating_sprite', ?, ?
-               FROM promo_codes
-               WHERE code = ? AND percent_off = 100
-                 AND (max_redemptions IS NULL OR redeemed_count < max_redemptions)`,
-            )
-            .bind(
-              onboardingId,
-              accessToken,
-              handleCheck.handle,
-              displayName,
-              email,
-              orgSlug,
-              plan,
-              now,
-              now,
-              promo.code,
-            ),
-          deps.db
-            .prepare(
-              `UPDATE promo_codes SET redeemed_count = redeemed_count + 1
-               WHERE code = ? AND EXISTS (SELECT 1 FROM onboarding_sessions WHERE id = ?)`,
-            )
-            .bind(promo.code, onboardingId),
-        ]);
-        if (!claim?.meta.changes) {
-          return json({ error: "That invite code has already been used." }, 400, true);
-        }
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes("UNIQUE constraint failed: onboarding_sessions.handle")
-        ) {
-          return json({ error: "This address is already in use." }, 409, true);
-        }
-        throw error;
-      }
-
-      const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(onboardingId)}&token=${encodeURIComponent(accessToken)}`;
-      if (deps.scheduleBackground && (deps.sprites2ApiToken || deps.flyApiToken)) {
-        deps.scheduleBackground(runFullProvisioning(onboardingId, billingDeps));
-      }
-      // Never mint a dashboard session cookie without verified email ownership.
-      // The onboarding token grants scoped access to this single new server setup only.
-      return json({ mode: "comp", onboardingId, accessToken, onboardingUrl }, 201, true);
-    }
-
-    if (!checkoutEnabled(billingDeps)) {
-      return json(
-        { error: "Subscriptions aren’t open yet. Request a launch email or enter an invite code." },
-        503,
-        true,
-      );
-    }
-    if (authedAccount?.email !== email)
-      return json({ error: "Verify your email to continue to checkout." }, 401, true);
     const personal = (await teamsFor(deps.db, authedAccount)).find(
       (team) => team.owner_email === email && team.kind === "personal",
     );
@@ -1023,57 +864,6 @@ export const handleControlRequest = async (
         "cache-control": "no-store",
       },
     });
-  }
-
-  // --- Admin promo / comp codes ---
-  if (pathname === "/api/promo-codes" && method === "GET") {
-    const rows = await deps.db
-      .prepare("SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 100")
-      .all<PromoCodeRow>();
-    return json({ promoCodes: rows.results ?? [] });
-  }
-
-  if (pathname === "/api/promo-codes" && method === "POST") {
-    const parsed = await decodeJson(request, CreatePromoCodePayload);
-    if (!parsed.ok) return parsed.response;
-
-    const code = parsed.value.code.trim().toUpperCase();
-    if (code.length < 3 || !/^[A-Z0-9_-]+$/.test(code)) {
-      return json(
-        { error: "Code must be 3+ uppercase letters, numbers, hyphens, or underscores." },
-        400,
-      );
-    }
-    if (parsed.value.percentOff < 1 || parsed.value.percentOff > 100) {
-      return json({ error: "percentOff must be between 1 and 100." }, 400);
-    }
-
-    const now = new Date().toISOString();
-    await deps.db
-      .prepare(
-        `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, note, expires_at, created_at)
-         VALUES (?, ?, ?, 0, ?, ?, ?)
-         ON CONFLICT(code) DO UPDATE SET
-          percent_off = excluded.percent_off,
-          max_redemptions = excluded.max_redemptions,
-          note = excluded.note,
-          expires_at = excluded.expires_at`,
-      )
-      .bind(
-        code,
-        Math.round(parsed.value.percentOff),
-        parsed.value.maxRedemptions ?? null,
-        parsed.value.note ?? null,
-        parsed.value.expiresAt ?? null,
-        now,
-      )
-      .run();
-
-    const saved = await deps.db
-      .prepare("SELECT * FROM promo_codes WHERE code = ?")
-      .bind(code)
-      .first<PromoCodeRow>();
-    return json({ promoCode: saved }, 201);
   }
 
   // --- Admin warm pool management ---

@@ -77,45 +77,15 @@ test("rejects misdirected or inconsistent payment information and does not retry
   }
 });
 
-test("invite provisioning requires explicit use and drops onboarding credentials", async () => {
-  const original = process.env.TURBOSTART_INVITE_CODE;
-  try {
-    const result = {
-      mode: "comp",
-      count: 1,
-      inviteEmailQueued: false,
-      servers: [{ handle: "acmeops", ownerEmail: "alex@example.com", accessToken: "secret" }],
-      shareText: "secret",
-    };
-    const client = fixture(result, 201);
-    const request = { ...order, servers: [{ handle: "acmeops" }], useInvite: true };
-    delete process.env.TURBOSTART_INVITE_CODE;
-    await expect(client.run("create_servers", request)).rejects.toThrow("TURBOSTART_INVITE_CODE");
-    process.env.TURBOSTART_INVITE_CODE = "FAKE-CODE-TEST";
-    await expect(
-      client.run("create_servers", { ...request, machineTier: "standard" }),
-    ).rejects.toThrow("starter");
-    expect(await client.run("create_servers", request)).toEqual({
-      mode: "comp",
-      count: 1,
-      inviteEmailQueued: false,
-      servers: [
-        {
-          handle: "acmeops",
-          ownerEmail: "alex@example.com",
-          publicUrl: "https://acmeops.turbostart.dev",
-        },
-      ],
-    });
-    expect(client.calls).toHaveLength(1);
-    expect(JSON.parse(String(client.calls[0]?.init.body)).promoCode).toBe("FAKE-CODE-TEST");
-    const paid = fixture(approval, 402);
-    await paid.run("create_servers", order);
-    expect(String(paid.calls[0]?.init.body)).not.toContain("promoCode");
-  } finally {
-    if (original === undefined) delete process.env.TURBOSTART_INVITE_CODE;
-    else process.env.TURBOSTART_INVITE_CODE = original;
-  }
+test("requesting a server-ready email still requires owner approval", async () => {
+  const client = fixture({ ...approval, sendInvite: true }, 402);
+  const result = await client.run("create_servers", { ...order, sendInvite: true });
+  expect(result).toMatchObject({ status: "pending", sendInvite: true });
+  expect(JSON.parse(String(client.calls[0]?.init.body))).toEqual({
+    machineTier: order.machineTier,
+    servers: order.servers,
+    sendInvite: true,
+  });
 });
 
 test("strict input guards stop unsafe or unconfirmed writes before network access", async () => {
@@ -123,6 +93,7 @@ test("strict input guards stop unsafe or unconfirmed writes before network acces
   for (const bad of [
     { confirm: false },
     { confirmProration: true },
+    { useInvite: true },
     { promoCode: "secret" },
     { servers: [] },
     { servers: [{ handle: "acmeops", role: "admin" }] },
@@ -282,6 +253,19 @@ test("CLI exposes schemas and enforces the same safeguards for named flags and J
     },
   });
   expect(await main(["list-plans"])).toEqual(await main(["list_plans", "{}"]));
+  await expect(
+    main([
+      "create-servers",
+      "--workspace",
+      "example",
+      "--machine-tier",
+      "starter",
+      "--handle",
+      "acmeops",
+      "--confirm",
+      "--use-invite",
+    ]),
+  ).rejects.toThrow("Unknown flag");
   await expect(
     main([
       "create-servers",

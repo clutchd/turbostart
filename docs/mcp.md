@@ -48,8 +48,6 @@ All changes require `confirm: true`. Deletion also requires the exact handle in 
 
 > Check whether studio12 is available. Show the monthly price of one Agent server and wait for me to confirm before requesting it.
 
-A confirmed paid request returns an approval ID, cost, expiry, and a dashboard link. Compatible clients can offer to open the link. The workspace owner [reviews the change in TurboStart](./agent-payments.md) and completes checkout when required. Opening or dismissing the link leaves the request pending. Ask the agent to follow the same ID with `get_approval`. A new create request can start a separate order.
-
-An invite can provision an Agent server immediately. To use one, configure `TURBOSTART_INVITE_CODE` as a separate process secret and explicitly request `useInvite: true` on the confirmed creation. Remove that secret when finished.
+A confirmed request returns an approval ID, cost, expiry, and a dashboard link. Compatible clients can offer to open the link. The workspace owner [reviews the change in TurboStart](./agent-payments.md) and completes checkout when required. Opening or dismissing the link leaves the request pending. Ask the agent to follow the same ID with `get_approval`. A new create request can start a separate order.
 
 Use the dashboard to pair devices, manage identity providers, change administrator privileges, approve payments, or revoke the agent's token.
