@@ -241,6 +241,8 @@ export const layer = Router.make(
               renderStatusPage({
                 status: 502,
                 title: "Workspace is waking up",
+                actionHref: `https://status.${baseDomain}/`,
+                actionLabel: "Check service status",
                 message:
                   "Your cloud workspace did not answer yet. Refresh in a few seconds, or use turbostart recovery to restart T3 Code.",
                 detail: `Sprite: ${route.spriteName}`,

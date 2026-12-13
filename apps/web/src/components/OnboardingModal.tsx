@@ -9,6 +9,7 @@ import { flushSync } from "react-dom";
 import {
   type AccountInfo,
   InvalidEmailCodeError,
+  STATUS_URL,
   STUDIO_DEMO_URL,
   checkHandleAvailability,
   countSignupStep,
@@ -359,12 +360,22 @@ export function OnboardingModal({
         </div>
 
         {offline ? (
-          <p role="alert" className="mt-5 text-sm">
-            We couldn’t reach the server.{" "}
-            <button type="button" className="text-link min-h-11 cursor-pointer" onClick={onRetry}>
-              Try again
-            </button>
-          </p>
+          <div className="mt-5 text-sm">
+            <p role="alert">We couldn’t reach the server.</p>
+            <div className="mt-1 flex flex-wrap items-center gap-x-5">
+              <button type="button" className="text-link min-h-11 cursor-pointer" onClick={onRetry}>
+                Try again
+              </button>
+              <a
+                href={STATUS_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="text-link inline-flex min-h-11 items-center"
+              >
+                Check service status
+              </a>
+            </div>
+          </div>
         ) : checkoutEnabled === null ? (
           <p className="mt-5 text-sm" role="status">
             Checking availability…

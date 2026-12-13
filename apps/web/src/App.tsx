@@ -9,6 +9,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
+  STATUS_URL,
   STUDIO_DEMO_URL,
   fetchCurrentAccount,
   countSignupStep,
@@ -751,12 +752,7 @@ export function App() {
               <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-link">
                 GitHub
               </a>
-              <a
-                href="https://status.turbostart.dev/"
-                target="_blank"
-                rel="noreferrer"
-                className="text-link"
-              >
+              <a href={STATUS_URL} target="_blank" rel="noreferrer" className="text-link">
                 Status
               </a>
               <a href="mailto:william@clutchd.com" className="text-link">

@@ -1,5 +1,6 @@
 import type { MachineTier } from "@turbostart/core";
 
+export const STATUS_URL = "https://status.turbostart.dev/";
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
 export const STUDIO_DEMO_URL =
   STUDIO_DEMO_ORIGIN + "/316c4013-b294-408a-9d0e-c31d34ddcd85/11111111-1111-4111-8111-111111111101";
