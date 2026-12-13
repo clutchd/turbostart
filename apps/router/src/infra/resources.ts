@@ -89,17 +89,31 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
     const { baseDomain, wildcardPattern } = yield* StageSettings;
     const zone = yield* TurboStartZone;
 
-    // Keep the status page outside the wildcard Worker and its failure domain.
-    if (baseDomain === "turbostart.dev") {
-      yield* Cloudflare.DNS.Record("StatusPageDns", {
-        zoneId: zone.zoneId,
-        name: `status.${baseDomain}`,
-        type: "CNAME",
-        content: "clutchd.github.io",
-        proxied: false,
-        comment: "Public health checks hosted on GitHub Pages",
-      });
-    }
+    // Status stays independent of the application Worker and its database.
+    const history = yield* Cloudflare.KV.Namespace("StatusHistory", {
+      title: "turbostart-status-history",
+    }).pipe(retain());
+    const status = yield* Cloudflare.Worker("Status", {
+      name: "turbostart-status",
+      main: "./apps/router/src/status-worker.ts",
+      assets: "./status",
+      compatibility: { date: "2026-05-22", flags: ["global_fetch_strictly_public"] },
+      env: { HISTORY: history, DOMAIN: baseDomain },
+      crons: ["*/5 * * * *"],
+    });
+    yield* Cloudflare.Workers.WorkerRoute("StatusRoute", {
+      zoneId: zone.zoneId,
+      pattern: `status.${baseDomain}/*`,
+      script: status.workerName,
+    });
+    yield* Cloudflare.DNS.Record("StatusPageDns", {
+      zoneId: zone.zoneId,
+      name: `status.${baseDomain}`,
+      type: "CNAME",
+      content: baseDomain,
+      proxied: true,
+      comment: "TurboStart service status",
+    });
 
     const dnsRecord = yield* Cloudflare.DNS.Record("WildcardEdgeRecord", {
       zoneId: zone.zoneId,

@@ -9,13 +9,11 @@
       content="Live checks, response times and uptime history for TurboStart hosting."
     />
     <title>Service status · turbostart</title>
-    <link rel="icon" href="./favicon.svg" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%237245dc' d='M5 4h26l-3.5 7H1.5zM11 13h8l-7.5 15h-8zM21 13h5.5l-2.75 5.5h-5.5z'/%3E%3C/svg%3E"
+    />
     <style>
-      @font-face {
-        font-family: Geist;
-        src: url("./fonts/geist-latin-wght-normal.woff2");
-        font-display: swap;
-      }
       :root {
         --paper: #fbfbfc;
         --ink: #17171c;
@@ -48,8 +46,7 @@
         color: var(--ink);
         background: var(--paper);
         font:
-          15px/1.5 Geist,
-          system-ui,
+          15px/1.5 system-ui,
           sans-serif;
         font-variant-numeric: tabular-nums;
       }
@@ -210,6 +207,20 @@
         border: 0;
         padding: 6px;
       }
+      details {
+        padding-bottom: 32px;
+        font-size: 14px;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      #methods p {
+        font-size: 13px;
+      }
+      #methods strong {
+        color: var(--ink);
+      }
       @media (max-width: 520px) {
         main {
           padding: 0 18px 22px;
@@ -256,7 +267,8 @@
         <h1>
           <span id="indicator" class="dot late"></span><span id="headline">Loading status…</span>
         </h1>
-        <p id="summary">Enable JavaScript to see current checks.</p>
+        <p id="summary">Checking the latest measurements…</p>
+        <noscript>Enable JavaScript to see current checks.</noscript>
       </section>
       <section>
         <div class="line">
@@ -265,7 +277,7 @@
         </div>
         <div id="services"></div>
         <div class="legend">
-          <span>24h ago</span><span>Gray means no measurement</span><span>Now</span>
+          <span>24h ago</span><span>Gray means no measurement</span><span>Latest check</span>
         </div>
       </section>
       <section class="history">
@@ -276,115 +288,116 @@
         <div id="incidents"></div>
         <p id="period"></p>
       </section>
+      <details>
+        <summary>What we check</summary>
+        <p>
+          TurboStart checks the live services every five minutes and retries a failed request once.
+          Each bar covers 30 minutes. A single failed check turns that bar red.
+        </p>
+        <div id="methods"></div>
+        <p>
+          These checks use the public demo. They never access private servers, send email or make
+          payments.
+        </p>
+      </details>
       <footer>
-        <a href="https://turbostart.dev">← Back to TurboStart</a
-        ><a href="https://github.com/clutchd/turbostart/tree/main/status">How we check uptime ↗</a>
+        <a href="https://turbostart.dev">← Back to TurboStart</a>
+        <a href="/api/status">Status API ↗</a>
       </footer>
     </main>
     <script>
-      const { names, samples } = /*STATUS_DATA*/ null;
       const get = (id) => document.getElementById(id);
       const time = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
-      const last = samples.at(-1);
-      function render() {
-        const now = Date.now();
-        const stale = now - last[0] > 30 * 60 * 1000;
-        const down = last.slice(1).filter((x) => x === null).length;
-        get("indicator").className = "dot " + (stale ? "late" : down ? "bad" : "ok");
-        get("headline").textContent = stale
-          ? "Checks delayed"
-          : down === names.length
-            ? "Services unavailable"
-            : down
-              ? "Partial outage"
-              : "All systems operational";
+      const headlines = {
+        operational: "All systems operational",
+        partial: "Partial outage",
+        outage: "Services unavailable",
+        stale: "Checks delayed",
+      };
+      function append(parent, tag, text, css) {
+        const node = document.createElement(tag);
+        if (css) node.className = css;
+        node.textContent = text;
+        parent.append(node);
+        return node;
+      }
+      function clearResults() {
+        for (const id of ["services", "incidents", "methods", "period"]) get(id).replaceChildren();
+      }
+      function render({ status, checkedAt, since, components, incidents }) {
+        clearResults();
+        const stale = status === "stale";
+        get("indicator").className =
+          "dot " + (stale ? "late" : status === "operational" ? "ok" : "bad");
+        get("headline").textContent = headlines[status];
         get("summary").textContent =
           "Last checked " +
-          time(last[0]) +
+          time(checkedAt) +
           " · " +
-          (stale ? "Current availability unknown" : "Checks scheduled every 10 minutes");
-        const events = [];
-        const step = 1800000,
-          start = now - 48 * step;
-        get("services").innerHTML = names
-          .map((name, index) => {
-            const bars = Array(48).fill(""),
-              i = index + 1;
-            let incident;
-            for (const row of samples) {
-              const failed = row[i] === null;
-              if (failed && !incident) {
-                incident = { name, start: row[0] };
-                events.push(incident);
-              }
-              if (!failed && incident) {
-                incident.end = row[0];
-                incident = undefined;
-              }
-              if (row[0] < start) continue;
-              const n = Math.min(47, Math.floor((row[0] - start) / step));
-              if (failed || !bars[n]) bars[n] = failed ? "bad" : "ok";
-            }
-            const state = stale ? "late" : last[i] === null ? "bad" : "ok";
-            const label = stale ? "Unknown" : state === "bad" ? "Unavailable" : "Operational";
-            const speed = state === "ok" ? last[i] + " ms" : "";
-            return (
-              '<div class="service"><strong>' +
-              name +
-              '</strong><div class="result"><span class="muted">' +
-              speed +
-              '</span><span class="' +
-              state +
-              '">' +
-              label +
-              '</span></div></div><div class="track">' +
-              bars
-                .map(
-                  (b, n) =>
-                    '<i class="' +
-                    b +
-                    '" title="' +
-                    time(start + n * step) +
-                    " · " +
-                    (b === "ok" ? "Checks passed" : b ? "Failed check" : "No measurement") +
-                    '"></i>',
-                )
-                .join("") +
-              "</div>"
-            );
-          })
-          .join("");
-        get("incidents").innerHTML = events.length
-          ? events
-              .reverse()
-              .sort((a, b) => b.start - a.start)
-              .slice(0, 10)
-              .map(
-                (e) =>
-                  '<div class="incident">' +
-                  e.name +
-                  " · " +
-                  (e.end ? "Recovered" : stale ? "Last check failed" : "Ongoing") +
-                  "<p>" +
-                  time(e.start) +
-                  (e.end ? " – " + time(e.end) : "") +
-                  "</p></div>",
-              )
-              .join("")
-          : "<p>No outages detected during recorded checks.</p>";
+          (stale ? "Current availability unknown" : "Checks every 5 minutes");
+        for (const { name, detail, ms, checks, passed, bars } of components) {
+          const row = append(get("services"), "div", "", "service");
+          append(row, "strong", name);
+          const result = append(row, "div", "", "result");
+          if (!stale && ms !== null) append(result, "span", ms + " ms", "muted");
+          append(
+            result,
+            "span",
+            stale ? "Unknown" : ms === null ? "Unavailable" : "Operational",
+            stale ? "late" : ms === null ? "bad" : "ok",
+          );
+          const track = append(get("services"), "div", "", "track");
+          const caption = name + " · " + passed + " of " + checks + " checks passed";
+          track.setAttribute("role", "img");
+          track.setAttribute("aria-label", caption);
+          bars.forEach((value, i) => {
+            const bar = append(track, "i", "", value === null ? "" : value ? "ok" : "bad");
+            bar.title =
+              time(checkedAt - (48 - i) * 1800000) +
+              " · " +
+              (value === null ? "No measurement" : value ? "Checks passed" : "Failed check");
+          });
+          const method = append(get("methods"), "p", "");
+          append(method, "strong", name + ". ");
+          method.append(detail + " " + passed + " of " + checks + " recorded checks passed.");
+        }
+        for (const { service, start, end } of incidents) {
+          const row = append(
+            get("incidents"),
+            "div",
+            service + " · " + (end ? "Recovered" : stale ? "Last check failed" : "Ongoing"),
+            "incident",
+          );
+          append(row, "p", time(start) + (end ? " – " + time(end) : ""));
+        }
+        if (!incidents.length)
+          append(get("incidents"), "p", "No outages detected during recorded checks.");
         get("period").textContent =
-          "Monitoring since " +
-          time(samples[0][0]) +
-          " · " +
-          samples.length +
-          " check" +
-          (samples.length === 1 ? "" : "s") +
-          " in the past 30 days.";
+          "Showing up to 30 days of measurements since " + time(since) + ".";
       }
-      get("refresh").onclick = () => location.reload();
-      render();
-      setInterval(render, 60000);
-      setTimeout(() => location.reload(), 600000);
+      async function refresh() {
+        const button = get("refresh");
+        if (button.disabled) return;
+        button.disabled = true;
+        try {
+          const response = await fetch("/api/status", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!response.ok) throw new Error();
+          render(await response.json());
+        } catch {
+          clearResults();
+          get("indicator").className = "dot late";
+          get("headline").textContent = "Status unavailable";
+          get("summary").textContent = "Couldn’t load recent checks. Retrying in one minute.";
+        } finally {
+          button.disabled = false;
+        }
+      }
+      get("refresh").onclick = refresh;
+      refresh();
+      setInterval(refresh, 60000);
     </script>
   </body>
 </html>
