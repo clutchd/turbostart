@@ -1,21 +1,27 @@
 import { OFFICIAL_MOBILE_APPS, T3_ADD_ENVIRONMENT_URL } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
 import type { PairingLink } from "../api.ts";
-import { ArrowUpRightIcon, CopyIcon, PhoneIcon, QrIcon, RefreshIcon } from "./Icons.tsx";
+import { ArrowUpRightIcon, CheckIcon, CopyIcon, PhoneIcon, QrIcon, RefreshIcon } from "./Icons.tsx";
 import { QrCode } from "./QrCode.tsx";
 
 interface PairingPanelProps {
   readonly pairing: PairingLink | null;
   readonly refreshing: boolean;
   readonly onRefresh: () => void;
+  readonly onCopied?: () => void;
   readonly setup?: boolean;
+}
+
+function isAppleMobile() {
+  return (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
 }
 
 export function AppDownload() {
   const android = /Android/i.test(navigator.userAgent);
-  const apple =
-    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const apple = isAppleMobile();
   return (
     <>
       {!android && (
@@ -43,15 +49,28 @@ export function AppDownload() {
   );
 }
 
-export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingPanelProps) {
+export function PairingPanel({
+  pairing,
+  refreshing,
+  onRefresh,
+  onCopied,
+  setup,
+}: PairingPanelProps) {
   const [now, setNow] = useState(Date.now);
   const [showQr, setShowQr] = useState(false);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "recopied" | "manual">("idle");
+  const copied = copyState === "copied" || copyState === "recopied";
   const expires = pairing ? Date.parse(pairing.expiresAt) : 0;
   const Heading = setup ? "h1" : "h3";
   const heading = setup ? "Your workspace is ready." : "Connect to T3 Code";
   const panelRef = useRef<HTMLDivElement>(null);
   const qrRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (copyState !== "recopied") return;
+    const timer = window.setTimeout(() => setCopyState("copied"), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
 
   useEffect(() => {
     if (showQr) qrRef.current?.scrollIntoView({ block: "center" });
@@ -77,7 +96,8 @@ export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingP
   async function copyLink(url: string) {
     try {
       await navigator.clipboard.writeText(url);
-      setCopyState("copied");
+      setCopyState(copied ? "recopied" : "copied");
+      onCopied?.();
     } catch {
       setCopyState("manual");
     }
@@ -116,17 +136,25 @@ export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingP
         >
           {copyState === "idle" ? (
             <>
-              Install T3 Code from <AppDownload /> if you need it. Then copy your link to pair this
-              phone.
+              Install T3 Code from <AppDownload /> if needed. Copy your link to connect over Wi-Fi
+              or cellular.
             </>
           ) : (
             <>
-              {copyState === "copied" && (
-                <strong className="text-[var(--signal-fg)]">Link copied. </strong>
-              )}
-              In T3 Code, choose <strong>Add environment</strong> and paste the link into{" "}
-              <strong>Address</strong>. The code fills in automatically. Tap{" "}
-              <span aria-label="the checkmark">✓</span> to connect.
+              {copied && <strong className="text-[var(--signal-fg)]">Link copied. </strong>}
+              {isAppleMobile() ? (
+                <>
+                  Tap <strong>Open</strong> if prompted. In <strong>Add environment</strong>, tap{" "}
+                  <strong>Address</strong> below the scanner, then tap again and choose{" "}
+                  <strong>Paste</strong>.
+                </>
+              ) : (
+                <>
+                  In <strong>Add environment</strong>, paste the link into <strong>Address</strong>.
+                </>
+              )}{" "}
+              <strong>Code</strong> fills in automatically. Tap{" "}
+              <span aria-label="the checkmark">✓</span> at the top right to connect.
             </>
           )}
         </p>
@@ -166,10 +194,19 @@ export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingP
         <div className="-ml-2 mt-1 flex flex-wrap items-center text-[13px]">
           <button
             type="button"
-            className={`btn-ghost min-h-11 cursor-pointer gap-1.5 px-2 ${copyState === "idle" ? "pairing-desktop" : ""}`}
+            aria-live="polite"
+            className={`btn-ghost min-h-11 min-w-[6.5rem] cursor-pointer gap-1.5 px-2 ${copyState === "idle" ? "pairing-desktop" : ""}`}
             onClick={() => void copyLink(pairing.pairUrl)}
           >
-            <CopyIcon /> {copyState === "copied" ? "Copy again" : "Copy link"}
+            {copyState === "recopied" ? (
+              <>
+                <CheckIcon /> Copied
+              </>
+            ) : (
+              <>
+                <CopyIcon /> {copied ? "Copy again" : "Copy link"}
+              </>
+            )}
           </button>
           <button
             type="button"
@@ -188,7 +225,7 @@ export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingP
             <QrIcon /> {showQr ? "Hide QR" : "QR code"}
           </button>
         </div>
-        {copyState === "copied" && (
+        {copied && (
           <p role="status" className="pairing-desktop mb-2 text-[13px] text-[var(--signal-fg)]">
             Link copied. Paste it into Address under Add environment in T3 Code.
           </p>

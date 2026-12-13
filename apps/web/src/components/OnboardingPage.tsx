@@ -390,6 +390,7 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
               pairing={session.pairing}
               refreshing={busyAction === "pair"}
               onRefresh={() => void runAction("pair")}
+              onCopied={() => setActionNotice((notice) => (notice?.ok ? null : notice))}
             />
             {actionNotice && (
               <p
