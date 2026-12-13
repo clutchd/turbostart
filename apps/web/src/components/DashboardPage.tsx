@@ -474,7 +474,7 @@ export function DashboardPage({
 
     for (let i = 0; i < serverDrafts.length; i += 1) {
       const row = serverDrafts[i]!;
-      const check = validateHandle(row.handle);
+      const check = validateHandle(row.handle, data?.account);
       if (!check.ok) {
         setServerCreateError(
           row.handle.trim().length === 0

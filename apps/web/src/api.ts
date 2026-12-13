@@ -33,6 +33,7 @@ export interface OnboardingView {
 }
 
 export interface AccountInfo {
+  readonly canUseReservedHandles?: boolean;
   readonly workspaceScoped?: boolean;
   readonly id: string;
   readonly email: string;

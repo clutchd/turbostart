@@ -21,9 +21,16 @@ export function resolveAppHost(baseDomain: string, stage?: string): string {
   return baseDomain;
 }
 
+interface AccountRow {
+  readonly id: string;
+  readonly email: string;
+  readonly can_use_reserved_handles: number;
+}
+
 export interface AuthenticatedAccount {
   readonly id: string;
   readonly email: string;
+  readonly canUseReservedHandles?: boolean;
   readonly sessionId: string;
   readonly workosOrgId?: string;
   readonly workosUserId?: string;
@@ -39,6 +46,14 @@ export interface AuthenticatedAccount {
 
 export function normalizeEmail(raw: string): string {
   return raw.trim().toLowerCase();
+}
+
+export function browserAccount({
+  id,
+  email,
+  canUseReservedHandles,
+}: Pick<AuthenticatedAccount, "id" | "email" | "canUseReservedHandles">) {
+  return { id, email, canUseReservedHandles: canUseReservedHandles || undefined };
 }
 
 export async function countSignupEvent(
@@ -140,12 +155,12 @@ export function buildClearSessionCookie(
 export async function ensureAccountForEmail(
   db: cf.D1Database,
   rawEmail: string,
-): Promise<{ readonly id: string; readonly email: string }> {
+): Promise<AccountRow> {
   const email = normalizeEmail(rawEmail);
-  const existing = await db
-    .prepare("SELECT id, email FROM accounts WHERE email = ?")
-    .bind(email)
-    .first<{ readonly id: string; readonly email: string }>();
+  const find = db
+    .prepare("SELECT id, email, can_use_reserved_handles FROM accounts WHERE email = ?")
+    .bind(email);
+  const existing = await find.first<AccountRow>();
   if (existing) return existing;
 
   const id = crypto.randomUUID();
@@ -156,23 +171,16 @@ export async function ensureAccountForEmail(
     )
     .bind(id, email, now, now)
     .run();
-  const created = await db
-    .prepare("SELECT id, email FROM accounts WHERE email = ?")
-    .bind(email)
-    .first<{ readonly id: string; readonly email: string }>();
+  const created = await find.first<AccountRow>();
   if (!created) throw new Error("Failed to create account");
   return created;
 }
 
 export async function createAccountSession(
   db: cf.D1Database,
-  rawEmail: string,
+  account: AccountRow,
   workos: { sessionId: string; userId: string; expiresAt: Date },
-): Promise<{
-  readonly account: { readonly id: string; readonly email: string };
-  readonly token: string;
-}> {
-  const account = await ensureAccountForEmail(db, rawEmail);
+) {
   const token = randomHex(32);
   const tokenHash = await sha256Hex(token);
   const now = new Date();
@@ -199,7 +207,13 @@ export async function createAccountSession(
     )
     .run();
 
-  return { account, token };
+  return {
+    account: browserAccount({
+      ...account,
+      canUseReservedHandles: account.can_use_reserved_handles === 1,
+    }),
+    token,
+  };
 }
 
 export async function resolveAuthenticatedAccount(
@@ -243,7 +257,7 @@ export async function resolveAuthenticatedAccount(
     .prepare(
       `SELECT s.id AS session_id, s.expires_at, s.workos_org_id,
               coalesce(s.workos_user_id,a.workos_user_id) AS workos_user_id,
-              s.workos_method,s.workos_session_id, a.id AS account_id, a.email
+              s.workos_method,s.workos_session_id, a.id, a.email, a.can_use_reserved_handles
        FROM account_sessions s
        JOIN accounts a ON a.id = s.account_id
        WHERE s.token_hash = ? AND (s.workos_session_id IS NULL OR a.workos_user_id=s.workos_user_id) AND (s.workos_org_id IS NULL OR EXISTS (
@@ -253,24 +267,25 @@ export async function resolveAuthenticatedAccount(
        ))`,
     )
     .bind(tokenHash)
-    .first<{
-      readonly session_id: string;
-      readonly workos_org_id: string | null;
-      readonly workos_user_id: string | null;
-      readonly workos_method: string | null;
-      readonly workos_session_id: string | null;
-      readonly expires_at: string;
-      readonly account_id: string;
-      readonly email: string;
-    }>();
+    .first<
+      AccountRow & {
+        readonly session_id: string;
+        readonly workos_org_id: string | null;
+        readonly workos_user_id: string | null;
+        readonly workos_method: string | null;
+        readonly workos_session_id: string | null;
+        readonly expires_at: string;
+      }
+    >();
 
   if (!row || row.expires_at <= nowIso) {
     return null;
   }
 
   return {
-    id: row.account_id,
+    id: row.id,
     email: row.email,
+    canUseReservedHandles: !!row.workos_session_id && row.can_use_reserved_handles === 1,
     sessionId: row.session_id,
     workosOrgId: row.workos_org_id ?? undefined,
     workosUserId: row.workos_user_id ?? undefined,

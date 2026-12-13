@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import { createAgentApproval, handleAgentApproval } from "./agent-payments.ts";
 import {
   type EmailTransport,
+  browserAccount,
   buildClearSessionCookie,
   buildServerConnectUrl,
   buildSessionCookie,
@@ -457,7 +458,7 @@ export async function handleDashboardRequest(
     const account = await verifiedAccount(request, deps);
     return jsonWithCors(request, deps.baseDomain, {
       workosConfigured: !!deps.workos,
-      account: account ? { id: account.id, email: account.email } : null,
+      account: account ? browserAccount(account) : null,
       emailDeliveryConfigured: !!deps.workos,
     });
   }
@@ -746,7 +747,7 @@ export async function handleDashboardRequest(
     );
 
     return jsonWithCors(request, deps.baseDomain, {
-      account: { id: account.id, email: account.email, workspaceScoped: !!account.workosOrgId },
+      account: { ...browserAccount(account), workspaceScoped: !!account.workosOrgId },
       checkoutEnabled: checkoutEnabled(deps),
       emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
       spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
@@ -1240,7 +1241,7 @@ export async function handleDashboardRequest(
     }> = [];
 
     for (const item of rawItems) {
-      const check = validateHandle(item.handle);
+      const check = validateHandle(item.handle, account);
       if (!check.ok) {
         return jsonWithCors(request, deps.baseDomain, { error: check.reason }, 400);
       }

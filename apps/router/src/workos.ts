@@ -133,7 +133,7 @@ export async function verifyEmailCode(
   const account = await ensureAccountForEmail(deps.db, email);
   if (!(await linkAccount({ db: deps.db, stage: deps.stage, client }, account.id, user)))
     return null;
-  return createAccountSession(deps.db, email, {
+  return createAccountSession(deps.db, account, {
     sessionId: session.id,
     userId: user.id,
     expiresAt: session.expiresAt,

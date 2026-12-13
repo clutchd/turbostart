@@ -171,7 +171,9 @@ export function OnboardingModal({
 
   if (!open) return null;
 
-  const check = validateHandle(handleInput);
+  const normalizedEmail = email.trim().toLowerCase();
+  const signedIn = account?.email === normalizedEmail && signInEmail !== normalizedEmail;
+  const check = validateHandle(handleInput, signedIn ? account : null);
   const formattedHandleError =
     handleInput.trim().length === 0
       ? "Choose a server address to continue."
@@ -180,9 +182,7 @@ export function OnboardingModal({
         : availabilityError;
   const handleError = handleTouched ? formattedHandleError : null;
   const redeeming = showPromoField && promoCode.trim().length > 0;
-  const normalizedEmail = email.trim().toLowerCase();
   const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
-  const signedIn = account?.email === normalizedEmail && signInEmail !== normalizedEmail;
   const needsCode = !signedIn && (!redeeming || signInEmail === normalizedEmail);
   const verifying = step === "verify";
   const busy = submitting || checkoutEnabled === null;

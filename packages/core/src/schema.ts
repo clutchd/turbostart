@@ -222,6 +222,7 @@ export const accounts = sqliteTable("accounts", {
   id: text("id").primaryKey(),
   email: text("email").notNull().unique(),
   workosUserId: text("workos_user_id").unique("idx_accounts_workos"),
+  canUseReservedHandles: integer("can_use_reserved_handles").notNull().default(0),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

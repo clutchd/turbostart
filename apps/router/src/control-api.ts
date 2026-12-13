@@ -452,7 +452,8 @@ export const handleControlRequest = async (
   // --- Public self-serve onboarding & checkout endpoints (CORS-enabled) ---
   if (method === "GET" && pathname === "/api/public/availability") {
     const rawHandle = url.searchParams.get("handle") ?? "";
-    const check = validateHandle(rawHandle);
+    const account = await verifiedAccount(request, billingDeps);
+    const check = validateHandle(rawHandle, account);
     if (!check.ok) {
       return json({ available: false, handle: rawHandle, reason: check.reason }, 200, true);
     }
@@ -469,8 +470,7 @@ export const handleControlRequest = async (
       .bind(check.handle)
       .first<{ status: string; owner_email: string | null }>();
     const canResume =
-      reservation?.status === "awaiting_payment" &&
-      reservation.owner_email === (await verifiedAccount(request, billingDeps))?.email;
+      reservation?.status === "awaiting_payment" && reservation.owner_email === account?.email;
     if (existingRoute || existingInstance || (reservation && !canResume)) {
       return json(
         {
@@ -490,19 +490,22 @@ export const handleControlRequest = async (
     const parsed = await decodeJson(request, PublicSignupPayload);
     if (!parsed.ok) return json({ error: "Invalid signup request." }, 400, true);
 
-    const handleCheck = validateHandle(parsed.value.handle);
+    const email = normalizeEmail(parsed.value.email);
+    const authedAccount = await verifiedAccount(request, billingDeps);
+    const handleCheck = validateHandle(
+      parsed.value.handle,
+      authedAccount?.email === email ? authedAccount : null,
+    );
     if (!handleCheck.ok) {
       return json({ error: handleCheck.reason }, 400, true);
     }
 
-    const email = normalizeEmail(parsed.value.email);
     if (!email.includes("@") || !email.includes(".")) {
       return json({ error: "Enter a valid email address." }, 400, true);
     }
 
     // Security: never let an unauthenticated signup attach to an email that already
     // owns an account or server. Existing accounts must sign in first to add servers.
-    const authedAccount = await verifiedAccount(request, billingDeps);
     if (authedAccount?.workosOrgId || authedAccount?.agent)
       return json({ error: "Create a server from your workspace dashboard." }, 403, true);
     if (!authedAccount || authedAccount.email !== email) {

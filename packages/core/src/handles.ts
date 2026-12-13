@@ -34,8 +34,8 @@ export const RESERVED_HANDLES = new Set([
   "ws",
 ]);
 
-// Only restrict new self-service registrations. The operator manages existing
-// branded servers (including clutchd) through the same router as other tenants.
+// These names can be assigned to servers by an authorized account. Infrastructure
+// names above always take precedence, including names present in both sets.
 const BRANDS = new Set([
   "clutchd",
   "crutchtheclutch",
@@ -122,9 +122,12 @@ export const validateManagedHandle = (
   return { ok: true, handle };
 };
 
-export function validateHandle(raw: string): ReturnType<typeof validateManagedHandle> {
+export function validateHandle(
+  raw: string,
+  account?: { readonly canUseReservedHandles?: boolean } | null,
+): ReturnType<typeof validateManagedHandle> {
   const name = raw.length <= 32 ? normalizeHandle(raw) : "";
-  if (isOwnerAddress(name)) {
+  if (isOwnerAddress(name) && !account?.canUseReservedHandles) {
     return { ok: false, reason: `Handle "${name}" is reserved by turbostart.` };
   }
   return validateManagedHandle(raw);

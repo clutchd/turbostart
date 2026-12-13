@@ -284,7 +284,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [modalState.open, route.kind, toggleTheme]);
 
-  const handleCheck = validateHandle(rawHandle);
+  const handleCheck = validateHandle(rawHandle, account);
   const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
   const previewHandle = /^[a-z0-9]{1,32}$/.test(rawHandle) ? rawHandle : "studio";
   const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";

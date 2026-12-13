@@ -55,7 +55,9 @@ function fixture() {
     workos,
     baseDomain,
     adminToken: "unused",
-    kv: {} as cf.KVNamespace,
+    kv: { get: async () => null } as unknown as cf.KVNamespace,
+    // Exercise address reservations without configuring Fly for the background job.
+    scheduleBackground: (task) => void task.catch(() => undefined),
   };
   const created = new Date().toISOString();
   const expires = new Date(Date.now() + 60_000).toISOString();
@@ -215,6 +217,47 @@ test("only WorkOS email codes can sign in and logout revokes the upstream sessio
   expect(f.sqlite.query("SELECT * FROM account_sessions").all()).toEqual([]);
 });
 
+test("only the granted WorkOS account can register protected personal and brand handles", async () => {
+  using f = fixture();
+  await f.sync();
+  const login = await f.login();
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const lookup = async (handle: string, session = cookie) =>
+    (await f.request("public/availability?handle=" + handle, undefined, session)).json();
+  const order = { servers: [{ handle: "loro" }, { handle: "william" }], promoCode: "LOCAL" };
+  const signup = { handle: "tryloro", email: owner.email, promoCode: "LOCAL" };
+  expect(await lookup("loro")).toMatchObject({ available: false });
+  expect(
+    (await f.request("teams/acme/servers", { ...order, canUseReservedHandles: true }, cookie))
+      .status,
+  ).toBe(400);
+  f.sqlite.exec(`
+    UPDATE accounts SET can_use_reserved_handles=1 WHERE id='account';
+    INSERT INTO promo_codes(code,percent_off,max_redemptions,created_at) VALUES ('LOCAL',100,3,'now');
+  `);
+  for (const path of ["auth/me", "dashboard"]) {
+    expect(await (await f.request(path, undefined, cookie)).json()).toMatchObject({
+      account: { canUseReservedHandles: true },
+    });
+  }
+  expect(await lookup("loro")).toMatchObject({ available: true });
+  expect(await lookup("loro", "")).toMatchObject({ available: false });
+  expect((await f.request("public/signup", signup)).status).toBe(400);
+  expect(
+    (await f.request("public/signup", { ...signup, email: "other@example.org" }, cookie)).status,
+  ).toBe(400);
+  for (const handle of ["api", "studio", "status", "turbostart", "Loro", "loro-test"]) {
+    expect(await lookup(handle)).toMatchObject({ available: false });
+  }
+  expect((await f.request("teams", { name: "Loro", slug: "loro" }, cookie)).status).toBe(400);
+  expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(201);
+  expect(await lookup("loro")).toMatchObject({ available: false });
+  expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(409);
+  expect((await f.request("public/signup", signup, cookie)).status).toBe(201);
+  f.sqlite.exec("UPDATE accounts SET can_use_reserved_handles=0");
+  expect(await lookup("formbro")).toMatchObject({ available: false });
+});
+
 test("a migrated email session keeps its expiry and respects WorkOS membership removal", async () => {
   using f = fixture();
   f.state.user.email_verified = false;
@@ -225,6 +268,10 @@ test("a migrated email session keeps its expiry and respects WorkOS membership r
     [await sha256Hex(token)],
   );
   await f.sync();
+  f.sqlite.exec("UPDATE accounts SET can_use_reserved_handles=1");
+  expect(
+    await (await f.request("public/availability?handle=loro", undefined, cookie)).json(),
+  ).toMatchObject({ available: false });
   const dashboard = async () => (await f.request("dashboard", undefined, cookie)).json();
   expect(await dashboard()).toMatchObject({ teams: [{ slug: "acme" }] });
   f.state.active = false;

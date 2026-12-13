@@ -758,6 +758,7 @@ describe("control API auth & routes", () => {
       "0012_shared_api_keys.sql",
       "0013_social_login.sql",
       "0014_workos_email.sql",
+      "0015_reserved_server_handles.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1543,6 +1544,7 @@ describe("control API auth & routes", () => {
       "0012_shared_api_keys.sql",
       "0013_social_login.sql",
       "0014_workos_email.sql",
+      "0015_reserved_server_handles.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
