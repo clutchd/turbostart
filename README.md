@@ -54,7 +54,7 @@ For live billing use an account-scoped restricted key with Write access for Prod
 
 Use `bun run turbostart funnel --stage prod` for the last seven UTC calendar days. Homepage loads, demo clicks, signup opens and code requests count once per page load. Checkout, payment, first ready server and first successful T3 Code WebSocket connection count once per order created in the period. The report excludes prompts, user code and credentials.
 
-The `signIns` section counts starts and completed sign-ins by method across login and signup. A start is a successful email send or a handoff to WorkOS. These are daily totals. Retries count separately, and there is no link to an individual account or purchase.
+The `signIns` section counts starts and completed sign-ins by method across login and signup. A start counts a code requested successfully from WorkOS. These are daily totals. Retries count separately, and there is no link to an individual account or purchase.
 
 ## Teams and automation
 
@@ -66,22 +66,13 @@ Workspace keys use AES-GCM in D1 with a separate random Worker secret per stage.
 
 **Agent keys** gives the [CLI](docs/cli.md) and [stdio MCP server](docs/mcp.md) scoped workspace access. [Paid agent requests](docs/agent-payments.md) need a signed-in owner to approve the subscription or continue to Stripe Checkout. Agent keys cannot read provider secrets or create pairing links.
 
-### Optional WorkOS sign-in
+### Email sign-in and workspaces
 
-Set the matching WorkOS client ID and API key in the deploy environment. Register each callback with its own [WorkOS environment](https://dashboard.workos.com/).
+In [WorkOS AuthKit](https://dashboard.workos.com/), enable [Magic Auth](https://workos.com/docs/authkit/magic-auth) and its email delivery. Leave passwords, passkeys, enterprise SSO and social providers off. Set `WORKOS_STAGING_CLIENT_ID` and `WORKOS_STAGING_API_KEY` for Canary, and `WORKOS_PROD_CLIENT_ID` and `WORKOS_PROD_API_KEY` for production. Keep each pair in its own environment.
 
-| Environment | Variables                                            | Redirect URI                                                 |
-| ----------- | ---------------------------------------------------- | ------------------------------------------------------------ |
-| Canary      | `WORKOS_STAGING_CLIENT_ID`, `WORKOS_STAGING_API_KEY` | `https://api.canary.turbostart.dev/api/auth/workos/callback` |
-| Production  | `WORKOS_PROD_CLIENT_ID`, `WORKOS_PROD_API_KEY`       | `https://api.turbostart.dev/api/auth/workos/callback`        |
+WorkOS sends and verifies six-digit email codes. The browser receives a secure session cookie. The router checks the corresponding WorkOS session, verified email and active organization memberships. Logout invalidates the local handle and revokes the WorkOS session. Existing email sessions can finish their original lifetime. An outage or missing configuration prevents new sign-ins.
 
-An owner connects the [WorkOS organization](https://workos.com/docs/authkit/users-organizations) from **Single sign-on** and tests a login before requiring it. For enterprise SSO, first enable the TurboStart organization ID in `WORKOS_ENTERPRISE_ORGS` for production. Owners use the [Admin Portal](https://workos.com/docs/admin-portal) to verify a domain and configure SSO. Testing WorkOS with an email code only enables the WorkOS requirement. Requiring company SSO needs a successful owner SSO login.
-
-For [social login](https://workos.com/docs/authkit/social-login), enable [Google](https://workos.com/docs/integrations/google-oauth), [GitHub](https://workos.com/docs/integrations/github-oauth), [Apple](https://workos.com/docs/integrations/apple) or [Microsoft](https://workos.com/docs/integrations/microsoft-oauth) under **Authentication** in WorkOS. In production, register each OAuth app with the redirect URI shown by WorkOS and enter its credentials there. The table above covers the separate redirect from WorkOS back to TurboStart. Staging can use WorkOS test credentials.
-
-The login page lists providers that WorkOS redirects to, cached for up to ten minutes. Signup offers the first available provider in the order above alongside email. Test a full sign-in with each provider after setup. A verified email opens the matching TurboStart account. Apple’s Hide My Email uses a separate relay address.
-
-Invited teammates sign in with their invite email to link their identity. Personal sign-in never satisfies a workspace login requirement. A company sign-in session covers one workspace. Owners retain email recovery. These requirements apply to dashboard access and setup links. Existing paired devices and agent keys have independent sessions.
+TurboStart links accounts, workspaces and memberships by ID. The `workos_sync` queue includes existing records at migration, runs after account changes and retries every two minutes with backoff. A member removal deactivates the corresponding WorkOS membership. Sync never marks an imported email verified or reactivates a disabled membership. Roles, server permissions and subscriptions stay in TurboStart. Agent keys and paired T3 Code devices retain their separate access.
 
 ## Self-service recovery & maintenance
 
@@ -129,7 +120,7 @@ bun run turbostart bench --stage prod --max-ms 10000
 # Completely wipe a handle across Fly Sprites, KV, and D1
 bun run turbostart deprovision --handle acme --stage prod
 
-# Mint a 6-digit passwordless login code for /dashboard directly from D1
+# Ask WorkOS to send a code to the account email
 bun run turbostart auth code --email you@acme.com --stage prod
 
 # Open Drizzle Studio against live Cloudflare D1 (prod or staging)

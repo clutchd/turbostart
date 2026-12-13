@@ -1,12 +1,8 @@
 import type * as cf from "@cloudflare/workers-types";
-import type { SocialProvider } from "@turbostart/core";
 import { escapeHtml } from "./routing.ts";
 
 export const SESSION_COOKIE_NAME = "turbostart_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
-const LOGIN_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_CODE_ATTEMPTS = 5;
-
 export function sessionCookieName(stage?: string): string {
   if (!stage || stage === "prod" || stage === "production") {
     return SESSION_COOKIE_NAME;
@@ -32,6 +28,8 @@ export interface AuthenticatedAccount {
   readonly workosOrgId?: string;
   readonly workosUserId?: string;
   readonly workosMethod?: string;
+  readonly workosSessionId?: string;
+  readonly activeOrgIds?: ReadonlySet<string>;
   readonly agent?: {
     readonly id: string;
     readonly teamId: string;
@@ -45,12 +43,7 @@ export function normalizeEmail(raw: string): string {
 
 export async function countSignupEvent(
   db: cf.D1Database,
-  event:
-    | "visit"
-    | "signup"
-    | "verify"
-    | "demo"
-    | `auth:${"started" | "completed"}:${SocialProvider | "Email"}`,
+  event: "visit" | "signup" | "verify" | "demo" | `auth:${"started" | "completed"}:Email`,
 ) {
   await db
     .prepare(`INSERT INTO signup_counts (day,event,total) VALUES(date('now'),?,1)
@@ -72,12 +65,6 @@ export function randomHex(bytes: number): string {
   return Array.from(buf)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-}
-
-export function generateSixDigitCode(): string {
-  const buf = new Uint32Array(1);
-  crypto.getRandomValues(buf);
-  return String((buf[0] ?? 0) % 1_000_000).padStart(6, "0");
 }
 
 export function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
@@ -180,7 +167,7 @@ export async function ensureAccountForEmail(
 export async function createAccountSession(
   db: cf.D1Database,
   rawEmail: string,
-  workos?: { orgId: string; userId: string; method: string; hours: number },
+  workos: { sessionId: string; userId: string; expiresAt: Date },
 ): Promise<{
   readonly account: { readonly id: string; readonly email: string };
   readonly token: string;
@@ -191,12 +178,12 @@ export async function createAccountSession(
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresIso = new Date(
-    now.getTime() + (workos ? workos.hours * 3600 : SESSION_TTL_SECONDS) * 1000,
+    Math.min(now.getTime() + SESSION_TTL_SECONDS * 1000, workos.expiresAt.getTime()),
   ).toISOString();
 
   await db
     .prepare(
-      `INSERT INTO account_sessions (id, account_id, token_hash, expires_at, created_at, last_seen_at, workos_org_id, workos_user_id, workos_method)
+      `INSERT INTO account_sessions (id, account_id, token_hash, expires_at, created_at, last_seen_at, workos_session_id, workos_user_id, workos_method)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
@@ -206,9 +193,9 @@ export async function createAccountSession(
       expiresIso,
       nowIso,
       nowIso,
-      workos?.orgId ?? null,
-      workos?.userId ?? null,
-      workos?.method ?? null,
+      workos.sessionId,
+      workos.userId,
+      "MagicAuth",
     )
     .run();
 
@@ -254,10 +241,12 @@ export async function resolveAuthenticatedAccount(
 
   const row = await db
     .prepare(
-      `SELECT s.id AS session_id, s.expires_at, s.workos_org_id,s.workos_user_id,s.workos_method, a.id AS account_id, a.email
+      `SELECT s.id AS session_id, s.expires_at, s.workos_org_id,
+              coalesce(s.workos_user_id,a.workos_user_id) AS workos_user_id,
+              s.workos_method,s.workos_session_id, a.id AS account_id, a.email
        FROM account_sessions s
        JOIN accounts a ON a.id = s.account_id
-       WHERE s.token_hash = ? AND (s.workos_org_id IS NULL OR EXISTS (
+       WHERE s.token_hash = ? AND (s.workos_session_id IS NULL OR a.workos_user_id=s.workos_user_id) AND (s.workos_org_id IS NULL OR EXISTS (
          SELECT 1 FROM organizations o JOIN members m ON m.org_id=o.id AND lower(m.email)=a.email
          WHERE o.workos_org_id=s.workos_org_id AND s.workos_user_id=m.workos_user_id
            AND unixepoch(s.created_at)+o.login_hours*3600>unixepoch()
@@ -269,6 +258,7 @@ export async function resolveAuthenticatedAccount(
       readonly workos_org_id: string | null;
       readonly workos_user_id: string | null;
       readonly workos_method: string | null;
+      readonly workos_session_id: string | null;
       readonly expires_at: string;
       readonly account_id: string;
       readonly email: string;
@@ -285,98 +275,18 @@ export async function resolveAuthenticatedAccount(
     workosOrgId: row.workos_org_id ?? undefined,
     workosUserId: row.workos_user_id ?? undefined,
     workosMethod: row.workos_method ?? undefined,
+    workosSessionId: row.workos_session_id ?? undefined,
   };
 }
 
-export async function revokeAccountSession(
-  request: Request,
-  db: cf.D1Database,
-  stage?: string,
-): Promise<void> {
-  const cookies = parseCookieHeader(request.headers.get("cookie"));
-  const rawToken = cookies[sessionCookieName(stage)];
+export async function revokeAccountSession(request: Request, db: cf.D1Database, stage?: string) {
+  const rawToken = parseCookieHeader(request.headers.get("cookie"))[sessionCookieName(stage)];
   if (!rawToken) return;
-  const tokenHash = await sha256Hex(rawToken);
-  await db.prepare("DELETE FROM account_sessions WHERE token_hash = ?").bind(tokenHash).run();
-}
-
-export async function createLoginCodeRecord(
-  db: cf.D1Database,
-  rawEmail: string,
-): Promise<{ readonly email: string; readonly code: string; readonly expiresAt: string }> {
-  const email = normalizeEmail(rawEmail);
-  const code = generateSixDigitCode();
-  const codeHash = await sha256Hex(`${email}:${code}`);
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + LOGIN_CODE_TTL_MS).toISOString();
-
-  await db
-    .prepare(
-      `INSERT INTO login_codes (id, email, code_hash, attempts, expires_at, created_at)
-       VALUES (?, ?, ?, 0, ?, ?)`,
-    )
-    .bind(crypto.randomUUID(), email, codeHash, expiresAt, now.toISOString())
-    .run();
-
-  return { email, code, expiresAt };
-}
-
-export async function verifyLoginCode(
-  db: cf.D1Database,
-  rawEmail: string,
-  rawCode: string,
-): Promise<
-  | {
-      readonly ok: true;
-      readonly account: { readonly id: string; readonly email: string };
-      readonly token: string;
-    }
-  | { readonly ok: false; readonly reason: string }
-> {
-  const email = normalizeEmail(rawEmail);
-  const code = rawCode.replace(/\s+/g, "").trim();
-  if (!/^\d{6}$/.test(code)) {
-    return { ok: false, reason: "Enter the 6-digit code from your email." };
-  }
-
-  const nowIso = new Date().toISOString();
-  const latest = await db
-    .prepare(
-      `SELECT id, code_hash, attempts, expires_at, used_at
-       FROM login_codes
-       WHERE email = ? AND used_at IS NULL
-       ORDER BY created_at DESC
-       LIMIT 1`,
-    )
-    .bind(email)
-    .first<{
-      readonly id: string;
-      readonly code_hash: string;
-      readonly attempts: number;
-      readonly expires_at: string;
-      readonly used_at: string | null;
-    }>();
-
-  if (!latest || latest.expires_at <= nowIso) {
-    return { ok: false, reason: "That code expired. Request a fresh one." };
-  }
-  if (latest.attempts >= MAX_CODE_ATTEMPTS) {
-    return { ok: false, reason: "Too many attempts. Request a new sign-in code." };
-  }
-
-  const candidateHash = await sha256Hex(`${email}:${code}`);
-  if (candidateHash !== latest.code_hash) {
-    await db
-      .prepare("UPDATE login_codes SET attempts = attempts + 1 WHERE id = ?")
-      .bind(latest.id)
-      .run();
-    return { ok: false, reason: "Incorrect sign-in code. Try again." };
-  }
-
-  await db.prepare("UPDATE login_codes SET used_at = ? WHERE id = ?").bind(nowIso, latest.id).run();
-
-  const { account, token } = await createAccountSession(db, email);
-  return { ok: true, account, token };
+  const row = await db
+    .prepare("DELETE FROM account_sessions WHERE token_hash = ? RETURNING workos_session_id")
+    .bind(await sha256Hex(rawToken))
+    .first<{ workos_session_id: string | null }>();
+  return row?.workos_session_id;
 }
 
 export interface EmailTransport {
@@ -454,31 +364,6 @@ async function deliverEmail(
     provider: "resend",
     messageId: typeof data.id === "string" ? data.id : undefined,
   };
-}
-
-export async function sendLoginCodeEmail(input: {
-  readonly transport: EmailTransport;
-  readonly toEmail: string;
-  readonly code: string;
-  readonly baseDomain: string;
-}): Promise<EmailDeliveryResult> {
-  return deliverEmail(input.transport, {
-    fromLocal: "login",
-    baseDomain: input.baseDomain,
-    toEmail: input.toEmail,
-    subject: `Your turbostart sign-in code: ${input.code}`,
-    text: [
-      `Your turbostart sign-in code is: ${input.code}`,
-      "",
-      "It expires in 10 minutes. If you did not request this code, you can safely ignore this email.",
-    ].join("\n"),
-    html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#111;">
-  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
-  <p style="font-size:15px;line-height:1.5;margin:0 0 16px;">Enter this code to sign in to your turbostart dashboard:</p>
-  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:600;letter-spacing:0.18em;background:#f4f4f2;padding:14px 18px;border-radius:6px;text-align:center;margin:0 0 16px;">${input.code}</p>
-  <p style="font-size:13px;color:#666;margin:0;">This code expires in 10 minutes.</p>
-</div>`,
-  });
 }
 
 export function buildServerConnectUrl(input: {

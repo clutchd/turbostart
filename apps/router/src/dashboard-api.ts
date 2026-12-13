@@ -23,17 +23,14 @@ import {
   buildTeamInviteMessage,
   buildTeammateShareMessage,
   countSignupEvent,
-  createLoginCodeRecord,
   ensureAccountForEmail,
   isEmailTransportConfigured,
   normalizeEmail,
   resolveAppHost,
   randomHex,
   revokeAccountSession,
-  sendLoginCodeEmail,
   sendTeamMemberInviteEmail,
   sendServerReadyEmail,
-  verifyLoginCode,
 } from "./auth.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT, shellQuote } from "./blueprint.ts";
 import {
@@ -65,13 +62,12 @@ import {
   teamsFor,
   type TeamRow,
 } from "./team-access.ts";
+import { identityClient } from "./workos-sync.ts";
 import {
-  beginWorkOS,
+  requestEmailCode,
+  verifyEmailCode,
   identityInfo,
-  manageIdentity,
-  socialProviders,
   verifiedAccount,
-  workOSCallback,
   type WorkOSConfig,
 } from "./workos.ts";
 
@@ -328,7 +324,7 @@ async function availableTeamSlug(db: cf.D1Database, base: string) {
   return taken ? `${base.slice(0, 24)}${crypto.randomUUID().slice(0, 8)}` : base;
 }
 
-async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<void> {
+export async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<void> {
   const normalized = normalizeEmail(email);
   const existing = await db
     .prepare(
@@ -454,99 +450,73 @@ export async function handleDashboardRequest(
   );
   if (agentCredential && !protectedRoute) return forbidden();
   if (pathname === "/api/auth/providers" && request.method === "GET")
-    return jsonWithCors(request, deps.baseDomain, { providers: await socialProviders(deps) });
-  if (pathname === "/api/auth/workos/callback" && request.method === "GET")
-    return workOSCallback(request, deps);
-  if (pathname === "/api/auth/workos/start" && request.method === "POST") {
-    const result = await beginWorkOS(request, deps);
-    return jsonWithCors(
-      request,
-      deps.baseDomain,
-      result.body,
-      result.status,
-      result.cookie ? { "set-cookie": result.cookie } : undefined,
-    );
-  }
-  // --- Passwordless Email Sign-In ---
+    return jsonWithCors(request, deps.baseDomain, { providers: [] });
+  if (pathname.startsWith("/api/auth/workos/"))
+    return jsonWithCors(request, deps.baseDomain, { error: "Sign in with your email code." }, 410);
   if (pathname === "/api/auth/me" && request.method === "GET") {
     const account = await verifiedAccount(request, deps);
     return jsonWithCors(request, deps.baseDomain, {
       workosConfigured: !!deps.workos,
       account: account ? { id: account.id, email: account.email } : null,
-      emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
+      emailDeliveryConfigured: !!deps.workos,
     });
   }
-
-  if (pathname === "/api/auth/request-code" && request.method === "POST") {
-    const parsed = await parseJson(request, RequestCodePayload);
-    if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
-
-    const email = normalizeEmail(parsed.data.email);
-    if (!email.includes("@") || !email.includes(".")) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Enter a valid email address." }, 400);
-    }
-
-    const { code, expiresAt } = await createLoginCodeRecord(deps.db, email);
-    const transport = getEmailTransport(deps);
-
-    if (!isEmailTransportConfigured(transport)) {
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        {
-          error:
-            "Email delivery is not enabled yet. Enable Cloudflare Email Sending via Alchemy or run `bun run turbostart auth code`.",
-        },
-        503,
-      );
-    }
-
-    try {
-      await sendLoginCodeEmail({
-        transport,
-        toEmail: email,
-        code,
-        baseDomain: deps.baseDomain,
-      });
-    } catch (error) {
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        { error: error instanceof Error ? error.message : "Could not send login email." },
-        502,
-      );
-    }
-
-    deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:started:Email"));
-    return jsonWithCors(request, deps.baseDomain, {
-      ok: true,
-      email,
-      expiresAt,
-    });
-  }
-
-  if (pathname === "/api/auth/verify-code" && request.method === "POST") {
-    const parsed = await parseJson(request, VerifyCodePayload);
-    if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
-
-    const result = await verifyLoginCode(deps.db, parsed.data.email, parsed.data.code);
-    if (!result.ok) {
-      return jsonWithCors(request, deps.baseDomain, { error: result.reason }, 401);
-    }
-
-    await ensureDefaultTeam(deps.db, result.account.email);
-    deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:completed:Email"));
-
-    return jsonWithCors(request, deps.baseDomain, { ok: true, account: result.account }, 200, {
-      "set-cookie": buildSessionCookie(request, result.token, deps.baseDomain, deps.stage),
-    });
-  }
-
   if (pathname === "/api/auth/logout" && request.method === "POST") {
-    await revokeAccountSession(request, deps.db, deps.stage);
+    const sessionId = await revokeAccountSession(request, deps.db, deps.stage);
+    if (sessionId && deps.workos) {
+      await identityClient(deps.workos)
+        .userManagement.revokeSession({ sessionId })
+        .catch(() => {
+          console.warn("WorkOS logout failed after local session removal");
+        });
+    }
     return jsonWithCors(request, deps.baseDomain, { ok: true }, 200, {
       "set-cookie": buildClearSessionCookie(request, deps.baseDomain, deps.stage),
     });
+  }
+
+  if (
+    request.method === "POST" &&
+    (pathname === "/api/auth/request-code" || pathname === "/api/auth/verify-code")
+  ) {
+    const fail = (error: string, status: number) =>
+      jsonWithCors(request, deps.baseDomain, { error }, status);
+    if (!deps.workos) return fail("Email sign-in is unavailable. Try again later.", 503);
+    try {
+      if (pathname === "/api/auth/request-code") {
+        const parsed = await parseJson(request, RequestCodePayload);
+        if (!parsed.ok) return fail(parsed.error, 400);
+        const email = normalizeEmail(parsed.data.email);
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254)
+          return fail("Enter a valid email address.", 400);
+        const expiresAt = await requestEmailCode(deps.workos, request, email);
+        deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:started:Email"));
+        return jsonWithCors(request, deps.baseDomain, { ok: true, email, expiresAt });
+      }
+      const parsed = await parseJson(request, VerifyCodePayload);
+      if (!parsed.ok) return fail(parsed.error, 400);
+      const result = await verifyEmailCode(
+        deps,
+        request,
+        normalizeEmail(parsed.data.email),
+        parsed.data.code,
+      );
+      if (!result) return fail("Try the latest six-digit code in your email.", 401);
+      await ensureDefaultTeam(deps.db, result.account.email);
+      deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:completed:Email"));
+      return jsonWithCors(request, deps.baseDomain, { ok: true, account: result.account }, 200, {
+        "set-cookie": buildSessionCookie(request, result.token, deps.baseDomain, deps.stage),
+      });
+    } catch (error) {
+      const status = error instanceof Error && "status" in error ? error.status : null;
+      if (status === 429) return fail("Too many requests. Wait a minute and try again.", 429);
+      if (
+        pathname.endsWith("verify-code") &&
+        (status === 400 || status === 401 || status === 403 || status === 422)
+      )
+        return fail("Try the latest six-digit code in your email or request a new one.", 401);
+      return fail("Couldn’t complete email sign-in. Try again shortly.", 503);
+    }
   }
 
   if (!protectedRoute) return null;
@@ -582,10 +552,8 @@ export async function handleDashboardRequest(
       const result = await agentKeys(request, deps.db, team, account, keyMatch[1]);
       return jsonWithCors(request, deps.baseDomain, result.body, result.status);
     }
-    if (pathname === "/api/teams/" + slug + "/identity" && request.method === "POST") {
-      const result = await manageIdentity(request, deps, team, account);
-      return jsonWithCors(request, deps.baseDomain, result.body, result.status);
-    }
+    if (pathname === "/api/teams/" + slug + "/identity")
+      return forbidden("Workspaces are linked automatically. Sign in by email.");
   }
   const accessToServer = (orgId: string, owner: string) => {
     const team = teams.find((t) => t.id === orgId);
@@ -990,18 +958,11 @@ export async function handleDashboardRequest(
     if ((role !== "owner" || account.agent) && Object.keys(patch).some((key) => key !== "name")) {
       return forbidden("Only the workspace owner can change permissions and sign-in.");
     }
-    const identity = identityInfo(team, deps, account);
-    if (
-      patch.loginPolicy &&
-      patch.loginPolicy !== "optional" &&
-      (!identity.configured ||
-        !identity.verified ||
-        (patch.loginPolicy === "sso" && (!identity.enterpriseEnabled || !identity.ssoVerified)))
-    ) {
+    if (patch.loginPolicy && patch.loginPolicy !== "optional") {
       return jsonWithCors(
         request,
         deps.baseDomain,
-        { error: "Test the selected sign-in method as the owner before requiring it." },
+        { error: "Email codes are the only sign-in method." },
         409,
       );
     }
@@ -2281,12 +2242,10 @@ export async function handleDashboardRequest(
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
     try {
-      const result = await fulfillCheckout(
-        deps,
-        parsed.data.sessionId,
-        account.email,
-        account.workosOrgId,
-      );
+      const result = await fulfillCheckout(deps, parsed.data.sessionId, {
+        email: account.email,
+        teams,
+      });
       if (!result)
         return jsonWithCors(
           request,

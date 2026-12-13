@@ -9,7 +9,7 @@ import {
   getPoolStatus,
   launchDrizzleStudio,
   listPromoCodes,
-  mintCliLoginCode,
+  requestLoginEmail,
   runSignupBenchmark,
   signupFunnel,
   warmPoolSprites,
@@ -182,7 +182,7 @@ async function main() {
       }
       console.log(
         JSON.stringify(
-          await mintCliLoginCode({ email: values.email, stage: values.stage }),
+          await requestLoginEmail({ email: values.email, stage: values.stage }),
           null,
           2,
         ),

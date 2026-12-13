@@ -4,31 +4,9 @@ import { getApiBaseUrl } from "../api.ts";
 import { CloseIcon } from "./Icons.tsx";
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-const signInKey = "turbostart:approval-return";
-
-// WorkOS returns to a fixed dashboard URL. Keep just the quote reference in this tab.
-export function rememberApproval(nextPath?: string) {
-  const id = nextPath?.startsWith("/dashboard?approval=")
-    ? nextPath.slice("/dashboard?approval=".length)
-    : "";
-  try {
-    if (uuid.test(id)) window.sessionStorage.setItem(signInKey, id + ":" + (Date.now() + 600_000));
-    else window.sessionStorage.removeItem(signInKey);
-  } catch {
-    // Email sign-in still preserves the original link if browser storage is disabled.
-  }
-}
-
 export function requestedApproval(params: URLSearchParams): string | null {
   const id = params.get("approval");
-  if (id && uuid.test(id)) return id;
-  if (params.get("workos") !== "success") return null;
-  try {
-    const [saved, expiry] = (window.sessionStorage.getItem(signInKey) ?? "").split(":");
-    return saved && uuid.test(saved) && Number(expiry) > Date.now() ? saved : null;
-  } catch {
-    return null;
-  }
+  return id && uuid.test(id) ? id : null;
 }
 
 const statusText = {

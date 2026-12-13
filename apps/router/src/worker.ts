@@ -27,6 +27,16 @@ import {
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
+import { identityClient, syncWorkOS } from "./workos-sync.ts";
+
+const workosConfig = Effect.gen(function* () {
+  const runtime = yield* RuntimeContext;
+  const apiKey = readSecret(
+    yield* runtime.get<string | Redacted.Redacted<string>>("WORKOS_API_KEY"),
+  );
+  const clientId = yield* runtime.get<string>("WORKOS_CLIENT_ID");
+  return apiKey && clientId ? { apiKey, clientId } : undefined;
+});
 
 const decodeRoute = Schema.decodeUnknownOption(TenantRouteRecord);
 
@@ -85,6 +95,15 @@ export const layer = Router.make(
     );
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
 
+    yield* Cloudflare.Workers.cron("*/2 * * * *", () =>
+      Effect.gen(function* () {
+        const config = yield* workosConfig;
+        if (!config) return;
+        const db = yield* controlDb.raw;
+        yield* Effect.promise(() => syncWorkOS({ db, stage, client: identityClient(config) }));
+      }),
+    );
+
     return {
       fetch: Effect.gen(function* () {
         const request = yield* Cloudflare.Workers.Request;
@@ -126,14 +145,7 @@ export const layer = Router.make(
 
         if (target.kind === "control") {
           const runtime = yield* RuntimeContext;
-          const apiKey = readSecret(
-            yield* runtime.get<string | Redacted.Redacted<string>>("WORKOS_API_KEY"),
-          );
-          const clientId = yield* runtime.get<string>("WORKOS_CLIENT_ID");
-          const enterpriseOrgs = ((yield* runtime.get<string>("WORKOS_ENTERPRISE_ORGS")) ?? "")
-            .split(",")
-            .map((id) => id.trim())
-            .filter(Boolean);
+          const workos = yield* workosConfig;
           const stripeKey = readSecret(
             yield* runtime.get<string | Redacted.Redacted<string>>("STRIPE_API_KEY"),
           );
@@ -165,7 +177,7 @@ export const layer = Router.make(
               db,
               adminToken,
               credentialsKey,
-              workos: apiKey && clientId ? { apiKey, clientId, enterpriseOrgs } : undefined,
+              workos,
               stripeWebhookSecret,
               stripeApiKey,
               testEmails,
@@ -184,6 +196,17 @@ export const layer = Router.make(
               },
             }),
           );
+          if (
+            workos &&
+            response.ok &&
+            request.method !== "GET" &&
+            request.method !== "OPTIONS" &&
+            /^\/api\/(?:auth\/verify-code|teams|orgs|public\/signup)(?:\/|$)/.test(
+              incomingUrl.pathname,
+            )
+          ) {
+            execCtx.raw.waitUntil(syncWorkOS({ db, stage, client: identityClient(workos) }));
+          }
           return toEffectResponse(response);
         }
 
@@ -309,6 +332,7 @@ export const layer = Router.make(
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        Cloudflare.Workers.CronEventSourceLive,
         Cloudflare.KV.ReadWriteNamespaceBinding,
         Cloudflare.D1.QueryDatabaseBinding,
         Cloudflare.Email.SendBinding,

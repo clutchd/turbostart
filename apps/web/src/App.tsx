@@ -19,7 +19,7 @@ import {
   prefetchDashboard,
   readCachedAccount,
 } from "./api.ts";
-import { rememberApproval, requestedApproval } from "./components/AgentApproval.tsx";
+import { requestedApproval } from "./components/AgentApproval.tsx";
 import { Canopy } from "./components/Canopy.tsx";
 import { DashboardPage } from "./components/DashboardPage.tsx";
 import {
@@ -78,8 +78,6 @@ export function App() {
   );
   const [route, setRoute] = useState<AppRoute>(() => readAppRoute());
   const [account, setAccount] = useState<AccountInfo | null>(() => readCachedAccount());
-  const [workosConfigured, setWorkosConfigured] = useState(false);
-  const [emailDeliveryConfigured, setEmailDeliveryConfigured] = useState(false);
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
@@ -113,10 +111,6 @@ export function App() {
   const themeButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    rememberApproval(route.kind === "login" ? route.nextPath : undefined);
-  }, [route]);
-
-  useEffect(() => {
     function onPopState() {
       setRoute(readAppRoute());
     }
@@ -130,8 +124,6 @@ export function App() {
       .then((res) => {
         if (active) {
           setAccount(res.account);
-          setEmailDeliveryConfigured(res.emailDeliveryConfigured);
-          setWorkosConfigured(Boolean(res.workosConfigured));
           if (res.account) {
             prefetchDashboard();
           }
@@ -172,7 +164,6 @@ export function App() {
   }, [edgeStatus]);
 
   useEffect(() => {
-    if (modalState.open && new URLSearchParams(window.location.search).has("social")) return;
     if (route.kind === "home" && !checkoutCanceled) countSignupStep("visit");
     if (modalState.open) countSignupStep("signup");
   }, [route.kind, modalState.open, checkoutCanceled]);
@@ -191,7 +182,6 @@ export function App() {
     const url = new URL(window.location.href);
     if (url.searchParams.has("start")) {
       url.searchParams.delete("start");
-      url.searchParams.delete("social");
       window.history.replaceState({}, "", url);
     }
     setModalState((prev) => ({ ...prev, open: false }));
@@ -255,11 +245,6 @@ export function App() {
             ? `/dashboard?connect=${encodeURIComponent(target)}`
             : undefined;
     goLogin({ email: params.get("email") ?? undefined, nextPath });
-    if (["failed", "required"].includes(params.get("workos") ?? "")) {
-      const url = new URL(window.location.href);
-      url.searchParams.set("workos", "failed");
-      window.history.replaceState({}, "", url);
-    }
   }, [goLogin]);
 
   useEffect(() => {
@@ -444,9 +429,6 @@ export function App() {
           />
         ) : route.kind === "login" ? (
           <LoginPage
-            nextPath={route.nextPath}
-            workosConfigured={workosConfigured}
-            emailDeliveryConfigured={emailDeliveryConfigured}
             initialEmail={route.initialEmail}
             onAuthenticated={(signedIn) => {
               setAccount(signedIn);

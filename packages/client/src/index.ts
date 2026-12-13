@@ -195,7 +195,7 @@ const catalog = [
   ),
   operation(
     "get_access",
-    "Inspect provisioning, team access and WorkOS sign-in policy. Owners manage SSO, roles and access policy in the dashboard.",
+    "Inspect provisioning, team permissions and the WorkOS organization link. Owners manage roles and access in the dashboard.",
     ["read"],
     inWorkspace,
     async (api, { workspace: slug }) => ({

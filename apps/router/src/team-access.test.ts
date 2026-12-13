@@ -42,7 +42,10 @@ async function workspace(sprites2ApiToken?: string) {
   `);
   for (const role of ["owner", "admin", "member"]) {
     const email = role + "@example.org";
-    sqlite.run("INSERT INTO accounts VALUES (?,?,'now','now')", [role, email]);
+    sqlite.run("INSERT INTO accounts (id,email,created_at,updated_at) VALUES (?,?,'now','now')", [
+      role,
+      email,
+    ]);
     sqlite.run(
       "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES (?,?,?,'2099-01-01',datetime('now'),'now')",
       [role, role, await sha256Hex(role)],
@@ -84,7 +87,6 @@ async function workspace(sprites2ApiToken?: string) {
         workos: {
           apiKey: "sk_test_placeholder",
           clientId: "client_test",
-          enterpriseOrgs: ["team"],
         },
       },
     );
@@ -190,17 +192,8 @@ test("individual allow, deny and inherit are enforced by the server creation rou
 test("required SSO hides workspace data and setup links until a current WorkOS membership is verified", async () => {
   const { sqlite, api, dashboard } = await workspace();
   sqlite.exec(
-    "UPDATE organizations SET workos_verified_at='now',sso_verified_at='now' WHERE id='team'",
+    "UPDATE organizations SET login_policy='sso',login_scope='members',login_hours=4 WHERE id='team'",
   );
-  expect(
-    (
-      await api("owner", settings, "PATCH", {
-        loginPolicy: "sso",
-        loginScope: "members",
-        loginHours: 4,
-      })
-    ).status,
-  ).toBe(200);
   const [locked] = await dashboard("member");
   expect(locked).toMatchObject({
     locked: true,
@@ -226,6 +219,12 @@ test("required SSO hides workspace data and setup links until a current WorkOS m
   let active = true;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname === "/user_management/users/user_member")
+      return Response.json({
+        id: "user_member",
+        email: "member@example.org",
+        email_verified: true,
+      });
     if (
       url.pathname !== "/user_management/organization_memberships" ||
       url.searchParams.get("user_id") !== "user_member" ||

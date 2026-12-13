@@ -58,7 +58,7 @@ bun run turboctl create-servers --workspace acme --machine-tier standard \
 | `members` and `operate` | `reassign-server`                                                                   |
 | `delete`                | `delete-server` also requires `--confirm-handle` matching `--handle` exactly        |
 
-Health checks and metrics can wake a sleeping server. Use `get-server` for a passive status check. Deletion removes files and may change or cancel billing. Use the dashboard for pairing, WorkOS setup, policy and role changes, token management and payment approval.
+Health checks and metrics can wake a sleeping server. Use `get-server` for a passive status check. Deletion removes files and may change or cancel billing. Use the dashboard for pairing, policy and role changes, token management and payment approval. WorkOS handles email sign-in and links workspaces automatically.
 
 ## Automation
 

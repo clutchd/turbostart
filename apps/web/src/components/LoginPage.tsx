@@ -1,7 +1,6 @@
 import { useRef, useState } from "react";
 import {
   type AccountInfo,
-  openIdentity,
   InvalidEmailCodeError,
   prefetchDashboard,
   requestEmailLoginCode,
@@ -11,36 +10,20 @@ import { readEmailCode } from "../keyboard.ts";
 import { Canopy } from "./Canopy.tsx";
 import { ArrowRightIcon } from "./Icons.tsx";
 import { BrandMark } from "./Mark.tsx";
-import { SocialSignIn, socialLoginError } from "./SocialSignIn.tsx";
 
 interface LoginPageProps {
-  readonly workosConfigured: boolean;
-  readonly emailDeliveryConfigured: boolean;
   readonly initialEmail?: string;
-  readonly nextPath?: string;
   readonly onAuthenticated: (account: AccountInfo) => void;
   readonly onBackHome: () => void;
 }
 
-export function LoginPage({
-  workosConfigured,
-  emailDeliveryConfigured,
-  initialEmail = "",
-  nextPath,
-  onAuthenticated,
-  onBackHome,
-}: LoginPageProps) {
-  const [slug, setSlug] = useState("");
-  const [step, setStep] = useState<"email" | "code" | "workos">("email");
+export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: LoginPageProps) {
+  const [step, setStep] = useState<"email" | "code">("email");
   const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState("");
   const codeField = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(
-    new URLSearchParams(window.location.search).get("workos") === "failed"
-      ? "Workspace sign-in didn’t finish. Use your invite email to link your account."
-      : socialLoginError(),
-  );
+  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function sendCode() {
@@ -104,11 +87,7 @@ export function LoginPage({
       <div className="login-panel">
         <BrandMark className="mx-auto mb-5 size-10 text-[var(--ink-primary)]" />
         <h1 className="font-display text-[32px] leading-tight">
-          {step === "workos" ? (
-            <>
-              Workspace <em>sign-in.</em>
-            </>
-          ) : step === "email" ? (
+          {step === "email" ? (
             <>
               Sign <em>in.</em>
             </>
@@ -120,13 +99,11 @@ export function LoginPage({
         </h1>
         {!notice && (
           <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-            {step === "workos"
-              ? "Enter your workspace name. If you just joined, sign in with your invite email first."
-              : step === "email"
-                ? initialEmail
-                  ? "Use the email address on your invitation."
-                  : "New here? We’ll create your account."
-                : "Use the code for your email address to open your dashboard."}
+            {step === "email"
+              ? initialEmail
+                ? "Use the email address on your invitation."
+                : "We’ll email you a six-digit code."
+              : "Use the code for your email address to open your dashboard."}
           </p>
         )}
 
@@ -136,54 +113,7 @@ export function LoginPage({
           </p>
         )}
 
-        {step === "workos" ? (
-          <form
-            className="mt-7 space-y-5 text-left"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setBusy(true);
-              setError(null);
-              try {
-                await openIdentity(slug.trim(), "login");
-              } catch (err) {
-                setError(err instanceof Error ? err.message : "Couldn’t open WorkOS.");
-                setBusy(false);
-              }
-            }}
-          >
-            <label className="field-label block">
-              Workspace address
-              <input
-                className="field-input mt-1.5 h-11 w-full px-3 text-base"
-                placeholder="acme"
-                required
-                autoCapitalize="none"
-                autoCorrect="off"
-                pattern="[a-z0-9]{2,32}"
-                value={slug}
-                onChange={(e) => setSlug(e.target.value)}
-              />
-            </label>
-            {error && (
-              <p role="alert" className="text-sm text-[var(--danger-fg)]">
-                {error}
-              </p>
-            )}
-            <button disabled={busy} className="btn-primary h-11 w-full text-sm">
-              {busy ? "Opening…" : "Continue with company SSO"}
-            </button>
-            <button
-              type="button"
-              className="text-link w-full cursor-pointer text-center text-sm"
-              onClick={() => {
-                setStep("email");
-                setError(null);
-              }}
-            >
-              Other sign-in options
-            </button>
-          </form>
-        ) : step === "email" ? (
+        {step === "email" ? (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -192,14 +122,6 @@ export function LoginPage({
             className="mt-6 space-y-4 text-left"
             noValidate
           >
-            {workosConfigured && (
-              <SocialSignIn
-                destination={{ next: nextPath }}
-                busy={busy}
-                onBusy={setBusy}
-                onError={setError}
-              />
-            )}
             <div>
               <label htmlFor="login-email" className="field-label block">
                 Email
@@ -239,7 +161,7 @@ export function LoginPage({
               disabled={busy}
               className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
-              Continue with email <ArrowRightIcon />
+              Send sign-in code <ArrowRightIcon />
             </button>
 
             <div className="flex flex-wrap items-center justify-center gap-x-5">
@@ -252,22 +174,8 @@ export function LoginPage({
                 }}
                 className="text-link min-h-10 cursor-pointer text-[13px]"
               >
-                {emailDeliveryConfigured ? "Already have a code?" : "Use a CLI sign-in code"}
+                Already have a code?
               </button>
-              {workosConfigured && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className="text-link min-h-10 cursor-pointer text-[13px]"
-                  onClick={() => {
-                    setStep("workos");
-                    setError(null);
-                    setNotice(null);
-                  }}
-                >
-                  Company SSO
-                </button>
-              )}
             </div>
           </form>
         ) : (

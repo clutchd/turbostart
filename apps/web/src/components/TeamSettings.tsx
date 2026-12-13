@@ -1,4 +1,4 @@
-import { type TeamPolicy, LOGIN_SCOPES, SESSION_HOURS } from "@turbostart/core";
+import type { TeamPolicy } from "@turbostart/core";
 import { useState } from "react";
 import {
   type DashboardMember,
@@ -8,7 +8,6 @@ import {
   updateTeamMember,
   removeTeamMember,
   updateTeamSettings,
-  openIdentity,
 } from "../api.ts";
 import { AgentKeys } from "./AgentKeys.tsx";
 import {
@@ -16,7 +15,6 @@ import {
   ShieldIcon,
   CodeIcon,
   WindowIcon,
-  GlobeIcon,
   PlusIcon,
   ArrowUpRightIcon,
   ServerIcon,
@@ -29,7 +27,6 @@ import "./team-settings.css";
 const pages = [
   { id: "members", name: "Members", Icon: UsersIcon },
   { id: "permissions", name: "Permissions", Icon: ShieldIcon },
-  { id: "identity", name: "Single sign-on", Icon: GlobeIcon },
   { id: "keys", name: "Agent keys", Icon: CodeIcon },
   { id: "workspace", name: "Workspace", Icon: WindowIcon },
 ] as const;
@@ -65,16 +62,12 @@ export function TeamSettings(props: Props) {
             <Icon className="size-4" />
             <span>{name}</span>
             {id === "members" && <small>{team.members.length}</small>}
-            {id === "identity" && team.identity.verified && (
-              <span aria-label="Sign-in tested" className="team-dot" />
-            )}
           </button>
         ))}
       </nav>
       <section className="team-page" key={current}>
         {current === "members" && <Members {...props} />}
         {current === "permissions" && <Permissions {...props} />}
-        {current === "identity" && <Identity {...props} />}
         {current === "keys" && owner && <AgentKeys team={team} />}
         {current === "workspace" && <Workspace {...props} />}
       </section>
@@ -82,7 +75,7 @@ export function TeamSettings(props: Props) {
   );
 }
 
-function Members({ team, account, onProvision, onServer, reload, onNavigate }: Props) {
+function Members({ team, account, onProvision, onServer, reload }: Props) {
   const owner = team.role === "owner";
   const [query, setQuery] = useState("");
   const [inviting, setInviting] = useState(false);
@@ -92,7 +85,6 @@ function Members({ team, account, onProvision, onServer, reload, onNavigate }: P
   const members = team.members.filter((m) =>
     m.email.toLowerCase().includes(query.trim().toLowerCase()),
   );
-  const signedIn = team.members.find((m) => m.email === account.email);
   return (
     <>
       <SettingsHeader
@@ -213,7 +205,7 @@ function Members({ team, account, onProvision, onServer, reload, onNavigate }: P
                     {allowed ? "Can create servers" : "Can’t create servers"}
                     {member.provisionOverride != null && " · Custom"}
                     {team.identity.linked &&
-                      (member.workosLinked ? " · WorkOS linked" : " · Email only")}
+                      (member.workosLinked ? " · WorkOS linked" : " · Linking…")}
                   </div>
                 </div>
                 <span className="team-role" data-role={member.role}>
@@ -281,20 +273,7 @@ function Members({ team, account, onProvision, onServer, reload, onNavigate }: P
       </div>
       <div className="team-foot">
         <ShieldIcon />
-        <span>
-          {team.loginPolicy === "optional"
-            ? "Email sign-in is available."
-            : (team.loginPolicy === "sso" ? "Company SSO" : "WorkOS") +
-              " required for " +
-              scopeNames[team.loginScope].toLowerCase() +
-              "."}{" "}
-          {team.identity.linked && !signedIn?.workosLinked
-            ? "Connect your account to use WorkOS."
-            : ""}
-        </span>
-        <button className="text-link" type="button" onClick={() => onNavigate("identity")}>
-          Sign-in settings
-        </button>
+        <span>Members sign in with a code sent to their email address.</span>
       </div>
     </>
   );
@@ -492,231 +471,12 @@ function Permissions({ team, reload, onNavigate }: Props) {
     </>
   );
 }
-const scopeNames = {
-  everyone: "All admins and members",
-  admins: "Admins only",
-  members: "Members only",
-} as const;
-
 export function WorkspaceGate({ team, message }: { team: DashboardTeam; message?: string }) {
-  const { busy, run, notice } = useMutation();
   return (
-    <div className="team-page team-gate">
-      <ShieldIcon className="size-7 text-[var(--accent)]" />
-      <h2>Sign in to {team.name}</h2>
-      <p>
-        {team.loginPolicy === "sso"
-          ? "Use your company’s single sign-on through WorkOS."
-          : "Verify your identity with WorkOS to access this workspace."}
-      </p>
-      {message && <p role="alert">{message}</p>}
-      {team.identity.configured ? (
-        <button
-          type="button"
-          className="btn-primary"
-          disabled={busy}
-          onClick={() => void run(() => openIdentity(team.slug, "login"))}
-        >
-          {busy ? "Opening WorkOS…" : "Continue with WorkOS"}
-          <ArrowUpRightIcon />
-        </button>
-      ) : (
-        <p>Contact your workspace owner to restore sign-in.</p>
-      )}
-      {notice}
-    </div>
-  );
-}
-
-function Identity({ team, reload }: Props) {
-  const { run, busy, notice } = useMutation();
-  const { identity } = team;
-  const owner = team.role === "owner";
-  const [policy, setPolicy] = useState(team.loginPolicy);
-  const [scope, setScope] = useState(team.loginScope);
-  const [hours, setHours] = useState(team.loginHours);
-  function open(action: Parameters<typeof openIdentity>[1]) {
-    void run(async () => {
-      await openIdentity(team.slug, action);
-      if (action === "connect") {
-        await reload();
-        return "Connected to WorkOS. Test your sign-in next.";
-      }
-    });
-  }
-  const changed =
-    team.loginPolicy !== policy || team.loginScope !== scope || hours !== team.loginHours;
-  const configured = identity.configured;
-  const linked = configured && identity.linked;
-  const canRequire = linked && identity.verified;
-  const canRequireSSO = canRequire && identity.enterpriseEnabled && identity.ssoVerified;
-  return (
-    <>
-      <SettingsHeader title="Single sign-on">
-        Use WorkOS to connect your organization’s identity provider. Each person still needs a
-        TurboStart invitation.
-      </SettingsHeader>
-      <div className="team-well">
-        <div className="team-rule">
-          <div>
-            <h4>WorkOS organization</h4>
-            <p>
-              {!configured
-                ? "WorkOS isn’t enabled here yet. You can sign in with an email code."
-                : !linked
-                  ? owner
-                    ? "Connect this workspace, then sign in once to verify your setup."
-                    : "Your owner hasn’t connected a WorkOS organization."
-                  : identity.method
-                    ? "Signed in using " + identity.method + "."
-                    : identity.verified
-                      ? "Your owner tested WorkOS. Sign in to link your own identity."
-                      : "Connected. The owner needs to test sign-in."}
-            </p>
-          </div>
-          {configured && (linked || owner) && (
-            <button
-              className="btn-primary"
-              disabled={busy}
-              type="button"
-              onClick={() => open(linked ? "login" : "connect")}
-            >
-              {linked ? (owner ? "Test sign-in" : "Sign in") : "Connect WorkOS"}
-              <ArrowUpRightIcon />
-            </button>
-          )}
-        </div>
-        {linked && owner && (
-          <>
-            <div className="team-rule">
-              <div>
-                <h4>Email domains</h4>
-                <p>Verify a domain in the WorkOS Admin Portal.</p>
-              </div>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={() => open("domain_verification")}
-              >
-                Manage domains
-                <ArrowUpRightIcon />
-              </button>
-            </div>
-            <div className="team-rule">
-              <div>
-                <h4>Company SSO</h4>
-                <p>
-                  {!identity.enterpriseEnabled
-                    ? "Enterprise SSO is not enabled for this workspace."
-                    : identity.ssoVerified
-                      ? "Your SSO test succeeded."
-                      : "Configure your provider, then test sign-in using company SSO."}
-                </p>
-              </div>
-              {identity.enterpriseEnabled && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={busy}
-                  onClick={() => open("sso")}
-                >
-                  Set up SSO
-                  <ArrowUpRightIcon />
-                </button>
-              )}
-            </div>
-          </>
-        )}
-      </div>
-      {linked && (
-        <p>
-          WorkOS sign-in opens only this workspace. Sign out and use email to switch workspaces.
-        </p>
-      )}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void run(async () => {
-            const patch: Partial<TeamPolicy> = {
-              loginPolicy: policy,
-              loginScope: scope,
-              loginHours: hours,
-            };
-            await updateTeamSettings(team.slug, patch);
-            await reload();
-            return "Sign-in policy saved.";
-          });
-        }}
-      >
-        <h3>Sign-in policy</h3>
-        <div className="team-fields">
-          <label>
-            Required method
-            <select
-              className="field-input"
-              disabled={!owner || busy || (!canRequire && team.loginPolicy === "optional")}
-              value={policy}
-              onChange={(e) => setPolicy(e.target.value as typeof policy)}
-            >
-              <option value="optional">Allow email sign-in</option>
-              <option disabled={!canRequire} value="workos">
-                Require WorkOS
-              </option>
-              <option disabled={!canRequireSSO} value="sso">
-                Require company SSO
-              </option>
-            </select>
-          </label>
-          <label>
-            Apply to
-            <select
-              className="field-input"
-              disabled={!owner || busy || policy === "optional"}
-              value={scope}
-              onChange={(e) => setScope(e.target.value as typeof scope)}
-            >
-              {LOGIN_SCOPES.map((s) => (
-                <option key={s} value={s}>
-                  {scopeNames[s]}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <div className="team-rule">
-          <div>
-            <h4>WorkOS session length</h4>
-            <p>After this time, sign in again to continue using the dashboard.</p>
-          </div>
-          <select
-            className="field-input"
-            aria-label="WorkOS session length"
-            disabled={!owner || busy || !linked}
-            value={hours}
-            onChange={(e) => setHours(Number(e.target.value) as typeof hours)}
-          >
-            {SESSION_HOURS.map((h) => (
-              <option key={h} value={h}>
-                {h} hours
-              </option>
-            ))}
-          </select>
-        </div>
-        <p>
-          {owner
-            ? "Only tested methods can be required. You can always recover owner access by email."
-            : "The owner controls this policy."}{" "}
-          Paired T3 Code devices and agent keys have separate access.
-        </p>
-        {owner && (
-          <button className="btn-primary" disabled={busy || !changed}>
-            Save sign-in policy
-          </button>
-        )}
-      </form>
-      {notice}
-    </>
+    <section className="team-page">
+      <h2>{team.name}</h2>
+      <p role="alert">{message ?? "Access is restricted. Contact the workspace owner."}</p>
+    </section>
   );
 }
 
@@ -726,7 +486,7 @@ function Workspace({ team, canDelete, reload, onDelete }: Props) {
   return (
     <>
       <SettingsHeader title="Workspace">
-        Use <code>{team.slug}</code> for WorkOS sign-in, the CLI and MCP.
+        Use <code>{team.slug}</code> for the CLI and MCP.
       </SettingsHeader>
       <form
         onSubmit={(e) => {

@@ -41,7 +41,7 @@ import {
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
-import { authorizeSetup } from "./team-access.ts";
+import { authorizeSetup, teamsFor } from "./team-access.ts";
 import { TARGET_WARM_POOL_SIZE, type WarmSpriteRow, createWarmStandbySprite } from "./warm-pool.ts";
 import { verifiedAccount } from "./workos.ts";
 
@@ -658,12 +658,9 @@ export const handleControlRequest = async (
     }
     if (authedAccount?.email !== email)
       return json({ error: "Verify your email to continue to checkout." }, 401, true);
-    const personal = await deps.db
-      .prepare(
-        "SELECT * FROM organizations WHERE owner_email = ? AND kind = 'personal' ORDER BY created_at LIMIT 1",
-      )
-      .bind(email)
-      .first<OrgRow>();
+    const personal = (await teamsFor(deps.db, authedAccount)).find(
+      (team) => team.owner_email === email && team.kind === "personal",
+    );
     if (!personal)
       return json({ error: "Choose a workspace in your dashboard to add a server." }, 409, true);
     const result = await startCheckout(

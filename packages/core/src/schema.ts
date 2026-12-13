@@ -221,6 +221,7 @@ export const warmSprites = sqliteTable(
 export const accounts = sqliteTable("accounts", {
   id: text("id").primaryKey(),
   email: text("email").notNull().unique(),
+  workosUserId: text("workos_user_id").unique("idx_accounts_workos"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -249,12 +250,26 @@ export const accountSessions = sqliteTable(
     workosOrgId: text("workos_org_id"),
     workosUserId: text("workos_user_id"),
     workosMethod: text("workos_method"),
+    workosSessionId: text("workos_session_id").unique("idx_sessions_workos"),
     tokenHash: text("token_hash").notNull().unique(),
     expiresAt: text("expires_at").notNull(),
     createdAt: text("created_at").notNull(),
     lastSeenAt: text("last_seen_at").notNull(),
   },
   (table) => [index("idx_account_sessions_account_id").on(table.accountId)],
+);
+
+export const workosSync = sqliteTable(
+  "workos_sync",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    action: text("action", { enum: ["user", "org", "member", "remove"] }).notNull(),
+    recordId: text("record_id").notNull(),
+    remoteOrg: text("remote_org"),
+    nextAttempt: integer("next_attempt").notNull().default(0),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (t) => [index("idx_workos_due").on(t.nextAttempt)],
 );
 
 export const goldenCheckpoints = sqliteTable("golden_checkpoints", {

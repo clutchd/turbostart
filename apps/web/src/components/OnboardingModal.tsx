@@ -21,7 +21,6 @@ import {
 import { readEmailCode } from "../keyboard.ts";
 import { ArrowRightIcon, CloseIcon, GlobeIcon } from "./Icons.tsx";
 import { MachinePicker } from "./MachinePicker.tsx";
-import { SocialSignIn, socialLoginError } from "./SocialSignIn.tsx";
 
 interface OnboardingModalProps {
   readonly open: boolean;
@@ -76,7 +75,7 @@ export function OnboardingModal({
     if (step === "verify") codeField.current?.focus();
   }, [step]);
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(socialLoginError);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const backdropRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -208,7 +207,7 @@ export function OnboardingModal({
             ? "Your invite covers an Agent server with 4 vCPUs and 4 GB of RAM."
             : signedIn
               ? "Review your workspace, then subscribe on Stripe."
-              : "Sign in to continue to Stripe.";
+              : "Verify your email, then subscribe on Stripe.";
 
   async function resendCode() {
     if (busy) return;
@@ -520,15 +519,6 @@ export function OnboardingModal({
                       </p>
                     )}
                   </div>
-                )}
-                {checkoutEnabled && !account && !showPromoField && (
-                  <SocialSignIn
-                    destination={{ signup: { tier, handle: check.ok ? check.handle : "" } }}
-                    beforeStart={confirmAddress}
-                    busy={busy}
-                    onBusy={setSubmitting}
-                    onError={setSubmitError}
-                  />
                 )}
                 <div>
                   <label htmlFor="modal-email" className="field-label block">

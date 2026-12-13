@@ -197,35 +197,12 @@ export function DashboardPage({
 }: DashboardPageProps) {
   const [params] = useState(() => new URLSearchParams(window.location.search));
   const [data, setData] = useState<DashboardPayload | null>(null);
-  const [settingsPage, setSettingsPage] = useState<SettingsPage>(
-    params.has("identity") ? "identity" : "members",
-  );
+  const [settingsPage, setSettingsPage] = useState<SettingsPage>("members");
   const [showColdLoading, setShowColdLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedTeamSlug, setSelectedTeamSlug] = useState(
-    params.get("identity") ?? params.get("workspace") ?? "",
-  );
-  const [activeTab, setActiveTab] = useState<"servers" | "team">(
-    params.has("identity") ? "team" : "servers",
-  );
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(() => {
-    switch (params.get("workos")) {
-      case "success":
-        return { ok: true, text: "WorkOS sign-in verified. You’re signed in to this workspace." };
-      case "required":
-        return {
-          ok: false,
-          text: "Your workspace requires single sign-on. Choose your company’s identity provider in WorkOS.",
-        };
-      case "failed":
-        return {
-          ok: false,
-          text: "WorkOS sign-in didn’t finish. Check your membership and try again.",
-        };
-      default:
-        return null;
-    }
-  });
+  const [selectedTeamSlug, setSelectedTeamSlug] = useState(params.get("workspace") ?? "");
+  const [activeTab, setActiveTab] = useState<"servers" | "team">("servers");
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [billingBusy, setBillingBusy] = useState(false);
 
@@ -293,8 +270,6 @@ export function DashboardPage({
     try {
       const next = await fetchDashboard();
       setData(next);
-      if (new URLSearchParams(window.location.search).has("workos"))
-        window.history.replaceState({}, "", "/dashboard");
       setLoadError(null);
       setSelectedTeamSlug((prev) =>
         prev && next.teams.some((t) => t.slug === prev) ? prev : (next.teams[0]?.slug ?? ""),

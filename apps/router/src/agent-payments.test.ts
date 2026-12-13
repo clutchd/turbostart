@@ -43,7 +43,7 @@ async function setup(active = false) {
     },
   } as unknown as cf.D1Database;
   sqlite.exec(`
-    INSERT INTO accounts VALUES ('account','owner@example.org','now','now');
+    INSERT INTO accounts (id,email,created_at,updated_at) VALUES ('account','owner@example.org','now','now');
     INSERT INTO organizations(id,slug,name,kind,owner_email,created_at,updated_at,workos_org_id)
       VALUES ('org','acme','Acme','business','owner@example.org','now','now','org_workos');
     INSERT INTO members(id,org_id,email,role,created_at) VALUES ('member','org','owner@example.org','owner','now');
@@ -161,6 +161,17 @@ test("retries reuse a server-priced quote scoped to the issuing key and owner", 
     expect((await read(who)).status).toBe(404);
   }
   expect(sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
+});
+
+test("an inactive WorkOS membership blocks both reading and deciding an agent order", async () => {
+  const { sqlite, read, decide } = await fixture();
+  sqlite.exec("UPDATE members SET workos_user_id='user_owner' WHERE id='member'");
+  const linked = { ...owner, workosUserId: "user_owner", activeOrgIds: new Set(["org_workos"]) };
+  expect((await read(linked)).status).toBe(200);
+  linked.activeOrgIds.clear();
+  expect((await read(linked)).status).toBe(404);
+  expect((await decide(async () => null, "approve", linked)).status).toBe(404);
+  expect((await read()).body).toMatchObject({ status: "pending" });
 });
 
 test("only an interactive owner may decide, and rejection consumes the approval", async () => {

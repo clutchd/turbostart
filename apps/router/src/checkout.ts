@@ -266,15 +266,14 @@ export async function startCheckout(
 export async function fulfillCheckout(
   deps: DashboardDeps,
   sessionId: string,
-  callerEmail?: string,
-  workosOrgId?: string,
+  caller?: { email: string; teams: readonly { id: string }[] },
 ) {
   const { db, stripeApiKey } = deps;
   const order = await db
     .prepare(`SELECT c.id AS checkout_id, c.paid_at, o.id, o.kind, o.slug, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
     FROM subscription_checkouts c JOIN organizations o ON o.id = c.org_id
-    WHERE c.stripe_session_id = ? AND c.expired_at IS NULL AND (? IS NULL OR o.workos_org_id=?)`)
-    .bind(sessionId, workosOrgId ?? null, workosOrgId ?? null)
+    WHERE c.stripe_session_id = ? AND c.expired_at IS NULL`)
+    .bind(sessionId)
     .first<
       CheckoutTeam & {
         checkout_id: string;
@@ -282,7 +281,12 @@ export async function fulfillCheckout(
         subscription_status: SubscriptionStatus;
       }
     >();
-  if (!order || (callerEmail && order.owner_email !== callerEmail)) return null;
+  if (!order) return null;
+  if (
+    caller &&
+    (order.owner_email !== caller.email || !caller.teams.some((team) => team.id === order.id))
+  )
+    return null;
   const { results: sessions } = await db
     .prepare("SELECT * FROM onboarding_sessions WHERE stripe_session_id = ?")
     .bind(sessionId)
@@ -352,7 +356,7 @@ export async function fulfillCheckout(
     count: sessions.length,
     handles: sessions.map((s) => s.handle),
     teamSlug: order.slug,
-    ...(callerEmail && sessions.length === 1 && first?.owner_email === callerEmail
+    ...(caller && sessions.length === 1 && first?.owner_email === caller.email
       ? { setup: { id: first.id, token: first.access_token } }
       : {}),
   };

@@ -1,10 +1,4 @@
-import {
-  SOCIAL_PROVIDERS,
-  type SocialProvider,
-  type MachineTier,
-  type TeamPolicy,
-  type AgentScope,
-} from "@turbostart/core";
+import { type MachineTier, type TeamPolicy, type AgentScope } from "@turbostart/core";
 
 export const STATUS_URL = "https://status.turbostart.dev/";
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
@@ -822,47 +816,6 @@ async function workspaceRequest<T>(path: string, method: string, input?: object)
   if (!result || !response.ok)
     throw new Error(result?.error ?? "Couldn’t complete the request. Try again.");
   return result;
-}
-
-export async function fetchSocialProviders() {
-  const { providers } = await workspaceRequest<{ providers: string[] }>("auth/providers", "GET");
-  return SOCIAL_PROVIDERS.filter((provider) => providers.includes(provider));
-}
-
-export type SignInDestination =
-  | { next?: string }
-  | { signup: { tier: MachineTier; handle: string } };
-
-export async function openSocialLogin(provider: SocialProvider, destination: SignInDestination) {
-  const { url } = await workspaceRequest<{ url: string }>("auth/workos/start", "POST", {
-    provider,
-    ...destination,
-  });
-  const target = new URL(url);
-  if (
-    target.origin !== "https://api.workos.com" ||
-    target.pathname !== "/user_management/authorize"
-  )
-    throw new Error("Couldn’t start sign-in. Try email instead.");
-  window.location.assign(target.href);
-}
-
-export async function openIdentity(
-  slug: string,
-  action: "connect" | "login" | "domain_verification" | "sso",
-) {
-  const result =
-    action === "login"
-      ? await workspaceRequest<{ url: string }>("auth/workos/start", "POST", { slug })
-      : await workspaceRequest<{ url?: string }>(
-          "teams/" + encodeURIComponent(slug) + "/identity",
-          "POST",
-          { action },
-        );
-  if (action === "connect") return;
-  if (!result.url || new URL(result.url).protocol !== "https:")
-    throw new Error("WorkOS didn’t return a secure link.");
-  window.location.assign(result.url);
 }
 
 export function listAgentKeys(slug: string) {

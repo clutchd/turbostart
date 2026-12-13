@@ -9,6 +9,7 @@ import {
 } from "./auth.ts";
 import { checkoutEnabled, priceFor } from "./checkout.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
+import { teamsFor } from "./team-access.ts";
 
 const reviewSeconds = 10 * 60;
 const maxPending = 20;
@@ -105,6 +106,11 @@ async function lookup(deps: DashboardDeps, account: AuthenticatedAccount, id: st
     .bind(...identity(account), id)
     .first<Approval>();
   if (!approval) return null;
+  if (
+    account.activeOrgIds &&
+    !(await teamsFor(deps.db, account)).some((team) => team.id === approval.id)
+  )
+    return null;
   const agent = account.agent;
   if (
     agent &&

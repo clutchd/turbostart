@@ -323,34 +323,16 @@ export async function listPromoCodes(stage = "prod") {
   return queryD1(env, "SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 50");
 }
 
-/**
- * Mints a real 6-digit passwordless login code directly in D1 so operators can sign into
- * `/dashboard` immediately from the CLI even before Resend email delivery is configured.
- */
-export async function mintCliLoginCode(input: { readonly email: string; readonly stage: string }) {
-  const env = resolveCfEnv(input.stage);
-  const email = input.email.trim().toLowerCase();
-  const buf = new Uint32Array(1);
-  crypto.getRandomValues(buf);
-  const code = String((buf[0] ?? 0) % 1_000_000).padStart(6, "0");
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(`${email}:${code}`),
-  );
-  const codeHash = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
-
-  await queryD1(
-    env,
-    `INSERT INTO login_codes (id, email, code_hash, attempts, expires_at, created_at)
-     VALUES (?, ?, ?, 0, ?, ?)`,
-    [crypto.randomUUID(), email, codeHash, expiresAt, now.toISOString()],
-  );
-
-  return { stage: input.stage, email, code, expiresAt };
+export async function requestLoginEmail(input: { readonly email: string; readonly stage: string }) {
+  const { apiBaseUrl } = resolveCfEnv(input.stage);
+  const response = await fetch(apiBaseUrl + "/api/auth/request-code", {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: input.email }),
+  });
+  if (!response.ok) throw new Error(`Email sign-in unavailable (${response.status}).`);
+  return { stage: input.stage, sent: true };
 }
 
 async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {

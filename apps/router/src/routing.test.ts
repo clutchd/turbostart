@@ -7,11 +7,13 @@ import type * as cf from "@cloudflare/workers-types";
 import { validateHandle } from "@turbostart/core";
 import {
   buildSessionCookie,
-  createLoginCodeRecord,
+  ensureAccountForEmail,
+  sha256Hex,
   sendServerReadyEmail,
   sessionCookieName,
 } from "./auth.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
+import { ensureDefaultTeam } from "./dashboard-api.ts";
 import { runFullProvisioning } from "./onboarding.ts";
 import {
   buildPublicDemoUpstreamRequest,
@@ -24,6 +26,20 @@ import {
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
 import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
+
+// Pre-migration sessions stay usable until their original expiry.
+async function legacyCookie(db: cf.D1Database, email: string, stage = "test") {
+  const account = await ensureAccountForEmail(db, email);
+  await ensureDefaultTeam(db, email);
+  const token = crypto.randomUUID();
+  await db
+    .prepare(
+      "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES(?,?,?,'2099-01-01','now','now')",
+    )
+    .bind(crypto.randomUUID(), account.id, await sha256Hex(token))
+    .run();
+  return sessionCookieName(stage) + "=" + token;
+}
 
 describe("edge host classification & proxying", () => {
   test("routes customer subdomains to tenant and reserves control hosts", () => {
@@ -526,7 +542,7 @@ describe("control API auth & routes", () => {
     ).toBe(false);
   });
 
-  test("passwordless email login issues session cookie, loads dashboard, and creates isolated teams", async () => {
+  test("an existing email session loads the dashboard and creates isolated teams", async () => {
     const { sqlite, d1 } = billingDatabase();
 
     const kv = {
@@ -543,30 +559,7 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
     };
 
-    const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
-
-    const badVerify = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/verify-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "owner@acme.example", code: "000000" }),
-      }),
-      deps,
-    );
-    expect(badVerify.status).toBe(401);
-
-    const goodVerify = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/verify-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "owner@acme.example", code }),
-      }),
-      deps,
-    );
-    expect(goodVerify.status).toBe(200);
-    const setCookie = goodVerify.headers.get("set-cookie");
-    expect(setCookie).toContain("turbostart_session_test=");
-    expect(setCookie).not.toContain("Domain=");
+    const cookiePair = await legacyCookie(d1, "owner@acme.example");
     expect(sessionCookieName("prod")).toBe("turbostart_session");
     expect(sessionCookieName("staging")).toBe("turbostart_session_staging");
     expect(
@@ -577,7 +570,6 @@ describe("control API auth & routes", () => {
         "staging",
       ),
     ).toContain("turbostart_session_staging=tok123");
-    const cookiePair = setCookie!.split(";")[0]!;
 
     const dashRes = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/dashboard", {
@@ -765,6 +757,7 @@ describe("control API auth & routes", () => {
       "0011_agent_approvals.sql",
       "0012_shared_api_keys.sql",
       "0013_social_login.sql",
+      "0014_workos_email.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -909,16 +902,7 @@ describe("control API auth & routes", () => {
       },
     };
 
-    const { code } = await createLoginCodeRecord(d1, "admin@acme.example");
-    const verifyRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/verify-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "admin@acme.example", code }),
-      }),
-      deps,
-    );
-    const cookiePair = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
+    const cookiePair = await legacyCookie(d1, "admin@acme.example", deps.stage);
 
     const teamRes = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/teams", {
@@ -1033,16 +1017,7 @@ describe("control API auth & routes", () => {
     );
     expect(policyOff.status).toBe(200);
 
-    const { code: alexCode } = await createLoginCodeRecord(d1, "alex@acme.example");
-    const alexVerify = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/verify-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "alex@acme.example", code: alexCode }),
-      }),
-      deps,
-    );
-    const alexCookie = alexVerify.headers.get("set-cookie")!.split(";")[0]!;
+    const alexCookie = await legacyCookie(d1, "alex@acme.example", deps.stage);
 
     const blockedMemberProvision = await handleControlRequest(
       new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
@@ -1088,7 +1063,7 @@ describe("control API auth & routes", () => {
     expect(allowedMemberProvision.status).toBe(201);
   });
 
-  test("delivers sign-in codes and safe workspace links through Cloudflare Email Service", async () => {
+  test("Cloudflare sends workspace links but cannot substitute for WorkOS sign-in", async () => {
     const sqlite = new Database(":memory:");
     const migrationsDir = resolve(import.meta.dir, "../../../migrations");
     for (const file of ["0001_initial.sql", "0004_accounts_and_sprites2.sql"]) {
@@ -1142,7 +1117,7 @@ describe("control API auth & routes", () => {
     expect(meRes.status).toBe(200);
     expect(
       ((await meRes.json()) as { emailDeliveryConfigured: boolean }).emailDeliveryConfigured,
-    ).toBe(true);
+    ).toBe(false);
 
     const codeRes = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/auth/request-code", {
@@ -1152,11 +1127,8 @@ describe("control API auth & routes", () => {
       }),
       deps,
     );
-    expect(codeRes.status).toBe(200);
-    expect(sent.length).toBe(1);
-    expect(sent[0]?.from).toEqual({ name: "turbostart", email: "login@mail.turbostart.dev" });
-    expect(sent[0]?.to).toBe("alex@acme.example");
-    expect(String(sent[0]?.text)).toMatch(/\b\d{6}\b/);
+    expect(codeRes.status).toBe(503);
+    expect(sent.length).toBe(0);
     await sendServerReadyEmail({
       transport: { sendEmailBinding, sendingDomain: deps.emailSendingDomain },
       baseDomain: deps.baseDomain,
@@ -1165,9 +1137,9 @@ describe("control API auth & routes", () => {
       toEmail: "alex@acme.example",
       handle: "alex-box",
     });
-    expect(sent[1]?.text).toContain("https://turbostart.dev/dashboard?connect=alex-box");
-    expect(sent[1]?.html).not.toContain("token=");
-    expect(sent[1]?.html).not.toContain("assigned");
+    expect(sent[0]?.text).toContain("https://turbostart.dev/dashboard?connect=alex-box");
+    expect(sent[0]?.html).not.toContain("token=");
+    expect(sent[0]?.html).not.toContain("assigned");
   });
 
   test("public signup requires a verified address and reuses its reserved checkout", async () => {
@@ -1212,9 +1184,7 @@ describe("control API auth & routes", () => {
       );
     expect((await handleControlRequest(signup(), closed)).status).toBe(503);
     expect((await handleControlRequest(signup(), deps)).status).toBe(401);
-    const { code } = await createLoginCodeRecord(d1, email);
-    const auth = await handleControlRequest(request("auth/verify-code", { email, code }), deps);
-    const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+    const cookie = await legacyCookie(d1, email, deps.stage);
     const ownerHandle = "loro";
     const lookup = await handleControlRequest(
       request("public/availability?handle=" + ownerHandle),
@@ -1310,16 +1280,7 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
     };
 
-    const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
-    const verifyRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/verify-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "owner@acme.example", code }),
-      }),
-      deps,
-    );
-    const cookiePair = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
+    const cookiePair = await legacyCookie(d1, "owner@acme.example", deps.stage);
 
     // Cannot delete the only workspace on the account.
     const dash = (await (
@@ -1581,6 +1542,7 @@ describe("control API auth & routes", () => {
       "0011_agent_approvals.sql",
       "0012_shared_api_keys.sql",
       "0013_social_login.sql",
+      "0014_workos_email.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1625,16 +1587,7 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
     };
 
-    const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
-    const verifyRes = await handleControlRequest(
-      new Request("https://api.canary.turbostart.dev/api/auth/verify-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://canary.turbostart.dev" },
-        body: JSON.stringify({ email: "owner@acme.example", code }),
-      }),
-      deps,
-    );
-    const cookiePair = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
+    const cookiePair = await legacyCookie(d1, "owner@acme.example", deps.stage);
     expect(cookiePair).toStartWith("turbostart_session_staging=");
 
     const dash = (await (
@@ -1729,8 +1682,7 @@ describe("control API auth & routes", () => {
       sprites2ApiToken: "test",
     };
     const email = "billingqa@example.invalid";
-    const { code } = await createLoginCodeRecord(d1, email);
-    let cookie = "";
+    const cookie = await legacyCookie(d1, email);
     const request = (path: string, body?: object) =>
       handleControlRequest(
         new Request("https://api.turbostart.dev/api/" + path, {
@@ -1740,8 +1692,6 @@ describe("control API auth & routes", () => {
         }),
         deps,
       );
-    const login = await request("auth/verify-code", { email, code });
-    cookie = login.headers.get("set-cookie")!.split(";")[0]!;
     sqlite.exec(`
       UPDATE organizations SET subscription_status='active', stripe_subscription_id='sub_mock';
       INSERT INTO onboarding_sessions

@@ -23,6 +23,7 @@ export interface TeamRow {
   login_scope: TeamPolicy["loginScope"];
   login_hours: TeamPolicy["loginHours"];
   created_at: string;
+  linked_user_id?: string | null;
   caller_role: TeamRole | null;
   provision_override: number | null;
 }
@@ -62,7 +63,7 @@ export function accessFor(team: TeamRow, account: AuthenticatedAccount) {
 
 export async function teamsFor(db: D1Database, account: AuthenticatedAccount) {
   const { results } = await db
-    .prepare(`SELECT o.*,m.role AS caller_role,m.provision_override FROM organizations o
+    .prepare(`SELECT o.*,m.role AS caller_role,m.workos_user_id AS linked_user_id,m.provision_override FROM organizations o
  LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?
  WHERE (lower(o.owner_email)=? OR m.id IS NOT NULL)
  AND (? IS NULL OR o.id=?) AND (? IS NULL OR o.workos_org_id=?)
@@ -76,7 +77,13 @@ export async function teamsFor(db: D1Database, account: AuthenticatedAccount) {
       account.workosOrgId ?? null,
     )
     .all<TeamRow>();
-  return results;
+  const active = account.activeOrgIds;
+  if (!active) return results;
+  return results.filter((team) =>
+    team.workos_org_id
+      ? active.has(team.workos_org_id) && team.linked_user_id === account.workosUserId
+      : normalizeEmail(team.owner_email) === account.email,
+  );
 }
 
 export async function hasTeamMember(db: D1Database, team: TeamRow, email: string) {
