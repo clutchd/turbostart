@@ -126,6 +126,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (edgeStatus === "offline") {
+      const retry = () => setEdgeStatus("unknown");
+      window.addEventListener("online", retry);
+      return () => window.removeEventListener("online", retry);
+    }
+    if (edgeStatus !== "unknown") return;
     let active = true;
     fetch(`${getApiBaseUrl()}/api/health`, { signal: AbortSignal.timeout(8000) })
       .then((res) =>
@@ -145,7 +151,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [edgeStatus]);
 
   useEffect(() => {
     if (route.kind === "home" && !checkoutCanceled) countSignupStep("visit");
@@ -793,6 +799,7 @@ export function App() {
         account={account}
         onSignedIn={setAccount}
         offline={edgeStatus === "offline"}
+        onRetry={() => setEdgeStatus("unknown")}
         open={modalState.open}
         instant={modalState.instant}
         initialInvite={modalState.invite}

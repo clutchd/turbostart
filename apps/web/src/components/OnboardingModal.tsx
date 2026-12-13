@@ -1,5 +1,6 @@
 import { validateHandle } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   type AccountInfo,
   InvalidEmailCodeError,
@@ -19,6 +20,7 @@ interface OnboardingModalProps {
   readonly instant: boolean;
   readonly checkoutEnabled: boolean | null;
   readonly offline: boolean;
+  readonly onRetry: () => void;
   readonly account: AccountInfo | null;
   readonly onSignedIn: (account: AccountInfo) => void;
   readonly initialHandle: string;
@@ -37,6 +39,7 @@ export function OnboardingModal({
   account,
   onSignedIn,
   offline,
+  onRetry,
   initialHandle,
   initialInvite = false,
   onClose,
@@ -55,6 +58,7 @@ export function OnboardingModal({
   const [promoCode, setPromoCode] = useState("");
   const waitingList = checkoutEnabled === false && !showPromoField;
   const emailField = useRef<HTMLInputElement>(null);
+  const inviteField = useRef<HTMLInputElement>(null);
   const codeField = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (step === "verify") codeField.current?.focus();
@@ -134,6 +138,7 @@ export function OnboardingModal({
   const handleError = handleTouched ? formattedHandleError : null;
   const redeeming = showPromoField && promoCode.trim().length > 0;
   const normalizedEmail = email.trim().toLowerCase();
+  const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
   const signedIn = account?.email === normalizedEmail && signInEmail !== normalizedEmail;
   const needsCode = !signedIn && (!redeeming || signInEmail === normalizedEmail);
   const verifying = step === "verify";
@@ -181,10 +186,20 @@ export function OnboardingModal({
     e.preventDefault();
     if (busy) return;
     setSubmitError(null);
-    if (!waitingList) setHandleTouched(true);
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    const handle = check.ok ? check.handle : "";
+    if (!waitingList && !handle) {
+      setHandleTouched(true);
+      handleInputRef.current?.focus();
+      return;
+    }
+    if (!validEmail) {
       setSubmitError("Enter a valid email address.");
       emailField.current?.focus();
+      return;
+    }
+    if (showPromoField && !redeeming) {
+      setSubmitError("Enter your invite code.");
+      inviteField.current?.focus();
       return;
     }
     setSubmitting(true);
@@ -194,17 +209,10 @@ export function OnboardingModal({
         setStep("saved");
         return;
       }
-      if (!check.ok) {
-        handleInputRef.current?.focus();
-        return;
-      }
-      if (showPromoField && !redeeming) {
-        setSubmitError("Enter your invite code.");
-        return;
-      }
       if (!verifying) {
-        const available = await checkHandleAvailability(check.handle);
+        const available = await checkHandleAvailability(handle);
         if (!available.available) {
+          setHandleTouched(true);
           setAvailabilityError(available.reason ?? "This address is already in use.");
           handleInputRef.current?.focus();
           return;
@@ -229,7 +237,7 @@ export function OnboardingModal({
         setCode("");
       }
       const result = await startSignup({
-        handle: check.handle,
+        handle,
         email: normalizedEmail,
         promoCode: redeeming ? promoCode.trim() : undefined,
       });
@@ -309,9 +317,9 @@ export function OnboardingModal({
         {offline ? (
           <p role="alert" className="mt-5 text-sm">
             We couldn’t reach the server.{" "}
-            <a className="text-link" href="/">
-              Reload and try again
-            </a>
+            <button type="button" className="text-link min-h-11 cursor-pointer" onClick={onRetry}>
+              Try again
+            </button>
           </p>
         ) : checkoutEnabled === null ? (
           <p className="mt-5 text-sm" role="status">
@@ -330,6 +338,21 @@ export function OnboardingModal({
         ) : (
           <form
             onSubmit={(e) => void handleSubmit(e)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.nativeEvent.isComposing || busy) return;
+              if (e.target === handleInputRef.current && check.ok && !normalizedEmail) {
+                e.preventDefault();
+                emailField.current?.focus();
+              } else if (
+                e.target === emailField.current &&
+                validEmail &&
+                showPromoField &&
+                !redeeming
+              ) {
+                e.preventDefault();
+                inviteField.current?.focus();
+              }
+            }}
             className="mt-4 space-y-3 sm:mt-6 sm:space-y-4"
             noValidate
           >
@@ -345,6 +368,7 @@ export function OnboardingModal({
                   value={code}
                   readOnly={submitting}
                   inputMode="numeric"
+                  enterKeyHint="go"
                   autoComplete="one-time-code"
                   onChange={(e) => {
                     setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
@@ -367,10 +391,12 @@ export function OnboardingModal({
                     className="text-link min-h-11 cursor-pointer text-[13px]"
                     disabled={submitting}
                     onClick={() => {
-                      setStep("details");
+                      // Safari needs the field mounted and focused during the tap to show the keyboard.
+                      flushSync(() => setStep("details"));
                       setCode("");
                       setResent(false);
                       setSubmitError(null);
+                      emailField.current?.focus();
                     }}
                   >
                     Change email
@@ -394,6 +420,7 @@ export function OnboardingModal({
                         ref={handleInputRef}
                         id="modal-handle"
                         type="text"
+                        enterKeyHint={normalizedEmail ? "go" : "next"}
                         readOnly={submitting}
                         value={handleInput}
                         onChange={(e) => {
@@ -441,6 +468,7 @@ export function OnboardingModal({
                     ref={emailField}
                     id="modal-email"
                     type="email"
+                    enterKeyHint={showPromoField && !redeeming ? "next" : "go"}
                     autoComplete="email"
                     autoCapitalize="none"
                     autoCorrect="off"
@@ -461,7 +489,9 @@ export function OnboardingModal({
                       Invite code
                     </label>
                     <input
+                      ref={inviteField}
                       id="modal-promo"
+                      enterKeyHint="go"
                       autoComplete="off"
                       autoCorrect="off"
                       spellCheck={false}
