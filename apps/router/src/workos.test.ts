@@ -49,11 +49,21 @@ function fixture() {
       VALUES ('team','acme','Acme','business','owner@example.org','now','now');
     INSERT INTO members(id,org_id,email,role,created_at) VALUES ('owner','team','owner@example.org','owner','now');
   `);
+  const outbox: cf.EmailMessageBuilder[] = [];
+  const delivery = { reject: false, recipient: owner.email };
   const deps: ControlPlaneDeps = {
     db,
     stage,
     workos,
     baseDomain,
+    emailSendingDomain: "mail.turbostart.dev",
+    sendEmailBinding: {
+      async send(message: cf.EmailMessageBuilder | cf.EmailMessage) {
+        if (!("subject" in message) || delivery.reject) throw new Error("Mail delivery failed");
+        outbox.push(message);
+        return { messageId: "test-message" };
+      },
+    },
     adminToken: "unused",
     kv: { get: async () => null } as unknown as cf.KVNamespace,
     // Exercise address reservations without configuring Fly for the background job.
@@ -115,11 +125,11 @@ function fixture() {
       case "POST /user_management/magic_auth":
         return Response.json({
           id: "magic",
-          code: "654321",
+          code: "054321",
           created_at: created,
           updated_at: created,
           expires_at: expires,
-          email: owner.email,
+          email: delivery.recipient,
           user_id: owner.id,
         });
       case "POST /user_management/authenticate": {
@@ -138,7 +148,7 @@ function fixture() {
             },
             { status: 403 },
           );
-        if (state.choose ? data.organization_id !== "org_acme" : data.code !== "654321")
+        if (state.choose ? data.organization_id !== "org_acme" : data.code !== "054321")
           return Response.json({ error: "invalid_grant" }, { status: 400 });
         return Response.json({
           user: state.user,
@@ -164,13 +174,15 @@ function fixture() {
       }),
       deps,
     );
-  const login = () => request("auth/verify-code", { email: owner.email, code: "654321" });
+  const login = () => request("auth/verify-code", { email: owner.email, code: "054321" });
   const sync = () => syncWorkOS({ db, stage, client: identityClient(workos) });
   return {
     request,
     login,
     sync,
     state,
+    outbox,
+    delivery,
     sqlite,
     [Symbol.dispose]() {
       globalThis.fetch = original;
@@ -183,7 +195,17 @@ test("only WorkOS email codes can sign in and logout revokes the upstream sessio
   using f = fixture();
   const sent = await f.request("auth/request-code", { email: owner.email });
   expect(sent.status).toBe(200);
-  expect(await sent.text()).not.toContain("654321");
+  expect(await sent.text()).not.toContain("054321");
+  expect(f.outbox).toHaveLength(1);
+  expect(f.outbox[0]).toMatchObject({
+    from: { name: "TurboStart", email: "login@mail.turbostart.dev" },
+    to: owner.email,
+    subject: "Your TurboStart sign-in code",
+  });
+  expect(f.outbox[0]?.text).toContain("054321");
+  expect(f.outbox[0]?.html).toContain("054321");
+  expect(f.outbox[0]?.html).toContain("https://turbostart.dev/turbostart.png");
+  expect(f.outbox[0]?.html).not.toContain("Clutchd");
   expect(f.sqlite.query("SELECT * FROM login_codes").all()).toEqual([]);
   expect((await f.request("auth/workos/start", { provider: "Google" })).status).toBe(410);
   expect((await f.request("auth/verify-code", { email: owner.email, code: "123123" })).status).toBe(
@@ -215,6 +237,18 @@ test("only WorkOS email codes can sign in and logout revokes the upstream sessio
   await f.request("auth/logout", {}, cookie);
   expect(f.state.session.status).toBe("revoked");
   expect(f.sqlite.query("SELECT * FROM account_sessions").all()).toEqual([]);
+});
+
+test("a mismatched recipient or a delivery failure never reports a sent code", async () => {
+  using f = fixture();
+  for (const reject of [false, true]) {
+    f.delivery.reject = reject;
+    f.delivery.recipient = reject ? owner.email : "different@example.org";
+    const res = await f.request("auth/request-code", { email: owner.email });
+    expect(res.status).toBe(503);
+    expect(await res.text()).not.toContain("054321");
+  }
+  expect(f.outbox).toHaveLength(0);
 });
 
 test("only the granted WorkOS account can register protected personal and brand handles", async () => {

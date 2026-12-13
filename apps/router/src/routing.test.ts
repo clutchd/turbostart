@@ -1639,7 +1639,7 @@ describe("control API auth & routes", () => {
     expect(sent.length).toBe(1);
     expect(String(sent[0]?.html)).not.toContain("/pair#token=");
     expect(String(sent[0]?.html)).toContain(
-      "https://canary.turbostart.dev/dashboard?connect=demo-box&email=owner%40acme.example",
+      "https://canary.turbostart.dev/dashboard?connect=demo-box&amp;email=owner%40acme.example",
     );
 
     // Telemetry recorded in health_events.

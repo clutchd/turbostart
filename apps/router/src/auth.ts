@@ -1,5 +1,5 @@
 import type * as cf from "@cloudflare/workers-types";
-import { escapeHtml } from "./routing.ts";
+import { serverReadyEmail, teamInviteEmail } from "./emails.tsx";
 
 export const SESSION_COOKIE_NAME = "turbostart_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
@@ -321,7 +321,7 @@ export function isEmailTransportConfigured(transport: EmailTransport): boolean {
   );
 }
 
-async function deliverEmail(
+export async function deliverEmail(
   transport: EmailTransport,
   input: {
     readonly fromLocal: string;
@@ -335,7 +335,7 @@ async function deliverEmail(
   if (transport.sendEmailBinding && transport.sendingDomain) {
     const rawResult = (await transport.sendEmailBinding.send({
       from: {
-        name: "turbostart",
+        name: "TurboStart",
         email: `${input.fromLocal}@${transport.sendingDomain}`,
       },
       to: input.toEmail,
@@ -363,7 +363,7 @@ async function deliverEmail(
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      from: `turbostart <${input.fromLocal}@${input.baseDomain}>`,
+      from: `TurboStart <${input.fromLocal}@${input.baseDomain}>`,
       to: [input.toEmail],
       subject: input.subject,
       text: input.text,
@@ -452,28 +452,9 @@ export async function sendServerReadyEmail(input: {
     fromLocal: "onboarding",
     baseDomain: input.baseDomain,
     toEmail: input.toEmail,
-    subject: `Your T3 Code server (${input.handle}.${input.baseDomain}) is ready`,
+    subject: `Your TurboStart server (${input.handle}.${input.baseDomain}) is ready`,
     text,
-    html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
-  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
-  <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">Your private T3 Code server is ready.</h2>
-  <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
-    ${
-      ownServer
-        ? `Your address is <strong>${escapeHtml(input.publicUrl)}</strong>. You can manage your subscription in Billing on the dashboard.`
-        : `<strong>${escapeHtml(input.invitedByEmail)}</strong> assigned <code>${escapeHtml(input.publicUrl)}</code> to you in <strong>${escapeHtml(input.teamName)}</strong>.`
-    }
-  </p>
-  <p style="margin:0 0 20px;">
-    <a href="${connectUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:6px;">Open &amp; pair server</a>
-  </p>
-  <ol style="font-size:13px;line-height:1.65;color:#444;padding-left:18px;margin:0 0 18px;">
-    <li>Sign in with your email address (${escapeHtml(input.toEmail)}).</li>
-    <li>Open in a browser or copy the pairing link. In T3 Code, paste it into <strong>Address</strong> under <strong>Add environment</strong>.</li>
-    <li>Sign in with your own Claude, Codex, or Gemini account inside T3 Code.</li>
-  </ol>
-  <p style="font-size:12px;color:#777;margin:0;">This link stays valid anytime you need to pair a new browser or device.</p>
-</div>`,
+    html: await serverReadyEmail(input, connectUrl),
   });
 }
 
@@ -487,7 +468,7 @@ export function buildTeamInviteMessage(input: {
     ? `https://${input.appHost}/login?email=${encodeURIComponent(normalizeEmail(input.recipientEmail))}`
     : `https://${input.appHost}/login`;
   return [
-    `You've been added to the ${input.teamName} team on turbostart.`,
+    `You've been added to the ${input.teamName} team on TurboStart.`,
     input.membersCanProvision
       ? "Sign in with your email to access team servers or spin up your own T3 Code server anytime:"
       : "Sign in with your email to access T3 Code servers assigned to you:",
@@ -517,21 +498,8 @@ export async function sendTeamMemberInviteEmail(input: {
     fromLocal: "onboarding",
     baseDomain: input.baseDomain,
     toEmail: input.toEmail,
-    subject: `${input.invitedByEmail} added you to ${input.teamName} on turbostart`,
+    subject: `${input.invitedByEmail} added you to ${input.teamName} on TurboStart`,
     text,
-    html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111;">
-  <p style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#666;margin:0 0 16px;">turbostart</p>
-  <h2 style="font-size:20px;line-height:1.25;margin:0 0 12px;">You're on the ${input.teamName} team.</h2>
-  <p style="font-size:14px;line-height:1.55;color:#444;margin:0 0 18px;">
-    <strong>${input.invitedByEmail}</strong> added you to <strong>${input.teamName}</strong>. ${
-      input.membersCanProvision
-        ? "You can sign in now to spin up your own private T3 Code server under the team."
-        : "Sign in anytime to access the T3 Code servers assigned to you."
-    }
-  </p>
-  <p style="margin:0 0 18px;">
-    <a href="${loginUrl}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:11px 18px;border-radius:6px;">Sign in to dashboard</a>
-  </p>
-</div>`,
+    html: await teamInviteEmail(input, loginUrl),
   });
 }

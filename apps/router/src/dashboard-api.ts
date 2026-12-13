@@ -459,7 +459,7 @@ export async function handleDashboardRequest(
     return jsonWithCors(request, deps.baseDomain, {
       workosConfigured: !!deps.workos,
       account: account ? browserAccount(account) : null,
-      emailDeliveryConfigured: !!deps.workos,
+      emailDeliveryConfigured: !!deps.workos && isEmailTransportConfigured(getEmailTransport(deps)),
     });
   }
   if (pathname === "/api/auth/logout" && request.method === "POST") {
@@ -490,7 +490,10 @@ export async function handleDashboardRequest(
         const email = normalizeEmail(parsed.data.email);
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254)
           return fail("Enter a valid email address.", 400);
-        const expiresAt = await requestEmailCode(deps.workos, request, email);
+        const expiresAt = await requestEmailCode(deps.workos, request, email, {
+          ...getEmailTransport(deps),
+          baseDomain: deps.baseDomain,
+        });
         deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:started:Email"));
         return jsonWithCors(request, deps.baseDomain, { ok: true, email, expiresAt });
       }

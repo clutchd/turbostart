@@ -1,12 +1,16 @@
 import type { WorkOS } from "@workos-inc/node/worker";
 import {
   createAccountSession,
+  deliverEmail,
   ensureAccountForEmail,
+  isEmailTransportConfigured,
   normalizeEmail,
   resolveAuthenticatedAccount,
   type AuthenticatedAccount,
+  type EmailTransport,
 } from "./auth.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
+import { signInEmail } from "./emails.tsx";
 import type { TeamRow } from "./team-access.ts";
 import { identityClient, linkAccount, type WorkOSConfig } from "./workos-sync.ts";
 
@@ -30,12 +34,25 @@ function requestDetails(request: Request) {
   };
 }
 
-export async function requestEmailCode(config: WorkOSConfig, request: Request, email: string) {
-  const { expiresAt } = await identityClient(config).userManagement.createMagicAuth({
+export async function requestEmailCode(
+  config: WorkOSConfig,
+  request: Request,
+  email: string,
+  transport: EmailTransport & { baseDomain: string },
+) {
+  if (!isEmailTransportConfigured(transport)) throw new Error("Email delivery is unavailable.");
+  const challenge = await identityClient(config).userManagement.createMagicAuth({
     email,
     ...requestDetails(request),
   });
-  return expiresAt.toISOString();
+  if (normalizeEmail(challenge.email) !== email) throw new Error("Sign-in recipient mismatch.");
+  await deliverEmail(transport, {
+    fromLocal: "login",
+    baseDomain: transport.baseDomain,
+    toEmail: challenge.email,
+    ...(await signInEmail(transport.baseDomain, challenge.code, challenge.expiresAt)),
+  });
+  return challenge.expiresAt.toISOString();
 }
 
 async function authenticate(

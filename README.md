@@ -54,7 +54,7 @@ For live billing use an account-scoped restricted key with Write access for Prod
 
 Use `bun run turbostart funnel --stage prod` for the last seven UTC calendar days. Homepage loads, demo clicks, signup opens and code requests count once per page load. Checkout, payment, first ready server and first successful T3 Code WebSocket connection count once per order created in the period. The report excludes prompts, user code and credentials.
 
-The `signIns` section counts starts and completed sign-ins by method across login and signup. A start counts a code requested successfully from WorkOS. These are daily totals. Retries count separately, and there is no link to an individual account or purchase.
+The `signIns` section counts starts and completed sign-ins by method across login and signup. A start counts a code accepted for delivery by the email provider. These are daily totals. Retries count separately, and there is no link to an individual account or purchase.
 
 ## Teams and automation
 
@@ -68,9 +68,11 @@ Workspace keys use AES-GCM in D1 with a separate random Worker secret per stage.
 
 ### Email sign-in and workspaces
 
-In [WorkOS AuthKit](https://dashboard.workos.com/), enable [Magic Auth](https://workos.com/docs/authkit/magic-auth) and its email delivery. Leave passwords, passkeys, enterprise SSO and social providers off. Set `WORKOS_STAGING_CLIENT_ID` and `WORKOS_STAGING_API_KEY` for Canary, and `WORKOS_PROD_CLIENT_ID` and `WORKOS_PROD_API_KEY` for production. Keep each pair in its own environment.
+In [WorkOS AuthKit](https://dashboard.workos.com/), enable [Magic Auth](https://workos.com/docs/authkit/magic-auth). Leave passwords, passkeys, enterprise SSO and social providers off. Set `WORKOS_STAGING_CLIENT_ID` and `WORKOS_STAGING_API_KEY` for Canary, and `WORKOS_PROD_CLIENT_ID` and `WORKOS_PROD_API_KEY` for production. Keep each pair in its own environment.
 
-WorkOS sends and verifies six-digit email codes. The browser receives a secure session cookie. The router checks the corresponding WorkOS session, verified email and active organization memberships. Logout invalidates the local handle and revokes the WorkOS session. Existing email sessions can finish their original lifetime. An outage or missing configuration prevents new sign-ins.
+WorkOS issues and verifies six-digit codes. TurboStart renders [React Email templates](apps/router/src/emails.tsx) for sign-in, workspace invitations and server setup. Enable Cloudflare Email Sending with `CLOUDFLARE_EMAIL_SENDING_ENABLED=1` to send codes from `login@mail.turbostart.dev`. The router also supports Resend. Once delivery is configured, open **Emails → Configuration → Manage** in each WorkOS environment and turn off only the [default Magic Auth email](https://workos.com/docs/authkit/custom-emails) to prevent duplicate messages. Keep Magic Auth enabled under Authentication.
+
+The browser receives a secure session cookie after verification. The router checks the corresponding WorkOS session, verified email and active organization memberships. Logout invalidates the local handle and revokes the WorkOS session. Existing email sessions can finish their original lifetime. A failed email delivery or missing configuration prevents new sign-ins.
 
 TurboStart links accounts, workspaces and memberships by ID. The `workos_sync` queue includes existing records at migration, runs after account changes and retries every two minutes with backoff. A member removal deactivates the corresponding WorkOS membership. Sync never marks an imported email verified or reactivates a disabled membership. Roles, server permissions and subscriptions stay in TurboStart. Agent keys and paired T3 Code devices retain their separate access.
 
@@ -120,7 +122,7 @@ bun run turbostart bench --stage prod --max-ms 10000
 # Completely wipe a handle across Fly Sprites, KV, and D1
 bun run turbostart deprovision --handle acme --stage prod
 
-# Ask WorkOS to send a code to the account email
+# Request a TurboStart sign-in code for the account email
 bun run turbostart auth code --email you@acme.com --stage prod
 
 # Open Drizzle Studio against live Cloudflare D1 (prod or staging)
