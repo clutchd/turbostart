@@ -10,7 +10,13 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { handleControlRequest } from "./control-api.ts";
-import { ControlPlaneDb, MailSender, RouterAdminSecret, TenantRoutes } from "./infra/resources.ts";
+import {
+  ControlPlaneDb,
+  MailSender,
+  RouterAdminSecret,
+  TenantRoutes,
+  WorkspaceEncryptionKey,
+} from "./infra/resources.ts";
 import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
 import {
   buildPublicDemoUpstreamRequest,
@@ -43,15 +49,21 @@ export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
 
 export const layer = Router.make(
   StageSettings.pipe(
-    Effect.map(({ workerName, apiDomain, attachCustomDomains }) => ({
+    Effect.map(({ workerName, apiDomain, legacyApiDomain, baseDomain, attachCustomDomains }) => ({
       name: workerName,
       main: import.meta.filename,
       compatibility: COMPATIBILITY,
-      ...(attachCustomDomains && apiDomain ? { domain: apiDomain } : {}),
+      ...(attachCustomDomains && apiDomain
+        ? {
+            domain: legacyApiDomain
+              ? { name: apiDomain, aliases: [legacyApiDomain], zoneName: baseDomain }
+              : apiDomain,
+          }
+        : {}),
     })),
   ),
   Effect.gen(function* () {
-    const { stage, baseDomain, production } = yield* StageSettings;
+    const { stage, baseDomain, production, apiDomain, legacyApiDomain } = yield* StageSettings;
     const testEmails = production
       ? undefined
       : (yield* Config.String("STRIPE_TEST_EMAILS").pipe(Config.withDefault("")))
@@ -63,6 +75,7 @@ export const layer = Router.make(
     const mailClient = yield* Cloudflare.Email.Send(yield* MailSender);
     const randomAdminSecret = yield* RouterAdminSecret;
     const adminSecret = yield* randomAdminSecret;
+    const encryptionSecret = yield* yield* WorkspaceEncryptionKey;
     const flyApiTokenConfig = yield* Config.option(Config.Redacted("FLY_API_TOKEN"));
     const sprites2ApiTokenConfig = yield* Config.option(Config.Redacted("SPRITES2_API_TOKEN"));
     const resendApiKeyConfig = yield* Config.option(Config.Redacted("RESEND_API_KEY"));
@@ -82,6 +95,7 @@ export const layer = Router.make(
         const cfEmailEnabled =
           emailSendingFlag === "1" || emailSendingFlag.toLowerCase() === "true";
         const adminToken = Redacted.value(yield* adminSecret);
+        const credentialsKey = Redacted.value(yield* encryptionSecret);
         const flyApiToken = Option.isSome(flyApiTokenConfig)
           ? Redacted.value(flyApiTokenConfig.value)
           : undefined;
@@ -93,6 +107,16 @@ export const layer = Router.make(
           : undefined;
 
         const incomingUrl = new URL(request.url);
+        if (
+          apiDomain &&
+          legacyApiDomain &&
+          ((incomingUrl.hostname === legacyApiDomain &&
+            incomingUrl.pathname !== "/api/webhooks/stripe") ||
+            incomingUrl.hostname.endsWith(".workers.dev"))
+        ) {
+          incomingUrl.hostname = apiDomain;
+          return toEffectResponse(Response.redirect(incomingUrl.toString(), 308));
+        }
         if (incomingUrl.hostname.toLowerCase() === `www.${baseDomain.toLowerCase()}`) {
           incomingUrl.hostname = baseDomain;
           return toEffectResponse(Response.redirect(incomingUrl.toString(), 301));
@@ -102,6 +126,14 @@ export const layer = Router.make(
 
         if (target.kind === "control") {
           const runtime = yield* RuntimeContext;
+          const apiKey = readSecret(
+            yield* runtime.get<string | Redacted.Redacted<string>>("WORKOS_API_KEY"),
+          );
+          const clientId = yield* runtime.get<string>("WORKOS_CLIENT_ID");
+          const enterpriseOrgs = ((yield* runtime.get<string>("WORKOS_ENTERPRISE_ORGS")) ?? "")
+            .split(",")
+            .map((id) => id.trim())
+            .filter(Boolean);
           const stripeKey = readSecret(
             yield* runtime.get<string | Redacted.Redacted<string>>("STRIPE_API_KEY"),
           );
@@ -132,6 +164,8 @@ export const layer = Router.make(
               kv,
               db,
               adminToken,
+              credentialsKey,
+              workos: apiKey && clientId ? { apiKey, clientId, enterpriseOrgs } : undefined,
               stripeWebhookSecret,
               stripeApiKey,
               testEmails,

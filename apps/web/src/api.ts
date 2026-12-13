@@ -1,4 +1,4 @@
-import type { MachineTier } from "@turbostart/core";
+import type { MachineTier, TeamPolicy, AgentScope } from "@turbostart/core";
 
 export const STATUS_URL = "https://status.turbostart.dev/";
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
@@ -33,6 +33,7 @@ export interface OnboardingView {
 }
 
 export interface AccountInfo {
+  readonly workspaceScoped?: boolean;
   readonly id: string;
   readonly email: string;
 }
@@ -86,6 +87,8 @@ export interface DashboardServer {
 }
 
 export interface DashboardMember {
+  readonly provisionOverride: boolean | null;
+  readonly workosLinked: boolean;
   readonly id: string;
   readonly email: string;
   readonly role: "owner" | "admin" | "member";
@@ -93,12 +96,23 @@ export interface DashboardMember {
   readonly createdAt: string;
 }
 
-export interface DashboardTeam {
+export interface DashboardTeam extends TeamPolicy {
+  readonly identity: {
+    configured: boolean;
+    linked: boolean;
+    verified: boolean;
+    ssoVerified: boolean;
+    enterpriseEnabled: boolean;
+    method: string | null;
+  };
+  readonly locked: boolean;
+  readonly canInvite: boolean;
+  readonly canSeeAll: boolean;
+  readonly canDeleteOwn: boolean;
   readonly id: string;
   readonly slug: string;
   readonly name: string;
   readonly role: "owner" | "admin" | "member";
-  readonly membersCanProvision: boolean;
   readonly canProvision: boolean;
   readonly subscriptionStatus: string;
   readonly hasStripeCustomer: boolean;
@@ -148,7 +162,7 @@ export function getApiBaseUrl(): string {
     host === "localhost" ||
     host === "127.0.0.1"
   ) {
-    return "https://api-canary.turbostart.dev";
+    return "https://api.canary.turbostart.dev";
   }
   return "https://api.turbostart.dev";
 }
@@ -164,27 +178,6 @@ function dashboardCacheKey(): string {
 
 function accountCacheKey(): string {
   return `turbostart:account:v1:${getApiBaseUrl()}`;
-}
-
-export function readCachedDashboard(): DashboardPayload | null {
-  try {
-    const raw = window.sessionStorage.getItem(dashboardCacheKey());
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<DashboardPayload>;
-    if (!parsed.account || !Array.isArray(parsed.teams)) return null;
-    return parsed as DashboardPayload;
-  } catch {
-    return null;
-  }
-}
-
-export function writeCachedDashboard(payload: DashboardPayload): void {
-  try {
-    window.sessionStorage.setItem(dashboardCacheKey(), JSON.stringify(payload));
-    window.sessionStorage.setItem(accountCacheKey(), JSON.stringify(payload.account));
-  } catch {
-    // Ignore storage quota or private-mode restrictions.
-  }
 }
 
 export function clearCachedDashboard(): void {
@@ -379,16 +372,19 @@ export async function triggerOnboardingAction(input: {
 }
 
 export async function fetchCurrentAccount(): Promise<{
+  readonly workosConfigured?: boolean;
   readonly account: AccountInfo | null;
   readonly emailDeliveryConfigured: boolean;
 }> {
   const res = await fetch(`${getApiBaseUrl()}/api/auth/me`, { credentials: "include" });
   if (!res.ok) return { account: null, emailDeliveryConfigured: false };
   const data = (await res.json()) as {
+    readonly workosConfigured?: boolean;
     readonly account: AccountInfo | null;
     readonly emailDeliveryConfigured: boolean;
   };
   try {
+    window.sessionStorage.removeItem(dashboardCacheKey());
     if (data.account) {
       window.sessionStorage.setItem(accountCacheKey(), JSON.stringify(data.account));
     } else {
@@ -466,7 +462,6 @@ export async function fetchDashboard(): Promise<DashboardPayload> {
       throw new Error(payload.error ?? `Could not load dashboard (${res.status}).`);
     }
     const result = payload as DashboardPayload;
-    writeCachedDashboard(result);
     return result;
   })();
 
@@ -483,7 +478,7 @@ export async function fetchDashboard(): Promise<DashboardPayload> {
 export async function createTeam(
   name: string,
   options?: { readonly membersCanProvision?: boolean },
-): Promise<DashboardTeam> {
+): Promise<Pick<DashboardTeam, "slug">> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams`, {
     method: "POST",
     credentials: "include",
@@ -507,7 +502,7 @@ export async function createTeam(
 
 export async function updateTeamSettings(
   teamSlug: string,
-  input: { readonly name?: string; readonly membersCanProvision?: boolean },
+  input: Partial<TeamPolicy> & { readonly name?: string },
 ): Promise<{ readonly name: string; readonly membersCanProvision: boolean }> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/settings`, {
     method: "PATCH",
@@ -565,10 +560,10 @@ export async function addTeamMember(
   };
 }
 
-export async function updateTeamMemberRole(
+export async function updateTeamMember(
   teamSlug: string,
   memberId: string,
-  role: "admin" | "member",
+  input: { role: "admin" | "member"; provisionOverride: boolean | null },
 ): Promise<void> {
   const res = await fetch(
     `${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/members/${encodeURIComponent(memberId)}`,
@@ -576,7 +571,7 @@ export async function updateTeamMemberRole(
       method: "PATCH",
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ role }),
+      body: JSON.stringify(input),
     },
   );
   const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
@@ -798,4 +793,81 @@ export async function openBillingPortal(teamSlug: string): Promise<string> {
     throw new Error(payload.error ?? `Could not open billing portal (${res.status}).`);
   }
   return payload.url;
+}
+
+export type AgentKey = {
+  id: string;
+  name: string;
+  suffix: string;
+  expiresAt: number;
+  lastUsedAt: number | null;
+  scopes: AgentScope[];
+};
+
+async function workspaceRequest<T>(path: string, method: string, input?: object): Promise<T> {
+  const response = await fetch(getApiBaseUrl() + "/api/" + path, {
+    method,
+    credentials: "include",
+    ...(input
+      ? { headers: { "content-type": "application/json" }, body: JSON.stringify(input) }
+      : {}),
+  });
+  const result = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
+  if (!result || !response.ok)
+    throw new Error(result?.error ?? "Couldn’t complete the request. Try again.");
+  return result;
+}
+
+export async function openIdentity(
+  slug: string,
+  action: "connect" | "login" | "domain_verification" | "sso",
+) {
+  const result =
+    action === "login"
+      ? await workspaceRequest<{ url: string }>("auth/workos/start", "POST", { slug })
+      : await workspaceRequest<{ url?: string }>(
+          "teams/" + encodeURIComponent(slug) + "/identity",
+          "POST",
+          { action },
+        );
+  if (action === "connect") return;
+  if (!result.url || new URL(result.url).protocol !== "https:")
+    throw new Error("WorkOS didn’t return a secure link.");
+  window.location.assign(result.url);
+}
+
+export function listAgentKeys(slug: string) {
+  return workspaceRequest<{ keys: AgentKey[] }>(
+    "teams/" + encodeURIComponent(slug) + "/keys",
+    "GET",
+  );
+}
+export function issueAgentKey(
+  slug: string,
+  input: { name: string; days: number; scopes: AgentScope[] },
+) {
+  return workspaceRequest<{ token: string }>(
+    "teams/" + encodeURIComponent(slug) + "/keys",
+    "POST",
+    input,
+  );
+}
+export function revokeAgentKey(slug: string, id: string) {
+  return workspaceRequest<{ ok: boolean }>(
+    "teams/" + encodeURIComponent(slug) + "/keys/" + encodeURIComponent(id),
+    "DELETE",
+  );
+}
+export type SharedKeyState = { version: number; names: string[]; total: number; pending: string[] };
+export type SharedKeyChange = (
+  | { action: "save"; name: string; value: string }
+  | { action: "remove"; name: string }
+  | { action: "retry" }
+) & { version: number };
+export function sharedKeys(slug: string, change?: SharedKeyChange) {
+  return workspaceRequest<SharedKeyState>(
+    "teams/" + encodeURIComponent(slug) + "/credentials",
+    change ? "POST" : "GET",
+    change,
+  );
 }

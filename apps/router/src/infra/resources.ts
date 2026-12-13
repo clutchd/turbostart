@@ -47,6 +47,9 @@ export const ControlPlaneDb = StageSettings.pipe(
 /** Auto-generated bearer token protecting internal control-plane endpoints. */
 export const RouterAdminSecret = Alchemy.makeRandom("RouterAdminSecret", { bytes: 32 });
 
+/** Independent stable key per stage. Losing the state makes stored workspace credentials unreadable. */
+export const WorkspaceEncryptionKey = Alchemy.makeRandom("WorkspaceEncryptionKey", { bytes: 32 });
+
 /** Native Cloudflare Workers `send_email` binding for transactional login & invite emails. */
 export const MailSender = Cloudflare.Email.SendEmail("MailSender");
 
@@ -134,13 +137,13 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
   });
 
 /**
- * Exact-host Worker Routes for staging (`canary.<baseDomain>/*` and `api-canary.<baseDomain>/*`)
+ * Exact-host Worker Routes for staging (`canary.<baseDomain>/*` and `api.canary.<baseDomain>/*`)
  * so they cleanly take precedence over production's `*.<baseDomain>/*` wildcard Worker Route.
  */
 export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName: Input<string>) =>
   Effect.gen(function* () {
-    const { webDomain, apiDomain } = yield* StageSettings;
-    if (!webDomain || !apiDomain) return undefined;
+    const { webDomain, apiDomain, legacyApiDomain } = yield* StageSettings;
+    if (!webDomain || !apiDomain || !legacyApiDomain) return undefined;
     const zone = yield* TurboStartZone;
 
     const webRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryWebRoute", {
@@ -149,7 +152,12 @@ export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName:
       script: webWorkerName,
     }).pipe(adopt(true));
 
-    const apiRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryApiRoute", {
+    yield* Cloudflare.Workers.WorkerRoute("CanaryApiRoute", {
+      zoneId: zone.zoneId,
+      pattern: `${legacyApiDomain}/*`,
+      script: routerWorkerName,
+    }).pipe(adopt(true));
+    const apiRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryNestedApiRoute", {
       zoneId: zone.zoneId,
       pattern: `${apiDomain}/*`,
       script: routerWorkerName,

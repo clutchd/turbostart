@@ -16,6 +16,7 @@ const CONTROL_SUBDOMAINS = new Set([
 
 /** Reserved handles that intentionally route to a read-only public demo Sprite. */
 const PUBLIC_DEMO_HANDLES = new Set(["studio"]);
+export const isPublicDemoHandle = (handle: string) => PUBLIC_DEMO_HANDLES.has(handle);
 
 /** Classify an incoming request host as control-plane vs customer tenant `<handle>.<baseDomain>`. */
 export const classifyHost = (rawHost: string, baseDomain: string): HostClassification => {
@@ -39,7 +40,7 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
   }
 
   const label = host.slice(0, -suffix.length);
-  if (PUBLIC_DEMO_HANDLES.has(label)) {
+  if (isPublicDemoHandle(label)) {
     return { kind: "tenant", handle: label };
   }
 

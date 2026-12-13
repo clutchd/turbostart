@@ -7,6 +7,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import { LOGIN_POLICIES, LOGIN_SCOPES } from "./access.ts";
 import { MACHINE_TIERS } from "./domain.ts";
 
 export const organizations = sqliteTable(
@@ -31,11 +32,23 @@ export const organizations = sqliteTable(
       .notNull()
       .default("starter"),
     defaultSkillsRepo: text("default_skills_repo"),
+    membersSeeAll: integer("members_see_all").notNull().default(0),
+    membersCanDelete: integer("members_can_delete").notNull().default(0),
+    adminsCanInvite: integer("admins_can_invite").notNull().default(1),
+    workosOrgId: text("workos_org_id"),
+    workosVerifiedAt: text("workos_verified_at"),
+    ssoVerifiedAt: text("sso_verified_at"),
+    loginPolicy: text("login_policy", { enum: LOGIN_POLICIES }).notNull().default("optional"),
+    loginScope: text("login_scope", { enum: LOGIN_SCOPES }).notNull().default("everyone"),
+    loginHours: integer("login_hours").notNull().default(12),
     membersCanProvision: integer("members_can_provision").notNull().default(1),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
-  (table) => [index("idx_organizations_stripe_customer").on(table.stripeCustomerId)],
+  (table) => [
+    uniqueIndex("idx_org_workos").on(table.workosOrgId),
+    index("idx_organizations_stripe_customer").on(table.stripeCustomerId),
+  ],
 );
 
 export const billingLocks = sqliteTable("billing_locks", {
@@ -54,11 +67,24 @@ export const members = sqliteTable(
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
     email: text("email").notNull(),
+    provisionOverride: integer("provision_override"),
+    workosUserId: text("workos_user_id"),
     role: text("role", { enum: ["owner", "admin", "member"] }).notNull(),
     createdAt: text("created_at").notNull(),
   },
-  (table) => [uniqueIndex("idx_members_org_email").on(table.orgId, table.email)],
+  (table) => [
+    uniqueIndex("idx_members_workos").on(table.orgId, table.workosUserId),
+    uniqueIndex("idx_members_org_email").on(table.orgId, table.email),
+  ],
 );
+
+export const workspaceCredentials = sqliteTable("workspace_credentials", {
+  orgId: text("org_id")
+    .primaryKey()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  version: integer("version").notNull(),
+  sealed: text("sealed").notNull(),
+});
 
 export const instances = sqliteTable(
   "instances",
@@ -84,6 +110,7 @@ export const instances = sqliteTable(
     })
       .notNull()
       .default("provisioning"),
+    credentialsVersion: integer("credentials_version").notNull().default(0),
     lastCheckpointId: text("last_checkpoint_id"),
     t3Version: text("t3_version"),
     createdAt: text("created_at").notNull(),
@@ -219,6 +246,9 @@ export const accountSessions = sqliteTable(
     accountId: text("account_id")
       .notNull()
       .references(() => accounts.id, { onDelete: "cascade" }),
+    workosOrgId: text("workos_org_id"),
+    workosUserId: text("workos_user_id"),
+    workosMethod: text("workos_method"),
     tokenHash: text("token_hash").notNull().unique(),
     expiresAt: text("expires_at").notNull(),
     createdAt: text("created_at").notNull(),
@@ -277,3 +307,60 @@ export const launchRequests = sqliteTable("launch_requests", {
   email: text("email").primaryKey(),
   createdAt: text("created_at").notNull(),
 });
+
+export const workosLoginAttempts = sqliteTable(
+  "workos_login_attempts",
+  {
+    stateHash: text("state_hash").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    sessionId: text("session_id").references(() => accountSessions.id, { onDelete: "cascade" }),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (t) => [index("idx_login_attempt_expiry").on(t.expiresAt)],
+);
+
+export const agentKeys = sqliteTable(
+  "agent_keys",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    accountId: text("account_id")
+      .notNull()
+      .references(() => accounts.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    tokenHash: text("token_hash").notNull().unique(),
+    suffix: text("suffix").notNull(),
+    scopes: text("scopes").notNull(),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    lastUsedAt: integer("last_used_at"),
+    revokedAt: integer("revoked_at"),
+  },
+  (t) => [index("idx_agent_keys_org").on(t.orgId)],
+);
+
+export const agentApprovals = sqliteTable(
+  "agent_approvals",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    keyId: text("key_id")
+      .notNull()
+      .references(() => agentKeys.id, { onDelete: "cascade" }),
+    requestJson: text("request_json").notNull(),
+    checkoutId: text("checkout_id"),
+    status: text("status").notNull(),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (t) => [
+    index("idx_agent_approvals_expiry").on(t.expiresAt),
+    index("idx_agent_approvals_key").on(t.keyId),
+  ],
+);

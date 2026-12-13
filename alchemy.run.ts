@@ -2,8 +2,10 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Fly from "@alchemy.run/fly";
 import * as Stripe from "@alchemy.run/stripe";
 import * as Alchemy from "alchemy";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import {
   CanaryEdgeRoutes,
   ControlPlaneDb,
@@ -38,6 +40,7 @@ export default Alchemy.Stack(
       baseDomain,
       webDomain,
       apiDomain,
+      legacyApiDomain,
       attachCustomDomains,
       attachLiveDomains,
     } = yield* StageSettings;
@@ -45,6 +48,26 @@ export default Alchemy.Stack(
     const controlDb = yield* ControlPlaneDb;
     const adminToken = yield* RouterAdminSecret;
     const router = yield* RouterWorker.Router;
+
+    const prefix = production ? "WORKOS_PROD" : "WORKOS_STAGING";
+    const workosKey = yield* Config.Redacted(prefix + "_API_KEY").pipe(
+      Config.withDefault(Redacted.make("")),
+    );
+    const workosClientId = yield* Config.String(prefix + "_CLIENT_ID").pipe(Config.withDefault(""));
+    if ((production || staging) && workosClientId && Redacted.value(workosKey)) {
+      if (production && Redacted.value(workosKey).startsWith("sk_test_")) {
+        throw new Error("A WorkOS test key cannot be used in production.");
+      }
+      yield* router.bind("WorkOS", {
+        env: {
+          WORKOS_API_KEY: workosKey,
+          WORKOS_CLIENT_ID: workosClientId,
+          WORKOS_ENTERPRISE_ORGS: yield* Config.String("WORKOS_ENTERPRISE_ORGS").pipe(
+            Config.withDefault(""),
+          ),
+        },
+      });
+    }
 
     // Static marketing & onboarding site hosted on Cloudflare Workers Assets.
     const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
@@ -63,7 +86,7 @@ export default Alchemy.Stack(
     // Attach *.turbostart.dev wildcard DNS + Worker route in production.
     const wildcard = attachLiveDomains ? yield* WildcardEdgeRouting(router.workerName) : undefined;
 
-    // Attach exact-host routes for canary.turbostart.dev & api-canary.turbostart.dev so they override *.turbostart.dev/*.
+    // Attach exact-host routes for canary.turbostart.dev & api.canary.turbostart.dev so they override *.turbostart.dev/*.
     const canaryRoutes =
       staging && !dev ? yield* CanaryEdgeRoutes(webWorkerName, router.workerName) : undefined;
 
@@ -71,7 +94,9 @@ export default Alchemy.Stack(
     const emailSending = yield* OptionalCloudflareEmailSending;
 
     // Bind the managed catalog and signing secret only when the key matches this stage.
-    const webhookBaseUrl = attachCustomDomains && apiDomain ? `https://${apiDomain}` : router.url;
+    // Keep the existing Stripe test webhook and its Access exception on the original alias.
+    const webhookBaseUrl =
+      attachCustomDomains && apiDomain ? `https://${legacyApiDomain ?? apiDomain}` : router.url;
     const stripe = yield* OptionalStripeBilling(webhookBaseUrl);
     if (stripe) {
       yield* router.bind("StripeBilling", {

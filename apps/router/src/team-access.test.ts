@@ -1,0 +1,402 @@
+import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
+import type * as cf from "@cloudflare/workers-types";
+import { sha256Hex } from "./auth.ts";
+import { handleControlRequest } from "./control-api.ts";
+import { syncPrivateServer } from "./credentials.ts";
+
+async function workspace(sprites2ApiToken?: string) {
+  const sqlite = new Database(":memory:");
+  const dir = resolve(import.meta.dir, "../../../migrations");
+  for (const file of readdirSync(dir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort()) {
+    sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
+  }
+  const db = {
+    batch: async (items: { run: () => unknown }[]) =>
+      sqlite.transaction(() => items.map((i) => i.run()))(),
+    prepare(sql: string) {
+      const query = sqlite.query(sql);
+      const bind = (...args: SQLQueryBindings[]) => ({
+        first: async () => query.get(...args),
+        all: async () => ({ results: query.all(...args) }),
+        run: () => ({ meta: { changes: query.run(...args).changes } }),
+      });
+      return { ...bind(), bind };
+    },
+  } as unknown as cf.D1Database;
+  sqlite.exec(`
+    INSERT INTO organizations (id,slug,name,kind,owner_email,members_can_provision,created_at,updated_at,workos_org_id)
+    VALUES ('team','acme','Acme','business','owner@example.org',0,'now','now','org_acme'),
+           ('second','other','Other','personal','owner@example.org',0,'now','now',NULL);
+    INSERT INTO instances (id,org_id,owner_email,handle,display_name,sprite_name,sprite_url,public_url,status,created_at,updated_at)
+    VALUES ('private','team','owner@example.org','ownerbox','Private','ownerbox','https://example.invalid','https://ownerbox.example.org','sleeping','now','now'),
+           ('own','team','member@example.org','memberbox','Shared','memberbox','https://example.invalid','https://memberbox.example.org','sleeping','now','now'),
+           ('outside','second','owner@example.org','outside','Outside','outside','https://example.invalid','https://outside.example.org','sleeping','now','now');
+    INSERT INTO onboarding_sessions (id,access_token,handle,display_name,owner_email,org_slug,status,created_at,updated_at)
+    VALUES ('private','owner-secret','ownerdraft','Private','owner@example.org','acme','failed','now','now'),
+           ('own','member-secret','memberdraft','Mine','member@example.org','acme','failed','now','now');
+  `);
+  for (const role of ["owner", "admin", "member"]) {
+    const email = role + "@example.org";
+    sqlite.run("INSERT INTO accounts VALUES (?,?,'now','now')", [role, email]);
+    sqlite.run(
+      "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES (?,?,?,'2099-01-01',datetime('now'),'now')",
+      [role, role, await sha256Hex(role)],
+    );
+    sqlite.run(
+      "INSERT INTO members(id,org_id,email,role,created_at,workos_user_id) VALUES (?,'team',?,?,'now',?)",
+      [role, email, role, "user_" + role],
+    );
+  }
+  const providers = {
+    credentialsKey: "test-only-workspace-key",
+    sprites2ApiToken,
+    db,
+    flyOrg: "turbostart",
+    baseDomain: "turbostart.dev",
+    stage: "prod",
+    kv: {
+      get: async (key: string) =>
+        !sprites2ApiToken ? null : { orgSlug: "acme", spriteName: key.slice("route:".length) },
+    } as unknown as cf.KVNamespace,
+  };
+  const api = (user: string, path: string, method = "GET", body?: unknown, key?: string) =>
+    handleControlRequest(
+      new Request("https://api.turbostart.dev/api/" + path, {
+        method,
+        headers: {
+          origin: "https://turbostart.dev",
+          cookie: "turbostart_session=" + user,
+          "content-type": "application/json",
+          ...(key ? { authorization: "Bearer " + key } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+      {
+        ...providers,
+        adminToken: "test",
+        baseDomain: "turbostart.dev",
+        stage: "prod",
+        workos: {
+          apiKey: "sk_test_placeholder",
+          clientId: "client_test",
+          enterpriseOrgs: ["team"],
+        },
+      },
+    );
+  const dashboard = async (user: string, key?: string) => {
+    const res = await api(user, "dashboard", "GET", undefined, key);
+    expect(res.status).toBe(200);
+    const { teams } = (await res.json()) as {
+      teams: { slug: string; servers: { handle: string }[]; members: { email: string }[] }[];
+    };
+    return teams;
+  };
+  const issue = async (scopes: string[]) => {
+    const res = await api("owner", "teams/acme/keys", "POST", { name: "Test", days: 7, scopes });
+    expect(res.status).toBe(201);
+    const { token } = (await res.json()) as { token: string };
+    return token;
+  };
+  return { api, sqlite, dashboard, issue, providers };
+}
+
+const settings = "teams/acme/settings";
+const member = "teams/acme/members/member";
+const servers = "teams/acme/servers";
+
+test("only the owner can change policy, set provisioning overrides and grant admin", async () => {
+  const { api, dashboard } = await workspace();
+  for (const role of ["member", "admin"]) {
+    expect(
+      (await api(role, settings, "PATCH", { name: "Ignored", membersSeeAll: true })).status,
+    ).toBe(403);
+    expect((await api(role, member, "PATCH", { role: "admin" })).status).toBe(403);
+    expect((await api(role, member, "PATCH", { provisionOverride: true })).status).toBe(403);
+    expect(
+      (await api(role, "teams/acme/members", "POST", { email: "new@example.org", role: "admin" }))
+        .status,
+    ).toBe(403);
+    expect((await api(role, "teams/acme/keys")).status).toBe(403);
+  }
+  expect((await dashboard("member"))[0]).toMatchObject({
+    name: "Acme",
+    role: "member",
+    canProvision: false,
+  });
+  expect((await api("owner", settings, "PATCH", { loginPolicy: "sso" })).status).toBe(409);
+  expect((await api("owner", settings, "PATCH", { adminsCanInvite: false })).status).toBe(200);
+  expect(
+    (await api("admin", "teams/acme/members", "POST", { email: "new@example.org" })).status,
+  ).toBe(403);
+  expect((await api("owner", member, "PATCH", { role: "admin" })).status).toBe(200);
+  expect((await dashboard("member"))[0]).toMatchObject({
+    role: "admin",
+    canProvision: true,
+    canInvite: false,
+  });
+});
+
+test("a restricted member sees only their own roster entry, servers and pending setup", async () => {
+  const { api, dashboard, sqlite } = await workspace();
+  sqlite.run(
+    "UPDATE organizations SET stripe_subscription_id='sub',subscription_status='active' WHERE id='team'",
+  );
+  const [team] = await dashboard("member");
+  expect(team!.servers.map((s) => s.handle).sort()).toEqual(["memberbox", "memberdraft"]);
+  expect(team!.members.map((m) => m.email)).toEqual(["member@example.org"]);
+  expect(team).toMatchObject({ billableServers: 0, monthlyUsd: 0 });
+  expect((await dashboard("admin"))[0]).toMatchObject({ billableServers: 2, monthlyUsd: 24 });
+  expect(JSON.stringify(team)).not.toContain("owner-secret");
+  expect((await api("member", "servers/ownerbox/actions", "POST", { action: "pair" })).status).toBe(
+    403,
+  );
+  expect((await api("member", "servers/memberbox", "DELETE")).status).toBe(403);
+  expect(
+    (await api("member", "servers/memberbox", "PATCH", { ownerEmail: "other@example.org" })).status,
+  ).toBe(403);
+  expect((await api("owner", settings, "PATCH", { membersSeeAll: true })).status).toBe(200);
+  const [shared] = await dashboard("member");
+  expect(shared!.servers).toHaveLength(4);
+  expect(JSON.stringify(shared)).not.toContain("owner-secret");
+});
+
+test("individual allow, deny and inherit are enforced by the server creation route", async () => {
+  const { api, dashboard } = await workspace();
+  // An unknown invite exercises validation after the permission gate without creating a server.
+  const create = () => api("member", servers, "POST", { handle: "newbox", promoCode: "MISSING" });
+  expect((await create()).status).toBe(403);
+  for (const [override, canProvision] of [
+    [true, true],
+    [false, false],
+    [null, true],
+  ] as const) {
+    if (override === false)
+      expect((await api("owner", settings, "PATCH", { membersCanProvision: true })).status).toBe(
+        200,
+      );
+    expect((await api("owner", member, "PATCH", { provisionOverride: override })).status).toBe(200);
+    expect((await dashboard("member"))[0]).toMatchObject({ canProvision });
+    const result = await create();
+    expect(result.status).toBe(canProvision ? 400 : 403);
+    if (canProvision) expect(await result.json()).toMatchObject({ error: "Invalid invite code." });
+  }
+});
+
+test("required SSO hides workspace data and setup links until a current WorkOS membership is verified", async () => {
+  const { sqlite, api, dashboard } = await workspace();
+  sqlite.exec(
+    "UPDATE organizations SET workos_verified_at='now',sso_verified_at='now' WHERE id='team'",
+  );
+  expect(
+    (
+      await api("owner", settings, "PATCH", {
+        loginPolicy: "sso",
+        loginScope: "members",
+        loginHours: 4,
+      })
+    ).status,
+  ).toBe(200);
+  const [locked] = await dashboard("member");
+  expect(locked).toMatchObject({
+    locked: true,
+    canProvision: false,
+    canInvite: false,
+    servers: [],
+    members: [],
+  });
+  expect(JSON.stringify(locked)).not.toMatch(/@example.org|secret|memberbox/);
+  expect(
+    (await api("member", "servers/memberbox/actions", "POST", { action: "pair" })).status,
+  ).toBe(403);
+  expect((await api("member", "public/onboarding/own?token=member-secret")).status).toBe(403);
+  expect((await dashboard("admin"))[0]).toMatchObject({ locked: false, role: "admin" });
+  expect((await dashboard("owner")).find((t) => t.slug === "acme")).toMatchObject({
+    locked: false,
+    role: "owner",
+  });
+  sqlite.exec(
+    "UPDATE account_sessions SET workos_org_id='org_acme',workos_user_id='user_member',workos_method='Password' WHERE id='member'",
+  );
+  const originalFetch = globalThis.fetch;
+  let active = true;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (
+      url.pathname !== "/user_management/organization_memberships" ||
+      url.searchParams.get("user_id") !== "user_member" ||
+      url.searchParams.get("organization_id") !== "org_acme"
+    )
+      throw Error("Unexpected provider request");
+    return Response.json({
+      object: "list",
+      list_metadata: { before: null, after: null },
+      data: active
+        ? [
+            {
+              id: "om_test",
+              organization_id: "org_acme",
+              user_id: "user_member",
+              status: "active",
+              role: { slug: "member" },
+            },
+          ]
+        : [],
+    });
+  }) as typeof fetch;
+  try {
+    expect((await dashboard("member"))[0]).toMatchObject({ locked: true });
+    sqlite.exec("UPDATE account_sessions SET workos_method='SSO' WHERE id='member'");
+    expect((await dashboard("member"))[0]).toMatchObject({ locked: false });
+    active = false;
+    expect((await api("member", "dashboard")).status).toBe(401);
+    active = true;
+    sqlite.exec(
+      "UPDATE account_sessions SET created_at=datetime('now','-5 hours') WHERE id='member'",
+    );
+    expect((await api("member", "dashboard")).status).toBe(401);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("removal requires reassignment and cuts off the previous member's session immediately", async () => {
+  const { sqlite, api, dashboard } = await workspace();
+  sqlite.run(`INSERT INTO onboarding_sessions (id,access_token,handle,display_name,owner_email,org_slug,status,created_at,updated_at)
+    VALUES ('readybox','old-link','memberbox','Mine','member@example.org','acme','ready','now','now')`);
+  expect((await api("owner", member, "DELETE")).status).toBe(409);
+  expect(
+    (await api("owner", "servers/memberbox", "PATCH", { ownerEmail: "owner@example.org" })).status,
+  ).toBe(200);
+  expect((await api("member", "public/onboarding/readybox?token=old-link")).status).toBe(404);
+  expect((await api("owner", member, "DELETE")).status).toBe(409);
+  sqlite.exec("DELETE FROM onboarding_sessions WHERE id='own'");
+  expect((await api("owner", member, "DELETE")).status).toBe(200);
+  expect((await dashboard("member")).some((t) => t.slug === "acme")).toBe(false);
+  expect((await api("member", servers, "POST", { handle: "newbox" })).status).toBe(404);
+  expect(
+    (await api("member", "servers/memberbox/actions", "POST", { action: "pair" })).status,
+  ).toBe(404);
+});
+
+test("agent keys cannot inherit the owner's cookie, enterprise controls, pairing or other workspaces", async () => {
+  const { api, issue, dashboard } = await workspace();
+  const read = await issue([]);
+  const teams = await dashboard("owner", read);
+  expect(teams.map((t) => t.slug)).toEqual(["acme"]);
+  expect(JSON.stringify(teams)).not.toMatch(/secret|onboardingToken/);
+  expect((await api("owner", servers, "POST", { handle: "newbox" }, read)).status).toBe(403);
+  expect((await api("owner", settings, "PATCH", { name: "Denied" }, read)).status).toBe(403);
+  expect(
+    (await api("owner", settings, "PATCH", { name: "Denied" }, "ts_agent_invalid")).status,
+  ).toBe(401);
+  const limited = await issue(["provision", "operate"]);
+  expect(
+    (
+      await api(
+        "owner",
+        servers,
+        "POST",
+        { handle: "newbox", assigneeEmail: "outsider@example.org" },
+        limited,
+      )
+    ).status,
+  ).toBe(403);
+  const all = await issue(["members", "provision", "operate", "delete"]);
+  for (const [path, method, body] of [
+    [settings, "PATCH", { membersCanDelete: true }],
+    [member, "PATCH", { role: "admin" }],
+    ["teams/acme/members", "POST", { email: "other@example.org", role: "admin" }],
+    ["teams/acme/keys", "POST", { name: "nested", days: 7, scopes: ["members"] }],
+    ["teams/acme/identity", "POST", { action: "connect" }],
+    ["servers/ownerbox/actions", "POST", { action: "pair" }],
+    ["servers/outside/actions", "POST", { action: "restart" }],
+  ] as const)
+    expect((await api("owner", path, method, body, all)).status).toBe(403);
+  expect(
+    (await api("owner", "teams/other/settings", "PATCH", { name: "Denied" }, all)).status,
+  ).toBe(404);
+});
+test("shared API keys stay encrypted, owner-only, and scoped to private workspace services", async () => {
+  const { api, sqlite, issue, providers } = await workspace("fixture-provider");
+  sqlite.exec(
+    "UPDATE instances SET provider='fly-sprite-v2'; UPDATE instances SET handle='studio' WHERE id='own'",
+  );
+  const endpoint = "teams/acme/credentials";
+  const value = "never-log-fixture!$";
+  const patch = { name: "EXAMPLE_API_KEY", value, action: "save", version: 0 };
+  for (const role of ["member", "admin"]) {
+    expect((await api(role, endpoint)).status).toBe(403);
+    expect((await api(role, endpoint, "POST", patch)).status).toBe(403);
+  }
+  expect(
+    (await api("owner", endpoint, "POST", patch, await issue(["members", "provision", "operate"])))
+      .status,
+  ).toBe(403);
+  for (const bad of [
+    { name: "PATH" },
+    { name: "MALFORMED=KEY_API_KEY" },
+    { value: "bad\nVAL=something" },
+  ]) {
+    expect((await api("owner", endpoint, "POST", { ...patch, ...bad })).status).toBe(400);
+  }
+  const original = globalThis.fetch;
+  const puts: string[] = [];
+  const destinations: string[] = [];
+  let fail = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    destinations.push(decodeURIComponent(url.href));
+    if (url.pathname.endsWith("/fs/write")) {
+      puts.push(await new Response(init?.body).text());
+      return fail ? new Response(value, { status: 500 }) : new Response("");
+    }
+    if (url.pathname.endsWith("/exec")) return new Response('{"type":"exec","exit_status":0}\n');
+    if (!url.pathname.endsWith("/services/http/restart")) throw new Error("Unexpected route");
+    return new Response("");
+  }) as typeof fetch;
+  try {
+    const result = await api("owner", endpoint, "POST", patch);
+    expect(await result.json()).toEqual({
+      version: 1,
+      names: [patch.name],
+      total: 1,
+      pending: ["ownerbox"],
+    });
+    const sealed = sqlite.query("SELECT * FROM workspace_credentials").all();
+    expect(JSON.stringify(sealed)).not.toContain(value);
+    expect((await api("owner", endpoint, "POST", patch)).status).toBe(409);
+    expect(await (await api("owner", endpoint)).text()).not.toContain(value);
+    expect(await (await api("owner", "teams/other/credentials")).text()).not.toContain(patch.name);
+    fail = false;
+    const retried = await api("owner", endpoint, "POST", { action: "retry", version: 1 });
+    expect(await retried.json()).toMatchObject({ pending: [] });
+    sqlite.exec("UPDATE instances SET credentials_version=0 WHERE handle='ownerbox'");
+    expect(await syncPrivateServer(providers, "ownerbox", "ownerbox")).toBe(true);
+    expect(await syncPrivateServer(providers, "ownerbox", "ownerbox", true)).toBe(true);
+    expect(puts.at(-1)).toContain(value);
+    await api("owner", endpoint, "POST", { ...patch, version: 1, value: "rotated-example" });
+    expect(puts.at(-1)).toContain("rotated-example");
+    expect(puts.at(-1)).not.toContain(value);
+    const removed = await api("owner", endpoint, "POST", {
+      action: "remove",
+      version: 2,
+      name: patch.name,
+    });
+    expect(await removed.json()).toEqual({ version: 3, names: [], pending: [], total: 1 });
+    expect(puts.at(-1)).toBe("# 3\n");
+    expect(
+      destinations.every(
+        (url) =>
+          url.includes("/ownerbox/") && !url.includes(value) && !url.includes("rotated-example"),
+      ),
+    ).toBe(true);
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});

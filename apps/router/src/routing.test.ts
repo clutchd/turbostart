@@ -37,6 +37,9 @@ describe("edge host classification & proxying", () => {
     });
     expect(classifyHost("api.turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
     expect(classifyHost("canary.turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
+    expect(classifyHost("api.canary.turbostart.dev", "turbostart.dev")).toEqual({
+      kind: "control",
+    });
     expect(classifyHost("api-canary.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "control",
     });
@@ -568,7 +571,7 @@ describe("control API auth & routes", () => {
     expect(sessionCookieName("staging")).toBe("turbostart_session_staging");
     expect(
       buildSessionCookie(
-        new Request("https://api-canary.turbostart.dev/api/auth/verify-code"),
+        new Request("https://api.canary.turbostart.dev/api/auth/verify-code"),
         "tok123",
         "turbostart.dev",
         "staging",
@@ -758,6 +761,9 @@ describe("control API auth & routes", () => {
       "0007_first_connection.sql",
       "0008_machine_tiers.sql",
       "0009_billing_locks.sql",
+      "0010_team_access.sql",
+      "0011_agent_approvals.sql",
+      "0012_shared_api_keys.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1570,6 +1576,9 @@ describe("control API auth & routes", () => {
       "0003_warm_pool.sql",
       "0004_accounts_and_sprites2.sql",
       "0005_team_permissions.sql",
+      "0010_team_access.sql",
+      "0011_agent_approvals.sql",
+      "0012_shared_api_keys.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1616,7 +1625,7 @@ describe("control API auth & routes", () => {
 
     const { code } = await createLoginCodeRecord(d1, "owner@acme.example");
     const verifyRes = await handleControlRequest(
-      new Request("https://api-canary.turbostart.dev/api/auth/verify-code", {
+      new Request("https://api.canary.turbostart.dev/api/auth/verify-code", {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://canary.turbostart.dev" },
         body: JSON.stringify({ email: "owner@acme.example", code }),
@@ -1628,7 +1637,7 @@ describe("control API auth & routes", () => {
 
     const dash = (await (
       await handleControlRequest(
-        new Request("https://api-canary.turbostart.dev/api/dashboard", {
+        new Request("https://api.canary.turbostart.dev/api/dashboard", {
           headers: { cookie: cookiePair, origin: "https://canary.turbostart.dev" },
         }),
         deps,
@@ -1643,7 +1652,7 @@ describe("control API auth & routes", () => {
     );
 
     const inviteRes = await handleControlRequest(
-      new Request("https://api-canary.turbostart.dev/api/servers/demo-box/actions", {
+      new Request("https://api.canary.turbostart.dev/api/servers/demo-box/actions", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -1685,7 +1694,7 @@ describe("control API auth & routes", () => {
     // Failed member invite email must report emailed: false + emailError honestly.
     shouldFail = true;
     const memberFailRes = await handleControlRequest(
-      new Request(`https://api-canary.turbostart.dev/api/teams/${team.slug}/members`, {
+      new Request(`https://api.canary.turbostart.dev/api/teams/${team.slug}/members`, {
         method: "POST",
         headers: {
           "content-type": "application/json",

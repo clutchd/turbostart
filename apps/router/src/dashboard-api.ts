@@ -1,5 +1,8 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
+  LOGIN_POLICIES,
+  LOGIN_SCOPES,
+  SESSION_HOURS,
   MACHINE_TIER_SPECS,
   MachineTier,
   monthlyPriceUsd,
@@ -11,6 +14,7 @@ import {
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
+import { createAgentApproval, handleAgentApproval } from "./agent-payments.ts";
 import {
   type EmailTransport,
   buildClearSessionCookie,
@@ -23,7 +27,7 @@ import {
   isEmailTransportConfigured,
   normalizeEmail,
   resolveAppHost,
-  resolveAuthenticatedAccount,
+  randomHex,
   revokeAccountSession,
   sendLoginCodeEmail,
   sendTeamMemberInviteEmail,
@@ -38,6 +42,7 @@ import {
   startCheckout,
   type StripePrices,
 } from "./checkout.ts";
+import { workspaceCredentials, syncPrivateServer } from "./credentials.ts";
 import {
   type OnboardingDeps,
   type OnboardingSessionRow,
@@ -51,8 +56,25 @@ import {
   syncTeamStripeQuantity,
   type StripeProrationResult,
 } from "./stripe-billing.ts";
+import {
+  accessFor,
+  agentKeys,
+  agentRouteAllowed,
+  hasTeamMember,
+  teamsFor,
+  type TeamRow,
+} from "./team-access.ts";
+import {
+  beginWorkOS,
+  identityInfo,
+  manageIdentity,
+  verifiedAccount,
+  workOSCallback,
+  type WorkOSConfig,
+} from "./workos.ts";
 
 export interface DashboardDeps extends OnboardingDeps {
+  readonly workos?: WorkOSConfig;
   readonly stripeApiKey?: string;
   readonly stripePrices?: StripePrices;
   readonly stripePortalConfigId?: string;
@@ -108,6 +130,12 @@ const CreateTeamPayload = Schema.Struct({
 });
 
 const UpdateTeamSettingsPayload = Schema.Struct({
+  membersSeeAll: Schema.optional(Schema.Boolean),
+  membersCanDelete: Schema.optional(Schema.Boolean),
+  adminsCanInvite: Schema.optional(Schema.Boolean),
+  loginPolicy: Schema.optional(Schema.Literals(LOGIN_POLICIES)),
+  loginScope: Schema.optional(Schema.Literals(LOGIN_SCOPES)),
+  loginHours: Schema.optional(Schema.Literals(SESSION_HOURS)),
   name: Schema.optional(Schema.String),
   membersCanProvision: Schema.optional(Schema.Boolean),
 });
@@ -118,7 +146,8 @@ const AddTeamMemberPayload = Schema.Struct({
 });
 
 const UpdateTeamMemberPayload = Schema.Struct({
-  role: Schema.Literals(["admin", "member"]),
+  role: Schema.optional(Schema.Literals(["admin", "member"])),
+  provisionOverride: Schema.optional(Schema.NullOr(Schema.Boolean)),
 });
 
 const UpdateServerPayload = Schema.Struct({
@@ -173,7 +202,9 @@ export function corsHeadersForRequest(
   const origin = request.headers.get("origin");
   const apiHost = new URL(request.url).hostname;
   const stage =
-    apiHost.startsWith("api-canary.") || apiHost.startsWith("turbostart-router-staging.")
+    apiHost.startsWith("api.canary.") ||
+    apiHost.startsWith("api-canary.") ||
+    apiHost.startsWith("turbostart-router-staging.")
       ? "staging"
       : "prod";
   const trusted = `https://${resolveAppHost(baseDomain, stage)}`;
@@ -224,20 +255,9 @@ async function parseJson<A>(
   }
 }
 
-interface TeamRow {
-  readonly id: string;
-  readonly slug: string;
-  readonly name: string;
-  readonly kind: string;
-  readonly owner_email: string;
-  readonly stripe_customer_id: string | null;
-  readonly stripe_subscription_id: string | null;
-  readonly subscription_status: string;
-  readonly members_can_provision: number;
-  readonly created_at: string;
-}
-
 interface MemberDbRow {
+  readonly provision_override: number | null;
+  readonly workos_user_id: string | null;
   readonly id: string;
   readonly org_id: string;
   readonly email: string;
@@ -301,46 +321,20 @@ function serverSpecs(tier: MachineTier) {
   return { cpus: maxCpus, ramGb: maxRamGb };
 }
 
-async function loadTeamsForEmail(
-  db: cf.D1Database,
-  email: string,
-): Promise<ReadonlyArray<TeamRow>> {
-  const normalized = normalizeEmail(email);
-  const rows = await db
-    .prepare(
-      `SELECT DISTINCT o.id, o.slug, o.name, o.kind, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status, o.members_can_provision, o.created_at
-       FROM organizations o
-       LEFT JOIN members m ON m.org_id = o.id
-       WHERE lower(o.owner_email) = ? OR lower(m.email) = ?
-       ORDER BY o.created_at ASC`,
-    )
-    .bind(normalized, normalized)
-    .all<TeamRow>();
-  return rows.results ?? [];
-}
-
-async function resolveCallerRole(
-  db: cf.D1Database,
-  team: TeamRow,
-  email: string,
-): Promise<"owner" | "admin" | "member"> {
-  const normalized = normalizeEmail(email);
-  if (normalizeEmail(team.owner_email) === normalized) return "owner";
-  const member = await db
-    .prepare("SELECT role FROM members WHERE org_id = ? AND lower(email) = ? LIMIT 1")
-    .bind(team.id, normalized)
-    .first<{ readonly role: "owner" | "admin" | "member" }>();
-  return member?.role ?? "member";
-}
-
 async function availableTeamSlug(db: cf.D1Database, base: string) {
   const taken = await db.prepare("SELECT id FROM organizations WHERE slug = ?").bind(base).first();
   return taken ? `${base.slice(0, 24)}${crypto.randomUUID().slice(0, 8)}` : base;
 }
 
-async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<TeamRow> {
-  const existing = await loadTeamsForEmail(db, email);
-  if (existing.length > 0) return existing[0]!;
+async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<void> {
+  const normalized = normalizeEmail(email);
+  const existing = await db
+    .prepare(
+      "SELECT o.id FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=? WHERE lower(o.owner_email)=? OR m.id IS NOT NULL LIMIT 1",
+    )
+    .bind(normalized, normalized)
+    .first();
+  if (existing) return;
 
   const localPart = slugFromLabel(email.split("@")[0] ?? "");
   const slug = await availableTeamSlug(
@@ -366,19 +360,6 @@ async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<Team
     )
     .bind(crypto.randomUUID(), id, normalizeEmail(email), now)
     .run();
-
-  return {
-    id,
-    slug,
-    name: "Personal",
-    kind: "personal",
-    owner_email: normalizeEmail(email),
-    stripe_customer_id: null,
-    stripe_subscription_id: null,
-    subscription_status: "inactive",
-    members_can_provision: 1,
-    created_at: now,
-  };
 }
 
 async function canAccessInstance(
@@ -437,6 +418,24 @@ async function canDeleteInstance(
   return { instance, team };
 }
 
+async function transferServer(
+  db: cf.D1Database,
+  instance: InstanceDbRow,
+  email: string,
+  now: string,
+) {
+  await db.batch([
+    db
+      .prepare("UPDATE instances SET owner_email=?,updated_at=? WHERE id=?")
+      .bind(email, now, instance.id),
+    db
+      .prepare(
+        "UPDATE onboarding_sessions SET owner_email=?, access_token=?, updated_at=? WHERE handle=?",
+      )
+      .bind(email, randomHex(32), now, instance.handle),
+  ]);
+}
+
 export async function handleDashboardRequest(
   request: Request,
   deps: DashboardDeps,
@@ -445,10 +444,30 @@ export async function handleDashboardRequest(
   const { pathname } = url;
   const appHost = resolveAppHost(deps.baseDomain, deps.stage);
 
+  const forbidden = (error = "This action requires additional permissions.") =>
+    jsonWithCors(request, deps.baseDomain, { error }, 403);
+  const agentCredential = /^Bearer\s+ts_agent_/i.test(request.headers.get("authorization") ?? "");
+  const protectedRoute = /^\/api\/(dashboard$|teams(?:\/|$)|servers\/|billing\/|agent\/)/.test(
+    pathname,
+  );
+  if (agentCredential && !protectedRoute) return forbidden();
+  if (pathname === "/api/auth/workos/callback" && request.method === "GET")
+    return workOSCallback(request, deps);
+  if (pathname === "/api/auth/workos/start" && request.method === "POST") {
+    const result = await beginWorkOS(request, deps);
+    return jsonWithCors(
+      request,
+      deps.baseDomain,
+      result.body,
+      result.status,
+      result.cookie ? { "set-cookie": result.cookie } : undefined,
+    );
+  }
   // --- Passwordless Email Sign-In ---
   if (pathname === "/api/auth/me" && request.method === "GET") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
+    const account = await verifiedAccount(request, deps);
     return jsonWithCors(request, deps.baseDomain, {
+      workosConfigured: !!deps.workos,
       account: account ? { id: account.id, email: account.email } : null,
       emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
     });
@@ -524,28 +543,86 @@ export async function handleDashboardRequest(
     });
   }
 
+  if (!protectedRoute) return null;
+  const account = await verifiedAccount(request, deps);
+  if (!account || (agentCredential && !account.agent))
+    return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
+  if (account.agent && !agentRouteAllowed(request, account.agent.scopes)) return forbidden();
+  if (pathname.startsWith("/api/agent/approvals/")) {
+    const result = await handleAgentApproval(request, deps, account, (r) =>
+      handleDashboardRequest(r, deps),
+    );
+    return jsonWithCors(request, deps.baseDomain, result.body, result.status);
+  }
+  if (pathname === "/api/dashboard" && !account.agent && !account.workosOrgId)
+    await ensureDefaultTeam(deps.db, account.email);
+  const teams = await teamsFor(deps.db, account);
+  if (pathname === "/api/teams" && account.workosOrgId)
+    return forbidden("Use email sign-in to create another workspace.");
+  const slug = pathname.match(/^\/api\/teams\/([^/]+)/)?.[1];
+  if (slug) {
+    const team = teams.find((t) => t.slug === slug);
+    if (!team) return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
+    if (accessFor(team, account).locked)
+      return forbidden("Sign in with your workspace identity provider.");
+    if (pathname === "/api/teams/" + slug + "/credentials") {
+      if (request.method !== "GET" && request.headers.get("origin") !== "https://" + appHost)
+        return forbidden();
+      const result = await workspaceCredentials(request, deps, team, account);
+      return jsonWithCors(request, deps.baseDomain, result.body, result.status);
+    }
+    const keyMatch = /^\/api\/teams\/[^/]+\/keys(?:\/([^/]+))?$/.exec(pathname);
+    if (keyMatch) {
+      const result = await agentKeys(request, deps.db, team, account, keyMatch[1]);
+      return jsonWithCors(request, deps.baseDomain, result.body, result.status);
+    }
+    if (pathname === "/api/teams/" + slug + "/identity" && request.method === "POST") {
+      const result = await manageIdentity(request, deps, team, account);
+      return jsonWithCors(request, deps.baseDomain, result.body, result.status);
+    }
+  }
+  const accessToServer = (orgId: string, owner: string) => {
+    const team = teams.find((t) => t.id === orgId);
+    if (!team) return null;
+    const access = accessFor(team, account);
+    if (access.locked || (!access.canSeeAll && normalizeEmail(owner) !== account.email))
+      return null;
+    return { team, ...access };
+  };
   // --- Authenticated Dashboard, Teams, Servers, Metrics & Billing ---
   if (pathname === "/api/dashboard" && request.method === "GET") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
-    await ensureDefaultTeam(deps.db, account.email);
     const listSpritesWithTimeout = deps.sprites2ApiToken
       ? Promise.race([
           new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
           new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1200)),
         ])
       : Promise.resolve([]);
-    const [teams, liveSprites] = await Promise.all([
-      loadTeamsForEmail(deps.db, account.email),
-      listSpritesWithTimeout,
-    ]);
+    const liveSprites = await listSpritesWithTimeout;
     const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
 
     const hydratedTeams = await Promise.all(
       teams.map(async (team) => {
+        const access = accessFor(team, account);
+        const identity = identityInfo(team, deps, account);
+        if (access.locked)
+          return {
+            id: team.id,
+            slug: team.slug,
+            name: team.name,
+            ...access,
+            identity,
+            canProvision: false,
+            canInvite: false,
+            canSeeAll: false,
+            canDeleteOwn: false,
+            subscriptionStatus: "",
+            hasStripeCustomer: false,
+            hasStripeSubscription: false,
+            billableServers: 0,
+            monthlyUsd: 0,
+            servers: [],
+            members: [],
+          };
         const [instances, pendingForTeam, memberRows] = await Promise.all([
           deps.db
             .prepare(
@@ -567,10 +644,12 @@ export async function handleDashboardRequest(
             .all<MemberDbRow>(),
         ]);
 
-        const instList = instances.results ?? [];
+        const visible = (row: { owner_email: string }) =>
+          access.canSeeAll || normalizeEmail(row.owner_email) === account.email;
+        const instList = instances.results.filter(visible);
         const instanceHandles = new Set(instList.map((i) => i.handle));
         const teamPending = (pendingForTeam.results ?? []).filter(
-          (s) => !instanceHandles.has(s.handle),
+          (s) => visible(s) && !instanceHandles.has(s.handle),
         );
 
         const serverCountByEmail = new Map<string, number>();
@@ -587,6 +666,8 @@ export async function handleDashboardRequest(
             ? []
             : [
                 {
+                  provisionOverride: null,
+                  workosLinked: false,
                   id: `owner-${team.id}`,
                   email: normalizedOwner,
                   role: "owner" as const,
@@ -605,6 +686,8 @@ export async function handleDashboardRequest(
               const key = normalizeEmail(m.email);
               return {
                 id: m.id,
+                provisionOverride: m.provision_override == null ? null : !!m.provision_override,
+                workosLinked: !!m.workos_user_id,
                 email: key,
                 role: key === normalizedOwner ? ("owner" as const) : m.role,
                 serverCount: serverCountByEmail.get(key) ?? 0,
@@ -613,31 +696,31 @@ export async function handleDashboardRequest(
             }),
         ];
 
-        const callerRole =
-          normalizeEmail(account.email) === normalizedOwner
-            ? ("owner" as const)
-            : (members.find((m) => m.email === normalizeEmail(account.email))?.role ?? "member");
-        const membersCanProvision = Boolean(team.members_can_provision);
-        const canProvision =
-          callerRole === "owner" || callerRole === "admin" || membersCanProvision;
-
+        const callerRole = access.role;
         const billed =
-          team.stripe_subscription_id && team.subscription_status !== "canceled"
+          access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
             ? await billableServers(deps.db, team.slug)
             : undefined;
         return {
           id: team.id,
           slug: team.slug,
           name: team.name,
-          role: callerRole,
-          membersCanProvision,
-          canProvision,
+          ...access,
+          identity,
+          ...(account.agent
+            ? {
+                agentScopes: account.agent.scopes,
+                canProvision: account.agent.scopes.includes("provision"),
+                canInvite: account.agent.scopes.includes("members"),
+                canDeleteOwn: account.agent.scopes.includes("delete"),
+              }
+            : {}),
           subscriptionStatus: team.subscription_status,
           hasStripeCustomer: Boolean(team.stripe_customer_id),
           hasStripeSubscription: Boolean(team.stripe_subscription_id),
           billableServers: billed?.total ?? 0,
           monthlyUsd: billed?.monthlyUsd ?? 0,
-          members,
+          members: access.canSeeAll ? members : members.filter((m) => m.email === account.email),
           servers: [
             ...instList.map((inst) => {
               const live = liveSpriteMap.get(inst.sprite_name);
@@ -678,7 +761,7 @@ export async function handleDashboardRequest(
               baselineCheckpointId: sess.baseline_checkpoint_id,
               ...(sess.status === "deleting"
                 ? { deletionPending: true }
-                : callerRole !== "member" || sess.owner_email === account.email
+                : !account.agent && (callerRole !== "member" || sess.owner_email === account.email)
                   ? { onboardingId: sess.id, onboardingToken: sess.access_token }
                   : {}),
               createdAt: sess.created_at,
@@ -689,7 +772,7 @@ export async function handleDashboardRequest(
     );
 
     return jsonWithCors(request, deps.baseDomain, {
-      account: { id: account.id, email: account.email },
+      account: { id: account.id, email: account.email, workspaceScoped: !!account.workosOrgId },
       checkoutEnabled: checkoutEnabled(deps),
       emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
       spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
@@ -698,11 +781,6 @@ export async function handleDashboardRequest(
   }
 
   if (pathname === "/api/teams" && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const parsed = await parseJson(request, CreateTeamPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
@@ -773,19 +851,13 @@ export async function handleDashboardRequest(
 
   const teamDeleteMatch = /^\/api\/teams\/([^/]+)$/.exec(pathname);
   if (teamDeleteMatch && request.method === "DELETE") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const teamSlug = decodeURIComponent(teamDeleteMatch[1] ?? "");
-    const teams = await loadTeamsForEmail(deps.db, account.email);
     const team = teams.find((t) => t.slug === teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
     }
 
-    const callerRole = await resolveCallerRole(deps.db, team, account.email);
+    const callerRole = accessFor(team, account).role;
     if (callerRole !== "owner") {
       return jsonWithCors(
         request,
@@ -880,19 +952,13 @@ export async function handleDashboardRequest(
   // --- Team settings & member management ---
   const teamSettingsMatch = /^\/api\/teams\/([^/]+)\/settings$/.exec(pathname);
   if (teamSettingsMatch && request.method === "PATCH") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const teamSlug = decodeURIComponent(teamSettingsMatch[1] ?? "");
-    const teams = await loadTeamsForEmail(deps.db, account.email);
     const team = teams.find((t) => t.slug === teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
     }
 
-    const role = await resolveCallerRole(deps.db, team, account.email);
+    const role = accessFor(team, account).role;
     if (role !== "owner" && role !== "admin") {
       return jsonWithCors(
         request,
@@ -914,41 +980,61 @@ export async function handleDashboardRequest(
         400,
       );
     }
-    const nextMembersCanProvision =
-      parsed.data.membersCanProvision !== undefined
-        ? parsed.data.membersCanProvision
-        : Boolean(team.members_can_provision);
-
+    const patch = parsed.data;
+    if ((role !== "owner" || account.agent) && Object.keys(patch).some((key) => key !== "name")) {
+      return forbidden("Only the workspace owner can change permissions and sign-in.");
+    }
+    const identity = identityInfo(team, deps, account);
+    if (
+      patch.loginPolicy &&
+      patch.loginPolicy !== "optional" &&
+      (!identity.configured ||
+        !identity.verified ||
+        (patch.loginPolicy === "sso" && (!identity.enterpriseEnabled || !identity.ssoVerified)))
+    ) {
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "Test the selected sign-in method as the owner before requiring it." },
+        409,
+      );
+    }
+    const flag = (value: boolean | undefined) => (value == null ? null : Number(value));
     await deps.db
-      .prepare(
-        "UPDATE organizations SET name = ?, members_can_provision = ?, updated_at = ? WHERE id = ?",
+      .prepare(`UPDATE organizations SET name=coalesce(?,name),
+      members_can_provision=coalesce(?,members_can_provision), members_see_all=coalesce(?,members_see_all),
+      members_can_delete=coalesce(?,members_can_delete),admins_can_invite=coalesce(?,admins_can_invite),
+      login_policy=coalesce(?,login_policy),login_scope=coalesce(?,login_scope),login_hours=coalesce(?,login_hours),updated_at=? WHERE id=?`)
+      .bind(
+        patch.name === undefined ? null : nextName,
+        flag(patch.membersCanProvision),
+        flag(patch.membersSeeAll),
+        flag(patch.membersCanDelete),
+        flag(patch.adminsCanInvite),
+        patch.loginPolicy ?? null,
+        patch.loginScope ?? null,
+        patch.loginHours ?? null,
+        new Date().toISOString(),
+        team.id,
       )
-      .bind(nextName, nextMembersCanProvision ? 1 : 0, new Date().toISOString(), team.id)
       .run();
-
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
       name: nextName,
-      membersCanProvision: nextMembersCanProvision,
+      membersCanProvision: patch.membersCanProvision ?? !!team.members_can_provision,
     });
   }
 
   const teamMembersMatch = /^\/api\/teams\/([^/]+)\/members$/.exec(pathname);
   if (teamMembersMatch && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const teamSlug = decodeURIComponent(teamMembersMatch[1] ?? "");
-    const teams = await loadTeamsForEmail(deps.db, account.email);
     const team = teams.find((t) => t.slug === teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
     }
 
-    const callerRole = await resolveCallerRole(deps.db, team, account.email);
-    if (callerRole !== "owner" && callerRole !== "admin") {
+    const callerRole = accessFor(team, account).role;
+    if (!accessFor(team, account).canInvite) {
       return jsonWithCors(
         request,
         deps.baseDomain,
@@ -966,29 +1052,29 @@ export async function handleDashboardRequest(
     }
 
     const nextRole = parsed.data.role ?? "member";
+    if (nextRole === "admin" && (account.agent || callerRole !== "owner"))
+      return forbidden("Only the owner can add admins.");
+    if (await hasTeamMember(deps.db, team, email))
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "This person is already a member." },
+        409,
+      );
     const now = new Date().toISOString();
     await ensureAccountForEmail(deps.db, email);
-
-    const existing = await deps.db
-      .prepare("SELECT * FROM members WHERE org_id = ? AND lower(email) = ? LIMIT 1")
-      .bind(team.id, email)
-      .first<MemberDbRow>();
-
-    let memberId = existing?.id ?? crypto.randomUUID();
-    if (existing) {
-      if (existing.role !== "owner") {
-        await deps.db
-          .prepare("UPDATE members SET role = ? WHERE id = ?")
-          .bind(nextRole, existing.id)
-          .run();
-      }
-    } else {
-      await deps.db
-        .prepare("INSERT INTO members (id, org_id, email, role, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(memberId, team.id, email, nextRole, now)
-        .run();
-    }
-
+    const memberId = crypto.randomUUID();
+    const added = await deps.db
+      .prepare("INSERT OR IGNORE INTO members (id,org_id,email,role,created_at) VALUES (?,?,?,?,?)")
+      .bind(memberId, team.id, email, nextRole, now)
+      .run();
+    if (!added.meta.changes)
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        { error: "This person is already a member." },
+        409,
+      );
     const membersCanProvision = Boolean(team.members_can_provision);
     const shareText = buildTeamInviteMessage({
       teamName: team.name,
@@ -1027,9 +1113,9 @@ export async function handleDashboardRequest(
         member: {
           id: memberId,
           email,
-          role: existing?.role === "owner" ? "owner" : nextRole,
+          role: nextRole,
           serverCount: 0,
-          createdAt: existing?.created_at ?? now,
+          createdAt: now,
         },
         emailed,
         ...(messageId ? { messageId } : {}),
@@ -1042,21 +1128,15 @@ export async function handleDashboardRequest(
 
   const teamMemberItemMatch = /^\/api\/teams\/([^/]+)\/members\/([^/]+)$/.exec(pathname);
   if (teamMemberItemMatch && (request.method === "PATCH" || request.method === "DELETE")) {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const teamSlug = decodeURIComponent(teamMemberItemMatch[1] ?? "");
     const memberId = decodeURIComponent(teamMemberItemMatch[2] ?? "");
-    const teams = await loadTeamsForEmail(deps.db, account.email);
     const team = teams.find((t) => t.slug === teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
     }
 
-    const callerRole = await resolveCallerRole(deps.db, team, account.email);
-    if (callerRole !== "owner" && callerRole !== "admin") {
+    const callerRole = accessFor(team, account).role;
+    if (!accessFor(team, account).canInvite) {
       return jsonWithCors(
         request,
         deps.baseDomain,
@@ -1084,7 +1164,27 @@ export async function handleDashboardRequest(
       );
     }
 
+    if (
+      (account.agent || callerRole !== "owner") &&
+      (request.method !== "DELETE" || target.role !== "member")
+    )
+      return forbidden("Only the owner can change roles and individual permissions.");
     if (request.method === "DELETE") {
+      const assigned = await deps.db
+        .prepare(`SELECT 1 FROM instances WHERE org_id=? AND lower(owner_email)=? AND status!='deleted'
+          UNION ALL SELECT 1 FROM onboarding_sessions WHERE org_slug=? AND lower(owner_email)=? AND status!='ready' LIMIT 1`)
+        .bind(team.id, normalizeEmail(target.email), team.slug, normalizeEmail(target.email))
+        .first();
+      if (assigned)
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          {
+            error:
+              "Reassign or remove this person’s servers and finish any pending checkout first.",
+          },
+          409,
+        );
       await deps.db.prepare("DELETE FROM members WHERE id = ?").bind(target.id).run();
       return jsonWithCors(request, deps.baseDomain, {
         ok: true,
@@ -1095,34 +1195,37 @@ export async function handleDashboardRequest(
 
     const parsed = await parseJson(request, UpdateTeamMemberPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
+    const role = parsed.data.role ?? target.role;
+    const override = parsed.data.provisionOverride;
+    const nextValue =
+      role !== "member" || override === null
+        ? null
+        : override === undefined
+          ? target.provision_override
+          : Number(override);
     await deps.db
-      .prepare("UPDATE members SET role = ? WHERE id = ?")
-      .bind(parsed.data.role, target.id)
+      .prepare("UPDATE members SET role=?,provision_override=? WHERE id=? AND org_id=?")
+      .bind(role, nextValue, target.id, team.id)
       .run();
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
       memberId: target.id,
-      role: parsed.data.role,
+      role,
+      provisionOverride: nextValue == null ? null : !!nextValue,
     });
   }
 
   const teamServerMatch = /^\/api\/teams\/([^/]+)\/servers$/.exec(pathname);
   if (teamServerMatch && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const teamSlug = decodeURIComponent(teamServerMatch[1] ?? "");
-    const teams = await loadTeamsForEmail(deps.db, account.email);
     const team = teams.find((t) => t.slug === teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);
     }
 
-    const callerRole = await resolveCallerRole(deps.db, team, account.email);
+    const callerRole = accessFor(team, account).role;
     const isTeamAdmin = callerRole === "owner" || callerRole === "admin";
-    if (!isTeamAdmin && !team.members_can_provision) {
+    if (!accessFor(team, account).canProvision) {
       return jsonWithCors(
         request,
         deps.baseDomain,
@@ -1228,6 +1331,12 @@ export async function handleDashboardRequest(
         );
       }
 
+      if (
+        (!accessFor(team, account).canInvite ||
+          (account.agent && !account.agent.scopes.includes("members"))) &&
+        !(await hasTeamMember(deps.db, team, targetOwnerEmail))
+      )
+        return forbidden("You may assign servers to existing members only.");
       validatedItems.push({
         handle: check.handle,
         displayName: item.displayName?.trim() || check.handle,
@@ -1293,6 +1402,17 @@ export async function handleDashboardRequest(
         { error: "Invite codes cover the Agent size." },
         400,
       );
+    }
+    if (account.agent && !isComped) {
+      const result = await createAgentApproval(
+        deps,
+        account,
+        team,
+        tier,
+        validatedItems,
+        parsed.data.sendInvite,
+      );
+      return jsonWithCors(request, deps.baseDomain, result.body, result.status);
     }
     if (!isComped && !team.stripe_subscription_id) {
       if (callerRole !== "owner") {
@@ -1531,6 +1651,22 @@ export async function handleDashboardRequest(
     }
 
     const teammateShares = createdSessions.filter((s) => s.shareText);
+    if (account.agent)
+      return jsonWithCors(
+        request,
+        deps.baseDomain,
+        {
+          mode: "comp",
+          count: createdSessions.length,
+          inviteEmailQueued: Boolean(teammateShares.length > 0 && emailReady),
+          servers: createdSessions.map(({ handle, ownerEmail }) => ({
+            handle,
+            ownerEmail,
+            publicUrl: "https://" + handle + "." + deps.baseDomain,
+          })),
+        },
+        201,
+      );
     const combinedShareText =
       teammateShares.length === 1
         ? teammateShares[0]!.shareText
@@ -1559,17 +1695,14 @@ export async function handleDashboardRequest(
 
   const serverActionMatch = /^\/api\/servers\/([a-z0-9-]+)\/actions$/.exec(pathname);
   if (serverActionMatch && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const handle = serverActionMatch[1]!;
     const instance = await canAccessInstance(deps.db, account.email, handle);
     if (!instance) {
       return jsonWithCors(request, deps.baseDomain, { error: "Server not found." }, 404);
     }
 
+    const access = accessToServer(instance.org_id, instance.owner_email);
+    if (!access) return forbidden();
     const billing = await deps.db
       .prepare(`SELECT stripe_subscription_id, subscription_status FROM organizations
         WHERE id = ? AND NOT EXISTS (
@@ -1591,6 +1724,12 @@ export async function handleDashboardRequest(
     const parsed = await parseJson(request, ServerActionPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
+    if (
+      account.agent &&
+      !["start", "suspend", "restart", "update", "metrics", "health"].includes(parsed.data.action)
+    )
+      return forbidden();
+    if (parsed.data.action === "invite" && !access.canInvite) return forbidden();
     const startedAt = Date.now();
     const getSprites = () =>
       instance.provider === "fly-sprite" && deps.flyApiToken
@@ -1784,27 +1923,8 @@ export async function handleDashboardRequest(
           rawRecipient &&
           recipientEmail !== instance.owner_email
         ) {
-          const teamForServer = await deps.db
-            .prepare(
-              `SELECT id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, members_can_provision, created_at
-               FROM organizations WHERE id = ?`,
-            )
-            .bind(instance.org_id)
-            .first<TeamRow>();
-          const callerRole = teamForServer
-            ? await resolveCallerRole(deps.db, teamForServer, account.email)
-            : "member";
-          if (
-            callerRole === "owner" ||
-            callerRole === "admin" ||
-            normalizeEmail(instance.owner_email) === account.email
-          ) {
-            await deps.db
-              .prepare("UPDATE instances SET owner_email = ?, updated_at = ? WHERE id = ?")
-              .bind(recipientEmail, nowIso, instance.id)
-              .run();
-            transferred = true;
-          }
+          await transferServer(deps.db, instance, recipientEmail, nowIso);
+          transferred = true;
         }
 
         const teamRow = await deps.db
@@ -1890,7 +2010,8 @@ export async function handleDashboardRequest(
       }
       const sprites = getSprites();
       await sprites.restoreCheckpoint(instance.sprite_name, instance.last_checkpoint_id);
-      await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
+      if (!(await syncPrivateServer(deps, instance.handle, instance.sprite_name, true)))
+        await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
       return jsonWithCors(request, deps.baseDomain, {
         ok: true,
         message: `Rewound disk to ${instance.last_checkpoint_id} in ${Date.now() - startedAt} ms.`,
@@ -1908,11 +2029,6 @@ export async function handleDashboardRequest(
 
   const serverItemMatch = /^\/api\/servers\/([a-z0-9-]+)$/.exec(pathname);
   if (serverItemMatch && request.method === "PATCH") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const handle = serverItemMatch[1]!;
     const target = await canDeleteInstance(deps.db, account.email, handle);
     if (!target) {
@@ -1924,6 +2040,8 @@ export async function handleDashboardRequest(
       );
     }
 
+    const access = accessToServer(target.team.id, target.instance.owner_email);
+    if (!access || access.role === "member") return forbidden("Only admins can reassign servers.");
     const parsed = await parseJson(request, UpdateServerPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
@@ -1933,6 +2051,8 @@ export async function handleDashboardRequest(
     }
 
     const now = new Date().toISOString();
+    if (!access.canInvite && !(await hasTeamMember(deps.db, access.team, nextOwner)))
+      return forbidden("Only existing members can be assigned.");
     await ensureAccountForEmail(deps.db, nextOwner);
     await deps.db
       .prepare(
@@ -1940,10 +2060,7 @@ export async function handleDashboardRequest(
       )
       .bind(crypto.randomUUID(), target.team.id, nextOwner, now)
       .run();
-    await deps.db
-      .prepare("UPDATE instances SET owner_email = ?, updated_at = ? WHERE id = ?")
-      .bind(nextOwner, now, target.instance.id)
-      .run();
+    await transferServer(deps.db, target.instance, nextOwner, now);
 
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
@@ -1954,11 +2071,6 @@ export async function handleDashboardRequest(
 
   const serverDeleteMatch = /^\/api\/servers\/([a-z0-9-]+)$/.exec(pathname);
   if (serverDeleteMatch && request.method === "DELETE") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
-
     const handle = serverDeleteMatch[1]!;
     const target = await canDeleteInstance(deps.db, account.email, handle, true);
     // Provisioning can fail after a charge but before an instance exists.
@@ -1985,6 +2097,9 @@ export async function handleDashboardRequest(
       );
     }
 
+    const access = accessToServer(team.id, target?.instance.owner_email ?? account.email);
+    if (!access || !access.canDeleteOwn)
+      return forbidden("Your workspace doesn’t allow you to delete this server.");
     const unlock = await acquireBillingLock(deps.db, team);
     if (!unlock) return billingBusy(request, deps);
     try {
@@ -2147,10 +2262,6 @@ export async function handleDashboardRequest(
   }
 
   if (pathname === "/api/billing/checkout-complete" && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
     if (!deps.stripeApiKey) {
       return jsonWithCors(
         request,
@@ -2164,7 +2275,12 @@ export async function handleDashboardRequest(
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
     try {
-      const result = await fulfillCheckout(deps, parsed.data.sessionId, account.email);
+      const result = await fulfillCheckout(
+        deps,
+        parsed.data.sessionId,
+        account.email,
+        account.workosOrgId,
+      );
       if (!result)
         return jsonWithCors(
           request,
@@ -2187,10 +2303,6 @@ export async function handleDashboardRequest(
   }
 
   if (pathname === "/api/billing/portal" && request.method === "POST") {
-    const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
-    if (!account) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
-    }
     if (!deps.stripeApiKey) {
       return jsonWithCors(
         request,
@@ -2203,7 +2315,6 @@ export async function handleDashboardRequest(
     const parsed = await parseJson(request, BillingPortalPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
 
-    const teams = await loadTeamsForEmail(deps.db, account.email);
     const team = teams.find((t) => t.slug === parsed.data.teamSlug);
     if (!team) {
       return jsonWithCors(request, deps.baseDomain, { error: "Team not found." }, 404);

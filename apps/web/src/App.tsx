@@ -18,6 +18,7 @@ import {
   prefetchDashboard,
   readCachedAccount,
 } from "./api.ts";
+import { rememberApproval, requestedApproval } from "./components/AgentApproval.tsx";
 import { Canopy } from "./components/Canopy.tsx";
 import { DashboardPage } from "./components/DashboardPage.tsx";
 import {
@@ -79,6 +80,7 @@ export function App() {
   );
   const [route, setRoute] = useState<AppRoute>(() => readAppRoute());
   const [account, setAccount] = useState<AccountInfo | null>(() => readCachedAccount());
+  const [workosConfigured, setWorkosConfigured] = useState(false);
   const [emailDeliveryConfigured, setEmailDeliveryConfigured] = useState(false);
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
@@ -113,6 +115,10 @@ export function App() {
   const themeButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    rememberApproval(route.kind === "login" ? route.nextPath : undefined);
+  }, [route]);
+
+  useEffect(() => {
     function onPopState() {
       setRoute(readAppRoute());
     }
@@ -127,6 +133,7 @@ export function App() {
         if (active) {
           setAccount(res.account);
           setEmailDeliveryConfigured(res.emailDeliveryConfigured);
+          setWorkosConfigured(Boolean(res.workosConfigured));
           if (res.account) {
             prefetchDashboard();
           }
@@ -236,15 +243,23 @@ export function App() {
 
   const requireDashboardLogin = useCallback(() => {
     const params = new URLSearchParams(window.location.search);
+    const approvalId = requestedApproval(params);
     const target = params.get("connect");
     const sessionId = params.get("session_id");
     const nextPath =
       params.get("checkout") === "success" && sessionId
         ? `/dashboard?checkout=success&session_id=${encodeURIComponent(sessionId)}`
-        : target
-          ? `/dashboard?connect=${encodeURIComponent(target)}`
-          : undefined;
+        : approvalId
+          ? `/dashboard?approval=${approvalId}`
+          : target
+            ? `/dashboard?connect=${encodeURIComponent(target)}`
+            : undefined;
     goLogin({ email: params.get("email") ?? undefined, nextPath });
+    if (["failed", "required"].includes(params.get("workos") ?? "")) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("workos", "failed");
+      window.history.replaceState({}, "", url);
+    }
   }, [goLogin]);
 
   useEffect(() => {
@@ -429,6 +444,7 @@ export function App() {
           />
         ) : route.kind === "login" ? (
           <LoginPage
+            workosConfigured={workosConfigured}
             emailDeliveryConfigured={emailDeliveryConfigured}
             initialEmail={route.initialEmail}
             onAuthenticated={(signedIn) => {

@@ -10,7 +10,7 @@ Small code changes are a good fit. For large builds, full development environmen
 
 ## Why it's open source
 
-Every line of our edge proxy, provisioning script, and control plane is open so users and teams can audit that turbostart never reads, logs, or harvests prompts, code, or provider credentials.
+The edge proxy, provisioning scripts and control plane are open for review. Operational analytics exclude prompts, code and credentials. If you enable shared provider keys, the control plane decrypts them to deliver them to your private servers.
 
 ## Stack
 
@@ -53,6 +53,29 @@ To pair another device, open **Add environment** on that device and scan the QR 
 For live billing use an account-scoped restricted key with Write access for Products, Prices, Checkout Sessions, Subscriptions, Customer Portal and Webhook Endpoints. Alchemy creates personal and business products and recurring prices for each size, a billing portal configuration and a signed webhook at `/api/webhooks/stripe`. It passes the signing secret directly to the worker. Allow Stripe to reach that path on the API host if Canary is behind Cloudflare Access. The redirect and webhook both verify the Stripe order before starting a server, so closing the checkout tab cannot interrupt fulfillment.
 
 Use `bun run turbostart funnel --stage prod` for the last seven UTC calendar days. Homepage loads, demo clicks, signup opens and code requests count once per page load. Checkout, payment, first ready server and first successful T3 Code WebSocket connection count once per order created in the period. The report excludes prompts, user code and credentials.
+
+## Teams and automation
+
+Open **Dashboard → Team & settings** to assign servers, grant roles or change member permissions. Existing workspaces keep their previous sharing and deletion defaults. On new workspaces members start with access to their own servers. Owners can override server creation per member.
+
+**Workspace → Shared API keys** distributes environment variables such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or a custom `*_API_KEY` to existing and future private T3 Code servers. This is optional. Providers with their own login flows can ignore these variables. Saving or removing a key can wake machines and restart T3 Code. Retry any pending servers in the same panel.
+
+Workspace keys use AES-GCM in D1 with a separate random Worker secret per stage. Preserve the Alchemy state and its `WorkspaceEncryptionKey`. Servers receive the values in a mode-0600 file outside the project. Anyone who can run commands there can use or copy them. Set provider spending limits and revoke replaced keys at the provider, since active sessions or disk snapshots can retain copies. Review paired devices in T3 Code when someone leaves.
+
+**Agent keys** gives the [CLI](docs/cli.md) and [stdio MCP server](docs/mcp.md) scoped workspace access. [Paid agent requests](docs/agent-payments.md) need a signed-in owner to approve the subscription or continue to Stripe Checkout. Agent keys cannot read provider secrets or create pairing links.
+
+### Optional WorkOS sign-in
+
+Set the matching WorkOS client ID and API key in the deploy environment. Register each callback with its own [WorkOS environment](https://dashboard.workos.com/).
+
+| Environment | Variables                                            | Redirect URI                                                 |
+| ----------- | ---------------------------------------------------- | ------------------------------------------------------------ |
+| Canary      | `WORKOS_STAGING_CLIENT_ID`, `WORKOS_STAGING_API_KEY` | `https://api.canary.turbostart.dev/api/auth/workos/callback` |
+| Production  | `WORKOS_PROD_CLIENT_ID`, `WORKOS_PROD_API_KEY`       | `https://api.turbostart.dev/api/auth/workos/callback`        |
+
+An owner connects the [WorkOS organization](https://workos.com/docs/authkit/users-organizations) from **Single sign-on** and tests a login before requiring it. For enterprise SSO, first enable the TurboStart organization ID in `WORKOS_ENTERPRISE_ORGS` for production. Owners use the [Admin Portal](https://workos.com/docs/admin-portal) to verify a domain and configure SSO. Testing WorkOS with an email code only enables the WorkOS requirement. Requiring company SSO needs a successful owner SSO login.
+
+Invited teammates sign in with email once to link their identity. A WorkOS session covers one workspace. Owners retain email recovery. These requirements apply to dashboard access and setup links. Existing paired devices and agent keys have independent sessions.
 
 ## Self-service recovery & maintenance
 

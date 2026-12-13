@@ -267,13 +267,14 @@ export async function fulfillCheckout(
   deps: DashboardDeps,
   sessionId: string,
   callerEmail?: string,
+  workosOrgId?: string,
 ) {
   const { db, stripeApiKey } = deps;
   const order = await db
     .prepare(`SELECT c.id AS checkout_id, c.paid_at, o.id, o.kind, o.slug, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
     FROM subscription_checkouts c JOIN organizations o ON o.id = c.org_id
-    WHERE c.stripe_session_id = ? AND c.expired_at IS NULL`)
-    .bind(sessionId)
+    WHERE c.stripe_session_id = ? AND c.expired_at IS NULL AND (? IS NULL OR o.workos_org_id=?)`)
+    .bind(sessionId, workosOrgId ?? null, workosOrgId ?? null)
     .first<
       CheckoutTeam & {
         checkout_id: string;

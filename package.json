@@ -23,6 +23,8 @@
     "format:check": "oxfmt --check .",
     "lint": "oxlint .",
     "test": "turbo run test",
+    "turboctl": "bun packages/client/src/cli.ts",
+    "mcp": "bun packages/mcp/src/index.ts",
     "turbostart": "bun packages/provisioner/src/cli.ts",
     "typecheck": "turbo run typecheck && tsc -p tsconfig.json"
   },

@@ -31,7 +31,9 @@ export function resolveCfEnv(stage = "prod"): CfEnv {
   const apiBaseUrl =
     stage === "prod"
       ? `https://api.${baseDomain}`
-      : `https://turbostart-router-${stage}.clutchd-llc-da9.workers.dev`;
+      : stage === "staging" || stage === "canary"
+        ? `https://api.canary.${baseDomain}`
+        : `https://turbostart-router-${stage}.clutchd-llc-da9.workers.dev`;
   return { accountId, apiToken, stage, baseDomain, apiBaseUrl };
 }
 
@@ -463,6 +465,13 @@ export async function runSignupBenchmark(input: {
   readonly keep?: boolean;
 }) {
   const env = resolveCfEnv(input.stage);
+  const headers = new Headers({ "content-type": "application/json" });
+  if (input.stage === "staging" || input.stage === "canary") {
+    const jwt = process.env.TURBOSTART_CF_ACCESS_TOKEN?.trim();
+    if (!jwt || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(jwt))
+      throw new Error("Set TURBOSTART_CF_ACCESS_TOKEN for the Canary API.");
+    headers.set("cookie", "CF_Authorization=" + jwt);
+  }
   const suffix = Math.random().toString(36).slice(2, 7);
   const handle = `bench${suffix}`;
   const code = `BENCH-${suffix.toUpperCase()}`;
@@ -482,7 +491,8 @@ export async function runSignupBenchmark(input: {
   try {
     const signupRes = await fetch(`${env.apiBaseUrl}/api/public/signup`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
+      redirect: "error",
       body: JSON.stringify({
         handle,
         email: `bench-${suffix}@turbostart.dev`,
@@ -518,6 +528,7 @@ export async function runSignupBenchmark(input: {
     while (Date.now() - t0 < 60_000) {
       const pollRes = await fetch(
         `${env.apiBaseUrl}/api/public/onboarding/${encodeURIComponent(signupJson.onboardingId)}?token=${encodeURIComponent(signupJson.accessToken)}`,
+        { headers, redirect: "error" },
       );
       const pollJson = (await pollRes.json()) as { readonly session?: typeof readySession };
       const s = pollJson.session;

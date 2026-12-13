@@ -36,6 +36,7 @@ import {
   buildBootstrapWrapper,
   shellQuote,
 } from "./blueprint.ts";
+import { syncPrivateServer } from "./credentials.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import {
   DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
@@ -79,6 +80,7 @@ export interface OnboardingSessionRow {
 }
 
 export interface OnboardingDeps {
+  readonly credentialsKey?: string;
   readonly kv: cf.KVNamespace;
   readonly db: cf.D1Database;
   readonly baseDomain: string;
@@ -494,6 +496,7 @@ async function persistReadyInstance(
           (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
          ON CONFLICT(handle) DO UPDATE SET
+          credentials_version=CASE WHEN instances.sprite_name=excluded.sprite_name THEN instances.credentials_version ELSE 0 END,
           provider = excluded.provider,
           machine_tier = excluded.machine_tier,
           sprite_name = excluded.sprite_name,
@@ -696,6 +699,7 @@ export async function runFullProvisioning(
         ]);
       }
 
+      await syncPrivateServer(deps, initial.handle, forked.name).catch(() => undefined);
       return readySession;
     }
 
@@ -734,6 +738,7 @@ export async function runFullProvisioning(
           pairing,
         });
 
+        await syncPrivateServer(deps, initial.handle, warm.sprite_name).catch(() => undefined);
         // Replenish the standby pool in the tail of the same waitUntil after the user is ready.
         if (deps.flyApiToken) {
           await replenishWarmPoolIfNeeded({
@@ -868,7 +873,7 @@ export async function runFullProvisioning(
       mintPairingOnSprite(sprites, sprite.name, publicUrl),
     ]);
 
-    return persistReadyInstance(deps, initial, {
+    const readySession = await persistReadyInstance(deps, initial, {
       spriteName: sprite.name,
       spriteUrl: sprite.url,
       publicUrl,
@@ -876,6 +881,8 @@ export async function runFullProvisioning(
       t3Version,
       pairing,
     });
+    await syncPrivateServer(deps, initial.handle, sprite.name).catch(() => undefined);
+    return readySession;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     return markFailed(deps.db, sessionId, detail);
@@ -1018,7 +1025,8 @@ export async function runOnboardingAction(
     throw new Error("No baseline snapshot recorded for this server yet.");
   }
   await sprites.restoreCheckpoint(spriteName, checkpointId);
-  await sprites.restartService(spriteName, T3_SERVICE_NAME);
+  if (!(await syncPrivateServer(deps, session.handle, spriteName, true)))
+    await sprites.restartService(spriteName, T3_SERVICE_NAME);
   return {
     ok: true,
     message: `Rewound disk to ${checkpointId} in ${Date.now() - startedAt} ms.`,

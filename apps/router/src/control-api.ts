@@ -18,13 +18,14 @@ import {
   validateManagedHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
-import { normalizeEmail, resolveAppHost, resolveAuthenticatedAccount } from "./auth.ts";
+import { normalizeEmail, resolveAppHost } from "./auth.ts";
 import {
   checkoutEnabled,
   fulfillCheckout,
   releaseExpiredCheckout,
   startCheckout,
 } from "./checkout.ts";
+import { syncPrivateServer } from "./credentials.ts";
 import {
   type DashboardDeps,
   corsHeadersForRequest,
@@ -40,9 +41,13 @@ import {
 } from "./onboarding.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
+import { authorizeSetup } from "./team-access.ts";
 import { TARGET_WARM_POOL_SIZE, type WarmSpriteRow, createWarmStandbySprite } from "./warm-pool.ts";
+import { verifiedAccount } from "./workos.ts";
 
 export interface ControlPlaneDeps {
+  readonly credentialsKey?: string;
+  readonly workos?: DashboardDeps["workos"];
   readonly kv: cf.KVNamespace;
   readonly db: cf.D1Database;
   readonly adminToken: string;
@@ -388,6 +393,7 @@ export const handleControlRequest = async (
     method === "OPTIONS" &&
     (pathname.startsWith("/api/public/") ||
       pathname.startsWith("/api/auth/") ||
+      pathname.startsWith("/api/agent/") ||
       pathname === "/api/dashboard" ||
       pathname.startsWith("/api/teams") ||
       pathname.startsWith("/api/servers/") ||
@@ -468,8 +474,7 @@ export const handleControlRequest = async (
       .first<{ status: string; owner_email: string | null }>();
     const canResume =
       reservation?.status === "awaiting_payment" &&
-      reservation.owner_email ===
-        (await resolveAuthenticatedAccount(request, deps.db, deps.stage))?.email;
+      reservation.owner_email === (await verifiedAccount(request, billingDeps))?.email;
     if (existingRoute || existingInstance || (reservation && !canResume)) {
       return json(
         {
@@ -501,7 +506,9 @@ export const handleControlRequest = async (
 
     // Security: never let an unauthenticated signup attach to an email that already
     // owns an account or server. Existing accounts must sign in first to add servers.
-    const authedAccount = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
+    const authedAccount = await verifiedAccount(request, billingDeps);
+    if (authedAccount?.workosOrgId || authedAccount?.agent)
+      return json({ error: "Create a server from your workspace dashboard." }, 403, true);
     if (!authedAccount || authedAccount.email !== email) {
       const [existingAccount, existingOrg, existingOwnedInstance] = await Promise.all([
         deps.db.prepare("SELECT id FROM accounts WHERE lower(email) = ?").bind(email).first(),
@@ -639,16 +646,7 @@ export const handleControlRequest = async (
 
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(onboardingId)}&token=${encodeURIComponent(accessToken)}`;
       if (deps.scheduleBackground && (deps.sprites2ApiToken || deps.flyApiToken)) {
-        deps.scheduleBackground(
-          runFullProvisioning(onboardingId, {
-            kv: deps.kv,
-            db: deps.db,
-            baseDomain: deps.baseDomain,
-            flyApiToken: deps.flyApiToken,
-            sprites2ApiToken: deps.sprites2ApiToken,
-            flyOrg: deps.flyOrg ?? "turbostart",
-          }),
-        );
+        deps.scheduleBackground(runFullProvisioning(onboardingId, billingDeps));
       }
       // Never mint a dashboard session cookie without verified email ownership.
       // The onboarding token grants scoped access to this single new server setup only.
@@ -699,6 +697,15 @@ export const handleControlRequest = async (
       return json({ error: "Onboarding session not found." }, 404, true);
     }
 
+    if (
+      !(await authorizeSetup(billingDeps, () => verifiedAccount(request, billingDeps), session))
+    ) {
+      return json(
+        { error: "Sign in to this workspace from the dashboard to continue." },
+        403,
+        true,
+      );
+    }
     if (session.status === "awaiting_payment") {
       return json({ error: "Finish checkout to open this workspace." }, 402, true);
     }
@@ -746,6 +753,15 @@ export const handleControlRequest = async (
       return json({ error: "Onboarding session not found." }, 404, true);
     }
 
+    if (
+      !(await authorizeSetup(billingDeps, () => verifiedAccount(request, billingDeps), session))
+    ) {
+      return json(
+        { error: "Sign in to this workspace from the dashboard to continue." },
+        403,
+        true,
+      );
+    }
     if (session.status !== (parsed.value.action === "retry" ? "failed" : "ready")) {
       return json({ error: "This action is unavailable during setup." }, 409, true);
     }
@@ -1310,6 +1326,7 @@ export const handleControlRequest = async (
           (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'fly-sprite', ?, ?, ?, ?, 'running', ?, ?, ?, ?)
          ON CONFLICT(handle) DO UPDATE SET
+          credentials_version=CASE WHEN instances.sprite_name=excluded.sprite_name THEN instances.credentials_version ELSE 0 END,
           display_name = excluded.display_name,
           machine_tier = excluded.machine_tier,
           sprite_name = excluded.sprite_name,
@@ -1345,6 +1362,7 @@ export const handleControlRequest = async (
       updatedAt: now,
     };
     await deps.kv.put(routeKeyForHandle(handleCheck.handle), JSON.stringify(routeRecord));
+    await syncPrivateServer(billingDeps, handleCheck.handle, spriteName).catch(() => undefined);
 
     const instance = await deps.db
       .prepare("SELECT * FROM instances WHERE handle = ?")

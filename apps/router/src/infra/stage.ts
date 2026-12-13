@@ -28,7 +28,7 @@ export const StageSettings = Effect.gen(function* () {
   const apiDomain = production
     ? `api.${baseDomain}`
     : staging
-      ? `api-canary.${baseDomain}`
+      ? `api.canary.${baseDomain}`
       : undefined;
 
   return {
@@ -41,6 +41,7 @@ export const StageSettings = Effect.gen(function* () {
     workerName,
     webDomain,
     apiDomain,
+    legacyApiDomain: staging ? `api-canary.${baseDomain}` : undefined,
     apiHost: apiDomain ?? `api-${safeStage}.${baseDomain}`,
     wildcardHost: `*.${baseDomain}`,
     wildcardPattern: `*.${baseDomain}/*`,
