@@ -3,6 +3,8 @@ import {
   canOrgProvisionAnotherInstance,
   normalizeHandle,
   spriteNameForHandle,
+  slugFromLabel,
+  teamSlugError,
   validateHandle,
   validateManagedHandle,
 } from "./index.ts";
@@ -10,7 +12,26 @@ import {
 describe("handles", () => {
   test("normalizes display handles and blocks reserved subdomains", () => {
     expect(normalizeHandle("  Jake_Ops!  ")).toBe("jake-ops");
-    expect(validateHandle("jake-ops")).toEqual({ ok: true, handle: "jake-ops" });
+    expect(validateHandle("jakeops2")).toEqual({ ok: true, handle: "jakeops2" });
+    expect(validateManagedHandle("jake-ops", { existing: true }).ok).toBe(true);
+    expect(slugFromLabel("Jake_Ops / 2")).toBe("jakeops2");
+    expect(teamSlugError("dev23")).toBeNull();
+    expect(teamSlugError("loro")).toContain("reserved");
+    for (const name of [
+      "Mixed",
+      "a/b",
+      "jake-ops",
+      "my box",
+      "my_box",
+      "a.b",
+      "café",
+      "abc ",
+      "a".repeat(33),
+    ]) {
+      expect(validateHandle(name).ok).toBe(false);
+      expect(validateManagedHandle(name).ok).toBe(false);
+      expect(teamSlugError(name)).toBeTruthy();
+    }
     expect(validateHandle("api").ok).toBe(false);
     expect(validateHandle("a").ok).toBe(false);
     expect(validateHandle("ab").ok).toBe(false);
@@ -25,6 +46,8 @@ describe("handles", () => {
       "FORM_BRO",
       "help-formbro",
       "i-can-drivers",
+      "loro",
+      "Loro",
       "loro-support",
       "TryLoro",
       "turbo-start",
@@ -38,7 +61,7 @@ describe("handles", () => {
         reason: expect.stringContaining("reserved"),
       });
     }
-    expect(validateHandle("william-smith").ok).toBe(true);
+    expect(validateHandle("williamsmith").ok).toBe(true);
     expect(validateHandle("formbrowser").ok).toBe(true);
     expect(validateManagedHandle("clutchd").ok).toBe(true);
     expect(validateManagedHandle("api-internal").ok).toBe(false);

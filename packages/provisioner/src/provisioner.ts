@@ -7,6 +7,7 @@ import {
   OFFICIAL_MOBILE_APPS,
   buildDirectPairUrl,
   type MachineTier,
+  TEAM_SLUG_PATTERN,
   spriteNameForHandle,
   validateManagedHandle,
 } from "@turbostart/core";
@@ -92,9 +93,9 @@ export type ProvisionerError =
   | ProvisionerExecError
   | T3OutputParseError;
 
-const resolveValidHandle = (rawHandle: string) =>
+const resolveValidHandle = (rawHandle: string, { existing = true } = {}) =>
   Effect.suspend(() => {
-    const check = validateManagedHandle(rawHandle);
+    const check = validateManagedHandle(rawHandle, { existing });
     return check.ok
       ? Effect.succeed(check.handle)
       : Effect.fail(new InvalidHandleError({ handle: rawHandle, reason: check.reason }));
@@ -149,8 +150,11 @@ export const provisionInstance = Effect.fn("Provisioner.provisionInstance")(func
   req: ProvisionRequest,
 ) {
   const startedAt = Date.now();
-  const handle = yield* resolveValidHandle(req.handle);
+  const handle = yield* resolveValidHandle(req.handle, { existing: false });
   const orgSlug = req.orgSlug ?? handle;
+  if (!TEAM_SLUG_PATTERN.test(orgSlug)) {
+    return yield* new InvalidHandleError({ handle: orgSlug, reason: "Invalid team slug." });
+  }
   const machineTier = req.machineTier ?? "starter";
   const baseDomain = req.baseDomain ?? "turbostart.dev";
   const spriteName = spriteNameForHandle(handle);

@@ -7,12 +7,13 @@ import {
   readSpriteInventory,
   monthlyPriceUsd,
   SubscriptionStatus,
+  TEAM_SLUG_PATTERN,
   TenantRouteRecord,
   canOrgProvisionAnotherInstance,
   isSubscriptionEntitled,
-  normalizeHandle,
   routeKeyForHandle,
   spriteNameForHandle,
+  teamSlugError,
   validateHandle,
   validateManagedHandle,
 } from "@turbostart/core";
@@ -451,11 +452,7 @@ export const handleControlRequest = async (
     const rawHandle = url.searchParams.get("handle") ?? "";
     const check = validateHandle(rawHandle);
     if (!check.ok) {
-      return json(
-        { available: false, handle: normalizeHandle(rawHandle), reason: check.reason },
-        200,
-        true,
-      );
+      return json({ available: false, handle: rawHandle, reason: check.reason }, 200, true);
     }
 
     const existingRoute = await deps.kv.get(routeKeyForHandle(check.handle));
@@ -570,7 +567,7 @@ export const handleControlRequest = async (
               .bind(email, plan)
               .first<{ slug: string }>()
           : null;
-      const orgSlug = owned?.slug ?? `invite-${randomHex(10)}`;
+      const orgSlug = owned?.slug ?? `invite${randomHex(10)}`;
       const promo = await deps.db
         .prepare("SELECT * FROM promo_codes WHERE code = ?")
         .bind(rawPromo)
@@ -1106,7 +1103,7 @@ export const handleControlRequest = async (
   // --- Admin full handle teardown (Sprite + KV + D1 + onboarding records) ---
   const adminTeardownMatch = /^\/api\/instances\/([a-z0-9-]+)\/teardown$/.exec(pathname);
   if (adminTeardownMatch && method === "DELETE") {
-    const handle = normalizeHandle(adminTeardownMatch[1]!);
+    const handle = adminTeardownMatch[1]!;
     const instance = await deps.db
       .prepare("SELECT sprite_name FROM instances WHERE handle = ?")
       .bind(handle)
@@ -1149,10 +1146,9 @@ export const handleControlRequest = async (
     const parsed = await decodeJson(request, CreateOrgPayload);
     if (!parsed.ok) return parsed.response;
 
-    const slug = normalizeHandle(parsed.value.slug);
-    if (slug.length < 2) {
-      return json({ error: "Organization slug must be at least 2 characters" }, 400);
-    }
+    const slug = parsed.value.slug;
+    const error = teamSlugError(slug);
+    if (error) return json({ error }, 400);
 
     const kind = parsed.value.kind ?? "personal";
     const maxInstances =
@@ -1393,7 +1389,7 @@ export const handleControlRequest = async (
   const routeMatch = /^\/api\/routes\/([a-z0-9-]+)$/.exec(pathname);
   if (routeMatch) {
     const rawHandle = routeMatch[1]!;
-    const handleCheck = validateManagedHandle(rawHandle);
+    const handleCheck = validateManagedHandle(rawHandle, { existing: method !== "PUT" });
     if (!handleCheck.ok) {
       return json({ error: handleCheck.reason }, 400);
     }
@@ -1411,9 +1407,11 @@ export const handleControlRequest = async (
     if (method === "PUT") {
       const parsed = await decodeJson(request, PutRoutePayload);
       if (!parsed.ok) return parsed.response;
+      const orgSlug = parsed.value.orgSlug ?? "default";
+      if (!TEAM_SLUG_PATTERN.test(orgSlug)) return json({ error: "Invalid team slug." }, 400);
       const record: TenantRouteRecord = {
         handle: handleCheck.handle,
-        orgSlug: parsed.value.orgSlug ?? "default",
+        orgSlug,
         spriteName: parsed.value.spriteName,
         spriteUrl: parsed.value.spriteUrl,
         status: parsed.value.status ?? "active",
@@ -1432,7 +1430,7 @@ export const handleControlRequest = async (
   // --- Operational analytics / health events ---
   const eventsMatch = /^\/api\/instances\/([a-z0-9-]+)\/events$/.exec(pathname);
   if (eventsMatch) {
-    const handle = normalizeHandle(eventsMatch[1]!);
+    const handle = eventsMatch[1]!;
 
     if (method === "POST") {
       const parsed = await decodeJson(request, HealthEventInput);

@@ -68,7 +68,9 @@ function isOwnerAddress(handle: string) {
   return false;
 }
 
-const HANDLE_PATTERN = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
+const HANDLE_PATTERN = /^[a-z0-9]{3,32}$/;
+const LEGACY_HANDLE_PATTERN = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
+export const TEAM_SLUG_PATTERN = /^[a-z0-9]{2,32}$/;
 
 export class InvalidHandleError extends Schema.TaggedError<InvalidHandleError>()(
   "InvalidHandleError",
@@ -86,17 +88,29 @@ export const normalizeHandle = (raw: string): string =>
     .replaceAll(/-{2,}/g, "-")
     .replace(/^-+|-+$/g, "");
 
+// Only derive slugs from display names. An explicitly supplied address must match as written.
+export const slugFromLabel = (label: string) =>
+  label
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]/g, "")
+    .slice(0, 32);
+
+export function teamSlugError(slug: string) {
+  if (!TEAM_SLUG_PATTERN.test(slug)) return "Use 2 to 32 lowercase letters (a–z) or digits (0–9).";
+  if (RESERVED_HANDLES.has(slug) || isOwnerAddress(slug)) return "This team address is reserved.";
+  return null;
+}
+
 export const validateManagedHandle = (
-  raw: string,
+  handle: string,
+  { existing = false } = {},
 ):
   | { readonly ok: true; readonly handle: string }
   | { readonly ok: false; readonly reason: string } => {
-  const handle = normalizeHandle(raw);
-  if (!HANDLE_PATTERN.test(handle)) {
+  if (!(existing ? LEGACY_HANDLE_PATTERN : HANDLE_PATTERN).test(handle)) {
     return {
       ok: false,
-      reason:
-        "Handle must be 3-32 lowercase letters, digits, or hyphens (no leading/trailing hyphen).",
+      reason: "Use 3 to 32 lowercase letters (a–z) or digits (0–9).",
     };
   }
   if (RESERVED_HANDLES.has(handle) || handle.startsWith("api-")) {
@@ -109,11 +123,11 @@ export const validateManagedHandle = (
 };
 
 export function validateHandle(raw: string): ReturnType<typeof validateManagedHandle> {
-  const result = validateManagedHandle(raw);
-  if (result.ok && isOwnerAddress(result.handle)) {
-    return { ok: false, reason: `Handle "${result.handle}" is reserved by turbostart.` };
+  const name = raw.length <= 32 ? normalizeHandle(raw) : "";
+  if (isOwnerAddress(name)) {
+    return { ok: false, reason: `Handle "${name}" is reserved by turbostart.` };
   }
-  return result;
+  return validateManagedHandle(raw);
 }
 
 export const spriteNameForHandle = (handle: string, prefix = "ts"): string =>

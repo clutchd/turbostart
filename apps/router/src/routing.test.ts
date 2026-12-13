@@ -303,7 +303,7 @@ describe("control API auth & routes", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          handle: "acme-box",
+          handle: "acmebox",
           email: "owner@acme.example",
           promoCode: "test-founder",
           returnOrigin: "https://turbostart.dev",
@@ -320,7 +320,7 @@ describe("control API auth & routes", () => {
     expect(body.mode).toBe("comp");
     expect(body.onboardingId.length).toBeGreaterThan(10);
 
-    const pairUrl = "https://acme-box.turbostart.dev/pair#token=test-code";
+    const pairUrl = "https://acmebox.turbostart.dev/pair#token=test-code";
     sqlite
       .query(
         "UPDATE onboarding_sessions SET status = 'ready', pair_url = ?, mobile_app_link = ?, pair_expires_at = ? WHERE id = ?",
@@ -346,7 +346,7 @@ describe("control API auth & routes", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          handle: "acme-box2",
+          handle: "acmebox2",
           email: "other@acme.example",
           promoCode: "TEST-FOUNDER",
           returnOrigin: "https://turbostart.dev",
@@ -380,10 +380,10 @@ describe("control API auth & routes", () => {
         deps,
       );
 
-    expect((await signup("qa-first", "pro")).status).toBe(400);
-    const duplicate = await Promise.all([signup("qa-first"), signup("qa-first")]);
+    expect((await signup("qafirst", "pro")).status).toBe(400);
+    const duplicate = await Promise.all([signup("qafirst"), signup("qafirst")]);
     expect(duplicate.map((r) => r.status).sort()).toEqual([201, 409]);
-    const lastUse = await Promise.all([signup("qa-second"), signup("qa-third")]);
+    const lastUse = await Promise.all([signup("qasecond"), signup("qathird")]);
     expect(lastUse.map((r) => r.status).sort()).toEqual([201, 400]);
     expect(sqlite.query("SELECT redeemed_count FROM promo_codes").get()).toEqual({
       redeemed_count: 2,
@@ -626,7 +626,7 @@ describe("control API auth & routes", () => {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
         body: JSON.stringify({
-          handle: "evil-box",
+          handle: "evilbox",
           email: "owner@acme.example",
           promoCode: "TEST-SEC",
         }),
@@ -642,7 +642,7 @@ describe("control API auth & routes", () => {
         method: "POST",
         headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
         body: JSON.stringify({
-          handle: "brand-new",
+          handle: "brandnew",
           email: "brandnew@example.com",
           promoCode: "TEST-SEC",
         }),
@@ -928,6 +928,7 @@ describe("control API auth & routes", () => {
     const { team } = (await teamRes.json()) as {
       readonly team: { readonly id: string; readonly slug: string };
     };
+    expect(team.slug).toBe("acmeinc");
 
     sqlite.exec(
       `INSERT INTO promo_codes (code, percent_off, max_redemptions, redeemed_count, created_at)
@@ -943,7 +944,7 @@ describe("control API auth & routes", () => {
           origin: "https://turbostart.dev",
         },
         body: JSON.stringify({
-          handle: "alex-box",
+          handle: "alexbox",
           assigneeEmail: "alex@acme.example",
           promoCode: "TEAM-COMP",
         }),
@@ -956,7 +957,7 @@ describe("control API auth & routes", () => {
       readonly shareText: string;
     };
     expect(assignPayload.assigneeEmail).toBe("alex@acme.example");
-    expect(assignPayload.shareText).toContain("https://alex-box.turbostart.dev");
+    expect(assignPayload.shareText).toContain("https://alexbox.turbostart.dev");
     const memberRow = sqlite
       .query("SELECT role FROM members WHERE org_id = ? AND email = ?")
       .get(team.id, "alex@acme.example") as { readonly role: string } | null;
@@ -965,7 +966,7 @@ describe("control API auth & routes", () => {
     // Seed a live instance and verify Prometheus metrics + spin-down deletion.
     sqlite.exec(
       `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
-       VALUES ('inst-1', '${team.id}', 'alex@acme.example', 'alex-box', 'alex-box', 'fly-sprite-v2', 'starter', 'ts-alex-box', 'https://ts-alex-box.sprites.app', 'https://alex-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
+       VALUES ('inst-1', '${team.id}', 'alex@acme.example', 'alexbox', 'alexbox', 'fly-sprite-v2', 'starter', 'ts-alexbox', 'https://ts-alexbox.sprites.app', 'https://alexbox.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
     );
 
     const unauthMetrics = await handleControlRequest(
@@ -990,13 +991,13 @@ describe("control API auth & routes", () => {
 
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      expect(String(input)).toBe("https://api.sprites.dev/v1/sprites/ts-alex-box");
+      expect(String(input)).toBe("https://api.sprites.dev/v1/sprites/ts-alexbox");
       expect(init?.method).toBe("DELETE");
       return Response.json({});
     }) as typeof fetch;
     try {
       const deleteRes = await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/servers/alex-box", {
+        new Request("https://api.turbostart.dev/api/servers/alexbox", {
           method: "DELETE",
           headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
         }),
@@ -1006,8 +1007,8 @@ describe("control API auth & routes", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
-    expect(deletedKvKeys).toContain("route:alex-box");
-    const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alex-box'").get();
+    expect(deletedKvKeys).toContain("route:alexbox");
+    const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alexbox'").get();
     expect(remaining).toBeNull();
 
     // Team provisioning policy: disabling self-serve blocks regular members from spinning up servers.
@@ -1044,7 +1045,7 @@ describe("control API auth & routes", () => {
           cookie: alexCookie,
           origin: "https://turbostart.dev",
         },
-        body: JSON.stringify({ handle: "alex-self", promoCode: "TEAM-COMP" }),
+        body: JSON.stringify({ handle: "alexself", promoCode: "TEAM-COMP" }),
       }),
       deps,
     );
@@ -1073,7 +1074,7 @@ describe("control API auth & routes", () => {
           cookie: alexCookie,
           origin: "https://turbostart.dev",
         },
-        body: JSON.stringify({ handle: "alex-self", promoCode: "TEAM-COMP" }),
+        body: JSON.stringify({ handle: "alexself", promoCode: "TEAM-COMP" }),
       }),
       deps,
     );
@@ -1199,7 +1200,7 @@ describe("control API auth & routes", () => {
     const signup = (cookie?: string, machineTier?: string) =>
       request(
         "public/signup",
-        { email, machineTier, handle: "my-office", returnOrigin: "https://wrong.example" },
+        { email, machineTier, handle: "myoffice", returnOrigin: "https://wrong.example" },
         cookie,
       );
     expect((await handleControlRequest(signup(), closed)).status).toBe(503);
@@ -1207,7 +1208,7 @@ describe("control API auth & routes", () => {
     const { code } = await createLoginCodeRecord(d1, email);
     const auth = await handleControlRequest(request("auth/verify-code", { email, code }), deps);
     const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
-    const ownerHandle = "form-bro-support";
+    const ownerHandle = "loro";
     const lookup = await handleControlRequest(
       request("public/availability?handle=" + ownerHandle),
       deps,
@@ -1217,11 +1218,12 @@ describe("control API auth & routes", () => {
       reason: expect.stringContaining("reserved"),
     });
     for (const entry of [
+      request("teams", { name: "Loro", slug: ownerHandle }, cookie),
       request("public/signup", { email, handle: ownerHandle }, cookie),
       request("public/signup", { email, handle: ownerHandle, promoCode: "INVITE" }, cookie),
       request(
         "teams/first/servers",
-        { servers: [{ handle: "other-box" }, { handle: ownerHandle }] },
+        { servers: [{ handle: "otherbox" }, { handle: ownerHandle }] },
         cookie,
       ),
     ]) {
@@ -1257,7 +1259,7 @@ describe("control API auth & routes", () => {
       expect(order.get("customer_email")).toBe(email);
       const availability = (session?: string) =>
         handleControlRequest(
-          request("public/availability?handle=my-office", undefined, session),
+          request("public/availability?handle=myoffice", undefined, session),
           deps,
         );
       expect(await (await availability()).json()).toMatchObject({ available: false });
@@ -1274,7 +1276,7 @@ describe("control API auth & routes", () => {
         expect(order.get("cancel_url")).toContain("tier=" + tier);
         expect(
           sqlite
-            .query("SELECT machine_tier FROM onboarding_sessions WHERE handle='my-office'")
+            .query("SELECT machine_tier FROM onboarding_sessions WHERE handle='myoffice'")
             .get(),
         ).toEqual({ machine_tier: tier });
       }
@@ -1412,8 +1414,8 @@ describe("control API auth & routes", () => {
           body: JSON.stringify({
             machineTier: "standard",
             servers: [
-              { handle: "box-one", assigneeEmail: "one@acme.example" },
-              { handle: "box-two", assigneeEmail: "two@acme.example" },
+              { handle: "boxone", assigneeEmail: "one@acme.example" },
+              { handle: "boxtwo", assigneeEmail: "two@acme.example" },
             ],
           }),
         }),
@@ -1522,7 +1524,7 @@ describe("control API auth & routes", () => {
       expect(
         sqlite.query("SELECT subscription_status FROM organizations WHERE id = ?").get(team.id),
       ).toEqual({ subscription_status: "active" });
-      for (const handle of ["box-one", "free"]) {
+      for (const handle of ["boxone", "free"]) {
         sqlite
           .query(`INSERT INTO instances
           (id, org_id, owner_email, handle, display_name, sprite_name, sprite_url, public_url, status, created_at, updated_at)
@@ -1536,7 +1538,7 @@ describe("control API auth & routes", () => {
         subscription: "sub_test_1",
       });
       expect(store.has("route:free")).toBe(false);
-      expect(store.get("route:box-one")).toContain('"status":"suspended"');
+      expect(store.get("route:boxone")).toContain('"status":"suspended"');
       await webhook("checkout.session.completed", session);
       expect(
         sqlite.query("SELECT subscription_status FROM organizations WHERE id = ?").get(team.id),
@@ -1715,7 +1717,7 @@ describe("control API auth & routes", () => {
       stripePrices,
       sprites2ApiToken: "test",
     };
-    const email = "billing@example.invalid";
+    const email = "billingqa@example.invalid";
     const { code } = await createLoginCodeRecord(d1, email);
     let cookie = "";
     const request = (path: string, body?: object) =>
@@ -1733,7 +1735,7 @@ describe("control API auth & routes", () => {
       UPDATE organizations SET subscription_status='active', stripe_subscription_id='sub_mock';
       INSERT INTO onboarding_sessions
         (id, access_token, handle, display_name, owner_email, org_slug, machine_tier, status, created_at, updated_at)
-        VALUES ('dev','unused','dev-box','Dev','billing@example.invalid','billing','standard','ready','now','now');
+        VALUES ('dev','unused','dev-box','Dev','billingqa@example.invalid','billingqa','standard','ready','now','now');
       INSERT INTO instances
         (id, org_id, handle, display_name, owner_email, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
         SELECT 'dev',id,'dev-box','Dev',owner_email,'fly-sprite-v2','standard','sprite-dev','unused','unused','running','now','now' FROM organizations;
@@ -1782,22 +1784,22 @@ describe("control API auth & routes", () => {
       });
     }) as typeof fetch;
     const add = (handle: string) =>
-      request("teams/billing/servers", { handle, machineTier: "pro", confirmProration: true });
+      request("teams/billingqa/servers", { handle, machineTier: "pro", confirmProration: true });
     const rows = () =>
       sqlite.query("SELECT handle, status FROM onboarding_sessions ORDER BY handle").all();
     try {
-      expect((await add("power-box")).status).toBe(502);
+      expect((await add("powerbox")).status).toBe(502);
       expect(rows()).toHaveLength(1);
       stripeStatus = "active";
-      const first = add("power-box");
+      const first = add("powerbox");
       await started.promise;
-      expect((await add("second-power")).status).toBe(409);
+      expect((await add("secondpower")).status).toBe(409);
       expect((await request("servers/dev-box")).status).toBe(409);
       proceed.resolve();
       expect((await first).status).toBe(201);
       expect(rows()).toEqual([
         { handle: "dev-box", status: "ready" },
-        { handle: "power-box", status: "failed" },
+        { handle: "powerbox", status: "failed" },
       ]);
       expect(updates).toEqual([
         {
@@ -1808,13 +1810,13 @@ describe("control API auth & routes", () => {
       ]);
 
       billingDown = true;
-      expect((await request("servers/power-box")).status).toBe(502);
+      expect((await request("servers/powerbox")).status).toBe(502);
       expect((await request("servers/dev-box")).status).toBe(502);
       expect(rows()).toHaveLength(2);
       expect(removedSprites).toBe(0);
 
       billingDown = false;
-      expect((await request("servers/power-box")).status).toBe(200);
+      expect((await request("servers/powerbox")).status).toBe(200);
       expect(updates[1]).toEqual({
         proration_behavior: "create_prorations",
         "items[0][id]": "si_power",

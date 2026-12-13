@@ -2,7 +2,7 @@ import {
   MACHINE_TIER_SPECS,
   type MachineTier,
   monthlyPriceUsd,
-  normalizeHandle,
+  slugFromLabel,
   validateHandle,
 } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -121,8 +121,8 @@ function formatUptime(seconds: number): string {
 
 function suggestHandleFromEmail(email: string): string {
   const local = email.split("@")[0] ?? "";
-  const cleaned = normalizeHandle(local);
-  return cleaned.length >= 3 ? cleaned.slice(0, 24) : "";
+  const cleaned = slugFromLabel(local).slice(0, 24);
+  return validateHandle(cleaned).ok ? cleaned : "";
 }
 
 function serverStatusMeta(status: string): { readonly label: string; readonly color: string } {
@@ -517,7 +517,7 @@ export function DashboardPage({
         setServerCreateError(
           row.handle.trim().length === 0
             ? `Choose a server address${serverDrafts.length > 1 ? ` for server #${i + 1}` : ""}.`
-            : `Server #${i + 1}: use 3 to 32 lowercase letters, numbers, or hyphens.`,
+            : `Server #${i + 1} · ${check.reason}`,
         );
         return;
       }
@@ -2333,8 +2333,9 @@ export function DashboardPage({
                             {...NO_AUTOFILL}
                             spellCheck={false}
                             value={row.handle}
+                            maxLength={32}
                             onChange={(e) => {
-                              const val = e.target.value;
+                              const val = e.target.value.toLowerCase();
                               setServerDrafts((prev) =>
                                 prev.map((item) =>
                                   item.id === row.id
@@ -2349,7 +2350,7 @@ export function DashboardPage({
                               if (serverCreateError) setServerCreateError(null);
                             }}
                             placeholder={
-                              teammate ? "alex" : idx === 0 ? "studio" : `team-${idx + 1}`
+                              teammate ? "alex" : idx === 0 ? "mystudio" : `team${idx + 1}`
                             }
                             className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium"
                           />

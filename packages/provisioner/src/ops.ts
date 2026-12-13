@@ -464,7 +464,7 @@ export async function runSignupBenchmark(input: {
 }) {
   const env = resolveCfEnv(input.stage);
   const suffix = Math.random().toString(36).slice(2, 7);
-  const handle = `bench-${suffix}`;
+  const handle = `bench${suffix}`;
   const code = `BENCH-${suffix.toUpperCase()}`;
 
   await createPromoCode({

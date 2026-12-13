@@ -5,8 +5,9 @@ import {
   monthlyPriceUsd,
   T3_ADD_ENVIRONMENT_URL,
   buildDirectPairUrl,
-  normalizeHandle,
   routeKeyForHandle,
+  slugFromLabel,
+  teamSlugError,
   validateHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
@@ -332,17 +333,20 @@ async function resolveCallerRole(
   return member?.role ?? "member";
 }
 
+async function availableTeamSlug(db: cf.D1Database, base: string) {
+  const taken = await db.prepare("SELECT id FROM organizations WHERE slug = ?").bind(base).first();
+  return taken ? `${base.slice(0, 24)}${crypto.randomUUID().slice(0, 8)}` : base;
+}
+
 async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<TeamRow> {
   const existing = await loadTeamsForEmail(db, email);
   if (existing.length > 0) return existing[0]!;
 
-  const localPart = normalizeHandle(email.split("@")[0] ?? "workspace");
-  const baseSlug = localPart.length >= 3 ? localPart : `team-${localPart || "home"}`;
-  let slug = baseSlug;
-  const taken = await db.prepare("SELECT id FROM organizations WHERE slug = ?").bind(slug).first();
-  if (taken) {
-    slug = `${baseSlug.slice(0, 24)}-${crypto.randomUUID().slice(0, 6)}`;
-  }
+  const localPart = slugFromLabel(email.split("@")[0] ?? "");
+  const slug = await availableTeamSlug(
+    db,
+    teamSlugError(localPart) ? `team${crypto.randomUUID().slice(0, 8)}` : localPart,
+  );
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -712,17 +716,10 @@ export async function handleDashboardRequest(
       );
     }
 
-    const rawSlug = parsed.data.slug?.trim() || name;
-    const slug = normalizeHandle(rawSlug);
-    if (slug.length < 2) {
-      return jsonWithCors(request, deps.baseDomain, { error: "Choose a valid team name." }, 400);
-    }
-
-    const existing = await deps.db
-      .prepare("SELECT id FROM organizations WHERE slug = ?")
-      .bind(slug)
-      .first();
-    const finalSlug = existing ? `${slug.slice(0, 24)}-${crypto.randomUUID().slice(0, 6)}` : slug;
+    const slug = parsed.data.slug ?? slugFromLabel(name);
+    const error = teamSlugError(slug);
+    if (error) return jsonWithCors(request, deps.baseDomain, { error }, 400);
+    const finalSlug = await availableTeamSlug(deps.db, slug);
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -1560,14 +1557,14 @@ export async function handleDashboardRequest(
     );
   }
 
-  const serverActionMatch = /^\/api\/servers\/([^/]+)\/actions$/.exec(pathname);
+  const serverActionMatch = /^\/api\/servers\/([a-z0-9-]+)\/actions$/.exec(pathname);
   if (serverActionMatch && request.method === "POST") {
     const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
 
-    const handle = normalizeHandle(decodeURIComponent(serverActionMatch[1] ?? ""));
+    const handle = serverActionMatch[1]!;
     const instance = await canAccessInstance(deps.db, account.email, handle);
     if (!instance) {
       return jsonWithCors(request, deps.baseDomain, { error: "Server not found." }, 404);
@@ -1909,14 +1906,14 @@ export async function handleDashboardRequest(
     }
   }
 
-  const serverItemMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);
+  const serverItemMatch = /^\/api\/servers\/([a-z0-9-]+)$/.exec(pathname);
   if (serverItemMatch && request.method === "PATCH") {
     const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
 
-    const handle = normalizeHandle(decodeURIComponent(serverItemMatch[1] ?? ""));
+    const handle = serverItemMatch[1]!;
     const target = await canDeleteInstance(deps.db, account.email, handle);
     if (!target) {
       return jsonWithCors(
@@ -1955,14 +1952,14 @@ export async function handleDashboardRequest(
     });
   }
 
-  const serverDeleteMatch = /^\/api\/servers\/([^/]+)$/.exec(pathname);
+  const serverDeleteMatch = /^\/api\/servers\/([a-z0-9-]+)$/.exec(pathname);
   if (serverDeleteMatch && request.method === "DELETE") {
     const account = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if (!account) {
       return jsonWithCors(request, deps.baseDomain, { error: "Sign in required." }, 401);
     }
 
-    const handle = normalizeHandle(decodeURIComponent(serverDeleteMatch[1] ?? ""));
+    const handle = serverDeleteMatch[1]!;
     const target = await canDeleteInstance(deps.db, account.email, handle, true);
     // Provisioning can fail after a charge but before an instance exists.
     const team =

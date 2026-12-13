@@ -4,7 +4,6 @@ import {
   MACHINE_TIER_SPECS,
   type MachineTier,
   monthlyPriceUsd,
-  normalizeHandle,
   validateHandle,
 } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -84,7 +83,9 @@ export function App() {
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
   const [rawHandle, setRawHandle] = useState(() =>
-    checkoutCanceled ? (new URLSearchParams(window.location.search).get("handle") ?? "") : "",
+    checkoutCanceled
+      ? (new URLSearchParams(window.location.search).get("handle") ?? "").toLowerCase()
+      : "",
   );
   const [handleTouched, setHandleTouched] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<"unknown" | "online" | "offline">("unknown");
@@ -284,9 +285,7 @@ export function App() {
 
   const handleCheck = validateHandle(rawHandle);
   const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
-  const previewHandle = handleCheck.ok
-    ? handleCheck.handle
-    : normalizeHandle(rawHandle).slice(0, 32) || "studio";
+  const previewHandle = /^[a-z0-9]{1,32}$/.test(rawHandle) ? rawHandle : "studio";
   const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";
   const canary = isCanaryHost();
   const collectingEmails = checkoutEnabled === false;
@@ -509,7 +508,8 @@ export function App() {
                         aria-label="Server address"
                         aria-describedby="address-hint"
                         value={rawHandle}
-                        onChange={(e) => setRawHandle(e.target.value)}
+                        onChange={(e) => setRawHandle(e.target.value.toLowerCase())}
+                        maxLength={32}
                         onBlur={() => {
                           if (rawHandle.trim()) setHandleTouched(true);
                         }}
@@ -519,7 +519,7 @@ export function App() {
                         data-lpignore="true"
                         data-1p-ignore=""
                         autoCapitalize="none"
-                        placeholder="my-studio"
+                        placeholder="mystudio"
                         aria-invalid={showHandleError}
                       />
                       <span>.turbostart.dev</span>
@@ -745,14 +745,6 @@ export function App() {
               <BrandMark className="h-4 w-4" />
               <span className="font-display text-sm text-[var(--ink-primary)]">turbostart</span>
               <span className="text-[var(--ink-muted)]">by Clutchd, LLC</span>
-              {edgeStatus !== "unknown" && (
-                <span className="inline-flex items-center gap-1.5 text-[var(--ink-muted)]">
-                  <span
-                    className={`size-1.5 rounded-full ${edgeStatus === "online" ? "bg-[var(--signal)]" : "bg-[var(--danger)]"}`}
-                  />
-                  {edgeStatus === "online" ? "Systems online" : "Status unavailable"}
-                </span>
-              )}
             </div>
 
             <div className="flex items-center gap-5 text-[13px]">
@@ -760,7 +752,7 @@ export function App() {
                 GitHub
               </a>
               <a
-                href={`${getApiBaseUrl()}/api/health`}
+                href="https://status.turbostart.dev/"
                 target="_blank"
                 rel="noreferrer"
                 className="text-link"

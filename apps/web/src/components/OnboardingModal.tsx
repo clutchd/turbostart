@@ -175,9 +175,7 @@ export function OnboardingModal({
     handleInput.trim().length === 0
       ? "Choose a server address to continue."
       : !check.ok
-        ? check.reason.includes("reserved")
-          ? check.reason
-          : "Use 3 to 32 lowercase letters, numbers, or hyphens."
+        ? check.reason
         : availabilityError;
   const handleError = handleTouched ? formattedHandleError : null;
   const redeeming = showPromoField && promoCode.trim().length > 0;
@@ -470,7 +468,7 @@ export function OnboardingModal({
                         readOnly={submitting}
                         value={handleInput}
                         onChange={(e) => {
-                          setHandleInput(e.target.value);
+                          setHandleInput(e.target.value.toLowerCase());
                           setAvailabilityError(null);
                           setSubmitError(null);
                         }}
@@ -483,7 +481,8 @@ export function OnboardingModal({
                         autoComplete="off"
                         data-lpignore="true"
                         data-1p-ignore=""
-                        placeholder="my-studio"
+                        maxLength={32}
+                        placeholder="mystudio"
                         autoCapitalize="none"
                         aria-invalid={handleError !== null}
                         className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"

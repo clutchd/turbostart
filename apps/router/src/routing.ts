@@ -1,4 +1,4 @@
-import { RESERVED_HANDLES, monthlyPriceUsd, normalizeHandle } from "@turbostart/core";
+import { RESERVED_HANDLES, monthlyPriceUsd } from "@turbostart/core";
 
 export type HostClassification =
   | { readonly kind: "control" }
@@ -52,7 +52,7 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
     return { kind: "control" };
   }
 
-  return { kind: "tenant", handle: normalizeHandle(label) };
+  return { kind: "tenant", handle: label };
 };
 
 /**

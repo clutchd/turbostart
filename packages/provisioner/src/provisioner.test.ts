@@ -49,7 +49,7 @@ describe("turbostart Fly Sprites provisioner", () => {
 
     const result = await Effect.runPromise(
       provisionInstance({
-        handle: "Alex_Ops",
+        handle: "alexops",
         displayName: "Alex Ops",
         userEmail: "alex@acme.example",
         orgSlug: "acme",
@@ -57,19 +57,19 @@ describe("turbostart Fly Sprites provisioner", () => {
       }).pipe(Effect.provide(Layer.mergeAll(SpritesClientDryRun, spyRouter))),
     );
 
-    expect(result.handle).toBe("alex-ops");
+    expect(result.handle).toBe("alexops");
     expect(result.orgSlug).toBe("acme");
-    expect(result.spriteName).toBe("ts-alex-ops");
-    expect(result.publicUrl).toBe("https://alex-ops.turbostart.dev");
+    expect(result.spriteName).toBe("ts-alexops");
+    expect(result.publicUrl).toBe("https://alexops.turbostart.dev");
     expect(result.baselineCheckpointId).toBe("v1-dryrun");
     expect(result.pairing.mobileAppLink).toBe("t3code://connections/new");
     expect(result.pairing.pairUrl).toContain("#token=");
     expect(result.t3Connect?.code).toBe("DRY-1234");
     expect(recordedRoutes).toEqual([
       {
-        handle: "alex-ops",
+        handle: "alexops",
         orgSlug: "acme",
-        spriteUrl: "https://ts-alex-ops-dryrun.sprites.app",
+        spriteUrl: "https://ts-alexops-dryrun.sprites.app",
       },
     ]);
     expect(recordedEvents).toContain("provision");
