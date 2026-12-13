@@ -22,6 +22,7 @@ import {
   buildSessionCookie,
   buildTeamInviteMessage,
   buildTeammateShareMessage,
+  countSignupEvent,
   createLoginCodeRecord,
   ensureAccountForEmail,
   isEmailTransportConfigured,
@@ -68,6 +69,7 @@ import {
   beginWorkOS,
   identityInfo,
   manageIdentity,
+  socialProviders,
   verifiedAccount,
   workOSCallback,
   type WorkOSConfig,
@@ -451,6 +453,8 @@ export async function handleDashboardRequest(
     pathname,
   );
   if (agentCredential && !protectedRoute) return forbidden();
+  if (pathname === "/api/auth/providers" && request.method === "GET")
+    return jsonWithCors(request, deps.baseDomain, { providers: await socialProviders(deps) });
   if (pathname === "/api/auth/workos/callback" && request.method === "GET")
     return workOSCallback(request, deps);
   if (pathname === "/api/auth/workos/start" && request.method === "POST") {
@@ -513,6 +517,7 @@ export async function handleDashboardRequest(
       );
     }
 
+    deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:started:Email"));
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
       email,
@@ -530,6 +535,7 @@ export async function handleDashboardRequest(
     }
 
     await ensureDefaultTeam(deps.db, result.account.email);
+    deps.scheduleBackground?.(countSignupEvent(deps.db, "auth:completed:Email"));
 
     return jsonWithCors(request, deps.baseDomain, { ok: true, account: result.account }, 200, {
       "set-cookie": buildSessionCookie(request, result.token, deps.baseDomain, deps.stage),

@@ -11,11 +11,13 @@ import { readEmailCode } from "../keyboard.ts";
 import { Canopy } from "./Canopy.tsx";
 import { ArrowRightIcon } from "./Icons.tsx";
 import { BrandMark } from "./Mark.tsx";
+import { SocialSignIn, socialLoginError } from "./SocialSignIn.tsx";
 
 interface LoginPageProps {
   readonly workosConfigured: boolean;
   readonly emailDeliveryConfigured: boolean;
   readonly initialEmail?: string;
+  readonly nextPath?: string;
   readonly onAuthenticated: (account: AccountInfo) => void;
   readonly onBackHome: () => void;
 }
@@ -24,6 +26,7 @@ export function LoginPage({
   workosConfigured,
   emailDeliveryConfigured,
   initialEmail = "",
+  nextPath,
   onAuthenticated,
   onBackHome,
 }: LoginPageProps) {
@@ -35,8 +38,8 @@ export function LoginPage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(
     new URLSearchParams(window.location.search).get("workos") === "failed"
-      ? "WorkOS sign-in didn’t finish. Use email to check your workspace and link your identity."
-      : null,
+      ? "Workspace sign-in didn’t finish. Use your invite email to link your account."
+      : socialLoginError(),
   );
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -107,7 +110,7 @@ export function LoginPage({
             </>
           ) : step === "email" ? (
             <>
-              Welcome <em>back.</em>
+              Sign <em>in.</em>
             </>
           ) : (
             <>
@@ -118,9 +121,11 @@ export function LoginPage({
         {!notice && (
           <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
             {step === "workos"
-              ? "Use your workspace slug. First time here? Sign in with email first to link your account."
+              ? "Enter your workspace name. If you just joined, sign in with your invite email first."
               : step === "email"
-                ? "Enter your workspace email to get a six-digit sign-in code."
+                ? initialEmail
+                  ? "Use the email address on your invitation."
+                  : "New here? We’ll create your account."
                 : "Use the code for your email address to open your dashboard."}
           </p>
         )}
@@ -147,7 +152,7 @@ export function LoginPage({
             }}
           >
             <label className="field-label block">
-              Workspace slug
+              Workspace address
               <input
                 className="field-input mt-1.5 h-11 w-full px-3 text-base"
                 placeholder="acme"
@@ -165,7 +170,7 @@ export function LoginPage({
               </p>
             )}
             <button disabled={busy} className="btn-primary h-11 w-full text-sm">
-              {busy ? "Opening WorkOS…" : "Continue with WorkOS"}
+              {busy ? "Opening…" : "Continue with company SSO"}
             </button>
             <button
               type="button"
@@ -175,7 +180,7 @@ export function LoginPage({
                 setError(null);
               }}
             >
-              Use email instead
+              Other sign-in options
             </button>
           </form>
         ) : step === "email" ? (
@@ -184,9 +189,17 @@ export function LoginPage({
               e.preventDefault();
               void sendCode();
             }}
-            className="mt-7 space-y-5 text-left"
+            className="mt-6 space-y-4 text-left"
             noValidate
           >
+            {workosConfigured && (
+              <SocialSignIn
+                destination={{ next: nextPath }}
+                busy={busy}
+                onBusy={setBusy}
+                onError={setError}
+              />
+            )}
             <div>
               <label htmlFor="login-email" className="field-label block">
                 Email
@@ -226,10 +239,10 @@ export function LoginPage({
               disabled={busy}
               className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
-              Send sign-in code <ArrowRightIcon />
+              Continue with email <ArrowRightIcon />
             </button>
 
-            <div className="pt-1 text-center">
+            <div className="flex flex-wrap items-center justify-center gap-x-5">
               <button
                 type="button"
                 disabled={busy}
@@ -237,27 +250,25 @@ export function LoginPage({
                   setError(null);
                   setStep("code");
                 }}
-                className="text-link cursor-pointer text-[13px]"
+                className="text-link min-h-10 cursor-pointer text-[13px]"
               >
-                {emailDeliveryConfigured
-                  ? "Already have a 6-digit code?"
-                  : "Enter a 6-digit CLI sign-in code"}
+                {emailDeliveryConfigured ? "Already have a code?" : "Use a CLI sign-in code"}
               </button>
+              {workosConfigured && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="text-link min-h-10 cursor-pointer text-[13px]"
+                  onClick={() => {
+                    setStep("workos");
+                    setError(null);
+                    setNotice(null);
+                  }}
+                >
+                  Company SSO
+                </button>
+              )}
             </div>
-            {workosConfigured && (
-              <button
-                type="button"
-                disabled={busy}
-                className="btn-secondary h-11 w-full cursor-pointer text-sm"
-                onClick={() => {
-                  setStep("workos");
-                  setError(null);
-                  setNotice(null);
-                }}
-              >
-                Sign in with WorkOS
-              </button>
-            )}
           </form>
         ) : (
           <form

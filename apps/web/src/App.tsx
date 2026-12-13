@@ -1,5 +1,6 @@
 import {
   OFFICIAL_MOBILE_APPS,
+  dashboardReturnPath,
   MACHINE_TIERS,
   MACHINE_TIER_SPECS,
   type MachineTier,
@@ -58,13 +59,10 @@ function readAppRoute(): AppRoute {
   const path = window.location.pathname;
   const params = new URLSearchParams(window.location.search);
   if (path === "/login") {
-    const rawNext = params.get("next") ?? undefined;
-    const safeNext =
-      rawNext && rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : undefined;
     return {
       kind: "login",
       initialEmail: params.get("email") ?? undefined,
-      nextPath: safeNext,
+      nextPath: dashboardReturnPath(params.get("next")),
     };
   }
   if (path === "/dashboard") return { kind: "dashboard" };
@@ -86,7 +84,7 @@ export function App() {
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
   const [rawHandle, setRawHandle] = useState(() =>
-    checkoutCanceled
+    checkoutCanceled || new URLSearchParams(window.location.search).get("start") === "1"
       ? (new URLSearchParams(window.location.search).get("handle") ?? "").toLowerCase()
       : "",
   );
@@ -174,6 +172,7 @@ export function App() {
   }, [edgeStatus]);
 
   useEffect(() => {
+    if (modalState.open && new URLSearchParams(window.location.search).has("social")) return;
     if (route.kind === "home" && !checkoutCanceled) countSignupStep("visit");
     if (modalState.open) countSignupStep("signup");
   }, [route.kind, modalState.open, checkoutCanceled]);
@@ -192,6 +191,7 @@ export function App() {
     const url = new URL(window.location.href);
     if (url.searchParams.has("start")) {
       url.searchParams.delete("start");
+      url.searchParams.delete("social");
       window.history.replaceState({}, "", url);
     }
     setModalState((prev) => ({ ...prev, open: false }));
@@ -444,6 +444,7 @@ export function App() {
           />
         ) : route.kind === "login" ? (
           <LoginPage
+            nextPath={route.nextPath}
             workosConfigured={workosConfigured}
             emailDeliveryConfigured={emailDeliveryConfigured}
             initialEmail={route.initialEmail}

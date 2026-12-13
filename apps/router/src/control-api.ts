@@ -18,7 +18,7 @@ import {
   validateManagedHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
-import { normalizeEmail, resolveAppHost } from "./auth.ts";
+import { countSignupEvent, normalizeEmail, resolveAppHost } from "./auth.ts";
 import {
   checkoutEnabled,
   fulfillCheckout,
@@ -431,11 +431,7 @@ export const handleControlRequest = async (
   if (method === "POST" && pathname === "/api/public/signup-count") {
     const parsed = await decodeJson(request, SignupCount);
     if (!parsed.ok || origin !== appOrigin) return json({ error: "Invalid event." }, 400, true);
-    await deps.db
-      .prepare(`INSERT INTO signup_counts (day,event,total) VALUES (?,?,1)
-      ON CONFLICT(day,event) DO UPDATE SET total = total + 1`)
-      .bind(new Date().toISOString().slice(0, 10), parsed.value.event)
-      .run();
+    await countSignupEvent(deps.db, parsed.value.event);
     return json({ ok: true }, 200, true);
   }
 

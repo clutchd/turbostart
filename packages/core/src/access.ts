@@ -1,3 +1,15 @@
+export const SOCIAL_PROVIDERS = ["Google", "GitHub", "Apple", "Microsoft"] as const;
+export type SocialProvider = (typeof SOCIAL_PROVIDERS)[number];
+
+export function dashboardReturnPath(value: unknown): string | undefined {
+  return typeof value === "string" &&
+    /^\/dashboard(?:\?(?:connect=[a-z0-9]{2,32}|approval=[a-f0-9-]{36}|checkout=success&session_id=cs_[A-Za-z0-9_]{1,240}))?$/.test(
+      value,
+    )
+    ? value
+    : undefined;
+}
+
 export const LOGIN_POLICIES = ["optional", "workos", "sso"] as const;
 export const LOGIN_SCOPES = ["everyone", "admins", "members"] as const;
 export const SESSION_HOURS = [4, 12, 24] as const;

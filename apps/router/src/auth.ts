@@ -1,4 +1,5 @@
 import type * as cf from "@cloudflare/workers-types";
+import type { SocialProvider } from "@turbostart/core";
 import { escapeHtml } from "./routing.ts";
 
 export const SESSION_COOKIE_NAME = "turbostart_session";
@@ -40,6 +41,22 @@ export interface AuthenticatedAccount {
 
 export function normalizeEmail(raw: string): string {
   return raw.trim().toLowerCase();
+}
+
+export async function countSignupEvent(
+  db: cf.D1Database,
+  event:
+    | "visit"
+    | "signup"
+    | "verify"
+    | "demo"
+    | `auth:${"started" | "completed"}:${SocialProvider | "Email"}`,
+) {
+  await db
+    .prepare(`INSERT INTO signup_counts (day,event,total) VALUES(date('now'),?,1)
+      ON CONFLICT(day,event) DO UPDATE SET total=total+1`)
+    .bind(event)
+    .run();
 }
 
 export async function sha256Hex(value: string): Promise<string> {

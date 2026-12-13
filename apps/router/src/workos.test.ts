@@ -12,7 +12,7 @@ import {
   sha256Hex,
 } from "./auth.ts";
 import { handleControlRequest, type ControlPlaneDeps } from "./control-api.ts";
-import { teamsFor } from "./team-access.ts";
+import { accessFor, teamsFor } from "./team-access.ts";
 import { callbackUri, verifiedAccount, type WorkOSConfig } from "./workos.ts";
 
 const baseDomain = "turbostart.dev";
@@ -60,19 +60,30 @@ function fixture() {
     INSERT INTO members(id,org_id,email,role,workos_user_id,created_at)
       VALUES ('owner','acme','owner@example.org','owner','user_owner','now');
   `);
+  const cache = new Map<string, string>();
   const deps = {
     db,
     baseDomain,
     stage,
     workos,
     flyOrg: "test",
+    scheduleBackground: (task) => void task,
     adminToken: "unused",
-    kv: {} as cf.KVNamespace,
+    kv: {
+      get: async (key: string) => JSON.parse(cache.get(key) ?? "null"),
+      put: async (key: string, value: string) => cache.set(key, value),
+    } as unknown as cf.KVNamespace,
   } satisfies ControlPlaneDeps;
 
   // The installed worker SDK constructs PKCE and serializes all calls. Only its HTTP boundary is replaced.
   const calls: Request[] = [];
   const idp = {
+    providers: new Map([
+      ["GoogleOAuth", "accounts.google.com"],
+      ["GitHubOAuth", "github.com"],
+      ["AppleOAuth", "appleid.apple.com"],
+      ["MicrosoftOAuth", "login.microsoftonline.com"],
+    ]),
     users: [owner],
     memberships: [membership],
     unavailable: false,
@@ -93,6 +104,12 @@ function fixture() {
       Response.json({ object: "list", data, list_metadata: { before: null, after: null } });
     if (url.origin !== "https://api.workos.com") throw new Error("Unexpected HTTP destination");
     switch (request.method + " " + url.pathname) {
+      case "GET /user_management/authorize": {
+        const host = idp.providers.get(url.searchParams.get("provider") ?? "");
+        return host
+          ? Response.redirect("https://" + host + "/oauth")
+          : new Response(null, { status: 404 });
+      }
       case "GET /user_management/users":
         return list(idp.users);
       case "POST /user_management/users":
@@ -110,7 +127,11 @@ function fixture() {
     }
   }) as typeof fetch;
 
-  function start(cookie = "", slug = "acme", headers: Record<string, string> = {}) {
+  function start(
+    cookie = "",
+    input: string | object = "acme",
+    headers: Record<string, string> = {},
+  ) {
     return handleControlRequest(
       new Request(api + "/api/auth/workos/start", {
         method: "POST",
@@ -120,13 +141,13 @@ function fixture() {
           "Content-Type": "application/json",
           ...headers,
         },
-        body: JSON.stringify({ slug }),
+        body: JSON.stringify(typeof input === "string" ? { slug: input } : input),
       }),
       deps,
     );
   }
-  async function login(cookie = "") {
-    const result = await start(cookie);
+  async function login(cookie = "", input?: object) {
+    const result = await start(cookie, input);
     expect(result.status).toBe(200);
     const body: unknown = await result.json();
     if (!body || typeof body !== "object" || !("url" in body) || typeof body.url !== "string")
@@ -382,4 +403,106 @@ test("members covered by SSO enforcement cannot verify an organization or use a 
       .query("SELECT workos_verified_at,sso_verified_at FROM organizations WHERE id='acme'")
       .get(),
   ).toEqual({ workos_verified_at: null, sso_verified_at: null });
+});
+
+test("only configured sign-in choices are shown and cached, without following provider redirects", async () => {
+  using f = fixture();
+  f.idp.providers.delete("AppleOAuth");
+  f.idp.providers.set("MicrosoftOAuth", "login.microsoftonline.com.example.invalid");
+  const list = async () =>
+    (await handleControlRequest(new Request(api + "/api/auth/providers"), f.deps)).json();
+  expect(await list()).toEqual({ providers: ["Google", "GitHub"] });
+  expect(await list()).toEqual({ providers: ["Google", "GitHub"] });
+  expect(f.calls).toHaveLength(4);
+  expect(
+    f.calls.every((req) => req.redirect === "manual" && !req.headers.has("authorization")),
+  ).toBe(true);
+  for (const input of [
+    { provider: "Apple" },
+    { provider: "other" },
+    { provider: "Google", slug: "acme" },
+  ]) {
+    expect((await f.start("", input)).status).toBeGreaterThanOrEqual(400);
+  }
+  expect(f.sqlite.query("SELECT * FROM social_login_attempts").all()).toEqual([]);
+});
+
+test("all four social methods reuse the verified email account without granting workspace SSO", async () => {
+  using f = fixture();
+  f.sqlite.exec(
+    "UPDATE organizations SET owner_email='other@example.org', login_policy='sso'; UPDATE members SET role='member'",
+  );
+  await f.emailSession();
+  const old = f.sqlite.query<{ id: string }, []>("SELECT id FROM accounts").get();
+  for (const [provider, next] of [
+    ["Google", "/dashboard?connect=studio"],
+    ["GitHub", "/dashboard?approval=11111111-1111-4111-8111-111111111111"],
+    ["Apple", "/dashboard?checkout=success&session_id=cs_test_123"],
+    ["Microsoft", "//outside.example/"],
+  ] as const) {
+    const flow = await f.login("", { provider, next });
+    const method = provider + "OAuth";
+    expect(flow.authorize.searchParams.get("provider")).toBe(method);
+    expect(flow.authorize.searchParams.has("organization_id")).toBe(false);
+    expect(flow.authorize.searchParams.get("code_challenge_method")).toBe("S256");
+    f.idp.result.authentication_method = method;
+    f.idp.result.user = { ...owner, email: owner.email.toUpperCase() };
+    const response = await flow.callback();
+    expect(response.headers.get("location")).toBe(
+      new URL(dashboard).origin + (next.startsWith("//") ? "/dashboard" : next),
+    );
+    const cookie = sessionCookie(response);
+    if (!cookie) throw new Error("Missing personal session");
+    const account = await verifiedAccount(new Request(api, { headers: { cookie } }), f.deps);
+    if (!account) throw new Error("Missing account");
+    expect(account).toMatchObject({ ...old, email: owner.email });
+    expect(account.workosOrgId).toBeUndefined();
+    const [team] = await teamsFor(f.db, account);
+    if (!team) throw new Error("Missing team");
+    expect(accessFor(team, account).locked).toBe(true);
+    expectFailure(await flow.callback());
+  }
+  expect(f.sqlite.query("SELECT id FROM accounts").all()).toEqual([old]);
+  expect(f.calls.some((call) => call.url.includes("organization_memberships"))).toBe(false);
+  expect(
+    f.sqlite.query("SELECT id FROM organizations WHERE workos_verified_at IS NOT NULL").all(),
+  ).toEqual([]);
+});
+
+test("social sign-up preserves the plan and address, rejects unverified or mismatched identity, and recovers from cancellation", async () => {
+  using f = fixture();
+  const signup = { provider: "Google", signup: { tier: "pro", handle: "myserver" } };
+  const expected = new URL(dashboard).origin + "/?start=1&tier=pro&handle=myserver";
+  const valid = {
+    ...f.idp.result,
+    organization_id: undefined,
+    authentication_method: "GoogleOAuth",
+  };
+  const canceled = await f.login("", signup);
+  const error = await canceled.callback(
+    canceled.url.replace("code=fixture", "error=access_denied"),
+  );
+  expect(error.headers.get("location")).toBe(expected + "&social=failed");
+  expectFailure(await canceled.callback());
+  for (const override of [
+    { user: { ...owner, email_verified: false } },
+    { authentication_method: "SSO" },
+    { authentication_method: "GitHubOAuth" },
+    { impersonator: { email: "operator@example.org" } },
+  ]) {
+    f.idp.result = { ...valid, ...override };
+    const failed = await (await f.login("", signup)).callback();
+    expect(failed.headers.get("location")).toBe(expected + "&social=failed");
+    expect(sessionCookie(failed)).toBeUndefined();
+  }
+  expect(f.sqlite.query("SELECT id FROM accounts").all()).toEqual([]);
+  f.idp.result = valid;
+  const response = await (await f.login("", signup)).callback();
+  expect(response.headers.get("location")).toBe(expected + "&social=success");
+  expect(sessionCookie(response)).toBeDefined();
+  expect(f.sqlite.query("SELECT email FROM accounts").all()).toEqual([{ email: owner.email }]);
+  expect(f.sqlite.query("SELECT event,total FROM signup_counts ORDER BY event").all()).toEqual([
+    { event: "auth:completed:Google", total: 1 },
+    { event: "auth:started:Google", total: 6 },
+  ]);
 });

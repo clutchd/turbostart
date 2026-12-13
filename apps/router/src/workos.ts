@@ -1,6 +1,13 @@
+import {
+  dashboardReturnPath,
+  MACHINE_TIERS,
+  SOCIAL_PROVIDERS,
+  type SocialProvider,
+} from "@turbostart/core";
 import { WorkOS } from "@workos-inc/node/worker";
 import {
   buildSessionCookie,
+  countSignupEvent,
   createAccountSession,
   normalizeEmail,
   parseCookieHeader,
@@ -31,6 +38,58 @@ const identityClient = (config: WorkOSConfig) =>
     fetchFn: ((url, init) =>
       fetch(url, { ...init, signal: AbortSignal.timeout(10000) })) as typeof fetch,
   });
+
+const signInHosts: Record<SocialProvider, string> = {
+  Google: "accounts.google.com",
+  GitHub: "github.com",
+  Apple: "appleid.apple.com",
+  Microsoft: "login.microsoftonline.com",
+};
+
+// WorkOS returns 404 for unconfigured providers. Only cache provider names, never
+// a redirect, cookie or verifier. The probes stop before contacting any provider.
+export async function socialProviders(deps: DashboardDeps): Promise<SocialProvider[]> {
+  if (!deps.workos) return [];
+  const key = "auth:providers:" + deps.workos.clientId;
+  const cached = await deps.kv.get<SocialProvider[]>(key, "json").catch(() => null);
+  if (Array.isArray(cached)) return SOCIAL_PROVIDERS.filter((name) => cached.includes(name));
+  const client = identityClient(deps.workos);
+  const checks = await Promise.allSettled(
+    SOCIAL_PROVIDERS.map(async (name) => {
+      const { url } = await client.userManagement.getAuthorizationUrlWithPKCE({
+        provider: `${name}OAuth`,
+        redirectUri: callbackUri(deps),
+      });
+      const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(3000) });
+      if (response.status === 404) return false;
+      const location = response.headers.get("location");
+      if (!location || response.status < 300 || response.status >= 400) throw new Error();
+      return new URL(location).origin === "https://" + signInHosts[name];
+    }),
+  );
+  const providers = SOCIAL_PROVIDERS.filter((_, i) => {
+    const check = checks[i];
+    return check?.status === "fulfilled" && check.value;
+  });
+  const expirationTtl = checks.some((check) => check.status === "rejected") ? 60 : 600;
+  await deps.kv.put(key, JSON.stringify(providers), { expirationTtl }).catch(() => undefined);
+  return providers;
+}
+
+interface SignInRequest {
+  slug?: unknown;
+  provider?: unknown;
+  next?: unknown;
+  signup?: { tier?: unknown; handle?: unknown };
+}
+
+function personalReturnPath(input: SignInRequest) {
+  const tier = MACHINE_TIERS.find((value) => value === input.signup?.tier);
+  const handle = input.signup?.handle;
+  if (tier && typeof handle === "string" && /^[a-z0-9]{0,32}$/.test(handle))
+    return `/?start=1&tier=${tier}&handle=${handle}`;
+  return dashboardReturnPath(input.next) ?? "/dashboard";
+}
 
 export function identityInfo(team: TeamRow, deps: DashboardDeps, account: AuthenticatedAccount) {
   return {
@@ -182,18 +241,46 @@ export async function beginWorkOS(request: Request, deps: DashboardDeps) {
     body: { error: "Check the workspace address or sign in with email to link your account." },
     cookie: "",
   };
-  if (!deps.workos) return unavailable;
-  const input = (await request.json().catch(() => null)) as { slug?: unknown } | null;
-  if (typeof input?.slug !== "string" || !/^[a-z0-9]{2,32}$/.test(input.slug)) return unavailable;
+  if (!deps.workos || request.headers.has("authorization")) return unavailable;
+  const input = (await request.json().catch(() => null)) as SignInRequest | null;
+  if (!input) return unavailable;
   const account = await verifiedAccount(request, deps);
-  if (account?.agent || request.headers.has("authorization")) return unavailable;
+  const client = identityClient(deps.workos);
+  if (input.provider !== undefined) {
+    const provider = SOCIAL_PROVIDERS.find((name) => name === input.provider);
+    if (!provider || input.slug !== undefined) return unavailable;
+    try {
+      if (!(await socialProviders(deps)).includes(provider)) throw new Error();
+      const { url, state, codeVerifier } = await client.userManagement.getAuthorizationUrlWithPKCE({
+        provider: `${provider}OAuth`,
+        redirectUri: callbackUri(deps),
+      });
+      const hash = await sha256Hex(state + "." + codeVerifier);
+      await deps.db.batch([
+        deps.db.prepare("DELETE FROM social_login_attempts WHERE expires_at<=unixepoch()"),
+        deps.db
+          .prepare(
+            "INSERT INTO social_login_attempts (state_hash,provider,return_path,session_id,expires_at) VALUES(?,?,?,?,unixepoch()+600)",
+          )
+          .bind(hash, provider, personalReturnPath(input), account?.sessionId ?? null),
+      ]);
+      deps.scheduleBackground?.(countSignupEvent(deps.db, `auth:started:${provider}`));
+      return { status: 200, body: { url }, cookie: verifierCookie(codeVerifier) };
+    } catch {
+      return {
+        status: 503,
+        body: { error: `${provider} sign-in is unavailable. Use email or try again later.` },
+        cookie: "",
+      };
+    }
+  }
+  if (typeof input.slug !== "string" || !/^[a-z0-9]{2,32}$/.test(input.slug)) return unavailable;
   const team = await deps.db
     .prepare("SELECT * FROM organizations WHERE slug=? AND workos_org_id IS NOT NULL")
     .bind(input.slug)
     .first<TeamRow>();
   if (!team?.workos_org_id) return unavailable;
   try {
-    const client = identityClient(deps.workos);
     if (account) {
       const allowed = (await teamsFor(deps.db, account)).find((t) => t.id === team.id);
       if (!allowed) return unavailable;
@@ -233,11 +320,12 @@ export async function workOSCallback(request: Request, deps: DashboardDeps) {
     "Referrer-Policy": "no-referrer",
     "Set-Cookie": verifierCookie(""),
   });
-  const redirect = (result: string) => {
-    headers.set("Location", dashboard(deps) + "?" + result);
+  const redirect = (path: string) => {
+    headers.set("Location", "https://" + resolveAppHost(deps.baseDomain, deps.stage) + path);
     return new Response(null, { status: 303, headers });
   };
-  const failure = () => redirect("workos=failed");
+  let failurePath = "/dashboard?workos=failed";
+  const failure = () => redirect(failurePath);
   const state = url.searchParams.get("state"),
     code = url.searchParams.get("code");
   const verifier = parseCookieHeader(request.headers.get("cookie"))[cookieName];
@@ -245,18 +333,32 @@ export async function workOSCallback(request: Request, deps: DashboardDeps) {
     !deps.workos ||
     url.origin + url.pathname !== callbackUri(deps) ||
     !state ||
-    !code ||
+    request.headers.has("authorization") ||
     !verifier
   )
     return failure();
   try {
-    const attempt = await deps.db
-      .prepare(
-        "DELETE FROM workos_login_attempts WHERE state_hash=? AND expires_at>unixepoch() RETURNING org_id,session_id",
-      )
-      .bind(await sha256Hex(state + "." + verifier))
-      .first<{ org_id: string; session_id: string | null }>();
+    const hash = await sha256Hex(state + "." + verifier);
+    const attempt =
+      (await deps.db
+        .prepare(
+          "DELETE FROM workos_login_attempts WHERE state_hash=? AND expires_at>unixepoch() RETURNING org_id,session_id",
+        )
+        .bind(hash)
+        .first<{ org_id: string; session_id: string | null }>()) ??
+      (await deps.db
+        .prepare(
+          "DELETE FROM social_login_attempts WHERE state_hash=? AND expires_at>unixepoch() RETURNING provider,return_path,session_id",
+        )
+        .bind(hash)
+        .first<{ provider: SocialProvider; return_path: string; session_id: string | null }>());
     if (!attempt) return failure();
+    if ("provider" in attempt) {
+      failurePath = attempt.return_path.startsWith("/?")
+        ? attempt.return_path + "&social=failed"
+        : "/login?social=failed&next=" + encodeURIComponent(attempt.return_path);
+    }
+    if (!code || url.searchParams.has("error")) return failure();
     const previous = await resolveAuthenticatedAccount(request, deps.db, deps.stage);
     if ((previous?.sessionId ?? null) !== attempt.session_id || previous?.agent) return failure();
     const client = identityClient(deps.workos);
@@ -267,7 +369,6 @@ export async function workOSCallback(request: Request, deps: DashboardDeps) {
     });
     const { user, organizationId, authenticationMethod: method } = result;
     if (
-      !organizationId ||
       !method ||
       result.impersonator ||
       method === "Impersonation" ||
@@ -276,7 +377,31 @@ export async function workOSCallback(request: Request, deps: DashboardDeps) {
     )
       return failure();
     const email = normalizeEmail(user.email);
-    if (previous && previous.email !== email) return failure();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || (previous && previous.email !== email))
+      return failure();
+    const finish = async (token: string, path: string) => {
+      if (previous)
+        await deps.db
+          .prepare("DELETE FROM account_sessions WHERE id=?")
+          .bind(previous.sessionId)
+          .run();
+      headers.append("Set-Cookie", buildSessionCookie(request, token, deps.baseDomain, deps.stage));
+      return redirect(path);
+    };
+    if ("provider" in attempt) {
+      // An OAuth result may include a default organization. It proves only the
+      // email here. Workspace login policies still require a separate sign-in.
+      if (method !== `${attempt.provider}OAuth`) return failure();
+      const login = await createAccountSession(deps.db, email);
+      const path = attempt.return_path;
+      const response = await finish(
+        login.token,
+        path.startsWith("/?") ? path + "&social=success" : path,
+      );
+      deps.scheduleBackground?.(countSignupEvent(deps.db, `auth:completed:${attempt.provider}`));
+      return response;
+    }
+    if (!organizationId) return failure();
     const team = await deps.db
       .prepare(`SELECT o.*,m.role AS caller_role,m.provision_override FROM organizations o
  JOIN members m ON m.org_id=o.id AND lower(m.email)=? AND m.workos_user_id=? WHERE o.id=? AND o.workos_org_id=?`)
@@ -301,7 +426,7 @@ export async function workOSCallback(request: Request, deps: DashboardDeps) {
       workosOrgId: organizationId,
       workosMethod: method,
     });
-    if (access.locked) return redirect("workos=required");
+    if (access.locked) return redirect("/dashboard?workos=required");
     if (access.role === "owner") {
       const now = new Date().toISOString();
       await deps.db
@@ -317,17 +442,9 @@ export async function workOSCallback(request: Request, deps: DashboardDeps) {
       method,
       hours: team.login_hours,
     });
-    if (previous)
-      await deps.db
-        .prepare("DELETE FROM account_sessions WHERE id=?")
-        .bind(previous.sessionId)
-        .run();
-    headers.append(
-      "Set-Cookie",
-      buildSessionCookie(request, login.token, deps.baseDomain, deps.stage),
-    );
-    return redirect(
-      "workos=success&" +
+    return await finish(
+      login.token,
+      "/dashboard?workos=success&" +
         (access.role === "owner" ? "identity=" : "workspace=") +
         encodeURIComponent(team.slug),
     );

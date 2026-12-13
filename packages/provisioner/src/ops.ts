@@ -134,7 +134,15 @@ export async function signupFunnel(stage = "prod") {
     FROM subscription_checkouts WHERE created_at >= ?1`,
     [since],
   );
-  return { stage, sinceUtc: since, ...report };
+  const signIns = await queryD1(
+    env,
+    `SELECT substr(event, instr(substr(event, 6), ':') + 6) AS method,
+      sum(CASE WHEN event LIKE 'auth:started:%' THEN total ELSE 0 END) AS started,
+      sum(CASE WHEN event LIKE 'auth:completed:%' THEN total ELSE 0 END) AS completed
+     FROM signup_counts WHERE day >= ?1 AND event LIKE 'auth:%' GROUP BY method ORDER BY started DESC`,
+    [since],
+  );
+  return { stage, sinceUtc: since, ...report, signIns };
 }
 
 export async function getPoolStatus(stage = "prod") {

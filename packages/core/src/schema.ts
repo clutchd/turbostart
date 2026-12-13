@@ -321,6 +321,18 @@ export const workosLoginAttempts = sqliteTable(
   (t) => [index("idx_login_attempt_expiry").on(t.expiresAt)],
 );
 
+export const socialLoginAttempts = sqliteTable(
+  "social_login_attempts",
+  {
+    stateHash: text("state_hash").primaryKey(),
+    provider: text("provider").notNull(),
+    returnPath: text("return_path").notNull(),
+    sessionId: text("session_id").references(() => accountSessions.id, { onDelete: "cascade" }),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (t) => [index("idx_social_login_expiry").on(t.expiresAt)],
+);
+
 export const agentKeys = sqliteTable(
   "agent_keys",
   {

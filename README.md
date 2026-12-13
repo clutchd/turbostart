@@ -54,6 +54,8 @@ For live billing use an account-scoped restricted key with Write access for Prod
 
 Use `bun run turbostart funnel --stage prod` for the last seven UTC calendar days. Homepage loads, demo clicks, signup opens and code requests count once per page load. Checkout, payment, first ready server and first successful T3 Code WebSocket connection count once per order created in the period. The report excludes prompts, user code and credentials.
 
+The `signIns` section counts starts and completed sign-ins by method across login and signup. A start is a successful email send or a handoff to WorkOS. These are daily totals. Retries count separately, and there is no link to an individual account or purchase.
+
 ## Teams and automation
 
 Open **Dashboard → Team & settings** to assign servers, grant roles or change member permissions. Existing workspaces keep their previous sharing and deletion defaults. On new workspaces members start with access to their own servers. Owners can override server creation per member.
@@ -75,7 +77,11 @@ Set the matching WorkOS client ID and API key in the deploy environment. Registe
 
 An owner connects the [WorkOS organization](https://workos.com/docs/authkit/users-organizations) from **Single sign-on** and tests a login before requiring it. For enterprise SSO, first enable the TurboStart organization ID in `WORKOS_ENTERPRISE_ORGS` for production. Owners use the [Admin Portal](https://workos.com/docs/admin-portal) to verify a domain and configure SSO. Testing WorkOS with an email code only enables the WorkOS requirement. Requiring company SSO needs a successful owner SSO login.
 
-Invited teammates sign in with email once to link their identity. A WorkOS session covers one workspace. Owners retain email recovery. These requirements apply to dashboard access and setup links. Existing paired devices and agent keys have independent sessions.
+For [social login](https://workos.com/docs/authkit/social-login), enable [Google](https://workos.com/docs/integrations/google-oauth), [GitHub](https://workos.com/docs/integrations/github-oauth), [Apple](https://workos.com/docs/integrations/apple) or [Microsoft](https://workos.com/docs/integrations/microsoft-oauth) under **Authentication** in WorkOS. In production, register each OAuth app with the redirect URI shown by WorkOS and enter its credentials there. The table above covers the separate redirect from WorkOS back to TurboStart. Staging can use WorkOS test credentials.
+
+The login page lists providers that WorkOS redirects to, cached for up to ten minutes. Signup offers the first available provider in the order above alongside email. Test a full sign-in with each provider after setup. A verified email opens the matching TurboStart account. Apple’s Hide My Email uses a separate relay address.
+
+Invited teammates sign in with their invite email to link their identity. Personal sign-in never satisfies a workspace login requirement. A company sign-in session covers one workspace. Owners retain email recovery. These requirements apply to dashboard access and setup links. Existing paired devices and agent keys have independent sessions.
 
 ## Self-service recovery & maintenance
 

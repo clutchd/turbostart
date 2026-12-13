@@ -764,6 +764,7 @@ describe("control API auth & routes", () => {
       "0010_team_access.sql",
       "0011_agent_approvals.sql",
       "0012_shared_api_keys.sql",
+      "0013_social_login.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1579,6 +1580,7 @@ describe("control API auth & routes", () => {
       "0010_team_access.sql",
       "0011_agent_approvals.sql",
       "0012_shared_api_keys.sql",
+      "0013_social_login.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
