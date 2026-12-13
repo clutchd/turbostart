@@ -84,7 +84,7 @@ export function OnboardingModal({
       const keyboard = viewport.scale === 1 && inset > 100;
       backdrop.toggleAttribute("data-keyboard", keyboard);
       backdrop.style.paddingTop = keyboard ? `${viewport.offsetTop + 8}px` : "";
-      backdrop.style.paddingBottom = keyboard ? `${inset - viewport.offsetTop + 44}px` : "";
+      backdrop.style.paddingBottom = keyboard ? `${inset - viewport.offsetTop + 32}px` : "";
       const field = document.activeElement;
       if (
         keyboard &&
@@ -558,7 +558,7 @@ export function OnboardingModal({
                     {handleInput}.turbostart.dev
                   </p>
                 ) : (
-                  <p className="text-[13px] leading-normal text-[var(--ink-secondary)]">
+                  <p className="hosting-fit text-[13px] leading-normal text-[var(--ink-secondary)]">
                     {HOSTING_FIT}
                   </p>
                 )}

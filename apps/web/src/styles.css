@@ -603,17 +603,32 @@
   backdrop-filter: blur(9px);
   background-color: rgb(5 5 7 / 52%);
 }
+.modal-backdrop[data-keyboard] {
+  container: signup / size;
+}
 .modal-backdrop[data-keyboard] .modal-panel {
   max-height: 100%;
   padding-block: 12px;
   scroll-padding-block: 32px 72px;
 }
-.modal-backdrop[data-keyboard] .modal-panel:has(#modal-promo) [role="status"] {
+.modal-backdrop[data-keyboard] .modal-panel:has(#modal-handle) [role="status"],
+.modal-backdrop[data-keyboard] .order-summary .hosting-fit {
   display: none;
 }
 .modal-backdrop[data-keyboard] .order-summary {
   gap: 4px;
   padding-top: 6px;
+}
+.modal-backdrop[data-keyboard] form:has(.order-summary .hosting-fit) {
+  margin-top: 8px;
+}
+.modal-backdrop[data-keyboard] form:has(.order-summary .hosting-fit) button[type="submit"] {
+  margin-block-end: 0;
+}
+@container signup (height < 356px) {
+  .modal-panel:has(#modal-handle) .order-summary p {
+    display: none;
+  }
 }
 .modal-backdrop[data-keyboard] button[type="submit"] {
   position: sticky;
