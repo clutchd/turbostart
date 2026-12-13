@@ -1246,6 +1246,14 @@ export async function handleDashboardRequest(
     for (const item of rawItems) {
       const check = validateHandle(item.handle, account);
       if (!check.ok) {
+        if (check.requiresVerification) {
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            { error: check.reason, requiresVerification: true },
+            403,
+          );
+        }
         return jsonWithCors(request, deps.baseDomain, { error: check.reason }, 400);
       }
       if (seenHandles.has(check.handle)) {

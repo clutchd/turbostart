@@ -13,11 +13,17 @@ import { BrandMark } from "./Mark.tsx";
 
 interface LoginPageProps {
   readonly initialEmail?: string;
+  readonly verifyServerName?: boolean;
   readonly onAuthenticated: (account: AccountInfo) => void;
   readonly onBackHome: () => void;
 }
 
-export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: LoginPageProps) {
+export function LoginPage({
+  initialEmail = "",
+  verifyServerName = false,
+  onAuthenticated,
+  onBackHome,
+}: LoginPageProps) {
   const [step, setStep] = useState<"email" | "code">("email");
   const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState("");
@@ -87,7 +93,9 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
       <div className="login-panel">
         <BrandMark className="mx-auto mb-5 size-10 text-[var(--ink-primary)]" />
         <h1 className="font-display text-[32px] leading-tight">
-          {step === "email" ? (
+          {step === "email" && verifyServerName ? (
+            "Verify your email"
+          ) : step === "email" ? (
             <>
               Sign <em>in.</em>
             </>
@@ -99,11 +107,13 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
         </h1>
         {!notice && (
           <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
-            {step === "email"
-              ? initialEmail
-                ? "Use the email address on your invitation."
-                : "We’ll email you a six-digit code."
-              : "Use the code for your email address to open your dashboard."}
+            {verifyServerName
+              ? "This address is reserved for your account. Verify your email to return to the server details you entered."
+              : step === "email"
+                ? initialEmail
+                  ? "Use the email address on your invitation."
+                  : "We’ll email you a six-digit code."
+                : "Use the code for your email address to open your dashboard."}
           </p>
         )}
 
@@ -129,7 +139,7 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
               <input
                 id="login-email"
                 type="email"
-                readOnly={busy}
+                readOnly={busy || verifyServerName}
                 autoCapitalize="none"
                 autoCorrect="off"
                 autoComplete="email"
@@ -191,7 +201,7 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
               <input
                 id="verify-email"
                 type="email"
-                readOnly={busy}
+                readOnly={busy || verifyServerName}
                 autoCapitalize="none"
                 autoCorrect="off"
                 autoComplete="email"
@@ -247,7 +257,7 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
               disabled={busy}
               className="btn-primary h-11 w-full cursor-pointer px-4 text-sm disabled:opacity-60"
             >
-              Sign in
+              {verifyServerName ? "Verify and return to setup" : "Sign in"}
             </button>
 
             <div className="flex flex-wrap items-center justify-between gap-x-4">
@@ -259,19 +269,21 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
               >
                 Resend code
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setStep("email");
-                  setCode("");
-                  setError(null);
-                  setNotice(null);
-                }}
-                className="text-link min-h-11 cursor-pointer text-[13px]"
-              >
-                Use a different email
-              </button>
+              {!verifyServerName && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setStep("email");
+                    setCode("");
+                    setError(null);
+                    setNotice(null);
+                  }}
+                  className="text-link min-h-11 cursor-pointer text-[13px]"
+                >
+                  Use a different email
+                </button>
+              )}
             </div>
           </form>
         )}
@@ -281,7 +293,8 @@ export function LoginPage({ initialEmail = "", onAuthenticated, onBackHome }: Lo
         onClick={onBackHome}
         className="btn-ghost mt-6 h-9 cursor-pointer gap-2 px-3 text-[13px]"
       >
-        <ArrowRightIcon className="size-4 rotate-180" /> Back to home
+        <ArrowRightIcon className="size-4 rotate-180" />{" "}
+        {verifyServerName ? "Back to server setup" : "Back to home"}
       </button>
     </section>
   );

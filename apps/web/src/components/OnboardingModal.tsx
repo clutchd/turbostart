@@ -177,13 +177,14 @@ export function OnboardingModal({
   const formattedHandleError =
     handleInput.trim().length === 0
       ? "Choose a server address to continue."
-      : !check.ok
+      : !check.ok && !check.requiresVerification
         ? check.reason
         : availabilityError;
   const handleError = handleTouched ? formattedHandleError : null;
   const redeeming = showPromoField && promoCode.trim().length > 0;
   const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
-  const needsCode = !signedIn && (!redeeming || signInEmail === normalizedEmail);
+  const needsCode =
+    check.requiresVerification || (!signedIn && (!redeeming || signInEmail === normalizedEmail));
   const verifying = step === "verify";
   const busy = submitting || checkoutEnabled === null;
   const title =
@@ -203,11 +204,13 @@ export function OnboardingModal({
         ? `Enter the ${resent ? "new " : ""}6-digit code we sent to ${normalizedEmail}.`
         : waitingList
           ? `We’ll email you when ${MACHINE_TIER_SPECS[tier].label} hosting opens at $${monthlyPriceUsd(tier)}/month. No payment today.`
-          : showPromoField
-            ? "Your invite covers an Agent server with 4 vCPUs and 4 GB of RAM."
-            : signedIn
-              ? "Review your workspace, then subscribe on Stripe."
-              : "Verify your email, then subscribe on Stripe.";
+          : check.requiresVerification
+            ? "This address is reserved. Verify the email linked to it to continue."
+            : showPromoField
+              ? "Your invite covers an Agent server with 4 vCPUs and 4 GB of RAM."
+              : signedIn
+                ? "Review your workspace, then subscribe on Stripe."
+                : "Verify your email, then subscribe on Stripe.";
 
   async function resendCode() {
     if (busy) return;
@@ -225,13 +228,10 @@ export function OnboardingModal({
     }
   }
 
-  async function confirmAddress() {
-    if (!handleInput.trim()) return true;
-    if (check.ok) {
-      const result = await checkHandleAvailability(check.handle);
-      if (result.available) return true;
-      setAvailabilityError(result.reason ?? "This address is already in use.");
-    }
+  async function confirmAddress(handle: string) {
+    const result = await checkHandleAvailability(handle);
+    if (result.available) return true;
+    setAvailabilityError(result.reason ?? "This address is already in use.");
     setHandleTouched(true);
     handleInputRef.current?.focus();
     return false;
@@ -241,7 +241,7 @@ export function OnboardingModal({
     e.preventDefault();
     if (busy) return;
     setSubmitError(null);
-    const handle = check.ok ? check.handle : "";
+    const handle = check.ok || check.requiresVerification ? handleInput : "";
     if (!waitingList && !handle) {
       setHandleTouched(true);
       handleInputRef.current?.focus();
@@ -264,7 +264,7 @@ export function OnboardingModal({
         setStep("saved");
         return;
       }
-      if (!verifying && !(await confirmAddress())) return;
+      if (!verifying && !check.requiresVerification && !(await confirmAddress(handle))) return;
       if (needsCode) {
         if (!verifying) {
           await requestEmailLoginCode(normalizedEmail);
@@ -282,6 +282,11 @@ export function OnboardingModal({
         setSignInEmail(undefined);
         setStep("details");
         setCode("");
+        if (check.requiresVerification) {
+          setHandleTouched(true);
+          if (!validateHandle(handle, signedInAccount).ok || !(await confirmAddress(handle)))
+            return;
+        }
       }
       const result = await startSignup({
         handle,

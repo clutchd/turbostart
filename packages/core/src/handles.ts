@@ -124,10 +124,20 @@ export const validateManagedHandle = (
 
 export function validateHandle(
   raw: string,
-  account?: { readonly canUseReservedHandles?: boolean } | null,
-): ReturnType<typeof validateManagedHandle> {
+  account?: {
+    readonly canUseReservedHandles?: boolean;
+    readonly reservedHandlesRequireSignIn?: boolean;
+  } | null,
+): ReturnType<typeof validateManagedHandle> & { readonly requiresVerification?: true } {
   const name = raw.length <= 32 ? normalizeHandle(raw) : "";
   if (isOwnerAddress(name) && !account?.canUseReservedHandles) {
+    if ((!account || account.reservedHandlesRequireSignIn) && validateManagedHandle(raw).ok) {
+      return {
+        ok: false,
+        requiresVerification: true,
+        reason: "This address is reserved. Verify the authorized email to use it.",
+      };
+    }
     return { ok: false, reason: `Handle "${name}" is reserved by turbostart.` };
   }
   return validateManagedHandle(raw);

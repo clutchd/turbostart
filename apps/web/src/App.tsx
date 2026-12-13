@@ -81,11 +81,13 @@ export function App() {
   const [checkoutCanceled, setCheckoutCanceled] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get("canceled") === "1",
   );
-  const [rawHandle, setRawHandle] = useState(() =>
-    checkoutCanceled || new URLSearchParams(window.location.search).get("start") === "1"
-      ? (new URLSearchParams(window.location.search).get("handle") ?? "").toLowerCase()
-      : "",
-  );
+  const [rawHandle, setRawHandle] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const start = params.get("start");
+    return checkoutCanceled || start === "1" || start === "invite"
+      ? (params.get("handle") ?? "").toLowerCase()
+      : "";
+  });
   const [handleTouched, setHandleTouched] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<"unknown" | "online" | "offline">("unknown");
   const [checkoutEnabled, setCheckoutEnabled] = useState<boolean | null>(null);
@@ -285,9 +287,13 @@ export function App() {
   }, [modalState.open, route.kind, toggleTheme]);
 
   const handleCheck = validateHandle(rawHandle, account);
-  const showHandleError = handleTouched && rawHandle.trim().length > 0 && !handleCheck.ok;
+  const showHandleError =
+    handleTouched &&
+    rawHandle.trim().length > 0 &&
+    !handleCheck.ok &&
+    !handleCheck.requiresVerification;
   const previewHandle = /^[a-z0-9]{1,32}$/.test(rawHandle) ? rawHandle : "studio";
-  const typedHandle = rawHandle.trim().length > 0 && handleCheck.ok ? handleCheck.handle : "";
+  const typedHandle = handleCheck.ok || handleCheck.requiresVerification ? rawHandle : "";
   const canary = isCanaryHost();
   const collectingEmails = checkoutEnabled === false;
 
@@ -442,6 +448,7 @@ export function App() {
           />
         ) : route.kind === "dashboard" ? (
           <DashboardPage
+            onSignedIn={setAccount}
             onRequireLogin={requireDashboardLogin}
             onSignedOut={() => {
               setAccount(null);
@@ -487,7 +494,7 @@ export function App() {
                   e.preventDefault();
                   if (!collectingEmails && rawHandle.trim()) {
                     setHandleTouched(true);
-                    if (!handleCheck.ok) return;
+                    if (!handleCheck.ok && !handleCheck.requiresVerification) return;
                   }
                   setModalState({ open: true, instant: false });
                 }}

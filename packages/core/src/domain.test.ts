@@ -66,6 +66,23 @@ describe("handles", () => {
     expect(validateManagedHandle("clutchd").ok).toBe(true);
     expect(validateManagedHandle("api-internal").ok).toBe(false);
   });
+
+  test("only valid personal and brand names can prompt for verification", () => {
+    const migrated = { reservedHandlesRequireSignIn: true };
+    for (const account of [null, migrated]) {
+      expect(validateHandle("loro", account)).toMatchObject({
+        ok: false,
+        requiresVerification: true,
+      });
+      for (const handle of ["turbostart", "studio", "api", "Loro", "loro-test"]) {
+        const result = validateHandle(handle, account);
+        expect(result.ok).toBe(false);
+        expect(result.requiresVerification).toBeUndefined();
+      }
+    }
+    expect(validateHandle("loro", {}).requiresVerification).toBeUndefined();
+    expect(validateHandle("loro", { canUseReservedHandles: true }).ok).toBe(true);
+  });
 });
 
 describe("org instance capacity", () => {

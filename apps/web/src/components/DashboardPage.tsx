@@ -4,9 +4,11 @@ import {
   monthlyPriceUsd,
   slugFromLabel,
   validateHandle,
+  validateManagedHandle,
 } from "@turbostart/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  type AccountInfo,
   type DashboardPayload,
   type DashboardServer,
   type DashboardServerAction,
@@ -48,11 +50,13 @@ import {
   TrashIcon,
   UsersIcon,
 } from "./Icons.tsx";
+import { LoginPage } from "./LoginPage.tsx";
 import { MachinePicker } from "./MachinePicker.tsx";
 import { PairingPanel } from "./PairingPanel.tsx";
 import { TeamSettings, WorkspaceGate, type SettingsPage } from "./TeamSettings.tsx";
 
 interface DashboardPageProps {
+  readonly onSignedIn: (account: AccountInfo) => void;
   readonly onRequireLogin: () => void;
   readonly onSignedOut: () => void;
   readonly onOpenOnboarding: (input: { readonly id: string; readonly token: string }) => void;
@@ -191,6 +195,7 @@ function showDialog(dialog: HTMLDialogElement | null) {
 }
 
 export function DashboardPage({
+  onSignedIn,
   onRequireLogin,
   onSignedOut,
   onOpenOnboarding,
@@ -214,6 +219,7 @@ export function DashboardPage({
   const [teamError, setTeamError] = useState<string | null>(null);
 
   const [newServerOpen, setNewServerOpen] = useState(false);
+  const [verifyServerName, setVerifyServerName] = useState(false);
   const [newServerMode, setNewServerMode] = useState<"self" | "teammate">("self");
   const [serverDrafts, setServerDrafts] = useState<ReadonlyArray<ServerDraftRow>>(() => [
     makeDraftRow(),
@@ -358,6 +364,7 @@ export function DashboardPage({
       const mode = prefill?.mode ?? "self";
       const email = prefill?.email ?? "";
       setNewTier("starter");
+      setVerifyServerName(false);
       setNewServerMode(mode);
       setServerDrafts([makeDraftRow(email)]);
       setNewPromo("");
@@ -383,7 +390,8 @@ export function DashboardPage({
           return;
         }
         if (newServerOpen) {
-          setNewServerOpen(false);
+          if (verifyServerName) setVerifyServerName(false);
+          else setNewServerOpen(false);
           return;
         }
         if (newTeamOpen) {
@@ -416,6 +424,7 @@ export function DashboardPage({
     activeTeam?.canProvision,
     deleteTeamOpen,
     newServerOpen,
+    verifyServerName,
     newTeamOpen,
     openMenuHandle,
     openNewServerModal,
@@ -474,7 +483,8 @@ export function DashboardPage({
 
     for (let i = 0; i < serverDrafts.length; i += 1) {
       const row = serverDrafts[i]!;
-      const check = validateHandle(row.handle, data?.account);
+      // Check address syntax here. The server checks the current session's grant on submit.
+      const check = validateManagedHandle(row.handle);
       if (!check.ok) {
         setServerCreateError(
           row.handle.trim().length === 0
@@ -519,6 +529,10 @@ export function DashboardPage({
         confirmProration: Boolean(activeTeam.hasStripeSubscription),
         machineTier: newPromo.trim() ? "starter" : newTier,
       });
+      if (res.mode === "verify") {
+        setVerifyServerName(true);
+        return;
+      }
       if (res.mode === "checkout") {
         window.location.assign(res.checkoutUrl);
         return;
@@ -827,6 +841,22 @@ export function DashboardPage({
           </button>
         </div>
       </section>
+    );
+  }
+
+  if (newServerOpen && verifyServerName) {
+    return (
+      <LoginPage
+        verifyServerName
+        initialEmail={data.account.email}
+        onBackHome={() => setVerifyServerName(false)}
+        onAuthenticated={(account) => {
+          onSignedIn(account);
+          setVerifyServerName(false);
+          if (account.id !== data.account.id) setNewServerOpen(false);
+          void reload();
+        }}
+      />
     );
   }
 

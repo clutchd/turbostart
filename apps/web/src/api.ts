@@ -34,6 +34,7 @@ export interface OnboardingView {
 
 export interface AccountInfo {
   readonly canUseReservedHandles?: boolean;
+  readonly reservedHandlesRequireSignIn?: boolean;
   readonly workspaceScoped?: boolean;
   readonly id: string;
   readonly email: string;
@@ -620,7 +621,7 @@ export async function createTeamServer(
     readonly confirmProration?: boolean;
     readonly machineTier?: MachineTier;
   },
-): Promise<SignupResponse> {
+): Promise<SignupResponse | { readonly mode: "verify" }> {
   const res = await fetch(`${getApiBaseUrl()}/api/teams/${encodeURIComponent(teamSlug)}/servers`, {
     method: "POST",
     credentials: "include",
@@ -637,7 +638,9 @@ export async function createTeamServer(
   });
   const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
     readonly error?: string;
+    readonly requiresVerification?: boolean;
   };
+  if (res.status === 403 && payload.requiresVerification) return { mode: "verify" };
   if (!res.ok) {
     throw new Error(payload.error ?? `Could not start server (${res.status}).`);
   }

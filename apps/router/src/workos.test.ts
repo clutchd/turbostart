@@ -292,6 +292,33 @@ test("only the granted WorkOS account can register protected personal and brand 
   expect(await lookup("formbro")).toMatchObject({ available: false });
 });
 
+test("a migrated owner can verify again and claim a reserved name with the same draft", async () => {
+  using f = fixture();
+  await f.sync();
+  const token = crypto.randomUUID();
+  const oldCookie = sessionCookieName(stage) + "=" + token;
+  f.sqlite.run(
+    "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES ('old','account',?,'2099-01-01','now','now')",
+    [await sha256Hex(token)],
+  );
+  f.sqlite.exec(`
+    UPDATE accounts SET can_use_reserved_handles=1;
+    INSERT INTO promo_codes(code,percent_off,max_redemptions,created_at) VALUES ('LOCAL',100,1,'now');
+  `);
+  const draft = { servers: [{ handle: "loro" }], promoCode: "LOCAL" };
+  const dashboard = await (await f.request("dashboard", undefined, oldCookie)).json();
+  expect(dashboard).toMatchObject({ account: { reservedHandlesRequireSignIn: true } });
+  expect(dashboard).not.toHaveProperty("account.canUseReservedHandles");
+  const blocked = await f.request("teams/acme/servers", draft, oldCookie);
+  expect(blocked.status).toBe(403);
+  expect(await blocked.json()).toMatchObject({ requiresVerification: true });
+  expect(f.sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
+  const login = await f.login();
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  expect(await login.json()).toMatchObject({ account: { canUseReservedHandles: true } });
+  expect((await f.request("teams/acme/servers", draft, cookie)).status).toBe(201);
+});
+
 test("a migrated email session keeps its expiry and respects WorkOS membership removal", async () => {
   using f = fixture();
   f.state.user.email_verified = false;

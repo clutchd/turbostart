@@ -31,6 +31,7 @@ export interface AuthenticatedAccount {
   readonly id: string;
   readonly email: string;
   readonly canUseReservedHandles?: boolean;
+  readonly reservedHandlesRequireSignIn?: boolean;
   readonly sessionId: string;
   readonly workosOrgId?: string;
   readonly workosUserId?: string;
@@ -52,8 +53,17 @@ export function browserAccount({
   id,
   email,
   canUseReservedHandles,
-}: Pick<AuthenticatedAccount, "id" | "email" | "canUseReservedHandles">) {
-  return { id, email, canUseReservedHandles: canUseReservedHandles || undefined };
+  reservedHandlesRequireSignIn,
+}: Pick<
+  AuthenticatedAccount,
+  "id" | "email" | "canUseReservedHandles" | "reservedHandlesRequireSignIn"
+>) {
+  return {
+    id,
+    email,
+    canUseReservedHandles: canUseReservedHandles || undefined,
+    reservedHandlesRequireSignIn: reservedHandlesRequireSignIn || undefined,
+  };
 }
 
 export async function countSignupEvent(
@@ -286,6 +296,7 @@ export async function resolveAuthenticatedAccount(
     id: row.id,
     email: row.email,
     canUseReservedHandles: !!row.workos_session_id && row.can_use_reserved_handles === 1,
+    reservedHandlesRequireSignIn: !row.workos_session_id && row.can_use_reserved_handles === 1,
     sessionId: row.session_id,
     workosOrgId: row.workos_org_id ?? undefined,
     workosUserId: row.workos_user_id ?? undefined,
