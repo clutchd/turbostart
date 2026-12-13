@@ -4,6 +4,7 @@ import {
   normalizeHandle,
   spriteNameForHandle,
   validateHandle,
+  validateManagedHandle,
 } from "./index.ts";
 
 describe("handles", () => {
@@ -15,6 +16,32 @@ describe("handles", () => {
     expect(validateHandle("ab").ok).toBe(false);
     expect(validateHandle("abc").ok).toBe(true);
     expect(spriteNameForHandle("jake-ops")).toBe("ts-jake-ops");
+  });
+
+  test("protects owner names at registration without claiming unrelated addresses", () => {
+    for (const name of [
+      "ClutchD",
+      "clutch-d",
+      "FORM_BRO",
+      "help-formbro",
+      "i-can-drivers",
+      "loro-support",
+      "TryLoro",
+      "turbo-start",
+      "crutch-the-clutch",
+      "william",
+      "wcrutchfield",
+      "William Crutchfield",
+    ]) {
+      expect(validateHandle(name)).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining("reserved"),
+      });
+    }
+    expect(validateHandle("william-smith").ok).toBe(true);
+    expect(validateHandle("formbrowser").ok).toBe(true);
+    expect(validateManagedHandle("clutchd").ok).toBe(true);
+    expect(validateManagedHandle("api-internal").ok).toBe(false);
   });
 });
 

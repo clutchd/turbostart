@@ -8,7 +8,7 @@ import {
   buildDirectPairUrl,
   type MachineTier,
   spriteNameForHandle,
-  validateHandle,
+  validateManagedHandle,
 } from "@turbostart/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -94,7 +94,7 @@ export type ProvisionerError =
 
 const resolveValidHandle = (rawHandle: string) =>
   Effect.suspend(() => {
-    const check = validateHandle(rawHandle);
+    const check = validateManagedHandle(rawHandle);
     return check.ok
       ? Effect.succeed(check.handle)
       : Effect.fail(new InvalidHandleError({ handle: rawHandle, reason: check.reason }));

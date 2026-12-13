@@ -46,6 +46,10 @@ describe("edge host classification & proxying", () => {
     expect(validateHandle("canary").ok).toBe(false);
     expect(validateHandle("api-canary").ok).toBe(false);
     expect(validateHandle("studio").ok).toBe(false);
+    expect(classifyHost("clutchd.turbostart.dev", "turbostart.dev")).toEqual({
+      kind: "tenant",
+      handle: "clutchd",
+    });
     expect(classifyHost("studio.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "tenant",
       handle: "studio",
@@ -1203,6 +1207,28 @@ describe("control API auth & routes", () => {
     const { code } = await createLoginCodeRecord(d1, email);
     const auth = await handleControlRequest(request("auth/verify-code", { email, code }), deps);
     const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+    const ownerHandle = "form-bro-support";
+    const lookup = await handleControlRequest(
+      request("public/availability?handle=" + ownerHandle),
+      deps,
+    );
+    expect(await lookup.json()).toMatchObject({
+      available: false,
+      reason: expect.stringContaining("reserved"),
+    });
+    for (const entry of [
+      request("public/signup", { email, handle: ownerHandle }, cookie),
+      request("public/signup", { email, handle: ownerHandle, promoCode: "INVITE" }, cookie),
+      request(
+        "teams/first/servers",
+        { servers: [{ handle: "other-box" }, { handle: ownerHandle }] },
+        cookie,
+      ),
+    ]) {
+      const blocked = await handleControlRequest(entry, deps);
+      expect(blocked.status).toBe(400);
+      expect(await blocked.json()).toMatchObject({ error: expect.stringContaining("reserved") });
+    }
     expect(
       (await handleControlRequest(signup(cookie), { ...deps, testEmails: ["someone@example.com"] }))
         .status,

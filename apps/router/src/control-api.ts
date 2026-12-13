@@ -3,7 +3,8 @@ import {
   HealthEventInput,
   MachineTier,
   OrganizationKind,
-  MACHINE_TIER_SPECS,
+  hostingBudget,
+  readSpriteInventory,
   monthlyPriceUsd,
   SubscriptionStatus,
   TenantRouteRecord,
@@ -13,6 +14,7 @@ import {
   routeKeyForHandle,
   spriteNameForHandle,
   validateHandle,
+  validateManagedHandle,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import { normalizeEmail, resolveAppHost, resolveAuthenticatedAccount } from "./auth.ts";
@@ -906,20 +908,33 @@ export const handleControlRequest = async (
     const esc = (value: string): string =>
       value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 
-    const [teamCountRow, serverGroups, spriteUsage] = await Promise.all([
+    const token = deps.sprites2ApiToken;
+    const [teamCountRow, servers, fly] = await Promise.all([
       deps.db.prepare("SELECT COUNT(*) AS total FROM organizations").first<{ total: number }>(),
       deps.db
-        .prepare(
-          `SELECT status, provider, COUNT(*) AS total
-           FROM instances
-           WHERE status != 'deleted'
-           GROUP BY status, provider`,
-        )
-        .all<{ status: string; provider: string; total: number }>(),
-      deps.sprites2ApiToken
-        ? new Sprites2Client(deps.sprites2ApiToken).getOrgUsageBySprite().catch(() => [])
-        : Promise.resolve([]),
+        .prepare("SELECT status, provider, sprite_name FROM instances WHERE status != 'deleted'")
+        .all<{ status: string; provider: string; sprite_name: string }>(),
+      token
+        ? Promise.all([
+            readSpriteInventory(token),
+            new Sprites2Client(token).getOrgUsageBySprite(),
+          ]).catch(() => null)
+        : undefined,
     ]);
+    if (fly === null) return json({ error: "Could not read Fly usage and inventory." }, 503);
+
+    const [inventory, spriteUsage] = fly ?? [[], []];
+    const live = new Map(inventory.map((vm) => [vm.name, vm.status]));
+    const groups = new Map<string, number>();
+    for (const server of servers.results) {
+      // D1 retains the last requested state even after Fly automatically suspends a VM.
+      const status =
+        fly && server.provider === "fly-sprite-v2"
+          ? (live.get(server.sprite_name) ?? "missing")
+          : server.status;
+      const labels = `status="${esc(status)}",provider="${esc(server.provider)}"`;
+      groups.set(labels, (groups.get(labels) ?? 0) + 1);
+    }
 
     const lines: string[] = [
       "# HELP turbostart_teams_total Total teams in turbostart control plane.",
@@ -928,15 +943,20 @@ export const handleControlRequest = async (
       "# HELP turbostart_servers_total Active servers grouped by status and provider.",
       "# TYPE turbostart_servers_total gauge",
     ];
-    for (const row of serverGroups.results ?? []) {
+    for (const [labels, count] of groups) {
+      lines.push(`turbostart_servers_total{${labels}} ${count}`);
+    }
+    if (fly) {
       lines.push(
-        `turbostart_servers_total{status="${esc(row.status)}",provider="${esc(row.provider)}"} ${row.total}`,
+        "# HELP turbostart_fly_running All running Sprites including demo, staging and untracked VMs.",
+        "# TYPE turbostart_fly_running gauge",
+        `turbostart_fly_running ${inventory.filter((vm) => vm.status === "running").length}`,
       );
     }
 
     const sizes = await deps.db
       .prepare(
-        "SELECT i.sprite_name, i.machine_tier FROM instances i JOIN onboarding_sessions s ON s.handle = i.handle JOIN organizations o ON i.org_id = o.id WHERE i.status != 'deleted' AND s.promo_code IS NULL AND o.stripe_subscription_id IS NOT NULL",
+        "SELECT i.sprite_name, i.machine_tier FROM instances i JOIN onboarding_sessions s ON s.handle = i.handle JOIN organizations o ON i.org_id = o.id WHERE i.status != 'deleted' AND s.promo_code IS NULL AND o.stripe_subscription_id IS NOT NULL AND o.subscription_status IN ('active','trialing')",
       )
       .all<{ sprite_name: string; machine_tier: MachineTier }>();
     const tiers = new Map(sizes.results.map((row) => [row.sprite_name, row.machine_tier]));
@@ -967,16 +987,15 @@ export const handleControlRequest = async (
         `turbostart_sprite_estimated_monthly_usd{sprite="${spriteLabel}"} ${s.estimatedMonthlyUsd}`,
       );
       if (tier) {
-        const cents = MACHINE_TIER_SPECS[tier].monthlyPriceUsdCents;
         const price = monthlyPriceUsd(tier);
-        const fees = (Math.round(cents * 0.029) + Math.round(cents * 0.007) + 30) / 100;
+        const { fees, targetCost } = hostingBudget(tier);
         const contribution = price - fees - s.estimatedMonthlyUsd;
         const labels = `sprite="${spriteLabel}",tier="${tier}"`;
         lines.push(
           `turbostart_sprite_margin_percent{${labels}} ${((contribution / price) * 100).toFixed(1)}`,
         );
         lines.push(
-          `turbostart_sprite_margin_headroom_usd{${labels}} ${(contribution - price * 0.4).toFixed(2)}`,
+          `turbostart_sprite_margin_headroom_usd{${labels}} ${(targetCost - s.estimatedMonthlyUsd).toFixed(2)}`,
         );
       }
     }
@@ -1258,7 +1277,7 @@ export const handleControlRequest = async (
     const parsed = await decodeJson(request, RegisterInstancePayload);
     if (!parsed.ok) return parsed.response;
 
-    const handleCheck = validateHandle(parsed.value.handle);
+    const handleCheck = validateManagedHandle(parsed.value.handle);
     if (!handleCheck.ok) {
       return json({ error: handleCheck.reason }, 400);
     }
@@ -1374,7 +1393,7 @@ export const handleControlRequest = async (
   const routeMatch = /^\/api\/routes\/([a-z0-9-]+)$/.exec(pathname);
   if (routeMatch) {
     const rawHandle = routeMatch[1]!;
-    const handleCheck = validateHandle(rawHandle);
+    const handleCheck = validateManagedHandle(rawHandle);
     if (!handleCheck.ok) {
       return json({ error: handleCheck.reason }, 400);
     }

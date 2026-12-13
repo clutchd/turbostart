@@ -27,6 +27,7 @@ import {
 } from "./provisioner.ts";
 import { RouterClientDryRun, makeRouterClientLive } from "./router-client.ts";
 import { SpritesClientDryRun, SpritesClientLive } from "./sprites.ts";
+import { checkUsage } from "./usage.ts";
 
 const USAGE = `turbostart CLI: Managed hosting & recovery for official T3 Code on Fly.io Sprites
 
@@ -45,6 +46,7 @@ Usage:
   bun run turbostart promo       <list|create> [--code CODE] [--percent-off 100] [--max-redemptions 1] [--note TEXT] [--stage prod] [--dry-run]
   bun run turbostart bench       [--stage prod] [--max-ms 10000] [--keep]
   bun run turbostart funnel      [--stage prod]
+  bun run turbostart usage       (read-only Fly and D1 audit across production and staging)
   bun run turbostart auth        code --email <addr> [--stage prod]
   bun run turbostart db          studio [--stage prod] [--port 4983]
 
@@ -112,6 +114,13 @@ async function main() {
     },
     strict: true,
   });
+
+  if (command === "usage") {
+    const report = await checkUsage();
+    console.log(JSON.stringify(report, null, 2));
+    if (report.alerts.length) process.exitCode = 2;
+    return;
+  }
 
   if (command === "funnel") {
     console.log(JSON.stringify(await signupFunnel(values.stage), null, 2));

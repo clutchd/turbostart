@@ -67,6 +67,14 @@ bun run turbostart pair       --handle acme
 bun run turbostart teardown   --handle acme
 ```
 
+## Usage and server names
+
+Run `bun run turbostart usage` from the repo root to check the Fly organization against production and staging. The command reads provider metadata without connecting to a VM. It prints a JSON report and exits with 0 for a clean check, 2 for an alert or 1 on a failed check. Recent Fly readings are provisional. Costs include deleted machines and use [Fly's published rates](https://fly.io/pricing/).
+
+Studio is the always-on public demo. Other servers should suspend after three idle minutes. The report flags missing and untracked VMs, failed cleanup, size or idle-policy mismatches and long runs (six hours for workspaces, 30 minutes for setup and templates). It also flags a demo over $1.50 or deleted machines over $1 in 24 hours. Per-server warnings compare this month's spend and the last day's pace against the hosting budget for a 40% margin at list price. Invites use the same size as a cost reference. Alerts never stop servers or change billing.
+
+Keep brand reservations in `packages/core/src/handles.ts` separate from infrastructure hosts. The public forms and dashboard reject reserved names before billing. Existing tenants and authenticated operator routes remain accessible.
+
 ## Operations CLI (warm pool, invite codes, latency benchmark)
 
 ```bash

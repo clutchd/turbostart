@@ -1,4 +1,10 @@
-import { MACHINE_TIER_SPECS } from "@turbostart/core";
+import {
+  DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+  MACHINE_TIER_SPECS,
+  readSpriteInventory,
+  readSpriteUsage,
+  SPRITES2_BETA_HEADER,
+} from "@turbostart/core";
 import {
   type WorkerCheckpoint,
   type WorkerExecResult,
@@ -7,10 +13,9 @@ import {
 } from "./sprites-worker.ts";
 
 const SPRITES_API_BASE = "https://api.sprites.dev/v1";
-export const SPRITES2_BETA_HEADER = "2026-12-01";
+export { DEFAULT_SPRITE_IDLE_TIMEOUT_MS, SPRITES2_BETA_HEADER };
 export const DEFAULT_SPRITE_MAX_CPUS = MACHINE_TIER_SPECS.starter.maxCpus;
 export const DEFAULT_SPRITE_MAX_RAM_GB = MACHINE_TIER_SPECS.starter.maxRamGb;
-export const DEFAULT_SPRITE_IDLE_TIMEOUT_MS = 180_000;
 
 export interface Sprites2UsageBucketPoint {
   readonly start: string;
@@ -167,38 +172,18 @@ export class Sprites2Client {
 
   /** Lists all Sprites in the org with real-time state & machine sizing without waking sleeping VMs. */
   async listSprites(): Promise<ReadonlyArray<Sprites2ListItem>> {
-    const res = await this.#request("/sprites");
-    if (!res.ok) return [];
-    const payload = (await res.json()) as {
-      readonly data?: ReadonlyArray<{
-        readonly name?: string;
-        readonly status?: string;
-        readonly config?: { readonly max_cpus?: number; readonly max_ram_gb?: number };
-      }>;
-    };
-    return (payload.data ?? [])
-      .filter(
-        (
-          item,
-        ): item is {
-          readonly name: string;
-          readonly status?: string;
-          readonly config?: { readonly max_cpus?: number; readonly max_ram_gb?: number };
-        } => typeof item.name === "string" && item.name.length > 0,
-      )
-      .map((item) => ({
-        name: item.name,
-        status:
-          item.status === "running"
-            ? "running"
-            : item.status === "suspended" ||
-                item.status === "warm" ||
-                item.status === "warm_stopped"
-              ? "suspended"
-              : "cold",
-        maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
-        maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
-      }));
+    const sprites = await readSpriteInventory(this.#token);
+    return sprites.map((item) => ({
+      name: item.name,
+      status:
+        item.status === "running"
+          ? "running"
+          : item.status === "suspended" || item.status === "warm" || item.status === "warm_stopped"
+            ? "suspended"
+            : "cold",
+      maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
+      maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
+    }));
   }
 
   async ensureSprite(
@@ -617,65 +602,17 @@ export class Sprites2Client {
   }
 
   /** Organization-wide month-to-date usage grouped by Sprite (for Grafana / Prometheus export). */
-  async getOrgUsageBySprite(): Promise<
-    ReadonlyArray<{
-      readonly spriteName: string;
-      readonly cpuSeconds: number;
-      readonly ramGbHours: number;
-      readonly storageGbAvg: number;
-      readonly estimatedMonthlyUsd: number;
-    }>
-  > {
+  async getOrgUsageBySprite() {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const params = new URLSearchParams({
-      start: monthStart.toISOString(),
-      end: now.toISOString(),
-      group_by: "sprite",
-    });
-    const res = await this.#request(`/usage?${params.toString()}`);
-    if (!res.ok) return [];
-    const payload = (await res.json()) as {
-      readonly usage?: ReadonlyArray<{
-        readonly sprite_ref?: string;
-        readonly cpu_time_sec?: number;
-        readonly reserved_memory_byte_sec?: number;
-        readonly hot_storage_byte_sec?: number;
-        readonly storage_byte_sec?: number;
-      }>;
-    };
-    const GiB = 1024 ** 3;
-    const elapsedSec = Math.max(1, (now.getTime() - monthStart.getTime()) / 1000);
-    const byName = new Map<
-      string,
-      { cpuSec: number; memByteSec: number; hotByteSec: number; coldByteSec: number }
-    >();
-    for (const b of payload.usage ?? []) {
-      const name = (b.sprite_ref ?? "unknown").split("/").at(-1) ?? "unknown";
-      const cur = byName.get(name) ?? { cpuSec: 0, memByteSec: 0, hotByteSec: 0, coldByteSec: 0 };
-      cur.cpuSec += b.cpu_time_sec ?? 0;
-      cur.memByteSec += b.reserved_memory_byte_sec ?? 0;
-      cur.hotByteSec += b.hot_storage_byte_sec ?? 0;
-      cur.coldByteSec += b.storage_byte_sec ?? 0;
-      byName.set(name, cur);
-    }
-    return Array.from(byName.entries()).map(([spriteName, v]) => {
-      const ramGbHours = v.memByteSec / (GiB * 3600);
-      const hotGbHours = v.hotByteSec / (GiB * 3600);
-      const coldGbHours = v.coldByteSec / (GiB * 3600);
-      const estimatedMonthlyUsd =
-        (v.cpuSec / 3600) * 0.0385 +
-        ramGbHours * 0.021875 +
-        hotGbHours * 0.000683 +
-        coldGbHours * 0.000027;
-      return {
-        spriteName,
-        cpuSeconds: Math.round(v.cpuSec * 10) / 10,
-        ramGbHours: Math.round(ramGbHours * 100) / 100,
-        storageGbAvg: Math.round((v.coldByteSec / (GiB * elapsedSec)) * 100) / 100,
-        estimatedMonthlyUsd: Math.round(estimatedMonthlyUsd * 100) / 100,
-      };
-    });
+    const { byName } = await readSpriteUsage(this.#token, monthStart, now);
+    return Array.from(byName, ([spriteName, usage]) => ({
+      spriteName,
+      cpuSeconds: usage.cpuSeconds,
+      ramGbHours: usage.ramGbHours,
+      storageGbAvg: usage.storageGbAvg,
+      estimatedMonthlyUsd: usage.costUsd,
+    }));
   }
 }
 
