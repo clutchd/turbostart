@@ -612,21 +612,21 @@
   scroll-padding-block: 32px 72px;
 }
 .modal-backdrop[data-keyboard] .modal-panel:has(#modal-handle) [role="status"],
-.modal-backdrop[data-keyboard] .order-summary .hosting-fit {
+.modal-backdrop[data-keyboard] .order-summary .order-context {
   display: none;
 }
 .modal-backdrop[data-keyboard] .order-summary {
   gap: 4px;
   padding-top: 6px;
 }
-.modal-backdrop[data-keyboard] form:has(.order-summary .hosting-fit) {
+.modal-backdrop[data-keyboard] form:has(.order-summary) {
   margin-top: 8px;
 }
-.modal-backdrop[data-keyboard] form:has(.order-summary .hosting-fit) button[type="submit"] {
+.modal-backdrop[data-keyboard] form:has(.order-summary) button[type="submit"] {
   margin-block-end: 0;
 }
 @container signup (height < 356px) {
-  .modal-panel:has(#modal-handle) .order-summary p {
+  .order-summary p {
     display: none;
   }
 }

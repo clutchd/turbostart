@@ -394,7 +394,7 @@ export function OnboardingModal({
           >
             {verifying ? (
               <div>
-                <label htmlFor="modal-code" className="field-label block">
+                <label htmlFor="modal-code" className="sr-only">
                   Email code
                 </label>
                 <input
@@ -410,7 +410,7 @@ export function OnboardingModal({
                     setCode(readEmailCode(e.currentTarget));
                     setSubmitError(null);
                   }}
-                  className="field-input mt-1.5 h-12 w-full px-3 text-center font-mono text-lg tracking-[.3em]"
+                  className="field-input h-12 w-full px-3 text-center font-mono text-lg tracking-[.3em]"
                   placeholder="000000"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-x-4">
@@ -554,11 +554,11 @@ export function OnboardingModal({
                   </div>
                 )}
                 {verifying ? (
-                  <p className="font-mono text-[13px] wrap-anywhere text-[var(--ink-secondary)]">
+                  <p className="order-context font-mono text-[13px] wrap-anywhere text-[var(--ink-secondary)]">
                     {handleInput}.turbostart.dev
                   </p>
                 ) : (
-                  <p className="hosting-fit text-[13px] leading-normal text-[var(--ink-secondary)]">
+                  <p className="order-context text-[13px] leading-normal text-[var(--ink-secondary)]">
                     {HOSTING_FIT}
                   </p>
                 )}
