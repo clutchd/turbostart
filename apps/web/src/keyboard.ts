@@ -12,3 +12,11 @@ export function flashPressed(element: HTMLElement | null): void {
     delete element.dataset.pressed;
   }, 150);
 }
+
+export function readEmailCode(input: HTMLInputElement): string {
+  const digits = input.value.replace(/\D/g, "").slice(0, 6);
+  if (digits.length === 6 && window.matchMedia("(pointer: coarse)").matches) {
+    input.blur();
+  }
+  return digits;
+}

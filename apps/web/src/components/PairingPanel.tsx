@@ -51,6 +51,11 @@ export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingP
   const Heading = setup ? "h1" : "h3";
   const heading = setup ? "Your workspace is ready." : "Connect to T3 Code";
   const panelRef = useRef<HTMLDivElement>(null);
+  const qrRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (showQr) qrRef.current?.scrollIntoView({ block: "center" });
+  }, [showQr]);
 
   useEffect(() => {
     if (!setup) panelRef.current?.scrollIntoView({ block: "nearest" });
@@ -198,7 +203,7 @@ export function PairingPanel({ pairing, refreshing, onRefresh, setup }: PairingP
           Get T3 Code on <AppDownload />.
         </p>
       </div>
-      <div className={`pairing-code ${showQr ? "" : "pairing-desktop"}`}>
+      <div ref={qrRef} className={`pairing-code ${showQr ? "" : "pairing-desktop"}`}>
         <QrCode value={pairing.pairUrl} size={setup ? 208 : 168} />
         <p className="pairing-phone mt-3 text-center text-xs text-[var(--ink-secondary)]">
           Choose Add environment in T3 Code on your other device to scan this code.

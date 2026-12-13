@@ -6,6 +6,7 @@ import {
   requestEmailLoginCode,
   verifyEmailLoginCode,
 } from "../api.ts";
+import { readEmailCode } from "../keyboard.ts";
 import { Canopy } from "./Canopy.tsx";
 import { ArrowRightIcon } from "./Icons.tsx";
 import { BrandMark } from "./Mark.tsx";
@@ -226,7 +227,7 @@ export function LoginPage({
                 autoComplete="one-time-code"
                 value={code}
                 onChange={(e) => {
-                  setCode(e.target.value.replace(/[^0-9]/g, "").slice(0, 6));
+                  setCode(readEmailCode(e.currentTarget));
                   if (error) setError(null);
                 }}
                 placeholder="123456"

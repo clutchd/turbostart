@@ -603,6 +603,23 @@
   backdrop-filter: blur(9px);
   background-color: rgb(5 5 7 / 52%);
 }
+.modal-backdrop[data-keyboard] .modal-panel {
+  max-height: 100%;
+  padding-block: 12px;
+  scroll-padding-block: 32px 72px;
+}
+.modal-backdrop[data-keyboard] .modal-panel:has(#modal-promo) [role="status"] {
+  display: none;
+}
+.modal-backdrop[data-keyboard] .order-summary {
+  gap: 4px;
+  padding-top: 6px;
+}
+.modal-backdrop[data-keyboard] button[type="submit"] {
+  position: sticky;
+  bottom: 0;
+  box-shadow: 0 0 0 12px var(--surface-elevated);
+}
 .modal-panel h2,
 [role="alert"],
 [role="status"],

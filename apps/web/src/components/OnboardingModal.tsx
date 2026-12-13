@@ -12,6 +12,7 @@ import {
   startSignup,
   verifyEmailLoginCode,
 } from "../api.ts";
+import { readEmailCode } from "../keyboard.ts";
 import { HOSTING_FIT } from "../plan.ts";
 import { ArrowRightIcon, CloseIcon, GlobeIcon } from "./Icons.tsx";
 
@@ -66,10 +67,44 @@ export function OnboardingModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const backdropRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const handleInputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const backdropPressStartedRef = useRef(false);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const backdrop = backdropRef.current;
+    if (!open || !viewport || !backdrop) return;
+
+    // iOS keeps the layout viewport full height behind the keyboard and floating toolbar.
+    const fitDialog = (event?: Event) => {
+      const inset = window.innerHeight - viewport.height;
+      const keyboard = viewport.scale === 1 && inset > 100;
+      backdrop.toggleAttribute("data-keyboard", keyboard);
+      backdrop.style.paddingTop = keyboard ? `${viewport.offsetTop + 8}px` : "";
+      backdrop.style.paddingBottom = keyboard ? `${inset - viewport.offsetTop + 44}px` : "";
+      const field = document.activeElement;
+      if (
+        keyboard &&
+        event?.type !== "scroll" &&
+        field instanceof HTMLInputElement &&
+        backdrop.contains(field)
+      ) {
+        field.scrollIntoView({ block: "nearest" });
+      }
+    };
+    fitDialog();
+    backdrop.addEventListener("focusin", fitDialog);
+    viewport.addEventListener("resize", fitDialog);
+    viewport.addEventListener("scroll", fitDialog);
+    return () => {
+      backdrop.removeEventListener("focusin", fitDialog);
+      viewport.removeEventListener("resize", fitDialog);
+      viewport.removeEventListener("scroll", fitDialog);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -266,6 +301,7 @@ export function OnboardingModal({
 
   return (
     <div
+      ref={backdropRef}
       className={`modal-backdrop fixed inset-0 flex items-center justify-center bg-black/40 p-4 ${
         instant ? "modal-instant" : ""
       }`}
@@ -371,7 +407,7 @@ export function OnboardingModal({
                   enterKeyHint="go"
                   autoComplete="one-time-code"
                   onChange={(e) => {
-                    setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                    setCode(readEmailCode(e.currentTarget));
                     setSubmitError(null);
                   }}
                   className="field-input mt-1.5 h-12 w-full px-3 text-center font-mono text-lg tracking-[.3em]"
