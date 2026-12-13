@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      name="description"
+      content="Live checks, response times and uptime history for TurboStart hosting."
+    />
+    <title>Service status · turbostart</title>
+    <link rel="icon" href="./favicon.svg" />
+    <style>
+      @font-face {
+        font-family: Geist;
+        src: url("./fonts/geist-latin-wght-normal.woff2");
+        font-display: swap;
+      }
+      :root {
+        --paper: #fbfbfc;
+        --ink: #17171c;
+        --muted: #64646e;
+        --rule: #e1e1e7;
+        --ok: #0c7854;
+        --bar: #22a676;
+        --warn: #aa5807;
+        --down: #d24054;
+        --brand: #7245dc;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #101013;
+          --ink: #f1eff6;
+          --muted: #aaa9b3;
+          --rule: #2d2d35;
+          --ok: #65e0ae;
+          --bar: #40bc8f;
+          --down: #ff7089;
+          --warn: #fcbb68;
+          --brand: #b69dfd;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--paper);
+        font:
+          15px/1.5 Geist,
+          system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main {
+        max-width: 780px;
+        padding: 0 24px 28px;
+        margin: auto;
+      }
+      header,
+      footer,
+      .line,
+      .legend,
+      .service {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      header {
+        padding: 34px 0 24px;
+        border-bottom: 1px solid var(--rule);
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      a:hover {
+        color: var(--brand);
+        text-decoration: underline;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 20px;
+        font-weight: 650;
+        letter-spacing: -0.8px;
+      }
+      svg {
+        width: 25px;
+        fill: var(--brand);
+      }
+      .muted,
+      p,
+      footer,
+      small,
+      .legend {
+        color: var(--muted);
+      }
+      .summary {
+        padding: 46px 0 41px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        line-height: 1.15;
+        letter-spacing: -0.05em;
+        font-size: clamp(28px, 5.2vw, 42px);
+        font-weight: 570;
+        display: flex;
+        align-items: center;
+        gap: 16px;
+      }
+      h2 {
+        font-weight: 600;
+        font-size: 19px;
+        letter-spacing: -0.03em;
+      }
+      p {
+        margin-top: 10px;
+        font-size: 14px;
+      }
+      .dot {
+        height: 13px;
+        width: 13px;
+        border-radius: 50%;
+        background: currentColor;
+        flex: none;
+        box-shadow: 0 0 0 6px color-mix(in srgb, currentColor 12%, transparent);
+        margin: 0 3px 0 6px;
+      }
+      .service {
+        padding: 18px 0 11px;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .service strong {
+        font-weight: 560;
+      }
+      .result {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        font-size: 13px;
+      }
+      .ok {
+        color: var(--ok);
+      }
+      .bad {
+        color: var(--down);
+      }
+      .late {
+        color: var(--warn);
+      }
+      .track {
+        display: flex;
+        gap: 3px;
+        height: 22px;
+        margin-bottom: 6px;
+      }
+      .track i {
+        flex: 1;
+        border-radius: 3px;
+        background: var(--rule);
+      }
+      .track i.ok {
+        background: var(--bar);
+      }
+      .track i.bad {
+        background: var(--down);
+      }
+      .legend {
+        font-size: 12px;
+      }
+      .legend:last-child {
+        margin-top: 10px;
+      }
+      .line {
+        border-bottom: 1px solid var(--rule);
+        padding-bottom: 12px;
+      }
+      .history {
+        margin: 39px 0 36px;
+      }
+      .incident {
+        padding: 14px 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      .incident p {
+        margin: 4px 0 0;
+      }
+      footer {
+        flex-wrap: wrap;
+        border-top: 1px solid var(--rule);
+        padding-top: 20px;
+        font-size: 13px;
+      }
+      button {
+        font: inherit;
+        font-size: 13px;
+        cursor: pointer;
+        color: var(--brand);
+        background: none;
+        border: 0;
+        padding: 6px;
+      }
+      @media (max-width: 520px) {
+        main {
+          padding: 0 18px 22px;
+        }
+        header {
+          padding: 20px 0;
+        }
+        .summary {
+          padding: 34px 0;
+        }
+        .result {
+          gap: 7px;
+          font-size: 12px;
+        }
+        .track {
+          gap: 2px;
+          height: 18px;
+        }
+        .line small {
+          font-size: 11px;
+        }
+        h2 {
+          font-size: 17px;
+        }
+        .service strong {
+          font-size: 14px;
+        }
+        .history {
+          margin-top: 28px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <a class="brand" href="https://turbostart.dev"
+          ><svg viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M5 4h26l-3.5 7H1.5zM11 13h8l-7.5 15h-8zM21 13h5.5l-2.75 5.5h-5.5z" /></svg
+          >turbostart</a
+        ><span class="muted">Service status</span>
+      </header>
+      <section class="summary" aria-live="polite">
+        <h1>
+          <span id="indicator" class="dot late"></span><span id="headline">Loading status…</span>
+        </h1>
+        <p id="summary">Enable JavaScript to see current checks.</p>
+      </section>
+      <section>
+        <div class="line">
+          <h2>Services</h2>
+          <small>Past 24 hours · UTC</small>
+        </div>
+        <div id="services"></div>
+        <div class="legend">
+          <span>24h ago</span><span>Gray means no measurement</span><span>Now</span>
+        </div>
+      </section>
+      <section class="history">
+        <div class="line">
+          <h2>Incident history</h2>
+          <button type="button" id="refresh">Refresh ↻</button>
+        </div>
+        <div id="incidents"></div>
+        <p id="period"></p>
+      </section>
+      <footer>
+        <a href="https://turbostart.dev">← Back to TurboStart</a
+        ><a href="https://github.com/clutchd/turbostart/tree/main/status">How we check uptime ↗</a>
+      </footer>
+    </main>
+    <script>
+      const { names, samples } = /*STATUS_DATA*/ null;
+      const get = (id) => document.getElementById(id);
+      const time = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+      const last = samples.at(-1);
+      function render() {
+        const now = Date.now();
+        const stale = now - last[0] > 30 * 60 * 1000;
+        const down = last.slice(1).filter((x) => x === null).length;
+        get("indicator").className = "dot " + (stale ? "late" : down ? "bad" : "ok");
+        get("headline").textContent = stale
+          ? "Checks delayed"
+          : down === names.length
+            ? "Services unavailable"
+            : down
+              ? "Partial outage"
+              : "All systems operational";
+        get("summary").textContent =
+          "Last checked " +
+          time(last[0]) +
+          " · " +
+          (stale ? "Current availability unknown" : "Checks scheduled every 10 minutes");
+        const events = [];
+        const step = 1800000,
+          start = now - 48 * step;
+        get("services").innerHTML = names
+          .map((name, index) => {
+            const bars = Array(48).fill(""),
+              i = index + 1;
+            let incident;
+            for (const row of samples) {
+              const failed = row[i] === null;
+              if (failed && !incident) {
+                incident = { name, start: row[0] };
+                events.push(incident);
+              }
+              if (!failed && incident) {
+                incident.end = row[0];
+                incident = undefined;
+              }
+              if (row[0] < start) continue;
+              const n = Math.min(47, Math.floor((row[0] - start) / step));
+              if (failed || !bars[n]) bars[n] = failed ? "bad" : "ok";
+            }
+            const state = stale ? "late" : last[i] === null ? "bad" : "ok";
+            const label = stale ? "Unknown" : state === "bad" ? "Unavailable" : "Operational";
+            const speed = state === "ok" ? last[i] + " ms" : "";
+            return (
+              '<div class="service"><strong>' +
+              name +
+              '</strong><div class="result"><span class="muted">' +
+              speed +
+              '</span><span class="' +
+              state +
+              '">' +
+              label +
+              '</span></div></div><div class="track">' +
+              bars
+                .map(
+                  (b, n) =>
+                    '<i class="' +
+                    b +
+                    '" title="' +
+                    time(start + n * step) +
+                    " · " +
+                    (b === "ok" ? "Checks passed" : b ? "Failed check" : "No measurement") +
+                    '"></i>',
+                )
+                .join("") +
+              "</div>"
+            );
+          })
+          .join("");
+        get("incidents").innerHTML = events.length
+          ? events
+              .reverse()
+              .sort((a, b) => b.start - a.start)
+              .slice(0, 10)
+              .map(
+                (e) =>
+                  '<div class="incident">' +
+                  e.name +
+                  " · " +
+                  (e.end ? "Recovered" : stale ? "Last check failed" : "Ongoing") +
+                  "<p>" +
+                  time(e.start) +
+                  (e.end ? " – " + time(e.end) : "") +
+                  "</p></div>",
+              )
+              .join("")
+          : "<p>No outages detected during recorded checks.</p>";
+        get("period").textContent =
+          "Monitoring since " +
+          time(samples[0][0]) +
+          " · " +
+          samples.length +
+          " check" +
+          (samples.length === 1 ? "" : "s") +
+          " in the past 30 days.";
+      }
+      get("refresh").onclick = () => location.reload();
+      render();
+      setInterval(render, 60000);
+      setTimeout(() => location.reload(), 600000);
+    </script>
+  </body>
+</html>

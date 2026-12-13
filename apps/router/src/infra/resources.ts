@@ -89,6 +89,18 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
     const { baseDomain, wildcardPattern } = yield* StageSettings;
     const zone = yield* TurboStartZone;
 
+    // Keep the status page outside the wildcard Worker and its failure domain.
+    if (baseDomain === "turbostart.dev") {
+      yield* Cloudflare.DNS.Record("StatusPageDns", {
+        zoneId: zone.zoneId,
+        name: `status.${baseDomain}`,
+        type: "CNAME",
+        content: "clutchd.github.io",
+        proxied: false,
+        comment: "Public health checks hosted on GitHub Pages",
+      });
+    }
+
     const dnsRecord = yield* Cloudflare.DNS.Record("WildcardEdgeRecord", {
       zoneId: zone.zoneId,
       name: `*.${baseDomain}`,
