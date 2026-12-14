@@ -511,10 +511,22 @@ export class Sprites2Client {
       const text = await res.text().catch(() => "");
       throw new Error(`S2 createCheckpoint(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    await res.text().catch(() => undefined);
+    const events = parseNdjsonEvents(await res.text());
+    if (events.some((event) => event.type === "error" || event.error)) {
+      throw new Error(`S2 checkpoint failed for ${name}`);
+    }
+    // Sprites can return checkpoints oldest first. Prefer the ID in the creation stream.
+    for (const event of events) {
+      if (typeof event.data !== "string") continue;
+      const id = event.data.trim().match(/^ID:\s*(v\d+)$/)?.[1];
+      if (id) return { id, comment };
+    }
     const listed = await this.listCheckpoints(name);
-    const latest = listed.find((c) => c.id !== "Current") ?? listed[0];
-    return latest ?? { id: "v1", comment };
+    const matching = listed
+      .filter((c) => c.comment === comment && /^v\d+$/.test(c.id))
+      .sort((a, b) => Number(b.id.slice(1)) - Number(a.id.slice(1)));
+    if (!matching[0]) throw new Error(`S2 did not confirm a checkpoint for ${name}`);
+    return matching[0];
   }
 
   async restoreCheckpoint(name: string, checkpointId: string): Promise<void> {

@@ -6,6 +6,7 @@
  */
 
 export const T3_SERVICE_NAME = "t3code";
+export const GOLDEN_T3_VERSION = "0.1.16";
 export const T3_SERVICE_PORT = 3773;
 export const T3_UPSTREAM_PORT = 3774;
 export const T3_HEALTH_PATH = "/.well-known/t3/environment";
@@ -19,6 +20,32 @@ export const REMOTE_KEEPALIVE_PATH = "/home/sprite/.turbostart/keepalive.py";
 export const REMOTE_DONE_PATH = "/home/sprite/.turbostart/bootstrap.done";
 export const REMOTE_ERR_PATH = "/home/sprite/.turbostart/bootstrap.err";
 export const REMOTE_LOG_PATH = "/home/sprite/.turbostart/bootstrap.log";
+
+// T3 accepts HTTP requests before its provider checks finish. Never snapshot old advisories.
+export const GOLDEN_T3_HEALTH_CHECK = `import json, time, urllib.request
+from pathlib import Path
+
+boot = Path("${REMOTE_DONE_PATH}").stat().st_mtime
+def ready(provider):
+    cache = Path("/home/sprite/.t3/caches", provider + ".json")
+    if cache.stat().st_mtime < boot:
+        return False
+    status = json.loads(cache.read_text())
+    return (status.get("versionAdvisory") or {}).get("canUpdate") is True
+
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}", timeout=2) as response:
+            version = json.load(response).get("serverVersion")
+        if version == "${GOLDEN_T3_VERSION}" and ready("codex") and ready("claudeAgent"):
+            break
+    except (OSError, ValueError):
+        pass
+    time.sleep(0.5)
+else:
+    raise SystemExit("Timed out waiting for T3 Code and updatable Codex and Claude installs")
+`;
 
 /**
  * Lightweight active-agent keepalive daemon for Fly.io Sprites 2.
@@ -400,10 +427,26 @@ GIT_USER_EMAIL="\${GIT_USER_EMAIL:-user@turbostart.dev}"
 T3_PORT="\${T3_PORT:-3773}"
 
 # 1. Install official T3 Code CLI + server
-if ! command -v t3 >/dev/null 2>&1; then
+if ! command -v t3 >/dev/null 2>&1 || [[ -n "\${T3CODE_VERSION:-}" && "$(t3 --version)" != "t3 v$T3CODE_VERSION" ]]; then
   curl -fsSL https://t3.codes/install.sh | sh
 fi
 export PATH="$HOME/.local/bin:$PATH"
+
+# T3 can update official user installs, but not the CLIs bundled in the Sprite image.
+needs_provider_install() {
+  local path
+  path=$(command -v "$1") || return 0
+  [[ $(readlink -f "$path") == /opt/s2-default/share/s2-agents/* ]]
+}
+
+if needs_provider_install codex; then
+  curl -fsSL --max-time 40 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+  "$HOME/.local/bin/codex" --version
+fi
+if needs_provider_install claude; then
+  curl -fsSL --max-time 40 https://claude.ai/install.sh | bash -s latest
+  "$HOME/.local/bin/claude" --version
+fi
 
 # 2. Build loopback host-proxy shim if source is present (restores Host for iOS DPoP auth)
 if [ -f "${REMOTE_HOST_PROXY_SRC}" ] && command -v go >/dev/null 2>&1; then

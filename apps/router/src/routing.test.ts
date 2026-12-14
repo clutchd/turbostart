@@ -12,9 +12,10 @@ import {
   sendServerReadyEmail,
   sessionCookieName,
 } from "./auth.ts";
+import { GOLDEN_T3_VERSION } from "./blueprint.ts";
 import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
 import { ensureDefaultTeam } from "./dashboard-api.ts";
-import { runFullProvisioning } from "./onboarding.ts";
+import { ensureGoldenSprites2Checkpoint, runFullProvisioning } from "./onboarding.ts";
 import {
   buildPublicDemoUpstreamRequest,
   buildUpstreamRequest,
@@ -24,6 +25,7 @@ import {
   shouldAllowTenantRequest,
 } from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
+import { Sprites2Client } from "./sprites2-worker.ts";
 import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
 
@@ -693,13 +695,65 @@ describe("control API auth & routes", () => {
     return { sqlite, d1 };
   }
 
+  test("only a healthy upgrade replaces the previous golden checkpoint", async () => {
+    const { sqlite, d1 } = billingDatabase();
+    const name = "ts-golden-t3code";
+    sqlite.exec(
+      `INSERT INTO golden_checkpoints VALUES ('t3code','${name}','v4','t3 v0.1.15','now')`,
+    );
+    const client = new Sprites2Client("test");
+    const originalFetch = globalThis.fetch;
+    let healthy = false;
+    let restarts = 0;
+    let checkpoints = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const action = url.pathname.split("/").at(-1);
+      if (action === name) return Response.json({ id: name, name });
+      if (action === "restart") restarts++;
+      if (action === "exec") {
+        const cmd = url.searchParams.getAll("cmd");
+        if (cmd[0] === "bash") expect(cmd[2]).toContain(`T3CODE_VERSION=${GOLDEN_T3_VERSION}`);
+        return Response.json({
+          type: "exec",
+          exit_status: cmd[0] === "python3" && !healthy ? 1 : 0,
+        });
+      }
+      if (action === "checkpoint") {
+        checkpoints++;
+        return Response.json({ type: "info", data: "  ID: v5" });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+    try {
+      await expect(ensureGoldenSprites2Checkpoint(d1, client)).rejects.toThrow("health");
+      expect(sqlite.query("SELECT checkpoint_id FROM golden_checkpoints").get()).toEqual({
+        checkpoint_id: "v4",
+      });
+      expect(checkpoints).toBe(0);
+      healthy = true;
+      const upgraded = await ensureGoldenSprites2Checkpoint(d1, client);
+      expect(upgraded).toEqual({
+        spriteName: name,
+        checkpointId: "v5",
+        version: `t3 v${GOLDEN_T3_VERSION}`,
+      });
+      expect(await ensureGoldenSprites2Checkpoint(d1, client)).toEqual(upgraded);
+      expect(restarts).toBe(2);
+      expect(checkpoints).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+
   test("a paid setup retry reuses its fork and sends one ready email", async () => {
     const { sqlite, d1 } = billingDatabase();
     sqlite.exec(`
       INSERT INTO organizations
         (id,slug,name,kind,owner_email,stripe_subscription_id,subscription_status,created_at,updated_at)
         VALUES ('org','acme','Acme','personal','owner@example.org','sub','active','now','now');
-      INSERT INTO golden_checkpoints VALUES ('t3code','golden','v1','2.5.0','now');
+      INSERT INTO golden_checkpoints VALUES ('t3code','golden','v1','t3 v${GOLDEN_T3_VERSION}','now');
       INSERT INTO subscription_checkouts (id,org_id,stripe_session_id,created_at,paid_at)
         VALUES ('paid','org','cs_paid','now','now');
       INSERT INTO onboarding_sessions
@@ -747,7 +801,15 @@ describe("control API auth & routes", () => {
           type: "exec",
           stdout: JSON.stringify({ credential: "fake", expiresAt: "2030-01-01" }),
         });
-      if (name === "checkpoints") return Response.json([{ id: "v2" }]);
+      if (name === "checkpoint") return Response.json({ type: "complete" });
+      if (name === "checkpoints") {
+        const comment = `baseline (t3 v${GOLDEN_T3_VERSION})`;
+        return Response.json([
+          { id: "v1", comment },
+          { id: "v2", comment },
+          { id: "v3", comment: "unrelated" },
+        ]);
+      }
       if (!init?.method || init.method === "GET") {
         return forks.includes(name)
           ? Response.json(sprite(name))
@@ -771,6 +833,11 @@ describe("control API auth & routes", () => {
       expect((await retry()).status).toBe(409);
       expect(forks).toHaveLength(1);
       expect(configurations).toBe(2);
+      expect(
+        sqlite.query("SELECT last_checkpoint_id FROM instances WHERE handle = 'devbox'").get(),
+      ).toEqual({
+        last_checkpoint_id: "v2",
+      });
       expect(emails).toHaveLength(1);
       expect(emails[0]).toContain("/dashboard?connect=devbox");
 

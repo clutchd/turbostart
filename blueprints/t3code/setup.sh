@@ -13,6 +13,7 @@
 #   SKILLS_REPO       Optional Git URL containing organization AGENTS.md and .agents/skills/
 #   INSTALL_EXECUTOR  "1" to install Bun + executor CLI for company MCP tools
 #   T3_PORT           Port T3 Code listens on inside the Sprite (default: 3773)
+#   T3CODE_VERSION    Optional exact T3 Code version for image builds
 set -euo pipefail
 
 export HOME="${HOME:-/home/sprite}"
@@ -28,10 +29,26 @@ INSTALL_EXECUTOR="${INSTALL_EXECUTOR:-0}"
 T3_PORT="${T3_PORT:-3773}"
 
 # 1. Install official T3 Code CLI + server
-if ! command -v t3 >/dev/null 2>&1; then
+if ! command -v t3 >/dev/null 2>&1 || [[ -n "${T3CODE_VERSION:-}" && "$(t3 --version)" != "t3 v$T3CODE_VERSION" ]]; then
   curl -fsSL https://t3.codes/install.sh | sh
 fi
 export PATH="$HOME/.local/bin:$PATH"
+
+# T3 can update official user installs, but not the CLIs bundled in the Sprite image.
+needs_provider_install() {
+  local path
+  path=$(command -v "$1") || return 0
+  [[ $(readlink -f "$path") == /opt/s2-default/share/s2-agents/* ]]
+}
+
+if needs_provider_install codex; then
+  curl -fsSL --max-time 40 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+  "$HOME/.local/bin/codex" --version
+fi
+if needs_provider_install claude; then
+  curl -fsSL --max-time 40 https://claude.ai/install.sh | bash -s latest
+  "$HOME/.local/bin/claude" --version
+fi
 
 # 2. Optional Bun + Executor CLI for company tool integrations
 if [ "$INSTALL_EXECUTOR" = "1" ]; then

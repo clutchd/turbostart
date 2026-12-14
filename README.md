@@ -50,6 +50,8 @@ Once the server is ready, choose **Copy pairing link** and then **Open T3 Code**
 
 To pair another device, open **Add environment** on that device and scan the QR code. Choose **New link** if you need another pairing link. Keep the setup URL and pairing link private.
 
+The golden image runs T3 Code 0.1.16 and includes the official Codex and Claude Code CLIs. Open **Settings → Providers** in T3 Code and choose **Update** when a new provider version is available. You can update T3 Code separately.
+
 For live billing use an account-scoped restricted key with Write access for Products, Prices, Checkout Sessions, Subscriptions, Customer Portal and Webhook Endpoints. Alchemy creates personal and business products and recurring prices for each size, a billing portal configuration and a signed webhook at `/api/webhooks/stripe`. It passes the signing secret directly to the worker. Allow Stripe to reach that path on the API host if Canary is behind Cloudflare Access. The redirect and webhook both verify the Stripe order before starting a server, so closing the checkout tab cannot interrupt fulfillment.
 
 Use `bun run turbostart funnel --stage prod` for the last seven UTC calendar days. Homepage loads, demo clicks, signup opens and code requests count once per page load. Checkout, payment, first ready server and first successful T3 Code WebSocket connection count once per order created in the period. The report excludes prompts, user code and credentials.

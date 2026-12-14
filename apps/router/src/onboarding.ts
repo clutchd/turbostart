@@ -18,6 +18,8 @@ import {
 } from "./auth.ts";
 import {
   DEFAULT_AGENTS_MD,
+  GOLDEN_T3_HEALTH_CHECK,
+  GOLDEN_T3_VERSION,
   KEEPALIVE_SERVICE_NAME,
   REMOTE_DONE_PATH,
   REMOTE_HOST_PROXY_SRC,
@@ -173,7 +175,8 @@ export async function ensureGoldenSprites2Checkpoint(
       readonly checkpoint_id: string;
       readonly version: string;
     }>();
-  if (existing) {
+  const version = `t3 v${GOLDEN_T3_VERSION}`;
+  if (existing?.version === version) {
     return {
       spriteName: existing.sprite_name,
       checkpointId: existing.checkpoint_id,
@@ -243,7 +246,7 @@ export async function ensureGoldenSprites2Checkpoint(
     cmd: [
       "bash",
       "-c",
-      `sudo chown -R sprite:sprite /home/sprite/.turbostart /home/sprite/workspace 2>/dev/null || true; bash ${REMOTE_WRAPPER_PATH}`,
+      `sudo chown -R sprite:sprite /home/sprite/.turbostart /home/sprite/workspace 2>/dev/null || true; T3CODE_VERSION=${GOLDEN_T3_VERSION} bash ${REMOTE_WRAPPER_PATH}`,
     ],
   });
   if (boot.exitCode !== 0) {
@@ -270,18 +273,14 @@ export async function ensureGoldenSprites2Checkpoint(
     }),
   ]);
 
+  if (existing) await sprites2.restartService(sprite.name, T3_SERVICE_NAME);
   const health = await sprites2.exec({
     name: sprite.name,
-    cmd: [
-      "bash",
-      "-c",
-      `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && t3 --version && exit 0; sleep 0.5; done; exit 1`,
-    ],
+    cmd: ["python3", "-c", GOLDEN_T3_HEALTH_CHECK],
   });
   if (health.exitCode !== 0) {
-    throw new Error(`Golden S2 Sprite ${sprite.name} failed T3 health check`);
+    throw new Error(`Golden S2 Sprite ${sprite.name} failed T3 or provider health checks`);
   }
-  const version = health.stdout.trim().split("\n").at(-1)?.trim() || "t3";
   const checkpoint = await sprites2.createCheckpoint(sprite.name, `golden ${pkg} (${version})`);
   const now = new Date().toISOString();
 
