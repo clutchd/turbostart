@@ -154,35 +154,28 @@ export function getActiveSpritesClient(deps: OnboardingDeps): ActiveSpritesClien
   return new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg);
 }
 
-/**
- * Ensures one golden Sprites 2 checkpoint exists for `pkg` (`t3code`).
- * Customer signups fork up to 10,000 independent Sprites directly from this checkpoint.
- */
+function publishedGoldenCheckpoint(db: cf.D1Database, pkg: string) {
+  return db
+    .prepare(
+      "SELECT sprite_name AS spriteName, checkpoint_id AS checkpointId, version FROM golden_checkpoints WHERE package = ?",
+    )
+    .bind(pkg)
+    .first<{
+      readonly spriteName: string;
+      readonly checkpointId: string;
+      readonly version: string;
+    }>();
+}
+
+// The admin image build publishes a new version only after its health checks pass.
 export async function ensureGoldenSprites2Checkpoint(
   db: cf.D1Database,
   sprites2: Sprites2Client,
   pkg = "t3code",
-): Promise<{
-  readonly spriteName: string;
-  readonly checkpointId: string;
-  readonly version: string;
-}> {
-  const existing = await db
-    .prepare("SELECT sprite_name, checkpoint_id, version FROM golden_checkpoints WHERE package = ?")
-    .bind(pkg)
-    .first<{
-      readonly sprite_name: string;
-      readonly checkpoint_id: string;
-      readonly version: string;
-    }>();
+) {
+  const existing = await publishedGoldenCheckpoint(db, pkg);
   const version = `t3 v${GOLDEN_T3_VERSION}`;
-  if (existing?.version === version) {
-    return {
-      spriteName: existing.sprite_name,
-      checkpointId: existing.checkpoint_id,
-      version: existing.version,
-    };
-  }
+  if (existing?.version === version) return existing;
 
   const goldenName = `ts-golden-${pkg}`;
   const sprite = await sprites2.ensureSprite(
@@ -617,7 +610,10 @@ export async function runFullProvisioning(
   try {
     // Sprites 2 path: fork straight from one golden checkpoint (up to 10,000 forks, no warm pool needed).
     if (sprites instanceof Sprites2Client) {
-      const golden = await ensureGoldenSprites2Checkpoint(deps.db, sprites, "t3code");
+      // A paid signup should never trigger an upgrade or race an in-progress image build.
+      const golden =
+        (await publishedGoldenCheckpoint(deps.db, "t3code")) ??
+        (await ensureGoldenSprites2Checkpoint(deps.db, sprites));
       const targetName =
         initial.sprite_name ?? `${spriteNameForHandle(initial.handle)}-${initial.id.slice(0, 8)}`;
 
