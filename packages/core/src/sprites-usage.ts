@@ -11,20 +11,23 @@ export function hostingBudget(tier: MachineTier) {
   return { fees, targetCost: (cents * 0.6) / 100 - fees };
 }
 
+const InventorySprite = Schema.Struct({
+  name: Schema.NonEmptyString,
+  status: Schema.NonEmptyString,
+  last_start: Schema.optional(Schema.NullOr(Schema.Struct({ at_ms: Schema.Number }))),
+  config: Schema.Struct({
+    auto_idle: Schema.optional(Schema.Union([Schema.String, Schema.Boolean])),
+    idle_timeout_ms: Schema.optional(Schema.Number),
+    max_cpus: Schema.optional(Schema.Number),
+    max_ram_gb: Schema.optional(Schema.Number),
+  }),
+});
+
+export interface InventorySprite extends Schema.Schema.Type<typeof InventorySprite> {}
+
 const inventoryPage = Schema.Struct({
-  data: Schema.Array(
-    Schema.Struct({
-      name: Schema.NonEmptyString,
-      status: Schema.NonEmptyString,
-      last_start: Schema.optional(Schema.NullOr(Schema.Struct({ at_ms: Schema.Number }))),
-      config: Schema.Struct({
-        auto_idle: Schema.optional(Schema.Union([Schema.String, Schema.Boolean])),
-        idle_timeout_ms: Schema.optional(Schema.Number),
-        max_cpus: Schema.optional(Schema.Number),
-        max_ram_gb: Schema.optional(Schema.Number),
-      }),
-    }),
-  ),
+  sprites: Schema.optionalKey(Schema.Array(InventorySprite)),
+  data: Schema.optionalKey(Schema.Array(InventorySprite)),
   pagination: Schema.optional(
     Schema.Struct({ next_page_token: Schema.optional(Schema.NullOr(Schema.String)) }),
   ),
@@ -57,15 +60,15 @@ async function readReport<A>(token: string, path: string, shape: Schema.Decoder<
   return data;
 }
 
-export type InventorySprite = (typeof inventoryPage.Type.data)[number];
-
 export async function readSpriteInventory(token: string) {
   const sprites: InventorySprite[] = [];
   const seen = new Set<string>();
   let path = "sprites";
   while (true) {
     const page = await readReport(token, path, inventoryPage);
-    sprites.push(...page.data);
+    const items = page.sprites ?? page.data;
+    if (!items) throw new Error("Invalid Sprites report");
+    sprites.push(...items);
     const next = page.pagination?.next_page_token ?? page.next_continuation_token;
     if (!next && !page.has_more) return sprites;
     if (!next || seen.has(next)) throw new Error("Incomplete Sprites inventory");

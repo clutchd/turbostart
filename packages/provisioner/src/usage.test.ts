@@ -71,7 +71,7 @@ test("uses organization GETs only, follows pagination and fails closed on missin
         pagination: { next_page_token: "page/2" },
         has_more: true,
       });
-    if (requests.length === 2) return Response.json({ data: [server] });
+    if (requests.length === 2) return Response.json({ sprites: [server] });
     return Response.json({ data: [], has_more: true });
   }) as typeof fetch;
   try {
