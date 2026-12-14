@@ -192,7 +192,7 @@ export const OptionalStripeBilling = (webhookBaseUrl: Input<string | undefined>)
       Effect.gen(function* () {
         const spec = MACHINE_TIER_SPECS[tier];
         const product = yield* Stripe.Product(id + "Product", {
-          name: `TurboStart ${spec.label}${team ? " for teams" : ""}${suffix}`,
+          name: `Turbostart ${spec.label}${team ? " for teams" : ""}${suffix}`,
           description: `Managed T3 Code hosting · Up to ${spec.maxCpus} vCPUs and ${spec.maxRamGb} GB RAM per server. AI usage is separate.`,
           unitLabel: "server",
           taxCode: team ? "txcd_10101000" : "txcd_10010001",
