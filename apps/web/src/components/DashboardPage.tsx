@@ -48,12 +48,14 @@ import {
   RewindIcon,
   SendIcon,
   ServerIcon,
+  ShieldIcon,
   TrashIcon,
   UsersIcon,
 } from "./Icons.tsx";
 import { LoginPage } from "./LoginPage.tsx";
 import { MachinePicker } from "./MachinePicker.tsx";
 import { PairingPanel } from "./PairingPanel.tsx";
+import { ServerConnectionsPanel } from "./ServerConnections.tsx";
 import { TeamSettings, WorkspaceGate, type SettingsPage } from "./TeamSettings.tsx";
 
 interface DashboardPageProps {
@@ -107,7 +109,7 @@ function makeDraftRow(email = ""): ServerDraftRow {
   };
 }
 
-type ServerDrawerMode = "qr" | "send" | "metrics";
+type ServerDrawerMode = "qr" | "send" | "metrics" | "connections";
 
 function formatUptime(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
@@ -580,6 +582,9 @@ export function DashboardPage({
   ) {
     if (busyMap[handle]) return;
     setOpenMenuHandle(null);
+    if (drawerByHandle[handle] === "connections") {
+      setDrawerByHandle((prev) => ({ ...prev, [handle]: undefined }));
+    }
     setBusyMap((prev) => ({ ...prev, [handle]: action }));
     setRowNotice((prev) => ({ ...prev, [handle]: undefined }));
 
@@ -1154,6 +1159,8 @@ export function DashboardPage({
                     const assignedEmail = server.ownerEmail ?? data.account.email;
                     const isAssignedToMe =
                       assignedEmail.toLowerCase() === data.account.email.toLowerCase();
+                    const canCheckConnections =
+                      isLive && !server.deletionPending && (isTeamAdmin || isAssignedToMe);
 
                     return (
                       <div id={"server-" + server.handle} key={server.id} className="hairline-b">
@@ -1186,9 +1193,28 @@ export function DashboardPage({
                                 )}
                               </button>
                             </div>
-                            <p className="mt-1 pl-3.5 text-xs text-[var(--ink-muted)]">
-                              {statusMeta.label} · {server.t3Version ?? "Official T3 Code"}
-                            </p>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-3 pl-3.5 text-xs text-[var(--ink-muted)]">
+                              <span>
+                                {statusMeta.label} · {server.t3Version ?? "Official T3 Code"}
+                              </span>
+                              {canCheckConnections && (
+                                <button
+                                  type="button"
+                                  disabled={!!busy}
+                                  className="inline-flex min-h-6 cursor-pointer items-center gap-1 text-[var(--accent)] underline-offset-4 hover:underline aria-expanded:underline max-[52rem]:min-h-10"
+                                  aria-label={"Connections for " + server.handle}
+                                  aria-expanded={drawer === "connections"}
+                                  aria-controls={
+                                    drawer === "connections"
+                                      ? "connections-" + server.id
+                                      : undefined
+                                  }
+                                  onClick={() => toggleServerDrawer(server, "connections")}
+                                >
+                                  <ShieldIcon className="size-3.5" /> Connections
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="min-w-0">
@@ -1458,6 +1484,16 @@ export function DashboardPage({
                           </div>
                         )}
 
+                        {drawer === "connections" && canCheckConnections && (
+                          <ServerConnectionsPanel
+                            key={data.account.id + server.id}
+                            server={server}
+                            onWake={reload}
+                            onLinkChange={() =>
+                              setPairingMap((prev) => ({ ...prev, [server.handle]: undefined }))
+                            }
+                          />
+                        )}
                         {drawer === "qr" && (
                           <div className="surface-well drawer mb-4 p-4 sm:p-6">
                             <PairingPanel

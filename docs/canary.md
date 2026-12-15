@@ -12,6 +12,17 @@ On [Canary](https://canary.turbostart.dev/), type “We’re out of milk and egg
 
 The [hosting page](https://canary.turbostart.dev/hosting) and [server dashboard](https://canary.turbostart.dev/dashboard) use the existing managed T3 Code service. The assistant runs separately. Choosing a Linux companion does not provision or bill for a server.
 
+## Check who can connect
+
+In the [server dashboard](https://canary.turbostart.dev/dashboard), choose **Connections** under the server address. The assignee, workspace admins and owner can check access. Loading the dashboard leaves sleeping servers alone. Choose **Wake and check** to inspect one.
+
+- **Sessions** shows browsers, apps and other clients with access. One device can have several sessions. Expand one to see its sign-in method, permissions, reported network address and expiry. Device names come from clients. Proxies can obscure the original address.
+- **Connected** means T3 reported an open connection at the time shown. Choose **Refresh** to check again. If the live check fails, the CLI can still list grants. In that case, connection status is unknown.
+- **Pairing links** lists unused links and requests. Trusted T3 Connect devices have their own section. Pairing secrets and approval codes stay on the machine.
+- **Revoke** ends the selected session or invalidates the selected link. For T3 Connect, removing trust also ends related sessions. If device approval is off, the device can connect again. Select the optional checkbox to expire previous Turbostart setup URLs for that server. Review remaining pairing links and workspace permissions separately.
+
+The access check opens a temporary, read-only T3 session on the server and revokes it after the snapshot. It expires after 30 seconds if interrupted. The dashboard keeps the snapshot in memory while the panel is open. The panel covers incoming T3 access. It does not inventory outgoing services or network traffic.
+
 ## Take it home
 
 Choose **My setup → Download my assistant**. Unzip the folder somewhere private. The archive contains your lists in plain text. It excludes credentials, mailbox contents, third-party accounts, chats and the contents of managed VMs.
@@ -28,4 +39,4 @@ Run `bun install --frozen-lockfile` and `bun run --cwd apps/web build:canary`. T
 
 The Canary site uses an existing Cloudflare Access application and its team issuer. Set `CANARY_ACCESS_AUD` to its audience tag and `CANARY_ACCESS_ISSUER` to the HTTPS team origin without a trailing slash. The Worker verifies signed Access tokens for its API. To show **Connect Gmail**, supply `CANARY_GOOGLE_CLIENT_ID` for a Google web client with the Canary origin and Gmail metadata permission. The optional connection requests only sender and unsubscribe headers from up to 100 recent promotions. Tokens stay in browser memory.
 
-Run `bun run plan:canary`, then `bun run deploy:canary`. These select the web app, its Worker bindings, cron and dedicated D1 database through Alchemy. The deploy script resolves the original state key internally so the existing infrastructure keeps its identity. The Canary deploy leaves managed VMs, billing, Access policies and the production stack untouched.
+Run `bun run plan:canary`, then `bun run deploy:canary`. These select the web app, its Worker bindings, cron and dedicated D1 database through Alchemy. The deploy script resolves the original state key internally so the existing infrastructure keeps its identity. For dashboard API changes, add `--with-router` to both commands. This includes the Canary router and its dependencies. Use Canary credentials and check the plan for changes to test billing and database bindings before deploying. Production and Access policies stay outside these targets.

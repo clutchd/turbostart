@@ -1,0 +1,404 @@
+import type { ConnectionTarget, ServerConnections } from "@turbostart/core";
+import { useEffect, useRef, useState } from "react";
+import { checkServerConnections, type DashboardServer } from "../api.ts";
+import {
+  ChevronDownIcon,
+  CodeIcon,
+  PhoneIcon,
+  QrIcon,
+  RefreshIcon,
+  ShieldIcon,
+  WindowIcon,
+} from "./Icons.tsx";
+
+type Session = ServerConnections["sessions"][number];
+type Device = ServerConnections["devices"][number];
+type Pairing = ServerConnections["pairings"][number];
+type Entry = Session | Device | Pairing;
+
+const permissionNames: Record<string, string> = {
+  "orchestration:read": "Read conversations",
+  "orchestration:operate": "Run agents",
+  "terminal:read": "Read terminal output",
+  "terminal:operate": "Run commands",
+  "filesystem:read": "Read files",
+  "filesystem:write": "Edit files",
+  "source-control:write": "Change repositories",
+  "access:read": "See connections",
+  "access:write": "Manage access",
+  "settings:write": "Change settings",
+  "providers:manage": "Manage AI providers",
+  "environment:maintain": "Maintain the server",
+  "diagnostics:read": "Read diagnostics",
+  "preview:operate": "Use previews",
+  "relay:read": "View T3 Connect",
+  "relay:write": "Manage T3 Connect",
+  "relay:configure": "Configure T3 Connect",
+};
+
+function when(value: string) {
+  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function clientName(client: Session | Device) {
+  const platform = [client.browser, client.os].filter(Boolean).join(" on ");
+  const kind =
+    client.deviceType === "mobile"
+      ? "Phone"
+      : client.deviceType === "tablet"
+        ? "Tablet"
+        : client.deviceType === "desktop"
+          ? "Computer"
+          : client.deviceType === "bot"
+            ? "Automation"
+            : "Unnamed client";
+  return client.label || platform || kind;
+}
+
+function details(entry: Entry) {
+  if ("approvalPending" in entry)
+    return {
+      kind: "pairing",
+      Icon: QrIcon,
+      name:
+        entry.label === "turbostart dashboard"
+          ? "Turbostart dashboard"
+          : entry.label === "turbostart onboarding"
+            ? "Turbostart setup"
+            : entry.label || (entry.approvalPending ? "Device approval" : "Pairing link"),
+      status: entry.approvalPending ? "Waiting for approval" : "Unused",
+      activity: "Expires " + when(entry.expiresAt),
+      warning: "This link will stop working. Devices already paired will keep access.",
+    } as const;
+  const Icon =
+    entry.deviceType === "mobile" || entry.deviceType === "tablet"
+      ? PhoneIcon
+      : entry.deviceType === "bot"
+        ? CodeIcon
+        : WindowIcon;
+  if ("approvedAt" in entry)
+    return {
+      kind: "device",
+      Icon: ShieldIcon,
+      name: clientName(entry),
+      status: "Trusted",
+      activity: "Approved " + when(entry.approvedAt),
+      warning:
+        "T3 Connect will forget this device and end its sessions. It can reconnect automatically if device approval is off.",
+    } as const;
+  return {
+    kind: "session",
+    Icon,
+    name: clientName(entry),
+    status: entry.connected === null ? "Status unknown" : entry.connected ? "Connected" : "Offline",
+    activity: entry.lastConnectedAt
+      ? (entry.connected ? "Since " : "Last connected ") + when(entry.lastConnectedAt)
+      : "Issued " + when(entry.createdAt),
+    warning:
+      "This session will lose access. For T3 Connect, this also removes trust and ends other sessions on that device.",
+  } as const;
+}
+
+function AccessDetails({ entry }: { entry: Entry }) {
+  const fields: [string, string][] = [];
+  if ("method" in entry) {
+    const method =
+      entry.method === "browser-session-cookie"
+        ? "Browser"
+        : entry.method === "dpop-access-token"
+          ? "Device-bound token"
+          : entry.method === "bearer-access-token"
+            ? "Access token"
+            : entry.method;
+    fields.push(["Sign-in", method]);
+  }
+  if (!("approvalPending" in entry)) {
+    const meta = [entry.deviceType === "unknown" ? null : entry.deviceType, entry.os, entry.browser]
+      .filter(Boolean)
+      .join(" · ");
+    if (meta) fields.push(["Device", meta]);
+    if (entry.ipAddress) fields.push(["Reported IP", entry.ipAddress + " (may belong to a proxy)"]);
+  }
+  if ("createdAt" in entry) {
+    fields.push(["Issued", when(entry.createdAt)], ["Expires", when(entry.expiresAt)]);
+    fields.push([
+      "Permissions",
+      entry.permissions.map((scope) => permissionNames[scope] ?? scope).join(" · ") || "None",
+    ]);
+  }
+  return (
+    <dl className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+      {fields.map(([label, value]) => (
+        <div key={label} className={label === "Permissions" ? "sm:col-span-2" : ""}>
+          <dt className="text-[var(--ink-muted)]">{label}</dt>
+          <dd className="mt-0.5 [overflow-wrap:anywhere] text-[var(--ink-secondary)]">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function ServerConnectionsPanel({
+  server,
+  onWake,
+  onLinkChange,
+}: {
+  server: DashboardServer;
+  onWake: () => void;
+  onLinkChange: () => void;
+}) {
+  const [snapshot, setSnapshot] = useState<ServerConnections | null>(null);
+  const [sleeping, setSleeping] = useState(server.status === "sleeping");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConnectionTarget | null>(null);
+  const started = useRef(false);
+  const refresh = useRef<HTMLButtonElement>(null);
+
+  async function check(wake = false, target?: ConnectionTarget) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    if (target?.kind === "pairing") onLinkChange();
+    try {
+      const { connections } = await checkServerConnections(server, wake, target);
+      setSnapshot(connections);
+      setSleeping(!connections);
+      if (wake && connections) onWake();
+    } catch (err) {
+      setSnapshot(null);
+      setError(err instanceof Error ? err.message : "Couldn’t load connections.");
+    } finally {
+      setConfirm(null);
+      setBusy(false);
+      if (target) requestAnimationFrame(() => refresh.current?.focus());
+    }
+  }
+
+  useEffect(() => {
+    if (!started.current && !sleeping) void check();
+    started.current = true;
+  }, []);
+
+  const sessions =
+    snapshot?.sessions.toSorted(
+      (a, b) =>
+        Number(b.connected) - Number(a.connected) ||
+        Date.parse(b.lastConnectedAt ?? b.createdAt) - Date.parse(a.lastConnectedAt ?? a.createdAt),
+    ) ?? [];
+  const connected = sessions.filter((s) => s.connected).length;
+  const groups: [string, readonly Entry[]][] = snapshot
+    ? [
+        ["Sessions", sessions],
+        ["Pairing links", snapshot.pairings],
+        ["Trusted T3 Connect devices", snapshot.devices],
+      ]
+    : [];
+
+  return (
+    <section
+      id={"connections-" + server.id}
+      aria-label={"Connections to " + server.handle}
+      className="surface-well drawer mb-4 p-4 sm:p-5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold">
+            <ShieldIcon /> Server connections
+          </h3>
+          {snapshot && (
+            <p className="mt-1 text-xs text-[var(--ink-muted)]">
+              Checked {when(snapshot.checkedAt)}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          ref={refresh}
+          disabled={busy}
+          onClick={() => void check(sleeping)}
+          className="btn-secondary min-h-8 cursor-pointer px-3 disabled:opacity-60"
+        >
+          <RefreshIcon
+            className={busy ? "size-3.5 animate-spin motion-reduce:animate-none" : "size-3.5"}
+          />
+          {busy ? (confirm ? "Revoking…" : "Checking…") : sleeping ? "Wake and check" : "Refresh"}
+        </button>
+      </div>
+      {sleeping && (
+        <p className="mt-3 text-[13px] text-[var(--ink-secondary)]">
+          This server is asleep. Wake it to check which devices can still connect and review unused
+          pairing links.
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-3 text-[13px] text-[var(--danger-fg)]">
+          {error}
+        </p>
+      )}
+      {snapshot && (
+        <>
+          <p
+            role="status"
+            className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-[13px] font-medium tabular-nums"
+          >
+            {snapshot.live && (
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className={
+                    connected
+                      ? "size-1.5 rounded-full bg-[var(--signal)]"
+                      : "size-1.5 rounded-full bg-[var(--ink-muted)]"
+                  }
+                />
+                {connected} connected
+              </span>
+            )}
+            <span>
+              {sessions.length} {sessions.length === 1 ? "session" : "sessions"}
+            </span>
+            <span>
+              {snapshot.pairings.length}{" "}
+              {snapshot.pairings.length === 1 ? "pairing link" : "pairing links"}
+            </span>
+            {snapshot.devices.length > 0 && (
+              <span>
+                {snapshot.devices.length} trusted{" "}
+                {snapshot.devices.length === 1 ? "device" : "devices"}
+              </span>
+            )}
+          </p>
+          {!snapshot.live && (
+            <p className="mt-2 text-[13px] text-[var(--warning-fg)]" role="status">
+              Live status is unavailable. These sessions still have access.
+            </p>
+          )}
+          {snapshot.revocation && !busy && (
+            <p role="status" className="mt-2 text-[13px]">
+              {snapshot.revocation === "revoked"
+                ? "Access revoked. The list has been refreshed."
+                : "That entry was already gone. Review the refreshed sessions for any new access."}
+              {snapshot.setupLinksExpired === true && " Previous setup links have expired."}
+              {snapshot.setupLinksExpired === false && " No previous setup links were found."}
+            </p>
+          )}
+          {sessions.length > 0 && (
+            <p className="mt-1 text-xs text-[var(--ink-secondary)]">
+              Offline sessions can reconnect. One device can have several sessions.
+            </p>
+          )}
+          {groups.map(
+            ([title, entries]) =>
+              entries.length > 0 && (
+                <div key={title} className="mt-5">
+                  <h4 className="tui-label mb-2">{title}</h4>
+                  <ul className="divide-y divide-[var(--border-subtle)] rounded-lg bg-[var(--surface-canvas)] px-3 sm:px-4">
+                    {entries.map((entry) => {
+                      const { kind, name, Icon, status, activity, warning } = details(entry);
+                      const target = { kind, id: entry.id };
+                      const shortId = entry.id.slice(0, 8);
+                      const confirming = confirm?.id === entry.id && confirm.kind === kind;
+                      return (
+                        <li key={entry.id} className="flex flex-wrap items-start gap-x-2 py-3">
+                          <details className="group min-w-0 flex-1">
+                            <summary className="flex min-h-10 cursor-pointer list-none items-start gap-2.5 [&::-webkit-details-marker]:hidden">
+                              <Icon className="mt-0.5 size-4 shrink-0 text-[var(--ink-muted)]" />
+                              <span className="min-w-0 flex-1">
+                                <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  <span className="text-[13px] font-medium [overflow-wrap:anywhere]">
+                                    {name}
+                                  </span>
+                                  <span
+                                    className={
+                                      "connected" in entry && entry.connected
+                                        ? "text-xs text-[var(--signal-fg)]"
+                                        : "text-xs text-[var(--ink-secondary)]"
+                                    }
+                                  >
+                                    {status}
+                                  </span>
+                                  {"permissions" in entry &&
+                                    entry.permissions.includes("access:write") && (
+                                      <span className="text-xs text-[var(--warning-fg)]">
+                                        Can manage access
+                                      </span>
+                                    )}
+                                </span>
+                                <span className="mt-0.5 block text-xs text-[var(--ink-muted)]">
+                                  {activity} · <span className="font-mono">{shortId}</span>
+                                </span>
+                              </span>
+                              <ChevronDownIcon className="mt-1 size-3.5 shrink-0 text-[var(--ink-muted)] group-open:rotate-180" />
+                            </summary>
+                            <AccessDetails entry={entry} />
+                          </details>
+                          {!confirming && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="btn-danger-ghost min-h-9 cursor-pointer px-2"
+                              onClick={() => setConfirm(target)}
+                              aria-label={`Revoke ${name} ${shortId}`}
+                            >
+                              Revoke
+                            </button>
+                          )}
+                          {confirming && (
+                            <div className="mt-3 w-full rounded-lg bg-[var(--danger-bg)] p-3 text-[13px]">
+                              <p className="font-semibold [overflow-wrap:anywhere]">
+                                Revoke {name} on {server.handle}?
+                              </p>
+                              <p className="mt-1">{warning}</p>
+                              <label className="mt-3 flex cursor-pointer items-start gap-2">
+                                <input
+                                  type="checkbox"
+                                  className="mt-0.5 size-4 shrink-0 accent-[var(--accent)]"
+                                  disabled={busy}
+                                  checked={!!confirm.expireSetup}
+                                  onChange={(event) =>
+                                    setConfirm({
+                                      ...target,
+                                      expireSetup: event.currentTarget.checked,
+                                    })
+                                  }
+                                />
+                                <span>
+                                  Also expire old Turbostart setup links for this server
+                                  <span className="mt-0.5 block text-xs">
+                                    Someone with a setup link may be able to request a new pairing
+                                    link.
+                                  </span>
+                                </span>
+                              </label>
+                              <div className="mt-3 flex flex-wrap justify-end gap-2">
+                                <button
+                                  type="button"
+                                  className="btn-secondary min-h-9 cursor-pointer px-3"
+                                  disabled={busy}
+                                  onClick={() => setConfirm(null)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-danger min-h-9 cursor-pointer px-3"
+                                  disabled={busy}
+                                  onClick={() => void check(false, confirm)}
+                                >
+                                  {busy ? "Revoking…" : "Confirm revoke"}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ),
+          )}
+        </>
+      )}
+    </section>
+  );
+}

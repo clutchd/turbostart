@@ -357,7 +357,8 @@ function MemberAccess({
       {removing ? (
         <>
           <p>
-            Remove {member.email} from this workspace? Review paired devices in T3 Code separately.
+            Remove {member.email} from this workspace? Paired devices keep access. Review
+            Connections on each server.
           </p>
           <div className="team-buttons">
             <button

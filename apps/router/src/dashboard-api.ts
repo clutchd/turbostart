@@ -40,6 +40,7 @@ import {
   startCheckout,
   type StripePrices,
 } from "./checkout.ts";
+import { checkConnections, ConnectionsRequest } from "./connections.ts";
 import { workspaceCredentials, syncPrivateServer } from "./credentials.ts";
 import {
   type OnboardingDeps,
@@ -47,6 +48,7 @@ import {
   getActiveSpritesClient,
   runFullProvisioning,
 } from "./onboarding.ts";
+import { privateServerClient } from "./private-server.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
 import {
@@ -1588,7 +1590,7 @@ export async function handleDashboardRequest(
     );
   }
 
-  const serverActionMatch = /^\/api\/servers\/([a-z0-9-]+)\/actions$/.exec(pathname);
+  const serverActionMatch = /^\/api\/servers\/([a-z0-9-]+)\/(actions|connections)$/.exec(pathname);
   if (serverActionMatch && request.method === "POST") {
     const handle = serverActionMatch[1]!;
     const instance = await canAccessInstance(deps.db, account.email, handle);
@@ -1615,6 +1617,53 @@ export async function handleDashboardRequest(
         { error: "Update your subscription in Billing to resume access." },
         402,
       );
+    }
+    if (serverActionMatch[2] === "connections") {
+      if (
+        account.agent ||
+        request.headers.get("origin") !== "https://" + appHost ||
+        (access.role === "member" && normalizeEmail(instance.owner_email) !== account.email)
+      )
+        return forbidden();
+      const input = await parseJson(request, ConnectionsRequest);
+      if (!input.ok)
+        return jsonWithCors(request, deps.baseDomain, { error: "Invalid access check." }, 400);
+      if (input.data.serverId !== instance.id)
+        return jsonWithCors(
+          request,
+          deps.baseDomain,
+          { error: "This server changed. Reload the dashboard." },
+          409,
+        );
+      try {
+        const sprites = await privateServerClient(deps, access.team.slug, instance);
+        if (!sprites)
+          return forbidden("Couldn’t verify this server’s workspace. Reload and try again.");
+        const connections = await checkConnections(sprites, instance.sprite_name, input.data);
+        if (connections && input.data.revoke?.expireSetup) {
+          const rotated = await deps.db
+            .prepare(`UPDATE onboarding_sessions
+            SET access_token=?, pair_url=NULL, mobile_app_link=NULL, pair_expires_at=NULL, updated_at=?
+            WHERE handle=? AND org_slug=? AND sprite_name=? AND status='ready'`)
+            .bind(
+              randomHex(32),
+              new Date().toISOString(),
+              handle,
+              access.team.slug,
+              instance.sprite_name,
+            )
+            .run();
+          return jsonWithCors(request, deps.baseDomain, {
+            connections: { ...connections, setupLinksExpired: !!rotated.meta.changes },
+          });
+        }
+        return jsonWithCors(request, deps.baseDomain, { connections });
+      } catch {
+        const error = input.data.revoke
+          ? "Couldn’t confirm the change. Check connections again before retrying."
+          : "Couldn’t check access on this server. Try again when T3 Code is ready.";
+        return jsonWithCors(request, deps.baseDomain, { error }, 502);
+      }
     }
     const parsed = await parseJson(request, ServerActionPayload);
     if (!parsed.ok) return jsonWithCors(request, deps.baseDomain, { error: parsed.error }, 400);
