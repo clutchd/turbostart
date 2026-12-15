@@ -1,15 +1,20 @@
 import type { ConnectionTarget, ServerConnections } from "@turbostart/core";
+import {
+  AppWindow,
+  Bot,
+  ChevronDown,
+  CircleSlash,
+  KeyRound,
+  Link2,
+  Monitor,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Tablet,
+  Terminal,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { checkServerConnections, type DashboardServer } from "../api.ts";
-import {
-  ChevronDownIcon,
-  CodeIcon,
-  PhoneIcon,
-  QrIcon,
-  RefreshIcon,
-  ShieldIcon,
-  WindowIcon,
-} from "./Icons.tsx";
 
 type Session = ServerConnections["sessions"][number];
 type Device = ServerConnections["devices"][number];
@@ -40,60 +45,70 @@ function when(value: string) {
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-function clientName(client: Session | Device) {
+function activityTime(value: string) {
+  const date = new Date(value);
+  return date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString(undefined, { timeStyle: "short" })
+    : when(value);
+}
+
+function sourceLabel(label?: string) {
+  switch (label?.toLowerCase()) {
+    case "turbostart dashboard":
+      return "Turbostart dashboard";
+    case "turbostart onboarding":
+      return "Turbostart setup";
+  }
+}
+
+function clientIdentity(client: Session | Device) {
   const platform = [client.browser, client.os].filter(Boolean).join(" on ");
-  const kind =
-    client.deviceType === "mobile"
-      ? "Phone"
-      : client.deviceType === "tablet"
-        ? "Tablet"
-        : client.deviceType === "desktop"
-          ? "Computer"
-          : client.deviceType === "bot"
-            ? "Automation"
-            : "Unnamed client";
-  return client.label || platform || kind;
+  const name = sourceLabel(client.label) ? platform : client.label || platform;
+  switch (client.deviceType) {
+    case "mobile":
+      return { Icon: Smartphone, name: name || "Phone" };
+    case "tablet":
+      return { Icon: Tablet, name: name || "Tablet" };
+    case "bot":
+      return { Icon: Bot, name: name || "Automation" };
+    case "desktop":
+      return { Icon: Monitor, name: name || "Computer" };
+  }
+  if ("approvedAt" in client) return { Icon: ShieldCheck, name: name || "Trusted device" };
+  if (client.browser || client.method === "browser-session-cookie")
+    return { Icon: AppWindow, name: name || "Browser session" };
+  return { Icon: Terminal, name: name || "Client session" };
 }
 
 function details(entry: Entry) {
   if ("approvalPending" in entry)
     return {
       kind: "pairing",
-      Icon: QrIcon,
+      Icon: Link2,
       name:
-        entry.label === "turbostart dashboard"
-          ? "Turbostart dashboard"
-          : entry.label === "turbostart onboarding"
-            ? "Turbostart setup"
-            : entry.label || (entry.approvalPending ? "Device approval" : "Pairing link"),
+        sourceLabel(entry.label) ||
+        entry.label ||
+        (entry.approvalPending ? "Device approval" : "Pairing link"),
       status: entry.approvalPending ? "Waiting for approval" : "Unused",
-      activity: "Expires " + when(entry.expiresAt),
+      activity: "Expires " + activityTime(entry.expiresAt),
       warning: "This link will stop working. Devices already paired will keep access.",
     } as const;
-  const Icon =
-    entry.deviceType === "mobile" || entry.deviceType === "tablet"
-      ? PhoneIcon
-      : entry.deviceType === "bot"
-        ? CodeIcon
-        : WindowIcon;
   if ("approvedAt" in entry)
     return {
       kind: "device",
-      Icon: ShieldIcon,
-      name: clientName(entry),
+      ...clientIdentity(entry),
       status: "Trusted",
-      activity: "Approved " + when(entry.approvedAt),
+      activity: "Approved " + activityTime(entry.approvedAt),
       warning:
         "T3 Connect will forget this device and end its sessions. It can reconnect automatically if device approval is off.",
     } as const;
   return {
     kind: "session",
-    Icon,
-    name: clientName(entry),
+    ...clientIdentity(entry),
     status: entry.connected === null ? "Status unknown" : entry.connected ? "Connected" : "Offline",
     activity: entry.lastConnectedAt
-      ? (entry.connected ? "Since " : "Last connected ") + when(entry.lastConnectedAt)
-      : "Issued " + when(entry.createdAt),
+      ? (entry.connected ? "Since " : "Last connected ") + activityTime(entry.lastConnectedAt)
+      : "Issued " + activityTime(entry.createdAt),
     warning:
       "This session will lose access. For T3 Connect, this also removes trust and ends other sessions on that device.",
   } as const;
@@ -111,29 +126,43 @@ function AccessDetails({ entry }: { entry: Entry }) {
             ? "Access token"
             : entry.method;
     fields.push(["Sign-in", method]);
+    if (entry.lastConnectedAt) fields.push(["Last connected", when(entry.lastConnectedAt)]);
   }
   if (!("approvalPending" in entry)) {
+    const source = sourceLabel(entry.label);
+    if (source) fields.push(["Paired via", source]);
     const meta = [entry.deviceType === "unknown" ? null : entry.deviceType, entry.os, entry.browser]
       .filter(Boolean)
       .join(" · ");
     if (meta) fields.push(["Device", meta]);
     if (entry.ipAddress) fields.push(["Reported IP", entry.ipAddress + " (may belong to a proxy)"]);
   }
+  if ("approvedAt" in entry) fields.push(["Approved", when(entry.approvedAt)]);
   if ("createdAt" in entry) {
     fields.push(["Issued", when(entry.createdAt)], ["Expires", when(entry.expiresAt)]);
-    fields.push([
-      "Permissions",
-      entry.permissions.map((scope) => permissionNames[scope] ?? scope).join(" · ") || "None",
-    ]);
   }
   return (
-    <dl className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+    <dl className="mt-2 grid gap-x-4 gap-y-3 border-t border-[var(--border-subtle)] pt-3 pb-1 text-xs @sm:grid-cols-2 @2xl:grid-cols-3">
       {fields.map(([label, value]) => (
-        <div key={label} className={label === "Permissions" ? "sm:col-span-2" : ""}>
+        <div key={label}>
           <dt className="text-[var(--ink-muted)]">{label}</dt>
-          <dd className="mt-0.5 [overflow-wrap:anywhere] text-[var(--ink-secondary)]">{value}</dd>
+          <dd className="mt-0.5 [overflow-wrap:anywhere] text-[var(--ink-primary)]">{value}</dd>
         </div>
       ))}
+      {"permissions" in entry && (
+        <div className="col-span-full">
+          <dt className="text-[var(--ink-muted)]">Permissions</dt>
+          <dd className="mt-1 grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-1 text-[var(--ink-secondary)]">
+            {entry.permissions.length
+              ? entry.permissions.map((scope) => (
+                  <span className="[overflow-wrap:anywhere]" key={scope}>
+                    {permissionNames[scope] ?? scope}
+                  </span>
+                ))
+              : "None"}
+          </dd>
+        </div>
+      )}
     </dl>
   );
 }
@@ -199,16 +228,19 @@ export function ServerConnectionsPanel({
     <section
       id={"connections-" + server.id}
       aria-label={"Connections to " + server.handle}
-      className="surface-well drawer mb-4 p-4 sm:p-5"
+      className="surface-well drawer @container mb-4 p-3.5 sm:p-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold">
-            <ShieldIcon /> Server connections
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+          <h3 className="flex items-center gap-2 text-[15px] font-semibold">
+            <ShieldCheck className="size-[18px] text-[var(--accent)]" /> Server connections
           </h3>
           {snapshot && (
-            <p className="mt-1 text-xs text-[var(--ink-muted)]">
-              Checked {when(snapshot.checkedAt)}
+            <p className="text-xs tabular-nums text-[var(--ink-muted)] @md:ml-auto">
+              Checked{" "}
+              <time dateTime={snapshot.checkedAt} title={when(snapshot.checkedAt)}>
+                {activityTime(snapshot.checkedAt)}
+              </time>
             </p>
           )}
         </div>
@@ -217,12 +249,14 @@ export function ServerConnectionsPanel({
           ref={refresh}
           disabled={busy}
           onClick={() => void check(sleeping)}
-          className="btn-secondary min-h-8 cursor-pointer px-3 disabled:opacity-60"
+          className="btn-secondary min-h-9 min-w-9 cursor-pointer px-2.5 disabled:opacity-60 @md:ml-2"
         >
-          <RefreshIcon
+          <RefreshCw
             className={busy ? "size-3.5 animate-spin motion-reduce:animate-none" : "size-3.5"}
           />
-          {busy ? (confirm ? "Revoking…" : "Checking…") : sleeping ? "Wake and check" : "Refresh"}
+          <span className={sleeping ? "" : "max-sm:sr-only"}>
+            {busy ? (confirm ? "Revoking…" : "Checking…") : sleeping ? "Wake and check" : "Refresh"}
+          </span>
         </button>
       </div>
       {sleeping && (
@@ -238,36 +272,19 @@ export function ServerConnectionsPanel({
       )}
       {snapshot && (
         <>
-          <p
-            role="status"
-            className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-[13px] font-medium tabular-nums"
-          >
-            {snapshot.live && (
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className={
-                    connected
-                      ? "size-1.5 rounded-full bg-[var(--signal)]"
-                      : "size-1.5 rounded-full bg-[var(--ink-muted)]"
-                  }
-                />
-                {connected} connected
-              </span>
-            )}
-            <span>
-              {sessions.length} {sessions.length === 1 ? "session" : "sessions"}
-            </span>
-            <span>
-              {snapshot.pairings.length}{" "}
-              {snapshot.pairings.length === 1 ? "pairing link" : "pairing links"}
-            </span>
-            {snapshot.devices.length > 0 && (
-              <span>
-                {snapshot.devices.length} trusted{" "}
-                {snapshot.devices.length === 1 ? "device" : "devices"}
-              </span>
-            )}
+          <p role="status" className="sr-only">
+            {snapshot.live && `${connected} connected. `}
+            {sessions.length} {sessions.length === 1 ? "session" : "sessions"}.{" "}
+            {snapshot.pairings.length}{" "}
+            {snapshot.pairings.length === 1 ? "pairing link" : "pairing links"}.{" "}
+            {snapshot.devices.length} trusted {snapshot.devices.length === 1 ? "device" : "devices"}
+            .
           </p>
+          {groups.every(([, entries]) => !entries.length) && (
+            <p className="mt-4 text-[13px] text-[var(--ink-secondary)]">
+              No sessions, pairing links or trusted devices.
+            </p>
+          )}
           {!snapshot.live && (
             <p className="mt-2 text-[13px] text-[var(--warning-fg)]" role="status">
               Live status is unavailable. These sessions still have access.
@@ -282,71 +299,86 @@ export function ServerConnectionsPanel({
               {snapshot.setupLinksExpired === false && " No previous setup links were found."}
             </p>
           )}
-          {sessions.length > 0 && (
-            <p className="mt-1 text-xs text-[var(--ink-secondary)]">
-              Offline sessions can reconnect. One device can have several sessions.
-            </p>
-          )}
           {groups.map(
             ([title, entries]) =>
               entries.length > 0 && (
-                <div key={title} className="mt-5">
-                  <h4 className="tui-label mb-2">{title}</h4>
-                  <ul className="divide-y divide-[var(--border-subtle)] rounded-lg bg-[var(--surface-canvas)] px-3 sm:px-4">
+                <div key={title} className="mt-4">
+                  <h4 className="mb-2 flex items-center gap-2 text-[13px] font-medium text-[var(--ink-secondary)]">
+                    {title}
+                    <span className="rounded-md bg-[var(--surface-hover)] px-1.5 text-[11px] leading-[18px] tabular-nums">
+                      {entries.length}
+                    </span>
+                    {entries === sessions && sessions.length > 1 && snapshot.live && (
+                      <span className="ml-auto flex items-center gap-1.5 text-xs font-normal text-[var(--ink-muted)]">
+                        {connected} connected
+                      </span>
+                    )}
+                  </h4>
+                  <ul className="divide-y divide-[var(--border-subtle)] rounded-[9px] border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-3 @xl:px-4">
                     {entries.map((entry) => {
                       const { kind, name, Icon, status, activity, warning } = details(entry);
                       const target = { kind, id: entry.id };
                       const shortId = entry.id.slice(0, 8);
                       const confirming = confirm?.id === entry.id && confirm.kind === kind;
+                      const active = "connected" in entry && entry.connected;
+                      const access = "permissions" in entry &&
+                        entry.permissions.includes("access:write") && (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+                            <KeyRound className="size-3.5 text-[var(--warning-fg)]" />
+                            Can manage access
+                          </span>
+                        );
                       return (
-                        <li key={entry.id} className="flex flex-wrap items-start gap-x-2 py-3">
-                          <details className="group min-w-0 flex-1">
-                            <summary className="flex min-h-10 cursor-pointer list-none items-start gap-2.5 [&::-webkit-details-marker]:hidden">
-                              <Icon className="mt-0.5 size-4 shrink-0 text-[var(--ink-muted)]" />
+                        <li key={entry.id} className="flex flex-wrap items-start gap-x-3 py-3">
+                          <details className="group min-w-0 basis-full @xl:flex-1">
+                            <summary className="flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-md focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)] focus-visible:outline-solid [&::-webkit-details-marker]:hidden">
+                              <span
+                                className={`grid size-9 shrink-0 place-items-center rounded-[10px] ${kind === "pairing" ? "bg-[color-mix(in_srgb,var(--accent)_12%,transparent)] text-[var(--accent)]" : "bg-[var(--surface-recessed)] text-[var(--ink-secondary)]"}`}
+                              >
+                                <Icon className="size-[18px]" strokeWidth={1.8} />
+                              </span>
                               <span className="min-w-0 flex-1">
-                                <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
                                   <span className="text-[13px] font-medium [overflow-wrap:anywhere]">
                                     {name}
                                   </span>
                                   <span
-                                    className={
-                                      "connected" in entry && entry.connected
-                                        ? "text-xs text-[var(--signal-fg)]"
-                                        : "text-xs text-[var(--ink-secondary)]"
-                                    }
+                                    className={`inline-flex items-center gap-1.5 rounded-full px-2 text-[11px] font-medium leading-5 ${active ? "bg-[var(--signal-bg)] text-[var(--signal-fg)]" : "bg-[var(--surface-recessed)] text-[var(--ink-secondary)]"}`}
                                   >
+                                    {active && (
+                                      <span className="size-1.5 rounded-full bg-[var(--signal)]" />
+                                    )}
                                     {status}
                                   </span>
-                                  {"permissions" in entry &&
-                                    entry.permissions.includes("access:write") && (
-                                      <span className="text-xs text-[var(--warning-fg)]">
-                                        Can manage access
-                                      </span>
-                                    )}
                                 </span>
-                                <span className="mt-0.5 block text-xs text-[var(--ink-muted)]">
-                                  {activity} · <span className="font-mono">{shortId}</span>
+                                <span className="mt-1 flex flex-wrap items-center gap-x-2 text-xs tabular-nums text-[var(--ink-muted)]">
+                                  {activity}
+                                  <span className="font-mono text-[11px]">ID {shortId}</span>
                                 </span>
                               </span>
-                              <ChevronDownIcon className="mt-1 size-3.5 shrink-0 text-[var(--ink-muted)] group-open:rotate-180" />
+                              {access && <span className="hidden @xl:inline-flex">{access}</span>}
+                              <ChevronDown className="size-4 text-[var(--ink-muted)] transition-transform group-open:rotate-180 group-hover:text-[var(--ink-primary)] motion-reduce:transition-none" />
                             </summary>
                             <AccessDetails entry={entry} />
                           </details>
                           {!confirming && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              className="btn-danger-ghost min-h-9 cursor-pointer px-2"
-                              onClick={() => setConfirm(target)}
-                              aria-label={`Revoke ${name} ${shortId}`}
-                            >
-                              Revoke
-                            </button>
+                            <div className="mt-2 flex w-full items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-1 @xl:mt-1 @xl:w-auto @xl:border-t-0 @xl:border-l @xl:pt-0 @xl:pl-2 @max-xl:-mb-1.5">
+                              <span className="inline-flex @xl:hidden">{access}</span>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                className="btn-ghost min-h-9 cursor-pointer gap-1.5 px-2 text-xs font-medium hover:!bg-[var(--danger-bg)] hover:!text-[var(--danger-fg)] focus-visible:text-[var(--danger-fg)]"
+                                onClick={() => setConfirm(target)}
+                                aria-label={`Revoke ${name} ${shortId}`}
+                              >
+                                <CircleSlash className="size-3.5" /> Revoke
+                              </button>
+                            </div>
                           )}
                           {confirming && (
                             <div className="mt-3 w-full rounded-lg bg-[var(--danger-bg)] p-3 text-[13px]">
                               <p className="font-semibold [overflow-wrap:anywhere]">
-                                Revoke {name} on {server.handle}?
+                                Revoke {name} ({shortId}) on {server.handle}?
                               </p>
                               <p className="mt-1">{warning}</p>
                               <label className="mt-3 flex cursor-pointer items-start gap-2">
@@ -394,6 +426,11 @@ export function ServerConnectionsPanel({
                       );
                     })}
                   </ul>
+                  {entries === sessions && sessions.some((s) => s.connected === false) && (
+                    <p className="mt-2 text-xs text-[var(--ink-muted)]">
+                      Offline sessions can reconnect until they expire or you revoke them.
+                    </p>
+                  )}
                 </div>
               ),
           )}
