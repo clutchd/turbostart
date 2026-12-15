@@ -605,7 +605,9 @@ export async function runFullProvisioning(
   }
 
   const sprites = getActiveSpritesClient(deps);
-  const publicUrl = `https://${initial.handle}.${deps.baseDomain}`;
+  const tenantDomain = resolveAppHost(deps.baseDomain, deps.stage);
+  const publicUrl = `https://${initial.handle}.${tenantDomain}`;
+  const canary = tenantDomain !== deps.baseDomain;
 
   try {
     // Sprites 2 path: fork straight from one golden checkpoint (up to 10,000 forks, no warm pool needed).
@@ -615,7 +617,8 @@ export async function runFullProvisioning(
         (await publishedGoldenCheckpoint(deps.db, "t3code")) ??
         (await ensureGoldenSprites2Checkpoint(deps.db, sprites));
       const targetName =
-        initial.sprite_name ?? `${spriteNameForHandle(initial.handle)}-${initial.id.slice(0, 8)}`;
+        initial.sprite_name ??
+        `${spriteNameForHandle(initial.handle, canary ? "ts-canary" : "ts")}-${initial.id.slice(0, 8)}`;
 
       const labels = [
         "turbostart",
@@ -655,6 +658,17 @@ export async function runFullProvisioning(
           labels,
           MACHINE_TIER_SPECS[initial.machine_tier],
         );
+      }
+
+      // The inherited host proxy only accepts single-label tenants under its configured domain.
+      if (canary) {
+        await sprites.putService({
+          name: forked.name,
+          serviceName: T3_SERVICE_NAME,
+          cmd: "env",
+          args: [`TURBOSTART_BASE_DOMAIN=${tenantDomain}`, "bash", REMOTE_RUN_T3_PATH],
+          httpPort: T3_SERVICE_PORT,
+        });
       }
 
       const pairing = await personalizeAndMintOnWarmSprite(sprites, {
@@ -747,7 +761,8 @@ export async function runFullProvisioning(
       }
     }
 
-    const spriteName = initial.sprite_name ?? spriteNameForHandle(initial.handle);
+    const spriteName =
+      initial.sprite_name ?? spriteNameForHandle(initial.handle, canary ? "ts-canary" : "ts");
 
     // Cold fallback path: create a fresh Sprite, install official t3, snapshot, and pair.
     const sprite = await sprites.ensureSprite(spriteName, [
@@ -899,8 +914,11 @@ export async function runOnboardingAction(
 }> {
   const startedAt = Date.now();
   const sprites = getActiveSpritesClient(deps);
-  const spriteName = session.sprite_name ?? spriteNameForHandle(session.handle);
-  const publicUrl = `https://${session.handle}.${deps.baseDomain}`;
+  const tenantDomain = resolveAppHost(deps.baseDomain, deps.stage);
+  const spriteName =
+    session.sprite_name ??
+    spriteNameForHandle(session.handle, tenantDomain === deps.baseDomain ? "ts" : "ts-canary");
+  const publicUrl = `https://${session.handle}.${tenantDomain}`;
 
   if (action === "retry") {
     if (session.status !== "failed") throw new Error("Only failed setups can be retried.");

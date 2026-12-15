@@ -1,0 +1,205 @@
+import type { Ai, D1Database, Fetcher, ScheduledController } from "@cloudflare/workers-types";
+import {
+  readAssistant,
+  review,
+  plannerPrompt,
+  readProposal,
+  shoppingPrompt,
+  modelText,
+  suggestions,
+  type Report,
+} from "@turbostart/core";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
+interface Env {
+  ASSETS: Fetcher;
+  AI: Ai;
+  CHECKS: D1Database;
+  ACCESS_ISSUER: string;
+  ACCESS_AUD: string;
+  ASSISTANT_ORIGIN: string;
+  GOOGLE_CLIENT_ID?: string;
+}
+interface Row {
+  account: string;
+  settings: string;
+  revision: string;
+  report: string | null;
+}
+const reply = (body: unknown, status = 200) =>
+  Response.json(body, {
+    status,
+    headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" },
+  });
+let keySet: ReturnType<typeof createRemoteJWKSet> | undefined;
+async function identity(request: Request, env: Env) {
+  const token = request.headers.get("cf-access-jwt-assertion");
+  if (
+    !token ||
+    !env.ACCESS_AUD ||
+    !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(env.ACCESS_ISSUER)
+  )
+    return;
+  keySet ??= createRemoteJWKSet(new URL("/cdn-cgi/access/certs", env.ACCESS_ISSUER));
+  const verified = await jwtVerify(token, keySet, {
+    issuer: env.ACCESS_ISSUER,
+    audience: env.ACCESS_AUD,
+    algorithms: ["RS256"],
+    requiredClaims: ["exp", "sub"],
+  }).catch(() => undefined);
+  return verified?.payload.sub;
+}
+
+export async function dailyChecks(db: D1Database, now: number) {
+  const rows = await db
+    .prepare("SELECT account,revision,settings,report FROM assistants")
+    .all<Row>();
+  for (const row of rows.results) {
+    const state = readAssistant(JSON.parse(row.settings));
+    if (!state?.daily) continue;
+    const previous: Report | null = row.report ? JSON.parse(row.report) : null;
+    const report = review(state, now, previous);
+    if (report && report !== previous) {
+      await db
+        .prepare(
+          "UPDATE assistants SET report=?,checked_day=? WHERE account=? AND revision=? AND checked_day IS NOT ?",
+        )
+        .bind(JSON.stringify(report), report.date, row.account, row.revision, report.date)
+        .run();
+    }
+  }
+}
+
+export async function assistantApi(request: Request, env: Env, account: string) {
+  const url = new URL(request.url);
+  const db = env.CHECKS;
+  const conflict = () =>
+    reply({ error: "Your list changed on another device. Reload to see the latest version." }, 409);
+  if (url.pathname === "/assistant-api/state" && request.method === "GET") {
+    const row = await db
+      .prepare("SELECT settings,revision,report FROM assistants WHERE account=?")
+      .bind(account)
+      .first<Row>();
+    return reply({
+      kind: "canary",
+      googleClient: env.GOOGLE_CLIENT_ID || undefined,
+      ai: true,
+      revision: row?.revision ?? null,
+      state: row ? readAssistant(JSON.parse(row.settings)) : null,
+      report: row?.report ? JSON.parse(row.report) : null,
+    });
+  }
+  if (
+    request.headers.get("origin") !== env.ASSISTANT_ORIGIN ||
+    request.headers.get("content-type") !== "application/json"
+  )
+    return reply({ error: "Open the assistant in Canary to make changes." }, 403);
+  const reader = request.body?.getReader();
+  if (!reader) return reply({ error: "Missing request." }, 400);
+  // A request can be streamed without a Content-Length header.
+  let size = 0;
+  let raw = "";
+  const decoder = new TextDecoder();
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    size += chunk.value.byteLength;
+    if (size > 240000) {
+      await reader.cancel();
+      return reply({ error: "Check the size of this request." }, 413);
+    }
+    raw += decoder.decode(chunk.value, { stream: true });
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(raw + decoder.decode());
+  } catch {
+    return reply({ error: "Invalid request." }, 400);
+  }
+  if (!body || typeof body !== "object") return reply({ error: "Invalid request." }, 400);
+  const plan = url.pathname === "/assistant-api/plan";
+  if ((plan || url.pathname === "/assistant-api/suggest") && request.method === "POST") {
+    if (
+      !("note" in body) ||
+      typeof body.note !== "string" ||
+      !body.note.trim() ||
+      body.note.length > 1200
+    )
+      return reply({ error: "Try a shorter note." }, 400);
+    const day = new Date().toISOString().slice(0, 10);
+    const quota = await db
+      .prepare(`INSERT INTO assistant_limits VALUES (?,?,1)
+      ON CONFLICT(account) DO UPDATE SET requests=CASE WHEN day=excluded.day THEN requests+1 ELSE 1 END, day=excluded.day
+      WHERE day<>excluded.day OR requests<30 RETURNING requests`)
+      .bind(account, day)
+      .first();
+    if (!quota)
+      return reply(
+        { error: "Today's AI limit is reached. Add items directly or try again tomorrow." },
+        429,
+      );
+    const model =
+      "model" in body && body.model === "granite"
+        ? "@cf/ibm-granite/granite-4.0-h-micro"
+        : "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+    const answer = await env.AI.run(model, {
+      messages: [
+        { role: "system", content: plan ? plannerPrompt : shoppingPrompt },
+        { role: "user", content: body.note },
+      ],
+      max_tokens: 300,
+      temperature: 0,
+    });
+    const text = modelText(answer);
+    return plan ? reply({ proposal: readProposal(text) }) : reply({ items: suggestions(text) });
+  }
+  if (url.pathname !== "/assistant-api/state" || !("revision" in body))
+    return reply({ error: "Unknown request." }, 404);
+  const previous = body.revision;
+  if (previous !== null && typeof previous !== "string") return conflict();
+  if (request.method === "DELETE") {
+    const deleted = await db
+      .prepare("DELETE FROM assistants WHERE account=? AND revision=?")
+      .bind(account, previous)
+      .run();
+    return deleted.meta.changes ? reply({ revision: null }) : conflict();
+  }
+  const state = "state" in body && readAssistant(body.state);
+  if (request.method !== "PUT" || !state || !state.daily)
+    return reply({ error: "Choose a time for your daily check." }, 400);
+  const revision = crypto.randomUUID();
+  const settings = JSON.stringify(state);
+  const result =
+    previous === null
+      ? await db
+          .prepare("INSERT OR IGNORE INTO assistants(account,settings,revision) VALUES(?,?,?)")
+          .bind(account, settings, revision)
+          .run()
+      : await db
+          .prepare("UPDATE assistants SET settings=?, revision=? WHERE account=? AND revision=?")
+          .bind(settings, revision, account, previous)
+          .run();
+  return result.meta.changes ? reply({ revision }) : conflict();
+}
+
+export default {
+  async fetch(request: Request, env: Env) {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/assistant-api/"))
+      return env.ASSETS.fetch(request.url, {
+        method: request.method,
+        headers: Object.fromEntries(request.headers),
+      });
+    if (url.origin !== env.ASSISTANT_ORIGIN) return reply({ error: "Use Canary." }, 403);
+    const account = await identity(request, env);
+    if (!account) return reply({ error: "Sign in to Canary again." }, 401);
+    try {
+      return await assistantApi(request, env, account);
+    } catch {
+      return reply({ error: "This service is unavailable. Try again in a moment." }, 503);
+    }
+  },
+  async scheduled(controller: ScheduledController, env: Env) {
+    await dailyChecks(env.CHECKS, controller.scheduledTime);
+  },
+};

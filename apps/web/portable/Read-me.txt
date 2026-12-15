@@ -1,0 +1,30 @@
+Your Turbostart assistant
+
+Unzip into a private folder you own. You have two ways to use this copy.
+
+Just open Turbostart.html in your browser. No installation or internet required. Edits stay in that browser and checks run while the page is open. Save changes with My setup → Back up my setup. Restore the downloaded file to move to the other version.
+
+For a background assistant on Linux
+
+1. Open the folder on your Linux computer.
+2. Run Start.sh, or open a terminal in this folder and type sh Start.sh
+3. Open http://127.0.0.1:4317 on this computer. Keep it running for daily checks.
+
+You need Node.js 22 or later, or Bun. No package install, cloud account, or network connection is needed for the basics. Stop with Ctrl+C. To move your settings later, back up from My setup and restore on the next computer. Keep your backups private.
+
+Your list and schedule are in assistant.json. The app refreshes the readable Groceries.md and the instructions in AGENTS.md on save. To restore a JSON file, use My setup in the app. Check results appear in the app and in daily-check.json. Checks missed while this machine is off run on the next start after the chosen time that day.
+
+Optional companion
+
+Choose T3 Code or OpenCode in My setup. Install the official app you selected from https://t3.codes or https://opencode.ai. Stop Turbostart, then open Start with my app.sh or run sh Start.sh --with-app to start both. Follow the companion's own sign-in instructions. Use this folder as its project. Your assistant is still on port 4317. T3 Code uses 3773 and OpenCode uses 4096. If another app has that port, try COMPANION_PORT=4377 sh Start.sh --with-app. These addresses are for this computer only. The companion can read your list and has its own permissions. Never share pairing links or the companion's data.
+
+Optional planning and grocery sorting with AI
+
+Use an OpenAI-compatible endpoint of your choice. These examples use a local model you already have installed in Ollama. Set the model name to one you have.
+
+AI_BASE_URL=http://127.0.0.1:11434/v1 AI_MODEL=llama3.2 sh Start.sh
+
+For a remote provider, set AI_BASE_URL to its HTTPS base URL, AI_MODEL to a model it supports, and AI_KEY in your environment. Only the note you explicitly submit is sent. Never put keys in your backup. Mailbox scans stay in the browser.
+
+Source and license
+https://github.com/clutchd/turbostart

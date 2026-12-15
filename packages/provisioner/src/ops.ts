@@ -33,7 +33,8 @@ export function resolveCfEnv(stage = "prod"): CfEnv {
       : stage === "staging" || stage === "canary"
         ? `https://api.canary.${baseDomain}`
         : `https://turbostart-router-${stage}.clutchd-llc-da9.workers.dev`;
-  return { accountId, apiToken, stage, apiBaseUrl };
+  // Canary keeps the D1 and KV names it was provisioned with.
+  return { accountId, apiToken, stage: stage === "canary" ? "staging" : stage, apiBaseUrl };
 }
 
 async function resolveD1DatabaseId(env: CfEnv): Promise<string> {

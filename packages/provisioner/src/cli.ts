@@ -41,7 +41,7 @@ Usage:
   bun run turbostart deprovision --handle <slug> [--stage prod]
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
   bun run turbostart funnel      [--stage prod]
-  bun run turbostart usage       (read-only Fly and D1 audit across production and staging)
+  bun run turbostart usage       (read-only Fly and D1 audit across production and Canary)
   bun run turbostart auth        code --email <addr> [--stage prod]
   bun run turbostart db          studio [--stage prod] [--port 4983]
 

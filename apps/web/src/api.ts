@@ -1,4 +1,10 @@
-import { type MachineTier, type TeamPolicy, type AgentScope } from "@turbostart/core";
+import {
+  type MachineTier,
+  type TeamPolicy,
+  type AgentScope,
+  type ConnectionTarget,
+  type ServerConnections,
+} from "@turbostart/core";
 
 export const STATUS_URL = "https://status.turbostart.dev/";
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
@@ -160,6 +166,7 @@ export function getApiBaseUrl(): string {
   const host = window.location.hostname.toLowerCase();
   if (
     host === "canary.turbostart.dev" ||
+    host.includes("turbostart-web-canary") ||
     host.includes("turbostart-web-staging") ||
     host === "localhost" ||
     host === "127.0.0.1"
@@ -171,7 +178,15 @@ export function getApiBaseUrl(): string {
 
 export function isCanaryHost(): boolean {
   const host = window.location.hostname.toLowerCase();
-  return host === "canary.turbostart.dev" || host.includes("turbostart-web-staging");
+  return (
+    host === "canary.turbostart.dev" ||
+    host.includes("turbostart-web-canary") ||
+    host.includes("turbostart-web-staging")
+  );
+}
+
+export function serverDomain() {
+  return isCanaryHost() ? "canary.turbostart.dev" : "turbostart.dev";
 }
 
 function dashboardCacheKey(): string {
@@ -837,6 +852,18 @@ async function workspaceRequest<T>(path: string, method: string, input?: object)
   if (!result || !response.ok)
     throw new Error(result?.error ?? "Couldn’t complete the request. Try again.");
   return result;
+}
+
+export function checkServerConnections(
+  server: DashboardServer,
+  wake: boolean,
+  revoke?: ConnectionTarget,
+) {
+  return workspaceRequest<{ connections: ServerConnections | null }>(
+    "servers/" + encodeURIComponent(server.handle) + "/connections",
+    "POST",
+    { serverId: server.id, wake, revoke },
+  );
 }
 
 export function listAgentKeys(slug: string) {

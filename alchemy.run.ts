@@ -36,7 +36,7 @@ export default Alchemy.Stack(
       safeStage,
       dev,
       production,
-      staging,
+      canary,
       baseDomain,
       webDomain,
       apiDomain,
@@ -49,12 +49,20 @@ export default Alchemy.Stack(
     const adminToken = yield* RouterAdminSecret;
     const router = yield* RouterWorker.Router;
 
-    const prefix = production ? "WORKOS_PROD" : "WORKOS_STAGING";
+    const prefix = production ? "WORKOS_PROD" : "WORKOS_CANARY";
     const workosKey = yield* Config.Redacted(prefix + "_API_KEY").pipe(
+      Config.orElse(() =>
+        Config.Redacted(production ? "WORKOS_PROD_API_KEY" : "WORKOS_STAGING_API_KEY"),
+      ),
       Config.withDefault(Redacted.make("")),
     );
-    const workosClientId = yield* Config.String(prefix + "_CLIENT_ID").pipe(Config.withDefault(""));
-    if ((production || staging) && workosClientId && Redacted.value(workosKey)) {
+    const workosClientId = yield* Config.String(prefix + "_CLIENT_ID").pipe(
+      Config.orElse(() =>
+        Config.String(production ? "WORKOS_PROD_CLIENT_ID" : "WORKOS_STAGING_CLIENT_ID"),
+      ),
+      Config.withDefault(""),
+    );
+    if ((production || canary) && workosClientId && Redacted.value(workosKey)) {
       if (production && Redacted.value(workosKey).startsWith("sk_test_")) {
         throw new Error("A WorkOS test key cannot be used in production.");
       }
@@ -71,13 +79,37 @@ export default Alchemy.Stack(
 
     // Static marketing & onboarding site hosted on Cloudflare Workers Assets.
     const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
+    const assistant =
+      canary && !dev
+        ? {
+            main: "./apps/router/src/assistant/worker.ts",
+            compatibility: { date: "2026-05-22", flags: ["nodejs_compat"] },
+            workersDev: false,
+            crons: ["* * * * *"],
+            env: {
+              CHECKS: yield* Cloudflare.D1.Database("CanaryAssistant", {
+                name: "turbostart-canary-assistant",
+                migrations: new URL("./apps/router/assistant-migrations", import.meta.url).pathname,
+              }),
+              AI: Cloudflare.Workers.AI(),
+              ASSISTANT_ORIGIN: "https://" + webDomain,
+              ACCESS_AUD: yield* Config.String("CANARY_ACCESS_AUD"),
+              ACCESS_ISSUER: yield* Config.String("CANARY_ACCESS_ISSUER"),
+              GOOGLE_CLIENT_ID: yield* Config.String("CANARY_GOOGLE_CLIENT_ID").pipe(
+                Config.withDefault(""),
+              ),
+            },
+          }
+        : {};
     const web = yield* Cloudflare.Website.StaticSite("Web", {
+      ...assistant,
       name: webWorkerName,
       cwd: "apps/web",
-      command: "bun run build",
+      command: canary ? "bun run build:canary" : "bun run build",
       outdir: "dist",
       assets: {
         notFoundHandling: "single-page-application",
+        ...(canary ? { runWorkerFirst: ["/assistant-api/*"] } : {}),
       },
       dev: { command: "bun run dev" },
       ...(attachCustomDomains && webDomain ? { domain: webDomain } : {}),
@@ -88,7 +120,7 @@ export default Alchemy.Stack(
 
     // Attach exact-host routes for canary.turbostart.dev & api.canary.turbostart.dev so they override *.turbostart.dev/*.
     const canaryRoutes =
-      staging && !dev ? yield* CanaryEdgeRoutes(webWorkerName, router.workerName) : undefined;
+      canary && !dev ? yield* CanaryEdgeRoutes(webWorkerName, router.workerName) : undefined;
 
     // Onboard native Cloudflare Email Sending subdomain (mail.turbostart.dev) when enabled.
     const emailSending = yield* OptionalCloudflareEmailSending;

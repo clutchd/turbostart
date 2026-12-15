@@ -63,7 +63,7 @@ export function auditUsage(
       if (!running) flag("the public demo is offline");
       if (today > 1.5) flag("demo cost exceeded $1.50 over 24 hours");
     } else {
-      if (kind === "untracked") flag("no registration in production or staging");
+      if (kind === "untracked") flag("no registration in production or canary");
       if (kind === "unpaid" && running) flag("running without a subscription or billing exemption");
       if (kind === "failed" || kind === "deleting") flag("incomplete server cleanup");
       if (
@@ -124,15 +124,15 @@ export async function checkUsage() {
   if (!token) throw new Error("Missing SPRITES2_API_TOKEN");
   const now = new Date();
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-  const [inventory, prod, staging, day, month] = await Promise.all([
+  const [inventory, prod, canary, day, month] = await Promise.all([
     readSpriteInventory(token),
     registrations("prod"),
-    registrations("staging"),
+    registrations("canary"),
     readSpriteUsage(token, new Date(now.getTime() - 24 * hour), now),
     readSpriteUsage(token, monthStart, now),
   ]);
   return {
-    ...auditUsage(now, inventory, [...prod, ...staging], day.byName, month.byName),
+    ...auditUsage(now, inventory, [...prod, ...canary], day.byName, month.byName),
     provisional: day.partial || month.partial,
   };
 }

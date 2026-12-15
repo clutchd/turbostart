@@ -1,6 +1,6 @@
 # turbostart
 
-**turbostart hosts official T3 Code for everyday agent tasks.** Connect compatible tools through MCP and ask your agent to chart sales, summarize open tickets, or draft replies from your phone. Your laptop can stay closed.
+**turbostart hosts official T3 Code on a private server.** Choose an address and a server size. Open T3 Code in a browser or pair your phone, then sign in with your own AI account. The dashboard handles team access, server status, snapshots and billing.
 
 To work with your laptop off, connect a remote MCP server or run one inside your hosted workspace. Active tasks can keep the server awake. Idle workspaces sleep and wake when you reconnect. Files and tool settings persist between sessions.
 
@@ -11,6 +11,8 @@ Small code changes are a good fit. For large builds, full development environmen
 ## Why it's open source
 
 The edge proxy, provisioning scripts and control plane are open for review. Operational analytics exclude prompts, code and credentials. If you enable shared provider keys, the control plane decrypts them to deliver them to your private servers.
+
+See the [Canary guide](docs/canary.md) for test deployments, device access and the optional setup tools.
 
 ## Stack
 
@@ -44,7 +46,7 @@ bun run turbostart provision \
 
 The homepage and [direct signup link](https://turbostart.dev/?start=1) offer three server sizes. Agent is $12 per month (4 vCPUs, 4 GB RAM), Developer is $32 (8 vCPUs, 16 GB), and Power is $64 (16 vCPUs, 32 GB). These are maximum resources. Each size sleeps when idle. A workspace can mix sizes, with one size selected per order. Customers bring their own AI accounts. They verify their email, pay through Stripe Checkout, and open T3 Code on the web or pair the mobile app. Workspace owners can update payment details, download invoices, or cancel at the end of the billing period from **Dashboard → Billing**.
 
-Set `STRIPE_API_KEY` in the deploy environment for each stage. Staging accepts test keys and requires a comma-separated `STRIPE_TEST_EMAILS` allowlist. Production deploys stop if a live key is missing, so a staging key cannot take billing offline. Configure email delivery and Sprites before opening checkout. If checkout is unavailable, the site saves launch email requests in `launch_requests`. It sends no automatic marketing email.
+Set `STRIPE_API_KEY` in the deploy environment for each stage. Canary accepts test keys and requires a comma-separated `STRIPE_TEST_EMAILS` allowlist. Production deploys stop if a live key is missing, so a Canary key cannot take billing offline. Configure email delivery and Sprites before opening checkout. If checkout is unavailable, the site saves launch email requests in `launch_requests`. It sends no automatic marketing email.
 
 Once the server is ready, choose **Copy pairing link** and then **Open T3 Code**. Tap **Open** if prompted. The app opens **Add environment**. Paste the link into **Address** below the scanner. On iPhone, tap the field and then tap again to see **Paste**. When **Code** fills in, tap the checkmark at the top right to connect.
 
@@ -70,7 +72,7 @@ Workspace keys use AES-GCM in D1 with a separate random Worker secret per stage.
 
 ### Email sign-in and workspaces
 
-In [WorkOS AuthKit](https://dashboard.workos.com/), enable [Magic Auth](https://workos.com/docs/authkit/magic-auth). Leave passwords, passkeys, enterprise SSO and social providers off. Set `WORKOS_STAGING_CLIENT_ID` and `WORKOS_STAGING_API_KEY` for Canary, and `WORKOS_PROD_CLIENT_ID` and `WORKOS_PROD_API_KEY` for production. Keep each pair in its own environment.
+In [WorkOS AuthKit](https://dashboard.workos.com/), enable [Magic Auth](https://workos.com/docs/authkit/magic-auth). Leave passwords, passkeys, enterprise SSO and social providers off. Set `WORKOS_CANARY_CLIENT_ID` and `WORKOS_CANARY_API_KEY` for Canary, and `WORKOS_PROD_CLIENT_ID` and `WORKOS_PROD_API_KEY` for production. Keep each pair in its own environment.
 
 WorkOS issues and verifies six-digit codes. TurboStart renders [React Email templates](apps/router/src/emails.tsx) for sign-in, workspace invitations and server setup. Enable Cloudflare Email Sending with `CLOUDFLARE_EMAIL_SENDING_ENABLED=1` to send codes from `login@mail.turbostart.dev`. The router also supports Resend. Once delivery is configured, open **Emails → Configuration → Manage** in each WorkOS environment and turn off only the [default Magic Auth email](https://workos.com/docs/authkit/custom-emails) to prevent duplicate messages. Keep Magic Auth enabled under Authentication.
 
@@ -99,7 +101,7 @@ The [page](status/index.html) reads [the status API](https://status.turbostart.d
 
 ## Usage and server names
 
-Run `bun run turbostart usage` from the repo root to check the Fly organization against production and staging. The command reads provider metadata without connecting to a VM. It prints a JSON report and exits with 0 for a clean check, 2 for an alert or 1 on a failed check. Recent Fly readings are provisional. Costs include deleted machines and use [Fly's published rates](https://fly.io/pricing/).
+Run `bun run turbostart usage` from the repo root to check the Fly organization against production and Canary. The command reads provider metadata without connecting to a VM. It prints a JSON report and exits with 0 for a clean check, 2 for an alert or 1 on a failed check. Recent Fly readings are provisional. Costs include deleted machines and use [Fly's published rates](https://fly.io/pricing/).
 
 Studio is the always-on public demo. Other servers should suspend after three idle minutes. The report flags missing and untracked VMs, failed cleanup, size or idle-policy mismatches and long runs (six hours for workspaces, 30 minutes for setup and templates). It also flags a demo over $1.50 or deleted machines over $1 in 24 hours. Per-server warnings compare this month's spend and the last day's pace against the hosting budget for a 40% margin at list price. Nonbillable servers use the same budget for their size. Alerts never stop servers or change billing.
 
@@ -120,9 +122,9 @@ bun run turbostart deprovision --handle acme --stage prod
 # Request a TurboStart sign-in code for the account email
 bun run turbostart auth code --email you@acme.com --stage prod
 
-# Open Drizzle Studio against live Cloudflare D1 (prod or staging)
+# Open Drizzle Studio against live Cloudflare D1 (prod or Canary)
 bun run db:studio
-bun run db:studio:staging
+bun run db:studio:canary
 ```
 
 ## License

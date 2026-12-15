@@ -20,6 +20,7 @@ import {
   createTeam,
   createTeamServer,
   deleteTeam,
+  serverDomain,
   fetchDashboard,
   logoutAccount,
   openBillingPortal,
@@ -48,12 +49,14 @@ import {
   RewindIcon,
   SendIcon,
   ServerIcon,
+  ShieldIcon,
   TrashIcon,
   UsersIcon,
 } from "./Icons.tsx";
 import { LoginPage } from "./LoginPage.tsx";
 import { MachinePicker } from "./MachinePicker.tsx";
 import { PairingPanel } from "./PairingPanel.tsx";
+import { ServerConnectionsPanel } from "./ServerConnections.tsx";
 import { TeamSettings, WorkspaceGate, type SettingsPage } from "./TeamSettings.tsx";
 
 interface DashboardPageProps {
@@ -107,7 +110,7 @@ function makeDraftRow(email = ""): ServerDraftRow {
   };
 }
 
-type ServerDrawerMode = "qr" | "send" | "metrics";
+type ServerDrawerMode = "qr" | "send" | "metrics" | "connections";
 
 function formatUptime(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
@@ -491,7 +494,7 @@ export function DashboardPage({
         return;
       }
       if (seen.has(check.handle)) {
-        setServerCreateError(`Duplicate address: ${check.handle}.turbostart.dev.`);
+        setServerCreateError(`Duplicate address: ${check.handle}.${serverDomain()}.`);
         return;
       }
       seen.add(check.handle);
@@ -580,6 +583,9 @@ export function DashboardPage({
   ) {
     if (busyMap[handle]) return;
     setOpenMenuHandle(null);
+    if (drawerByHandle[handle] === "connections") {
+      setDrawerByHandle((prev) => ({ ...prev, [handle]: undefined }));
+    }
     setBusyMap((prev) => ({ ...prev, [handle]: action }));
     setRowNotice((prev) => ({ ...prev, [handle]: undefined }));
 
@@ -718,7 +724,7 @@ export function DashboardPage({
       const result = await spinDownServer(handle);
       setBanner({
         ok: true,
-        text: `Deleted ${result.handle}.turbostart.dev. ${result.proration.detail}`,
+        text: `Deleted ${result.handle}.${serverDomain()}. ${result.proration.detail}`,
       });
       void reload();
     } catch (err) {
@@ -1154,6 +1160,8 @@ export function DashboardPage({
                     const assignedEmail = server.ownerEmail ?? data.account.email;
                     const isAssignedToMe =
                       assignedEmail.toLowerCase() === data.account.email.toLowerCase();
+                    const canCheckConnections =
+                      isLive && !server.deletionPending && (isTeamAdmin || isAssignedToMe);
 
                     return (
                       <div id={"server-" + server.handle} key={server.id} className="hairline-b">
@@ -1170,7 +1178,7 @@ export function DashboardPage({
                                 title={server.publicUrl}
                               >
                                 {server.handle}
-                                <span className="text-[var(--ink-muted)]">.turbostart.dev</span>
+                                <span className="text-[var(--ink-muted)]">.{serverDomain()}</span>
                               </span>
                               <button
                                 type="button"
@@ -1186,9 +1194,28 @@ export function DashboardPage({
                                 )}
                               </button>
                             </div>
-                            <p className="mt-1 pl-3.5 text-xs text-[var(--ink-muted)]">
-                              {statusMeta.label} · {server.t3Version ?? "Official T3 Code"}
-                            </p>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-3 pl-3.5 text-xs text-[var(--ink-muted)]">
+                              <span>
+                                {statusMeta.label} · {server.t3Version ?? "Official T3 Code"}
+                              </span>
+                              {canCheckConnections && (
+                                <button
+                                  type="button"
+                                  disabled={!!busy}
+                                  className="inline-flex min-h-6 cursor-pointer items-center gap-1 text-[var(--accent)] underline-offset-4 hover:underline aria-expanded:underline max-[52rem]:min-h-10"
+                                  aria-label={"Connections for " + server.handle}
+                                  aria-expanded={drawer === "connections"}
+                                  aria-controls={
+                                    drawer === "connections"
+                                      ? "connections-" + server.id
+                                      : undefined
+                                  }
+                                  onClick={() => toggleServerDrawer(server, "connections")}
+                                >
+                                  <ShieldIcon className="size-3.5" /> Connections
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="min-w-0">
@@ -1458,6 +1485,16 @@ export function DashboardPage({
                           </div>
                         )}
 
+                        {drawer === "connections" && canCheckConnections && (
+                          <ServerConnectionsPanel
+                            key={data.account.id + server.id}
+                            server={server}
+                            onWake={reload}
+                            onLinkChange={() =>
+                              setPairingMap((prev) => ({ ...prev, [server.handle]: undefined }))
+                            }
+                          />
+                        )}
                         {drawer === "qr" && (
                           <div className="surface-well drawer mb-4 p-4 sm:p-6">
                             <PairingPanel
@@ -1951,8 +1988,8 @@ export function DashboardPage({
                             }
                             className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium"
                           />
-                          <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                            .turbostart.dev
+                          <span className="select-none font-mono text-[13px] text-[var(--ink-muted)] max-[365px]:font-sans max-[365px]:text-xs">
+                            .{serverDomain()}
                           </span>
                         </label>
                       </div>
@@ -2160,7 +2197,7 @@ export function DashboardPage({
             <div className="flex items-start justify-between gap-3">
               <h2 id="spindown-modal-title" className="font-display text-[var(--ink-primary)]">
                 {spinDownTarget.deletionPending ? "Finish deleting" : "Delete"}{" "}
-                {spinDownTarget.handle}.turbostart.dev?
+                {spinDownTarget.handle}.{serverDomain()}?
               </h2>
               <button
                 type="button"

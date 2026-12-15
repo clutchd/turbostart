@@ -1,10 +1,8 @@
-import { routeKeyForHandle } from "@turbostart/core";
 import type { AuthenticatedAccount } from "./auth.ts";
 import { REMOTE_RUN_T3_PATH, T3_SERVICE_NAME, shellQuote } from "./blueprint.ts";
-import type { ActiveSpritesClient, OnboardingDeps } from "./onboarding.ts";
+import type { OnboardingDeps } from "./onboarding.ts";
+import { privateServerClient } from "./private-server.ts";
 import { isPublicDemoHandle } from "./routing.ts";
-import { WorkerSpritesClient } from "./sprites-worker.ts";
-import { Sprites2Client } from "./sprites2-worker.ts";
 import type { TeamRow } from "./team-access.ts";
 
 type Stored = { version: number; sealed: string };
@@ -102,25 +100,8 @@ async function apply(
   values: Keys,
 ) {
   const name = server.sprite_name;
-  if (isPublicDemoHandle(server.handle)) return false;
   try {
-    const route = await deps.kv.get(routeKeyForHandle(server.handle), "json");
-    if (
-      !route ||
-      typeof route !== "object" ||
-      !("orgSlug" in route) ||
-      route.orgSlug !== slug ||
-      !("spriteName" in route) ||
-      route.spriteName !== name ||
-      ("publicDemo" in route && route.publicDemo)
-    )
-      return false;
-    const sprites: ActiveSpritesClient | undefined =
-      server.provider === "fly-sprite-v2" && deps.sprites2ApiToken
-        ? new Sprites2Client(deps.sprites2ApiToken)
-        : server.provider === "fly-sprite" && deps.flyApiToken
-          ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg)
-          : undefined;
+    const sprites = await privateServerClient(deps, slug, server);
     if (!sprites) return false;
     const temp = keyPath + "." + crypto.randomUUID();
     const content = [

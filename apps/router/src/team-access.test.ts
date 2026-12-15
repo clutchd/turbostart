@@ -64,7 +64,13 @@ async function workspace(sprites2ApiToken?: string) {
     stage: "prod",
     kv: {
       get: async (key: string) =>
-        !sprites2ApiToken ? null : { orgSlug: "acme", spriteName: key.slice("route:".length) },
+        !sprites2ApiToken
+          ? null
+          : {
+              handle: key.slice("route:".length),
+              orgSlug: "acme",
+              spriteName: key.slice("route:".length),
+            },
     } as unknown as cf.KVNamespace,
   };
   const api = (user: string, path: string, method = "GET", body?: unknown, key?: string) =>
@@ -152,7 +158,14 @@ test("a restricted member sees only their own roster entry, servers and pending 
   expect(team!.servers.map((s) => s.handle).sort()).toEqual(["memberbox", "memberdraft"]);
   expect(team!.members.map((m) => m.email)).toEqual(["member@example.org"]);
   expect(team).toMatchObject({ billableServers: 0, monthlyUsd: 0 });
-  expect((await dashboard("admin"))[0]).toMatchObject({ billableServers: 2, monthlyUsd: 24 });
+  const [admin] = await dashboard("admin");
+  expect(admin).toMatchObject({ billableServers: 2, monthlyUsd: 24, canSeeAll: true });
+  expect(admin!.servers.map((server) => server.handle).sort()).toEqual([
+    "memberbox",
+    "memberdraft",
+    "ownerbox",
+    "ownerdraft",
+  ]);
   expect(JSON.stringify(team)).not.toContain("owner-secret");
   expect((await api("member", "servers/ownerbox/actions", "POST", { action: "pair" })).status).toBe(
     403,
@@ -208,6 +221,10 @@ test("required SSO hides workspace data and setup links until a current WorkOS m
     (await api("member", "servers/memberbox/actions", "POST", { action: "pair" })).status,
   ).toBe(403);
   expect((await api("member", "public/onboarding/own?token=member-secret")).status).toBe(403);
+  expect(
+    (await api("member", "servers/memberbox/connections", "POST", { serverId: "own", wake: true }))
+      .status,
+  ).toBe(403);
   expect((await dashboard("admin"))[0]).toMatchObject({ locked: false, role: "admin" });
   expect((await dashboard("owner")).find((t) => t.slug === "acme")).toMatchObject({
     locked: false,
@@ -314,6 +331,7 @@ test("agent keys cannot inherit the owner's cookie, enterprise controls, pairing
     ["teams/acme/keys", "POST", { name: "nested", days: 7, scopes: ["members"] }],
     ["teams/acme/identity", "POST", { action: "connect" }],
     ["servers/ownerbox/actions", "POST", { action: "pair" }],
+    ["servers/ownerbox/connections", "POST", { serverId: "private", wake: true }],
     ["servers/outside/actions", "POST", { action: "restart" }],
   ] as const)
     expect((await api("owner", path, method, body, all)).status).toBe(403);
@@ -395,6 +413,112 @@ test("shared API keys stay encrypted, owner-only, and scoped to private workspac
           url.includes("/ownerbox/") && !url.includes(value) && !url.includes("rotated-example"),
       ),
     ).toBe(true);
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});
+
+test("connection checks require a private matching route and an assigned member or manager", async () => {
+  const { api, sqlite } = await workspace("fixture-provider");
+  sqlite.exec(
+    "UPDATE organizations SET members_see_all=1; UPDATE instances SET provider='fly-sprite-v2'",
+  );
+  sqlite.exec(`INSERT INTO onboarding_sessions(id, access_token, handle, display_name, owner_email, org_slug, status, sprite_name, created_at, updated_at)
+  VALUES ('ready','old-setup','memberbox','Shared','member@example.org','acme','ready','memberbox','now','now')`);
+  const path = "servers/memberbox/connections";
+  const check = { serverId: "own", wake: false };
+  const original = globalThis.fetch;
+  let calls = 0;
+  const id = "a".repeat(64);
+  let output = {
+    live: true,
+    sessions: [
+      {
+        id,
+        label: "Phone",
+        createdAt: "2026-12-01T10:00:00Z",
+        expiresAt: "2027-01-01T10:00:00Z",
+        connected: true,
+        method: "browser-session-cookie",
+        permissions: ["access:read"],
+        lastConnectedAt: null,
+        token: "secret",
+        userAgent: "secret",
+      },
+    ],
+    devices: [],
+    pairings: [],
+    revocation: null as string | null,
+  };
+  const commands: string[][] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    calls++;
+    if (url.pathname === "/v1/sprites/memberbox")
+      return Response.json({ name: "memberbox", status: "suspended" });
+    if (url.pathname !== "/v1/sprites/memberbox/exec") throw new Error("Wrong server");
+    commands.push(url.searchParams.getAll("cmd"));
+    return Response.json({
+      type: "exec",
+      exit_status: 0,
+      stdout: JSON.stringify({ ...output, credential: "secret" }),
+    });
+  }) as typeof fetch;
+  try {
+    expect(
+      (
+        await api("member", "servers/ownerbox/connections", "POST", {
+          ...check,
+          serverId: "private",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await api("owner", "servers/outside/connections", "POST", {
+          serverId: "outside",
+          wake: true,
+        })
+      ).status,
+    ).toBe(403);
+    expect((await api("owner", path, "POST", { ...check, serverId: "old" })).status).toBe(409);
+    expect(
+      (await api("member", path, "POST", { ...check, revoke: { kind: "session", id: "--help" } }))
+        .status,
+    ).toBe(400);
+    expect(calls).toBe(0);
+    expect(await (await api("member", path, "POST", check)).json()).toEqual({ connections: null });
+    expect(calls).toBe(1);
+    expect(commands).toHaveLength(0);
+    const report = await api("member", path, "POST", { ...check, wake: true });
+    expect(report.headers.get("cache-control")).toBe("no-store");
+    const body = await report.text();
+    expect(body).not.toContain("secret");
+    expect(JSON.parse(body)).toMatchObject({
+      connections: { live: true, sessions: [{ label: "Phone", connected: true }] },
+    });
+    const revoke = { ...check, wake: true, revoke: { kind: "session", id } };
+    output.revocation = "revoked";
+    expect((await api("admin", path, "POST", revoke)).status).toBe(502);
+    output.sessions = [];
+    const removed = await api("owner", path, "POST", revoke);
+    expect(await removed.json()).toMatchObject({
+      connections: { sessions: [], revocation: "revoked" },
+    });
+    expect(commands.at(-1)?.slice(-2)).toEqual(["session", id]);
+    const oldSetup = "public/onboarding/ready?token=old-setup";
+    expect((await api("member", oldSetup)).status).toBe(200);
+    output.revocation = "gone";
+    const expired = await api("member", path, "POST", {
+      ...revoke,
+      revoke: { ...revoke.revoke, expireSetup: true },
+    });
+    expect(await expired.json()).toMatchObject({
+      connections: { revocation: "gone", setupLinksExpired: true },
+    });
+    expect((await api("member", oldSetup)).status).toBe(404);
+    expect((await api("owner", "public/onboarding/private?token=owner-secret")).status).toBe(200);
   } finally {
     globalThis.fetch = original;
     sqlite.close();

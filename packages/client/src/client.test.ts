@@ -173,7 +173,7 @@ test("dashboard reads include WorkOS policy but withhold service internals and p
       ],
     },
     200,
-    { stage: "staging" },
+    { stage: "canary" },
   );
   expect(await client.run("list_workspaces", {})).toEqual({ teams: [summary] });
   expect(await client.run("get_server", { workspace, handle: "legacy-name" })).toEqual({
@@ -290,20 +290,20 @@ test("Canary uses a separate Cloudflare Access cookie and never follows or print
     const prod = fixture({ teams: [] });
     await prod.run("list_workspaces");
     expect(new Headers(prod.calls[0]?.init.headers).has("Cookie")).toBe(false);
-    const canary = fixture({ teams: [] }, 200, { stage: "staging" });
+    const canary = fixture({ teams: [] }, 200, { stage: "canary" });
     await canary.run("list_workspaces");
     const headers = new Headers(canary.calls[0]?.init.headers);
     expect(headers.get("Authorization")).toBe("Bearer " + token);
     expect(headers.get("Cookie")).toBe("CF_Authorization=" + jwt);
 
     const reflected = fixture({ teams: [{ slug: workspace, name: jwt, role: "owner" }] }, 200, {
-      stage: "staging",
+      stage: "canary",
     });
     await expect(reflected.run("list_workspaces")).rejects.toThrow("Sensitive response withheld");
 
     let requests = 0;
     const gated = createClient({
-      stage: "staging",
+      stage: "canary",
       async fetch(url, init) {
         requests++;
         expect(new URL(url).origin).toBe("https://api.canary.turbostart.dev");
@@ -319,7 +319,7 @@ test("Canary uses a separate Cloudflare Access cookie and never follows or print
     );
     expect(requests).toBe(1);
     process.env.TURBOSTART_CF_ACCESS_TOKEN = jwt + "; extra=value";
-    const malformed = fixture({}, 200, { stage: "staging" });
+    const malformed = fixture({}, 200, { stage: "canary" });
     await expect(malformed.run("list_workspaces")).rejects.toThrow(
       "raw Canary Cloudflare Access JWT",
     );

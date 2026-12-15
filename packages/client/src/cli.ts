@@ -49,16 +49,16 @@ async function parseInput(name: string, parts: string[]) {
 }
 
 export async function main(argv: string[]) {
-  const stage = argv.includes("--staging") ? "staging" : "prod";
+  const stage = argv.some((arg) => arg === "--canary" || arg === "--staging") ? "canary" : "prod";
   const readOnly = argv.includes("--read-only");
   const help = argv.includes("--help") || argv.includes("-h");
   const [command, ...parts] = argv.filter(
-    (arg) => !["--help", "-h", "--staging", "--read-only"].includes(arg),
+    (arg) => !["--help", "-h", "--canary", "--staging", "--read-only"].includes(arg),
   );
   const name = command?.replaceAll("-", "_");
   if (!name) {
     return {
-      usage: "turboctl [--staging] [--read-only] <command> [--help | --flag value | JSON | -]",
+      usage: "turboctl [--canary] [--read-only] <command> [--help | --flag value | JSON | -]",
       authentication:
         "Use TURBOSTART_TOKEN from the workspace dashboard. Canary also accepts a Cloudflare Access session via TURBOSTART_CF_ACCESS_TOKEN.",
       input: "Pass - to read a JSON object from stdin.",

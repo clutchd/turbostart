@@ -26,7 +26,7 @@ The local stdio server gives an agent the same workspace operations as [the cust
 
 Restart the server and ask the agent to list the workspace, current servers, and plans. The server writes only MCP traffic to stdout. The default environment is production.
 
-For Canary, add `--staging` and use a staging workspace token. Cloudflare Access protects the Canary API. Provide `TURBOSTART_CF_ACCESS_TOKEN` through the MCP host’s secret store using the raw JWT from an existing [Canary API session](./cli.md#canary). The server sends it only as a cookie to `https://api.canary.turbostart.dev`. If Access requires a fresh sign-in, update that secret and restart the server. Keep the JWT out of tool arguments and configuration files.
+For Canary, add `--canary` and use a canary workspace token. Cloudflare Access protects the Canary API. Provide `TURBOSTART_CF_ACCESS_TOKEN` through the MCP host’s secret store using the raw JWT from an existing [Canary API session](./cli.md#canary). The server sends it only as a cookie to `https://api.canary.turbostart.dev`. If Access requires a fresh sign-in, update that secret and restart the server. Keep the JWT out of tool arguments and configuration files.
 
 ## Give the agent specific permissions
 

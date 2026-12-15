@@ -18,7 +18,7 @@ Production is the default. Each token belongs to one workspace. Get its slug fro
 
 ### Canary
 
-Use `--staging` with a Canary workspace token. Cloudflare Access also protects the Canary API, including public availability checks. Sign in to [the Canary API](https://api.canary.turbostart.dev/api/health) and have your secret manager supply the raw JWT value of its `CF_Authorization` cookie as `TURBOSTART_CF_ACCESS_TOKEN`. The CLI sends that cookie only to `https://api.canary.turbostart.dev` in staging mode. It stops on redirects. Refresh the secret when your Access session expires.
+Use `--canary` with a Canary workspace token. Cloudflare Access also protects the Canary API, including public availability checks. Sign in to [the Canary API](https://api.canary.turbostart.dev/api/health) and have your secret manager supply the raw JWT value of its `CF_Authorization` cookie as `TURBOSTART_CF_ACCESS_TOKEN`. The CLI sends that cookie only to `https://api.canary.turbostart.dev` in canary mode. It stops on redirects. Refresh the secret when your Access session expires.
 
 ## Request a server
 

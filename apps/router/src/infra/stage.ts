@@ -1,3 +1,4 @@
+import { validateManagedHandle } from "@turbostart/core";
 import * as Alchemy from "alchemy";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -21,32 +22,45 @@ export const StageSettings = Effect.gen(function* () {
     Config.withDefault("turbostart.dev"),
   );
   const production = stage === "prod" || stage === "production";
-  const staging = stage === "staging" || stage === "canary";
+  const canary = stage === "staging" || stage === "canary";
   const safeStage = sanitizeStage(stage);
   const workerName = production ? "turbostart-router" : `turbostart-router-${safeStage}`;
-  const webDomain = production ? baseDomain : staging ? `canary.${baseDomain}` : undefined;
+  const webDomain = production ? baseDomain : canary ? `canary.${baseDomain}` : undefined;
   const apiDomain = production
     ? `api.${baseDomain}`
-    : staging
+    : canary
       ? `api.canary.${baseDomain}`
       : undefined;
 
+  const handles = canary
+    ? (yield* Config.String("CANARY_SERVER_HANDLES").pipe(Config.withDefault("")))
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean)
+    : [];
+  const canaryServers = [...new Set(handles)].map((handle) => {
+    const checked = validateManagedHandle(handle);
+    if (!checked.ok) throw new Error(`Invalid Canary server handle: ${checked.reason}`);
+    return { handle, hostname: `${handle}.${webDomain}` };
+  });
+
   return {
     stage,
+    canaryServers,
     safeStage,
     dev,
     production,
-    staging,
+    canary,
     baseDomain,
     workerName,
     webDomain,
     apiDomain,
-    legacyApiDomain: staging ? `api-canary.${baseDomain}` : undefined,
+    legacyApiDomain: canary ? `api-canary.${baseDomain}` : undefined,
     apiHost: apiDomain ?? `api-${safeStage}.${baseDomain}`,
     wildcardHost: `*.${baseDomain}`,
     wildcardPattern: `*.${baseDomain}/*`,
-    /** Prod and staging attach predictable custom domains (`turbostart.dev` / `canary.turbostart.dev`). */
-    attachCustomDomains: (production || staging) && !dev,
+    /** Prod and canary attach predictable custom domains (`turbostart.dev` / `canary.turbostart.dev`). */
+    attachCustomDomains: (production || canary) && !dev,
     /** Only production owns zone-wide wildcard edge routing and the shared Email Sending subdomain. */
     attachLiveDomains: production && !dev,
   };

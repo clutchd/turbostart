@@ -117,13 +117,21 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
 export const buildUpstreamRequest = (request: Request, spriteUrl: string): Request => {
   const incomingUrl = new URL(request.url);
   const upstreamBase = new URL(spriteUrl);
-  const targetUrl = new URL(incomingUrl.pathname + incomingUrl.search, upstreamBase);
+  const targetUrl = new URL(upstreamBase);
+  targetUrl.pathname = incomingUrl.pathname;
+  targetUrl.search = incomingUrl.search;
 
   const headers = new Headers(request.headers);
+  // The tenant needs T3 credentials only. Keep Cloudflare Access and dashboard sessions at the edge.
+  for (const key of [...headers.keys()]) {
+    if (key.startsWith("cf-access-")) headers.delete(key);
+  }
   const tenantCookies = headers
     .get("cookie")
     ?.split(";")
-    .filter((cookie) => !/^(?:__Host-)?turbostart_session/.test(cookie.trim()))
+    .filter(
+      (cookie) => !/^(?:(?:__Host-)?turbostart_session|CF_Authorization=)/i.test(cookie.trim()),
+    )
     .join(";");
   if (tenantCookies) headers.set("cookie", tenantCookies);
   else headers.delete("cookie");

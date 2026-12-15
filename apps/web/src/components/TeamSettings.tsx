@@ -1,4 +1,3 @@
-import type { TeamPolicy } from "@turbostart/core";
 import { useState } from "react";
 import {
   type DashboardMember,
@@ -8,6 +7,7 @@ import {
   updateTeamMember,
   removeTeamMember,
   updateTeamSettings,
+  serverDomain,
 } from "../api.ts";
 import { AgentKeys } from "./AgentKeys.tsx";
 import {
@@ -16,7 +16,6 @@ import {
   CodeIcon,
   WindowIcon,
   PlusIcon,
-  ArrowUpRightIcon,
   ServerIcon,
   CloseIcon,
 } from "./Icons.tsx";
@@ -250,7 +249,7 @@ function Members({ team, account, onProvision, onServer, reload }: Props) {
                       title={s.status}
                     >
                       <ServerIcon className="size-3" />
-                      {s.handle}.turbostart.dev
+                      {s.handle}.{serverDomain()}
                     </button>
                   ))}
                 </div>
@@ -359,7 +358,8 @@ function MemberAccess({
       {removing ? (
         <>
           <p>
-            Remove {member.email} from this workspace? Review paired devices in T3 Code separately.
+            Remove {member.email} from this workspace? Paired devices keep access. Review
+            Connections on each server.
           </p>
           <div className="team-buttons">
             <button
@@ -407,7 +407,7 @@ const policies = [
   [
     "membersSeeAll",
     "Access everyone’s servers",
-    "Members can see the team roster, pair devices and operate servers assigned to other people.",
+    "Members can see the full roster, pair devices and operate other people’s servers. Turning this off leaves existing devices paired.",
   ],
   [
     "membersCanDelete",
@@ -426,8 +426,8 @@ function Permissions({ team, reload, onNavigate }: Props) {
   return (
     <>
       <SettingsHeader title="Permissions">
-        Set the default access for each role. Owners keep control of billing, sign-in and agent
-        keys.
+        Owners and admins can always see every server in this workspace. Only owners control
+        billing, sign-in and agent keys.
       </SettingsHeader>
       {policies.map(([key, title, detail], i) => (
         <div key={key}>
@@ -435,7 +435,11 @@ function Permissions({ team, reload, onNavigate }: Props) {
           <div className="team-rule">
             <div>
               <h4>{title}</h4>
-              <p>{detail}</p>
+              <p>
+                {key === "membersSeeAll" && !team.membersSeeAll
+                  ? "Members see only their own servers. Turn on to share the team roster and let members pair with and operate any server."
+                  : detail}
+              </p>
             </div>
             <button
               type="button"
@@ -447,7 +451,9 @@ function Permissions({ team, reload, onNavigate }: Props) {
                 void run(async () => {
                   await updateTeamSettings(team.slug, { [key]: !team[key] });
                   await reload();
-                  return "Permissions updated.";
+                  return key === "membersSeeAll" && team.membersSeeAll
+                    ? "Members now see only their assigned servers. Existing devices stay paired."
+                    : "Permissions updated.";
                 })
               }
             >

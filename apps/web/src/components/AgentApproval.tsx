@@ -1,6 +1,6 @@
 import { MACHINE_TIERS, MACHINE_TIER_SPECS, type MachineTier } from "@turbostart/core";
 import { useEffect, useState } from "react";
-import { getApiBaseUrl } from "../api.ts";
+import { getApiBaseUrl, serverDomain } from "../api.ts";
 import { CloseIcon } from "./Icons.tsx";
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -228,7 +228,9 @@ export function AgentApproval({
               <ul aria-label="Server assignments">
                 {quote.servers.map(({ handle, ownerEmail }) => (
                   <li key={handle} className="hairline-b py-3">
-                    <p className="font-mono text-[var(--ink-primary)]">{handle}.turbostart.dev</p>
+                    <p className="font-mono text-[var(--ink-primary)]">
+                      {handle}.{serverDomain()}
+                    </p>
                     <p>Assigned to {ownerEmail}</p>
                   </li>
                 ))}

@@ -14,12 +14,12 @@ import { z } from "zod";
 import { version } from "../package.json";
 
 const flags = process.argv.slice(2);
-if (flags.some((flag) => !["--staging", "--read-only"].includes(flag))) {
-  console.error("Run turbostart-mcp [--staging] [--read-only]");
+if (flags.some((flag) => !["--canary", "--staging", "--read-only"].includes(flag))) {
+  console.error("Run turbostart-mcp [--canary] [--read-only]");
   process.exit(2);
 }
 
-const stage = flags.includes("--staging") ? "staging" : "prod";
+const stage = flags.some((arg) => arg === "--canary" || arg === "--staging") ? "canary" : "prod";
 const readOnly = flags.includes("--read-only");
 const dashboard = stage === "prod" ? "https://turbostart.dev" : "https://canary.turbostart.dev";
 const client = createClient({ stage, readOnly });
