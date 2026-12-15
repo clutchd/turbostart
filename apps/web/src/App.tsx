@@ -16,6 +16,7 @@ import {
   countSignupStep,
   getApiBaseUrl,
   isCanaryHost,
+  serverDomain,
   prefetchDashboard,
   readCachedAccount,
 } from "./api.ts";
@@ -531,7 +532,7 @@ export function App() {
                         placeholder="mystudio"
                         aria-invalid={showHandleError}
                       />
-                      <span>.turbostart.dev</span>
+                      <span>.{serverDomain()}</span>
                     </label>
                   )}
                   <button
@@ -586,7 +587,7 @@ export function App() {
                     <span className="step-host">
                       <GlobeIcon />
                       <span className="truncate">{previewHandle}</span>
-                      <span>.turbostart.dev</span>
+                      <span>.{serverDomain()}</span>
                     </span>
                   </div>
                   <h3>Pick your address</h3>

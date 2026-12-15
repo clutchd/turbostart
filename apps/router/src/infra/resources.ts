@@ -142,7 +142,7 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
  */
 export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName: Input<string>) =>
   Effect.gen(function* () {
-    const { webDomain, apiDomain, legacyApiDomain } = yield* StageSettings;
+    const { webDomain, apiDomain, legacyApiDomain, canaryServers } = yield* StageSettings;
     if (!webDomain || !apiDomain || !legacyApiDomain) return undefined;
     const zone = yield* TurboStartZone;
 
@@ -163,6 +163,13 @@ export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName:
       script: routerWorkerName,
     }).pipe(adopt(true));
 
+    for (const { handle, hostname } of canaryServers) {
+      yield* Cloudflare.Workers.WorkerRoute(`CanaryServerRoute-${handle}`, {
+        zoneId: zone.zoneId,
+        pattern: `${hostname}/*`,
+        script: routerWorkerName,
+      });
+    }
     return { webRoute, apiRoute };
   });
 

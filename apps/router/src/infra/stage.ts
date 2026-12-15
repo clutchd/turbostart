@@ -1,3 +1,4 @@
+import { validateManagedHandle } from "@turbostart/core";
 import * as Alchemy from "alchemy";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -31,8 +32,21 @@ export const StageSettings = Effect.gen(function* () {
       ? `api.canary.${baseDomain}`
       : undefined;
 
+  const handles = canary
+    ? (yield* Config.String("CANARY_SERVER_HANDLES").pipe(Config.withDefault("")))
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean)
+    : [];
+  const canaryServers = [...new Set(handles)].map((handle) => {
+    const checked = validateManagedHandle(handle);
+    if (!checked.ok) throw new Error(`Invalid Canary server handle: ${checked.reason}`);
+    return { handle, hostname: `${handle}.${webDomain}` };
+  });
+
   return {
     stage,
+    canaryServers,
     safeStage,
     dev,
     production,

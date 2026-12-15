@@ -59,21 +59,36 @@ export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
 
 export const layer = Router.make(
   StageSettings.pipe(
-    Effect.map(({ workerName, apiDomain, legacyApiDomain, baseDomain, attachCustomDomains }) => ({
-      name: workerName,
-      main: import.meta.filename,
-      compatibility: COMPATIBILITY,
-      ...(attachCustomDomains && apiDomain
-        ? {
-            domain: legacyApiDomain
-              ? { name: apiDomain, aliases: [legacyApiDomain], zoneName: baseDomain }
-              : apiDomain,
-          }
-        : {}),
-    })),
+    Effect.map(
+      ({
+        workerName,
+        apiDomain,
+        legacyApiDomain,
+        baseDomain,
+        attachCustomDomains,
+        canaryServers,
+      }) => ({
+        name: workerName,
+        main: import.meta.filename,
+        compatibility: COMPATIBILITY,
+        ...(attachCustomDomains && apiDomain
+          ? {
+              domain: legacyApiDomain
+                ? {
+                    name: apiDomain,
+                    aliases: [legacyApiDomain, ...canaryServers.map((server) => server.hostname)],
+                    zoneName: baseDomain,
+                  }
+                : apiDomain,
+            }
+          : {}),
+      }),
+    ),
   ),
   Effect.gen(function* () {
-    const { stage, baseDomain, production, apiDomain, legacyApiDomain } = yield* StageSettings;
+    const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain } =
+      yield* StageSettings;
+    const tenantDomain = webDomain ?? baseDomain;
     const testEmails = production
       ? undefined
       : (yield* Config.String("STRIPE_TEST_EMAILS").pipe(Config.withDefault("")))
@@ -141,7 +156,7 @@ export const layer = Router.make(
           return toEffectResponse(Response.redirect(incomingUrl.toString(), 301));
         }
 
-        const target = classifyHost(incomingUrl.host, baseDomain);
+        const target = classifyHost(incomingUrl.host, tenantDomain);
 
         if (target.kind === "control") {
           const runtime = yield* RuntimeContext;
@@ -221,7 +236,7 @@ export const layer = Router.make(
             renderStatusPage({
               status: 404,
               title: "Workspace not found",
-              message: `No hosted workspace is registered for ${target.handle}.${baseDomain}.`,
+              message: `No hosted workspace is registered for ${target.handle}.${tenantDomain}.`,
               detail: "Check the URL or provision this handle from turbostart.",
             }),
           );
@@ -259,9 +274,9 @@ export const layer = Router.make(
               title: "Sign in to open this server",
               message:
                 "This private T3 Code server only accepts paired browsers and official T3 Code apps. Open it from your turbostart dashboard to pair this browser.",
-              actionHref: `https://${baseDomain}/dashboard`,
+              actionHref: `https://${tenantDomain}/dashboard`,
               actionLabel: "Open turbostart dashboard",
-              detail: `${route.handle}.${baseDomain}`,
+              detail: `${route.handle}.${tenantDomain}`,
             }),
           );
         }

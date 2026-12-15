@@ -14,7 +14,12 @@ if (stage === "canary" || stage === "staging") {
   if (index !== -1) args.splice(index, args[index] === "--stage" ? 2 : 1);
   args.push("--stage", "staging", "--include", "Web");
   const router = args.indexOf("--with-router");
-  if (router !== -1) args.splice(router, 1, "--include", "Router");
+  if (router !== -1) {
+    args.splice(router, 1, "--include", "Router");
+    for (const handle of (process.env.CANARY_SERVER_HANDLES ?? "").split(",")) {
+      if (handle.trim()) args.push("--include", "CanaryServerRoute-" + handle.trim());
+    }
+  }
 }
 const child = spawn(["alchemy", ...args], {
   stdin: "inherit",

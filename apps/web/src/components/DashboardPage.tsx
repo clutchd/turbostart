@@ -20,6 +20,7 @@ import {
   createTeam,
   createTeamServer,
   deleteTeam,
+  serverDomain,
   fetchDashboard,
   logoutAccount,
   openBillingPortal,
@@ -493,7 +494,7 @@ export function DashboardPage({
         return;
       }
       if (seen.has(check.handle)) {
-        setServerCreateError(`Duplicate address: ${check.handle}.turbostart.dev.`);
+        setServerCreateError(`Duplicate address: ${check.handle}.${serverDomain()}.`);
         return;
       }
       seen.add(check.handle);
@@ -723,7 +724,7 @@ export function DashboardPage({
       const result = await spinDownServer(handle);
       setBanner({
         ok: true,
-        text: `Deleted ${result.handle}.turbostart.dev. ${result.proration.detail}`,
+        text: `Deleted ${result.handle}.${serverDomain()}. ${result.proration.detail}`,
       });
       void reload();
     } catch (err) {
@@ -1177,7 +1178,7 @@ export function DashboardPage({
                                 title={server.publicUrl}
                               >
                                 {server.handle}
-                                <span className="text-[var(--ink-muted)]">.turbostart.dev</span>
+                                <span className="text-[var(--ink-muted)]">.{serverDomain()}</span>
                               </span>
                               <button
                                 type="button"
@@ -1988,7 +1989,7 @@ export function DashboardPage({
                             className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium"
                           />
                           <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                            .turbostart.dev
+                            .{serverDomain()}
                           </span>
                         </label>
                       </div>
@@ -2196,7 +2197,7 @@ export function DashboardPage({
             <div className="flex items-start justify-between gap-3">
               <h2 id="spindown-modal-title" className="font-display text-[var(--ink-primary)]">
                 {spinDownTarget.deletionPending ? "Finish deleting" : "Delete"}{" "}
-                {spinDownTarget.handle}.turbostart.dev?
+                {spinDownTarget.handle}.{serverDomain()}?
               </h2>
               <button
                 type="button"

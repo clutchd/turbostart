@@ -330,7 +330,8 @@ export const handleControlRequest = async (
   const { pathname } = url;
   const method = request.method.toUpperCase();
   const billingDeps: DashboardDeps = { ...deps, flyOrg: deps.flyOrg ?? "turbostart" };
-  const appOrigin = `https://${resolveAppHost(deps.baseDomain, deps.stage)}`;
+  const appHost = resolveAppHost(deps.baseDomain, deps.stage);
+  const appOrigin = `https://${appHost}`;
 
   const json = (data: unknown, status = 200, cors = false): Response =>
     new Response(JSON.stringify(data), {
@@ -452,7 +453,7 @@ export const handleControlRequest = async (
         {
           available: false,
           handle: check.handle,
-          reason: `${check.handle}.${deps.baseDomain} is already taken.`,
+          reason: `${check.handle}.${appHost} is already taken.`,
         },
         200,
         true,
@@ -494,11 +495,7 @@ export const handleControlRequest = async (
       .bind(handleCheck.handle)
       .first<{ handle: string }>();
     if (existingRoute || existingInstance) {
-      return json(
-        { error: `${handleCheck.handle}.${deps.baseDomain} is already taken.` },
-        409,
-        true,
-      );
+      return json({ error: `${handleCheck.handle}.${appHost} is already taken.` }, 409, true);
     }
 
     const displayName = parsed.value.displayName?.trim() || handleCheck.handle;
@@ -571,7 +568,7 @@ export const handleControlRequest = async (
       }
     }
 
-    return json({ session: toPublicOnboardingView(session, deps.baseDomain) }, 200, true);
+    return json({ session: toPublicOnboardingView(session, appHost) }, 200, true);
   }
 
   const onboardingActionMatch = /^\/api\/public\/onboarding\/([a-zA-Z0-9-]+)\/actions$/.exec(
@@ -627,7 +624,7 @@ export const handleControlRequest = async (
           ok: result.ok,
           message: result.message,
           latencyMs: result.latencyMs,
-          session: toPublicOnboardingView(result.session, deps.baseDomain),
+          session: toPublicOnboardingView(result.session, appHost),
         },
         200,
         true,
@@ -1104,7 +1101,7 @@ export const handleControlRequest = async (
 
     const now = new Date().toISOString();
     const spriteName = parsed.value.spriteName ?? spriteNameForHandle(handleCheck.handle);
-    const publicUrl = `https://${handleCheck.handle}.${deps.baseDomain}`;
+    const publicUrl = `https://${handleCheck.handle}.${appHost}`;
 
     await deps.db
       .prepare(

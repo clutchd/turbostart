@@ -742,7 +742,7 @@ export async function handleDashboardRequest(
               handle: sess.handle,
               displayName: sess.display_name,
               ownerEmail: sess.owner_email,
-              publicUrl: `https://${sess.handle}.${deps.baseDomain}`,
+              publicUrl: `https://${sess.handle}.${appHost}`,
               spriteName: sess.sprite_name,
               status:
                 sess.status === "failed" || sess.status === "deleting" ? "error" : "provisioning",
@@ -1273,7 +1273,7 @@ export async function handleDashboardRequest(
         return jsonWithCors(
           request,
           deps.baseDomain,
-          { error: `Duplicate server address: ${check.handle}.${deps.baseDomain}.` },
+          { error: `Duplicate server address: ${check.handle}.${appHost}.` },
           400,
         );
       }
@@ -1298,7 +1298,7 @@ export async function handleDashboardRequest(
         return jsonWithCors(
           request,
           deps.baseDomain,
-          { error: `${check.handle}.${deps.baseDomain} is already taken.` },
+          { error: `${check.handle}.${appHost} is already taken.` },
           409,
         );
       }
@@ -1480,7 +1480,7 @@ export async function handleDashboardRequest(
     for (const item of reservations) {
       const { id, accessToken } = item;
       const onboardingUrl = `${returnOrigin}/onboarding?id=${encodeURIComponent(id)}&token=${encodeURIComponent(accessToken)}`;
-      const publicUrl = `https://${item.handle}.${deps.baseDomain}`;
+      const publicUrl = `https://${item.handle}.${appHost}`;
       const shouldInvite = parsed.data.sendInvite === true || item.ownerEmail !== account.email;
 
       if (item.ownerEmail !== account.email) {

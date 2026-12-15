@@ -185,6 +185,10 @@ export function isCanaryHost(): boolean {
   );
 }
 
+export function serverDomain() {
+  return isCanaryHost() ? "canary.turbostart.dev" : "turbostart.dev";
+}
+
 function dashboardCacheKey(): string {
   return `turbostart:dashboard:v1:${getApiBaseUrl()}`;
 }

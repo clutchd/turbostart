@@ -158,7 +158,14 @@ test("a restricted member sees only their own roster entry, servers and pending 
   expect(team!.servers.map((s) => s.handle).sort()).toEqual(["memberbox", "memberdraft"]);
   expect(team!.members.map((m) => m.email)).toEqual(["member@example.org"]);
   expect(team).toMatchObject({ billableServers: 0, monthlyUsd: 0 });
-  expect((await dashboard("admin"))[0]).toMatchObject({ billableServers: 2, monthlyUsd: 24 });
+  const [admin] = await dashboard("admin");
+  expect(admin).toMatchObject({ billableServers: 2, monthlyUsd: 24, canSeeAll: true });
+  expect(admin!.servers.map((server) => server.handle).sort()).toEqual([
+    "memberbox",
+    "memberdraft",
+    "ownerbox",
+    "ownerdraft",
+  ]);
   expect(JSON.stringify(team)).not.toContain("owner-secret");
   expect((await api("member", "servers/ownerbox/actions", "POST", { action: "pair" })).status).toBe(
     403,

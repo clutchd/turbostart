@@ -12,6 +12,7 @@ import {
   SessionConfirmationError,
   confirmEmailSession,
   STATUS_URL,
+  serverDomain,
   STUDIO_DEMO_URL,
   checkHandleAvailability,
   countSignupStep,
@@ -491,7 +492,7 @@ export function OnboardingModal({
                         className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"
                       />
                       <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
-                        .turbostart.dev
+                        .{serverDomain()}
                       </span>
                     </label>
                     {handleError && (
@@ -543,7 +544,7 @@ export function OnboardingModal({
                 />
                 {verifying ? (
                   <p className="order-context font-mono text-[13px] wrap-anywhere text-[var(--ink-secondary)]">
-                    {handleInput}.turbostart.dev
+                    {handleInput}.{serverDomain()}
                   </p>
                 ) : (
                   <p className="order-context text-[13px] leading-normal text-[var(--ink-secondary)]">

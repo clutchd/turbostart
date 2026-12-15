@@ -8,6 +8,7 @@ import { validateHandle } from "@turbostart/core";
 import {
   buildSessionCookie,
   ensureAccountForEmail,
+  resolveAppHost,
   sha256Hex,
   sendServerReadyEmail,
   sessionCookieName,
@@ -44,6 +45,18 @@ async function legacyCookie(db: cf.D1Database, email: string, stage = "test") {
 }
 
 describe("edge host classification & proxying", () => {
+  test("the same handle resolves independently on Canary and live", () => {
+    const live = resolveAppHost("turbostart.dev", "prod");
+    const canary = resolveAppHost("turbostart.dev", "staging");
+    expect(canary).toBe("canary.turbostart.dev");
+    const tenant = { kind: "tenant", handle: "clutchd" } as const;
+    expect(classifyHost(`clutchd.${canary}`, canary)).toEqual(tenant);
+    expect(classifyHost(`clutchd.${live}`, live)).toEqual(tenant);
+    expect(classifyHost(`api.${canary}`, canary).kind).toBe("control");
+    expect(classifyHost(`clutchd.${live}`, canary).kind).toBe("control");
+    expect(classifyHost(`clutchd.${canary}`, live).kind).toBe("control");
+  });
+
   test("routes customer subdomains to tenant and reserves control hosts", () => {
     expect(classifyHost("jake.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "tenant",
@@ -88,6 +101,10 @@ describe("edge host classification & proxying", () => {
         host: "jake.turbostart.dev",
         origin: "https://jake.turbostart.dev",
         "x-turbostart-host": "spoofed.example",
+        "cf-access-jwt-assertion": "edge",
+        "cf-access-authenticated-user-email": "member@example.org",
+        cookie:
+          "CF_Authorization=edge; __Host-turbostart_session_staging=dashboard; t3_session_id=client",
         upgrade: "websocket",
         connection: "Upgrade",
         "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
@@ -102,6 +119,9 @@ describe("edge host classification & proxying", () => {
     expect(upstream.headers.get("x-turbostart-origin-same")).toBe("1");
     expect(upstream.headers.get("x-forwarded-proto")).toBe("https");
     expect(upstream.headers.get("host")).toBeNull();
+    expect(upstream.headers.get("cf-access-jwt-assertion")).toBeNull();
+    expect(upstream.headers.get("cf-access-authenticated-user-email")).toBeNull();
+    expect(upstream.headers.get("cookie")).toBe("t3_session_id=client");
 
     const crossOrigin = new Request("https://jake.turbostart.dev/ws?orchestrationProtocol=2", {
       method: "GET",

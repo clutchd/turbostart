@@ -21,6 +21,8 @@ In the [server dashboard](https://canary.turbostart.dev/dashboard), choose **Con
 - **Pairing links** lists unused links and requests. Trusted T3 Connect devices have their own section. Pairing secrets and approval codes stay on the machine.
 - **Revoke** ends the selected session or invalidates the selected link. For T3 Connect, removing trust also ends related sessions. If device approval is off, the device can connect again. Select the optional checkbox to expire previous Turbostart setup URLs for that server. Review remaining pairing links and workspace permissions separately.
 
+With **Team & settings → Permissions → Access everyone’s servers** off, regular members see only servers assigned to them. Owners and admins see all servers in the workspace. Turning off sharing leaves existing devices paired. Review **Connections** separately to remove access.
+
 The access check opens a temporary, read-only T3 session on the server and revokes it after the snapshot. It expires after 30 seconds if interrupted. The dashboard keeps the snapshot in memory while the panel is open. The panel covers incoming T3 access. It does not inventory outgoing services or network traffic.
 
 ## Take it home
@@ -40,3 +42,5 @@ Run `bun install --frozen-lockfile` and `bun run --cwd apps/web build:canary`. T
 The Canary site uses an existing Cloudflare Access application and its team issuer. Set `CANARY_ACCESS_AUD` to its audience tag and `CANARY_ACCESS_ISSUER` to the HTTPS team origin without a trailing slash. The Worker verifies signed Access tokens for its API. To show **Connect Gmail**, supply `CANARY_GOOGLE_CLIENT_ID` for a Google web client with the Canary origin and Gmail metadata permission. The optional connection requests only sender and unsubscribe headers from up to 100 recent promotions. Tokens stay in browser memory.
 
 Run `bun run plan:canary`, then `bun run deploy:canary`. These select the web app, its Worker bindings, cron and dedicated D1 database through Alchemy. The deploy script resolves the original state key internally so the existing infrastructure keeps its identity. For dashboard API changes, add `--with-router` to both commands. This includes the Canary router and its dependencies. Use Canary credentials and check the plan for changes to test billing and database bindings before deploying. Production and Access policies stay outside these targets.
+
+For private test servers, set `CANARY_SERVER_HANDLES` to the complete comma-separated list of handles in the deploy environment or the repo’s ignored `.env.local`. Keep `STRIPE_TEST_EMAILS` set for sandbox checkout. Run both Canary commands with `--with-router` to attach an HTTPS hostname and an exact route for each `<handle>.canary.turbostart.dev`. Check the plan before deploying. The dashboard and API use separate Canary data, and new Sprites 2 machines use a `ts-canary-` prefix. A Cloudflare Access login in front of the server can prevent native clients from pairing.
