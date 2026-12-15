@@ -1,4 +1,3 @@
-import type { TeamPolicy } from "@turbostart/core";
 import { useState } from "react";
 import {
   type DashboardMember,
@@ -16,7 +15,6 @@ import {
   CodeIcon,
   WindowIcon,
   PlusIcon,
-  ArrowUpRightIcon,
   ServerIcon,
   CloseIcon,
 } from "./Icons.tsx";

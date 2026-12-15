@@ -207,6 +207,10 @@ export function App() {
   );
 
   const goHome = useCallback(() => {
+    if (import.meta.env.MODE === "canary") {
+      window.location.assign("/");
+      return;
+    }
     navigateTo("/", { kind: "home" });
   }, [navigateTo]);
 

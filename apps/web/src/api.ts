@@ -160,6 +160,7 @@ export function getApiBaseUrl(): string {
   const host = window.location.hostname.toLowerCase();
   if (
     host === "canary.turbostart.dev" ||
+    host.includes("turbostart-web-canary") ||
     host.includes("turbostart-web-staging") ||
     host === "localhost" ||
     host === "127.0.0.1"
@@ -171,7 +172,11 @@ export function getApiBaseUrl(): string {
 
 export function isCanaryHost(): boolean {
   const host = window.location.hostname.toLowerCase();
-  return host === "canary.turbostart.dev" || host.includes("turbostart-web-staging");
+  return (
+    host === "canary.turbostart.dev" ||
+    host.includes("turbostart-web-canary") ||
+    host.includes("turbostart-web-staging")
+  );
 }
 
 function dashboardCacheKey(): string {

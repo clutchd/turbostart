@@ -15,8 +15,10 @@
   "scripts": {
     "build": "turbo run build",
     "db:studio": "bun run turbostart db studio --stage prod",
-    "db:studio:staging": "bun run turbostart db studio --stage staging",
-    "deploy": "alchemy deploy",
+    "db:studio:canary": "bun run turbostart db studio --stage canary",
+    "deploy": "bun scripts/infra.ts deploy",
+    "deploy:canary": "bun scripts/infra.ts deploy --stage canary",
+    "plan:canary": "bun scripts/infra.ts plan --stage canary",
     "destroy": "alchemy destroy",
     "dev": "alchemy dev",
     "format": "oxfmt --write .",

@@ -2,7 +2,7 @@ import * as S from "effect/Schema";
 
 export interface ClientOptions {
   token?: string;
-  stage?: "prod" | "staging";
+  stage?: "prod" | "canary" | "staging";
   readOnly?: boolean;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
@@ -45,16 +45,21 @@ interface RequestOptions {
 }
 
 export function createApi(options: ClientOptions) {
-  if (options.stage !== undefined && options.stage !== "prod" && options.stage !== "staging") {
-    throw new ClientError("Choose prod or staging.");
+  if (
+    options.stage !== undefined &&
+    options.stage !== "prod" &&
+    options.stage !== "canary" &&
+    options.stage !== "staging"
+  ) {
+    throw new ClientError("Choose prod or canary.");
   }
-  const staging = options.stage === "staging";
-  const base = staging ? "https://api.canary.turbostart.dev" : "https://api.turbostart.dev";
-  const dashboardUrl = staging
+  const canary = options.stage === "canary" || options.stage === "staging";
+  const base = canary ? "https://api.canary.turbostart.dev" : "https://api.turbostart.dev";
+  const dashboardUrl = canary
     ? "https://canary.turbostart.dev/dashboard"
     : "https://turbostart.dev/dashboard";
   const token = options.token ?? process.env.TURBOSTART_TOKEN;
-  const accessToken = staging ? process.env.TURBOSTART_CF_ACCESS_TOKEN?.trim() : undefined;
+  const accessToken = canary ? process.env.TURBOSTART_CF_ACCESS_TOKEN?.trim() : undefined;
 
   async function request(path: string, config: RequestOptions = {}) {
     const headers = new Headers({ Accept: "application/json" });
@@ -83,7 +88,7 @@ export function createApi(options: ClientOptions) {
         redirect: "manual",
         signal: AbortSignal.timeout(90_000),
       });
-      if (staging && response.status >= 300 && response.status < 400) {
+      if (canary && response.status >= 300 && response.status < 400) {
         throw new ClientError(
           "Canary redirected the request. Sign in through Cloudflare Access and refresh TURBOSTART_CF_ACCESS_TOKEN.",
         );

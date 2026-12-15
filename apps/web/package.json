@@ -5,12 +5,16 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
+    "build:canary": "vite build --mode canary && bun portable/bundle.ts",
     "dev": "vite --port 5173",
     "preview": "vite preview",
+    "test": "bun test test",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@turbostart/core": "workspace:*",
+    "fflate": "0.8.4",
+    "lucide-react": "1.61.0",
     "react": "catalog:",
     "react-dom": "catalog:",
     "uqr": "^0.1.3"

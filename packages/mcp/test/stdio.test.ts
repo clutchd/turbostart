@@ -28,7 +28,7 @@ async function connect(options: { readOnly?: boolean; urls?: string[] } = {}) {
         "--preload",
         "./fixture.ts",
         "../src/index.ts",
-        "--staging",
+        "--canary",
         ...(options.readOnly ? ["--read-only"] : []),
       ],
       env: { TURBOSTART_TOKEN: token },

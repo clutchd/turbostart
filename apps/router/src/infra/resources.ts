@@ -137,7 +137,7 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
   });
 
 /**
- * Exact-host Worker Routes for staging (`canary.<baseDomain>/*` and `api.canary.<baseDomain>/*`)
+ * Exact-host Worker Routes for Canary (`canary.<baseDomain>/*` and `api.canary.<baseDomain>/*`)
  * so they cleanly take precedence over production's `*.<baseDomain>/*` wildcard Worker Route.
  */
 export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName: Input<string>) =>

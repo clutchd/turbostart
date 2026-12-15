@@ -204,12 +204,13 @@ export function corsHeadersForRequest(
   const stage =
     apiHost.startsWith("api.canary.") ||
     apiHost.startsWith("api-canary.") ||
+    apiHost.startsWith("turbostart-router-canary.") ||
     apiHost.startsWith("turbostart-router-staging.")
-      ? "staging"
+      ? "canary"
       : "prod";
   const trusted = `https://${resolveAppHost(baseDomain, stage)}`;
   const allowOrigin =
-    origin && stage === "staging" && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
+    origin && stage === "canary" && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
       ? origin
       : trusted;
 

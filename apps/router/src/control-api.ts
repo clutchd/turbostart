@@ -798,7 +798,7 @@ export const handleControlRequest = async (
     }
     if (fly) {
       lines.push(
-        "# HELP turbostart_fly_running All running Sprites including demo, staging and untracked VMs.",
+        "# HELP turbostart_fly_running All running Sprites including demo, canary and untracked VMs.",
         "# TYPE turbostart_fly_running gauge",
         `turbostart_fly_running ${inventory.filter((vm) => vm.status === "running").length}`,
       );
