@@ -1,16 +1,8 @@
-# Turbostart on Canary
+# Managed T3 Code on Canary
 
-On [Canary](https://canary.turbostart.dev/), type “We’re out of milk and eggs, and I need to call the dentist.” Review the suggestions, remove anything you don’t want and choose **Save to my lists**. Groceries appear on the shopping list. Tasks stay on the home screen until you check them off.
+[Canary](https://canary.turbostart.dev/) uses the managed T3 Code signup flow. Choose an address, sign in by email and select a server size. Checkout uses Stripe’s sandbox for approved accounts. Provisioning creates a real machine with hosting costs.
 
-## What runs where
-
-- **Groceries** works without an AI account. Check off an item and set a repeat interval. When the interval passes, the item appears under **Running low?** until you add it back or turn off the repeat.
-- **Inbox cleanup** counts senders with unsubscribe headers. Choose an MBOX archive or saved EML messages. Files stay in the current tab. Open a sender in your mail app to confirm an unsubscribe. Closing the screen clears the scan. A sample inbox is available.
-- **Daily check** saves your lists, preferences and schedule in a separate Canary database under your Cloudflare Access identity. A Worker checks the local time each minute and leaves a summary in the app once a day. The check works while your laptop is off. Turning it off removes the synced copy and saves the current lists in that browser.
-- **My setup** lets you choose Meta Llama, IBM Granite or no AI. Canary sends the note you submit to Cloudflare Workers AI. The limit is 30 requests per Access identity per UTC day. Grocery lists, AI suggestions and mailbox contents are excluded from operational telemetry.
-- **Share a blank setup** copies a link to a tool. Recipients need Canary access. Lists, account information, files and tokens never travel in the link.
-
-The [hosting page](https://canary.turbostart.dev/hosting) and [server dashboard](https://canary.turbostart.dev/dashboard) use the existing managed T3 Code service. The assistant runs separately. Choosing a Linux companion does not provision or bill for a server.
+Open the [dashboard](https://canary.turbostart.dev/dashboard) to check status and choose **Connect**. If Cloudflare Access prompts for a sign-in, use **Open in browser**. After pairing, choose an AI provider in T3 Code. Add any optional app connections under **MCP servers**.
 
 ## Check who can connect
 
@@ -25,7 +17,19 @@ With **Team & settings → Permissions → Access everyone’s servers** off, re
 
 The access check opens a temporary, read-only T3 session on the server and revokes it after the snapshot. It expires after 30 seconds if interrupted. The dashboard keeps the snapshot in memory while the panel is open. The panel covers incoming T3 access. It does not inventory outgoing services or network traffic.
 
-## Take it home
+## Optional setup experiment
+
+In the separate [assistant experiment](https://canary.turbostart.dev/assistant), type “We’re out of milk and eggs, and I need to call the dentist.” Review the suggestions, remove anything you don’t want and choose **Save to my lists**. Groceries appear on the shopping list. Tasks stay on the home screen until you check them off.
+
+### What runs where
+
+- **Groceries** works without an AI account. Check off an item and set a repeat interval. When the interval passes, the item appears under **Running low?** until you add it back or turn off the repeat.
+- **Inbox cleanup** counts senders with unsubscribe headers. Choose an MBOX archive or saved EML messages. Files stay in the current tab. Open a sender in your mail app to confirm an unsubscribe. Closing the screen clears the scan. A sample inbox is available.
+- **Daily check** saves your lists, preferences and schedule in a separate Canary database under your Cloudflare Access identity. A Worker checks the local time each minute and leaves a summary in the app once a day. The check works while your laptop is off. Turning it off removes the synced copy and saves the current lists in that browser.
+- **My setup** lets you choose Meta Llama, IBM Granite or no AI. Canary sends the note you submit to Cloudflare Workers AI. The limit is 30 requests per Access identity per UTC day. Grocery lists, AI suggestions and mailbox contents are excluded from operational telemetry.
+- **Share a blank setup** copies a link to a tool. Recipients need Canary access. Lists, account information, files and tokens never travel in the link.
+
+### Take it home
 
 Choose **My setup → Download my assistant**. Unzip the folder somewhere private. The archive contains your lists in plain text. It excludes credentials, mailbox contents, third-party accounts, chats and the contents of managed VMs.
 
@@ -37,7 +41,7 @@ Choose **My setup → Download my assistant**. Unzip the folder somewhere privat
 
 ## Contribute
 
-Run `bun install --frozen-lockfile` and `bun run --cwd apps/web build:canary`. The Canary web build includes the standalone Linux runtime and offline assets. The default web build keeps the original hosting flow. The versioned data format, model response adapters and reminder rules live in [assistant.ts](../packages/core/src/assistant.ts). The [companion registry](../packages/core/src/companions.ts) defines the executable and fixed arguments for each application. Imported files can only select a known application.
+Run `bun install --frozen-lockfile` and `bun run --cwd apps/web build:canary`. The Canary web build includes the standalone Linux runtime and offline assets. Both builds open on managed T3 Code hosting. Only Canary loads the assistant at `/assistant`. The versioned data format, model response adapters and reminder rules live in [assistant.ts](../packages/core/src/assistant.ts). The [companion registry](../packages/core/src/companions.ts) defines the executable and fixed arguments for each application. Imported files can only select a known application.
 
 The Canary site uses an existing Cloudflare Access application and its team issuer. Set `CANARY_ACCESS_AUD` to its audience tag and `CANARY_ACCESS_ISSUER` to the HTTPS team origin without a trailing slash. The Worker verifies signed Access tokens for its API. To show **Connect Gmail**, supply `CANARY_GOOGLE_CLIENT_ID` for a Google web client with the Canary origin and Gmail metadata permission. The optional connection requests only sender and unsubscribe headers from up to 100 recent promotions. Tokens stay in browser memory.
 

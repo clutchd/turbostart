@@ -1,6 +1,6 @@
 import { OFFICIAL_MOBILE_APPS, T3_ADD_ENVIRONMENT_URL } from "@turbostart/core";
 import { useEffect, useRef, useState } from "react";
-import type { PairingLink } from "../api.ts";
+import { isCanaryHost, type PairingLink } from "../api.ts";
 import { ArrowUpRightIcon, CheckIcon, CopyIcon, PhoneIcon, QrIcon, RefreshIcon } from "./Icons.tsx";
 import { QrCode } from "./QrCode.tsx";
 
@@ -62,6 +62,7 @@ export function PairingPanel({
   const copied = copyState === "copied" || copyState === "recopied";
   const expires = pairing ? Date.parse(pairing.expiresAt) : 0;
   const Heading = setup ? "h1" : "h3";
+  const canary = isCanaryHost();
   const heading = setup ? "Your workspace is ready." : "Connect to T3 Code";
   const panelRef = useRef<HTMLDivElement>(null);
   const qrRef = useRef<HTMLDivElement>(null);
@@ -134,7 +135,12 @@ export function PairingPanel({
           className="pairing-phone mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]"
           role="status"
         >
-          {copyState === "idle" ? (
+          {copyState === "idle" && canary ? (
+            <>
+              Choose <strong>Open in browser</strong> to sign in through Cloudflare Access. The
+              phone app may not be able to complete this step.
+            </>
+          ) : copyState === "idle" ? (
             <>
               Install T3 Code from <AppDownload /> if needed. Copy your link to connect over Wi-Fi
               or cellular.
@@ -159,8 +165,17 @@ export function PairingPanel({
           )}
         </p>
         <p className="pairing-desktop mt-2 max-w-[48ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
-          In T3 Code on your phone, choose <strong>Add environment</strong> and scan this QR code.
-          You can also open your workspace in this browser.
+          {canary ? (
+            <>
+              Open this server in your browser for Cloudflare Access. The phone app may not be able
+              to complete this step.
+            </>
+          ) : (
+            <>
+              In T3 Code on your phone, choose <strong>Add environment</strong> and scan this QR
+              code. You can also open your workspace in this browser.
+            </>
+          )}
         </p>
         {copyState === "manual" && (
           <label className="mt-3 block text-sm">
@@ -177,7 +192,7 @@ export function PairingPanel({
           {copyState === "idle" ? (
             <button
               type="button"
-              className="btn-primary pairing-phone cursor-pointer"
+              className={`${canary ? "btn-secondary" : "btn-primary"} pairing-phone cursor-pointer`}
               onClick={() => void copyLink(pairing.pairUrl)}
             >
               <CopyIcon /> Copy pairing link
@@ -187,7 +202,12 @@ export function PairingPanel({
               <PhoneIcon /> Open T3 Code
             </a>
           )}
-          <a href={pairing.pairUrl} target="_blank" rel="noreferrer" className="btn-secondary">
+          <a
+            href={pairing.pairUrl}
+            target="_blank"
+            rel="noreferrer"
+            className={canary && copyState === "idle" ? "btn-primary order-first" : "btn-secondary"}
+          >
             Open in browser <ArrowUpRightIcon />
           </a>
         </div>

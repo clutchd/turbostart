@@ -1,8 +1,6 @@
 # turbostart
 
-The [Canary assistant](docs/canary.md) turns everyday notes into tasks and groceries, finds frequent newsletter senders and runs daily restock checks. You can take your lists and settings home in an offline browser app or a Linux folder with optional T3 Code and OpenCode launchers.
-
-**turbostart hosts official T3 Code for everyday agent tasks.** Connect compatible tools through MCP and ask your agent to chart sales, summarize open tickets, or draft replies from your phone. Your laptop can stay closed.
+**turbostart hosts official T3 Code on a private server.** Choose an address and a server size. Open T3 Code in a browser or pair your phone, then sign in with your own AI account. The dashboard handles team access, server status, snapshots and billing.
 
 To work with your laptop off, connect a remote MCP server or run one inside your hosted workspace. Active tasks can keep the server awake. Idle workspaces sleep and wake when you reconnect. Files and tool settings persist between sessions.
 
@@ -13,6 +11,8 @@ Small code changes are a good fit. For large builds, full development environmen
 ## Why it's open source
 
 The edge proxy, provisioning scripts and control plane are open for review. Operational analytics exclude prompts, code and credentials. If you enable shared provider keys, the control plane decrypts them to deliver them to your private servers.
+
+See the [Canary guide](docs/canary.md) for test deployments, device access and the optional setup tools.
 
 ## Stack
 

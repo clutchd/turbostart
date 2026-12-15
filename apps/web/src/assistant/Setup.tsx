@@ -288,7 +288,7 @@ export function Setup({ state, host, save, home }: Settings) {
           </p>
         )}
         {!local && (
-          <a className="ea-text" href="/hosting">
+          <a className="ea-text" href="/">
             Explore managed T3 Code hosting <ArrowUpRight />
           </a>
         )}

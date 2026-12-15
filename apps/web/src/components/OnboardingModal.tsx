@@ -491,7 +491,7 @@ export function OnboardingModal({
                         aria-invalid={handleError !== null}
                         className="min-w-0 flex-1 bg-transparent font-mono text-sm font-medium text-[var(--ink-primary)]"
                       />
-                      <span className="select-none font-mono text-[13px] text-[var(--ink-muted)]">
+                      <span className="select-none font-mono text-[13px] text-[var(--ink-muted)] max-[365px]:font-sans max-[365px]:text-xs">
                         .{serverDomain()}
                       </span>
                     </label>

@@ -7,11 +7,8 @@ if (!rootEl) {
   throw new Error("Missing #root element");
 }
 
-const everyday =
-  import.meta.env.MODE === "canary" &&
-  window.location.pathname === "/" &&
-  !["start", "canceled", "approval"].some((key) => new URLSearchParams(location.search).has(key));
-const App = everyday
+const assistant = import.meta.env.MODE === "canary" && window.location.pathname === "/assistant";
+const App = assistant
   ? (await import("./assistant/Everyday.tsx")).default
   : (await import("./App.tsx")).App;
 createRoot(rootEl).render(

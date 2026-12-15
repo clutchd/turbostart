@@ -16,7 +16,6 @@ import {
   countSignupStep,
   getApiBaseUrl,
   isCanaryHost,
-  serverDomain,
   prefetchDashboard,
   readCachedAccount,
 } from "./api.ts";
@@ -208,10 +207,6 @@ export function App() {
   );
 
   const goHome = useCallback(() => {
-    if (import.meta.env.MODE === "canary") {
-      window.location.assign("/");
-      return;
-    }
     navigateTo("/", { kind: "home" });
   }, [navigateTo]);
 
@@ -532,7 +527,7 @@ export function App() {
                         placeholder="mystudio"
                         aria-invalid={showHandleError}
                       />
-                      <span>.{serverDomain()}</span>
+                      <span>.turbostart.dev</span>
                     </label>
                   )}
                   <button
@@ -587,7 +582,7 @@ export function App() {
                     <span className="step-host">
                       <GlobeIcon />
                       <span className="truncate">{previewHandle}</span>
-                      <span>.{serverDomain()}</span>
+                      <span>.turbostart.dev</span>
                     </span>
                   </div>
                   <h3>Pick your address</h3>

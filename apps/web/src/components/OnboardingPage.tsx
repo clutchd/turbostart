@@ -6,6 +6,7 @@ import {
   type OnboardingView,
   type RecoveryAction,
   fetchOnboardingStatus,
+  isCanaryHost,
   triggerOnboardingAction,
 } from "../api.ts";
 import {
@@ -298,7 +299,7 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
                 ? "Retry setup to continue from where it stopped."
                 : "Setup continues in the background. You can return to this page anytime."}
             </p>
-            {isProvisioning && (
+            {isProvisioning && !isCanaryHost() && (
               <p className="mt-3 text-sm leading-relaxed text-[var(--ink-secondary)]">
                 While you wait, install T3 Code from <AppDownload />. Come back here to connect.
               </p>
@@ -404,11 +405,26 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
           </div>
 
           <div className="hairline-t pt-5">
-            <h2 className="text-base font-semibold">Your first task</h2>
+            <h2 className="text-base font-semibold">Connect your AI account</h2>
             <p className="mt-2 max-w-[62ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
-              Sign in to Claude, Codex, or Gemini in T3 Code. Try asking “Draft a follow-up after a
-              sales call.” Connect your tools through MCP when you’re ready.
+              Open T3 Code, choose Claude, Codex or Gemini and sign in. Start a conversation to
+              check that your account works.
             </p>
+            <details className="mt-2 max-w-[62ch] text-sm leading-relaxed">
+              <summary className="cursor-pointer py-2 font-medium">
+                How do I connect another app?
+              </summary>
+              <p className="text-[var(--ink-secondary)]">
+                Copy the MCP URL from the app you want to connect. In T3 Code, open{" "}
+                <strong>MCP servers</strong>, choose <strong>Add server</strong> and paste the URL.
+                Review the permissions before you approve access.
+              </p>
+              <p className="mt-2 text-[var(--ink-secondary)]">
+                If T3 Code asks for a return address, copy the final address from your browser after
+                approval, even if that page fails to load. Paste it only into the same T3 Code
+                window and choose <strong>Finish sign-in</strong>.
+              </p>
+            </details>
             <button
               type="button"
               onClick={onOpenDashboard}

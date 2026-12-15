@@ -273,7 +273,7 @@ export default function Everyday({
   };
   const share = async () => {
     try {
-      await navigator.clipboard.writeText(location.origin + "/#" + page);
+      await navigator.clipboard.writeText(location.origin + location.pathname + "#" + page);
       setCopied(true);
     } catch {
       setError("Copy this page’s address to share a blank setup.");
