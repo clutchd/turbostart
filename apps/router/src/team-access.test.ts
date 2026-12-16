@@ -399,7 +399,7 @@ test("shared API keys stay encrypted, owner-only, and scoped to private workspac
 });
 
 test("connection checks require a private matching route and an assigned member or manager", async () => {
-  const { api, sqlite } = await workspace("fixture-provider");
+  const { api, sqlite, providers } = await workspace("fixture-provider");
   sqlite.exec(
     "UPDATE organizations SET members_see_all=1; UPDATE instances SET provider='fly-sprite-v2'",
   );
@@ -498,6 +498,17 @@ test("connection checks require a private matching route and an assigned member 
     });
     expect((await api("member", oldSetup)).status).toBe(404);
     expect((await api("owner", "public/onboarding/private?token=owner-secret")).status).toBe(200);
+    expect(
+      (
+        await handleControlRequest(
+          new Request(
+            "https://api.turbostart.dev/api/public/onboarding/private?token=owner-secret",
+          ),
+          { ...providers, adminToken: "test", baseDomain: "turbostart.dev", stage: "prod" },
+        )
+      ).status,
+    ).toBe(403);
+    expect((await api("member", "public/onboarding/private?token=owner-secret")).status).toBe(403);
   } finally {
     globalThis.fetch = original;
     sqlite.close();

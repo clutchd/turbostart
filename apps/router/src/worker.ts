@@ -24,7 +24,9 @@ import {
   buildUpstreamRequest,
   classifyHost,
   decoratePublicDemoResponse,
+  hasTenantCredentialShape,
   isAllowedPublicDemoRequest,
+  isTenantAuthHandshakeRequest,
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
@@ -100,6 +102,10 @@ export const layer = Router.make(
     const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
     const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
     const mailClient = yield* Cloudflare.Email.Send(yield* MailSender);
+    const tenantAuthLimiter = yield* Cloudflare.Workers.RateLimit("TENANT_AUTH_LIMITER", {
+      namespaceId: 1001,
+      simple: { limit: 30, period: 60 },
+    });
     const randomAdminSecret = yield* RouterAdminSecret;
     const adminSecret = yield* randomAdminSecret;
     const encryptionSecret = yield* yield* WorkspaceEncryptionKey;
@@ -292,6 +298,26 @@ export const layer = Router.make(
               detail: `${route.handle}.${tenantDomain}`,
             }),
           );
+        } else if (!hasTenantCredentialShape(request) && isTenantAuthHandshakeRequest(request)) {
+          const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown";
+          const limit = yield* tenantAuthLimiter
+            .limit({ key: `${clientIp}:${route.handle}` })
+            .pipe(Effect.catch(() => Effect.succeed({ success: true })));
+          if (!limit.success) {
+            return toEffectResponse(
+              new Response(
+                JSON.stringify({ error: "Too many sign-in attempts. Try again in a minute." }),
+                {
+                  status: 429,
+                  headers: {
+                    "content-type": "application/json; charset=utf-8",
+                    "retry-after": "60",
+                    "cache-control": "no-store",
+                  },
+                },
+              ),
+            );
+          }
         }
 
         const startedAt = Date.now();
@@ -353,12 +379,20 @@ export const layer = Router.make(
 
         if (upstreamResponse.status === 101 && incomingUrl.pathname === "/ws") {
           execCtx.raw.waitUntil(
-            db
-              .prepare(`UPDATE subscription_checkouts SET connected_at = ?
-              WHERE connected_at IS NULL AND paid_at IS NOT NULL AND stripe_session_id =
-                (SELECT stripe_session_id FROM onboarding_sessions WHERE handle = ? AND status = 'ready')`)
-              .bind(new Date().toISOString(), route.handle)
-              .run(),
+            Promise.all([
+              db
+                .prepare(`UPDATE subscription_checkouts SET connected_at = ?
+                WHERE connected_at IS NULL AND paid_at IS NOT NULL AND stripe_session_id =
+                  (SELECT stripe_session_id FROM onboarding_sessions WHERE handle = ? AND status = 'ready')`)
+                .bind(new Date().toISOString(), route.handle)
+                .run(),
+              db
+                .prepare(`UPDATE onboarding_sessions
+                SET pair_url = NULL, mobile_app_link = NULL, pair_expires_at = NULL
+                WHERE handle = ? AND status = 'ready' AND pair_url IS NOT NULL`)
+                .bind(route.handle)
+                .run(),
+            ]).catch(() => undefined),
           );
         }
 
@@ -372,6 +406,7 @@ export const layer = Router.make(
         Cloudflare.KV.ReadWriteNamespaceBinding,
         Cloudflare.D1.QueryDatabaseBinding,
         Cloudflare.Email.SendBinding,
+        Cloudflare.Workers.RateLimitBinding,
       ),
     ),
   ),

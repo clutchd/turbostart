@@ -483,14 +483,48 @@ describe("control API auth & routes", () => {
     expect(
       shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/", {
-          headers: { cookie: "t3_session_abc123=secret" },
+          headers: { cookie: "t3_session_abc123=0123456789abcdef0123456789abcdef" },
         }),
       ),
     ).toBe(true);
     expect(
       shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { cookie: "t3_session_=1" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { authorization: "x" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { dpop: "invalid" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/secret", {
+          headers: { referer: "https://clutchd.turbostart.dev/pair" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/api/auth/unknown")),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/oauth/token")),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/ws?orchestrationProtocol=2", {
-          headers: { authorization: "Bearer some-mobile-token" },
+          headers: { authorization: "Bearer some-mobile-token-12345" },
         }),
       ),
     ).toBe(true);
@@ -511,6 +545,13 @@ describe("control API auth & routes", () => {
         ),
       ),
     ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/ws?token=1", {
+          headers: { upgrade: "websocket" },
+        }),
+      ),
+    ).toBe(false);
     expect(
       shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/ws", {
@@ -809,11 +850,16 @@ describe("control API auth & routes", () => {
       flyOrg: "test",
       resendApiKey: "test",
     };
-    const retry = () =>
+    const ownerCookie = await legacyCookie(d1, "owner@example.org");
+    const retry = (cookie?: string) =>
       handleControlRequest(
         new Request("https://api.turbostart.dev/api/public/onboarding/paid/actions", {
           method: "POST",
-          headers: { origin: "https://turbostart.dev", "content-type": "application/json" },
+          headers: {
+            origin: "https://turbostart.dev",
+            "content-type": "application/json",
+            ...(cookie ? { cookie } : {}),
+          },
           body: JSON.stringify({ token: "token", action: "retry" }),
         }),
         deps,
@@ -861,14 +907,15 @@ describe("control API auth & routes", () => {
       expect(failed.sprite_name).toBe(forks[0]!);
       expect(emails).toHaveLength(0);
       sqlite.exec("INSERT INTO billing_locks VALUES ('org', 'updating', unixepoch() + 60)");
-      expect((await retry()).status).toBe(409);
+      expect((await retry()).status).toBe(403);
+      expect((await retry(ownerCookie)).status).toBe(409);
       expect(configurations).toBe(1);
       sqlite.exec("UPDATE billing_locks SET expires_at = unixepoch() - 1");
-      expect(await (await retry()).json()).toMatchObject({
+      expect(await (await retry(ownerCookie)).json()).toMatchObject({
         ok: true,
         session: { status: "ready" },
       });
-      expect((await retry()).status).toBe(409);
+      expect((await retry(ownerCookie)).status).toBe(409);
       expect(forks).toHaveLength(1);
       expect(configurations).toBe(2);
       expect(
