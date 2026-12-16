@@ -59,6 +59,13 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
 const SESSION_COOKIE_PATTERN = /(?:^|;\s*)t3_session(?:_[a-zA-Z0-9_-]+)?=[^\s;]{16,}/;
 const AUTH_HEADER_PATTERN = /^(?:Bearer|DPoP)\s+\S{16,}$/i;
 const DPOP_JWT_PATTERN = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const T3_UPLOAD_PATH = /^\/api\/attachments\/upload\/eyJ[\w-]{32,}\.[\w-]{43}$/;
+const T3_ASSET_PATH = /^\/api\/assets\/eyJ[\w-]{32,}\.[\w-]{43}\/[^/]+$/;
+
+const isPreflightFor = (request: Request, method: "POST" | "GET"): boolean =>
+  request.method === "OPTIONS" &&
+  request.headers.has("origin") &&
+  request.headers.get("access-control-request-method") === method;
 
 export const hasTenantCredentialShape = (request: Request): boolean => {
   const cookie = request.headers.get("cookie") ?? "";
@@ -89,7 +96,10 @@ export const isTenantAuthHandshakeRequest = (request: Request): boolean => {
   ) {
     return true;
   }
-  return false;
+  return (
+    isPreflightFor(request, "POST") &&
+    /^\/api\/auth\/websocket-ticket(?:\/(?:rpc|media))?$/.test(path)
+  );
 };
 
 /**
@@ -116,6 +126,10 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
   }
 
   if (isTenantAuthHandshakeRequest(request)) return true;
+
+  // Desktop sends the credential in the URL. T3 verifies the signature and expiry.
+  if (T3_UPLOAD_PATH.test(path)) return method === "POST" || isPreflightFor(request, "POST");
+  if (T3_ASSET_PATH.test(path)) return method === "GET" || isPreflightFor(request, "GET");
 
   if (
     (method === "GET" || method === "HEAD" || method === "OPTIONS") &&

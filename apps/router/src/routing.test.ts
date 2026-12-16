@@ -23,6 +23,7 @@ import {
   classifyHost,
   decoratePublicDemoResponse,
   isAllowedPublicDemoRequest,
+  isTenantAuthHandshakeRequest,
   shouldAllowTenantRequest,
 } from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
@@ -446,6 +447,68 @@ describe("control API auth & routes", () => {
 
     const second = await claimWarmSprite(d1, "bob");
     expect(second).toBeNull();
+  });
+
+  test("desktop uploads and previews use signed T3 URLs without a session cookie", async () => {
+    const base = "https://private.turbostart.dev";
+    const token = `eyJ${"a".repeat(120)}.${"b".repeat(43)}`;
+    const upload = `/api/attachments/upload/${token}`;
+    const asset = `/api/assets/${token}/sample%20list.csv`;
+    const origin = "t3code://app";
+    const csv = "name,count\nitem,4\n";
+    const post = new Request(base + upload, {
+      method: "POST",
+      headers: { origin, "content-type": "text/csv" },
+      body: csv,
+    });
+    expect(shouldAllowTenantRequest(post)).toBe(true);
+    expect(isAllowedPublicDemoRequest(post)).toBe(false);
+    const upstream = buildUpstreamRequest(post, "https://example.sprites.app");
+    expect(new URL(upstream.url).pathname).toBe(upload);
+    expect(upstream.headers.get("origin")).toBe(origin);
+    expect(await upstream.text()).toBe(csv);
+    expect(shouldAllowTenantRequest(new Request(base + asset))).toBe(true);
+
+    for (const [path, method] of [
+      [upload, "POST"],
+      [asset, "GET"],
+    ] as const) {
+      const preflight = (verb: string) =>
+        new Request(base + path, {
+          method: "OPTIONS",
+          headers: { origin, "access-control-request-method": verb },
+        });
+      expect(shouldAllowTenantRequest(preflight(method))).toBe(true);
+      expect(shouldAllowTenantRequest(preflight("DELETE"))).toBe(false);
+      expect(shouldAllowTenantRequest(new Request(base + path, { method: "OPTIONS" }))).toBe(false);
+    }
+    for (const [path, method] of [
+      [upload, "GET"],
+      [asset, "POST"],
+      [upload.slice(0, -1), "POST"],
+      [upload + "/other", "POST"],
+      [asset + "/other", "GET"],
+      ["/api/assets/plain/sample.csv", "GET"],
+      ["/api/attachments/upload/unsigned", "POST"],
+    ] as const) {
+      expect(shouldAllowTenantRequest(new Request(base + path, { method }))).toBe(false);
+    }
+  });
+
+  test("desktop reconnect can preflight a WebSocket ticket but still needs credentials to mint one", () => {
+    const base = "https://private.turbostart.dev/api/auth/websocket-ticket";
+    const preflight = (suffix: string, method = "POST") =>
+      new Request(base + suffix, {
+        method: "OPTIONS",
+        headers: { origin: "t3code://app", "access-control-request-method": method },
+      });
+    for (const suffix of ["", "/rpc", "/media"]) {
+      expect(isTenantAuthHandshakeRequest(preflight(suffix))).toBe(true);
+      expect(shouldAllowTenantRequest(preflight(suffix))).toBe(true);
+      expect(shouldAllowTenantRequest(new Request(base + suffix, { method: "POST" }))).toBe(false);
+    }
+    expect(shouldAllowTenantRequest(preflight("/other"))).toBe(false);
+    expect(shouldAllowTenantRequest(preflight("/rpc", "GET"))).toBe(false);
   });
 
   test("edge wake-protection gate blocks unauthenticated scanners while allowing paired sessions and pairing routes", () => {
