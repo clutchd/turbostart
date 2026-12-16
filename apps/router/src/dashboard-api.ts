@@ -49,6 +49,7 @@ import {
   revokeAllConnections,
 } from "./connections.ts";
 import { workspaceCredentials, syncPrivateServer } from "./credentials.ts";
+import { clearEdgeConnectionEvents, listRecentEdgeConnections } from "./edge-activity.ts";
 import {
   type OnboardingDeps,
   type OnboardingSessionRow,
@@ -1651,7 +1652,10 @@ export async function handleDashboardRequest(
         const sprites = await privateServerClient(deps, access.team.slug, instance);
         if (!sprites)
           return forbidden("Couldn’t verify this server’s workspace. Reload and try again.");
-        const snapshot = await checkConnections(sprites, instance.sprite_name, input.data);
+        const [snapshot, recentActivity] = await Promise.all([
+          checkConnections(sprites, instance.sprite_name, input.data),
+          listRecentEdgeConnections(deps.db, handle),
+        ]);
         const connections = snapshot && {
           ...snapshot,
           origins: await connectionOrigins(deps.db, instance, snapshot, {
@@ -1677,9 +1681,10 @@ export async function handleDashboardRequest(
             .run();
           return jsonWithCors(request, deps.baseDomain, {
             connections: { ...connections, setupLinksExpired: !!rotated.meta.changes },
+            recentActivity,
           });
         }
-        return jsonWithCors(request, deps.baseDomain, { connections });
+        return jsonWithCors(request, deps.baseDomain, { connections, recentActivity });
       } catch {
         const error =
           input.data.revoke || input.data.revokeAll
@@ -2250,6 +2255,7 @@ export async function handleDashboardRequest(
           )
           .bind(crypto.randomUUID(), handle, `Spun down by ${account.email}`, now),
       ]);
+      await clearEdgeConnectionEvents(deps.db, handle);
       const remaining = await deps.db
         .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
         .bind(team.id)

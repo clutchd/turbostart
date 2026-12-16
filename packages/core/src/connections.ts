@@ -48,6 +48,22 @@ export interface ConnectionOrigin {
   readonly email?: string;
   readonly self: boolean;
 }
+
+export const EdgeConnectionEventType = S.Literals(["ws_connect", "browser_pair", "token_exchange"]);
+export type EdgeConnectionEventType = typeof EdgeConnectionEventType.Type;
+
+export const EdgeConnectionEvent = S.Struct({
+  id: S.String,
+  eventType: EdgeConnectionEventType,
+  clientIp: S.NullOr(S.String),
+  country: S.NullOr(S.String),
+  city: S.NullOr(S.String),
+  asn: S.NullOr(S.Number),
+  asOrganization: S.NullOr(S.String),
+  clientSummary: S.NullOr(S.String),
+  createdAt: timestamp,
+});
+export type EdgeConnectionEvent = typeof EdgeConnectionEvent.Type;
 export type ServerConnections = typeof ConnectionSnapshot.Type & {
   readonly checkedAt: string;
   readonly setupLinksExpired?: boolean;

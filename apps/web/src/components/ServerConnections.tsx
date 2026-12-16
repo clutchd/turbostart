@@ -1,9 +1,15 @@
-import type { ConnectionOrigin, ConnectionTarget, ServerConnections } from "@turbostart/core";
+import type {
+  ConnectionOrigin,
+  ConnectionTarget,
+  EdgeConnectionEvent,
+  ServerConnections,
+} from "@turbostart/core";
 import {
   AppWindow,
   Bot,
   ChevronDown,
   CircleSlash,
+  Globe,
   KeyRound,
   Link2,
   Monitor,
@@ -211,6 +217,12 @@ function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOri
   );
 }
 
+const edgeEventLabels: Record<EdgeConnectionEvent["eventType"], string> = {
+  ws_connect: "Connected",
+  browser_pair: "Browser paired",
+  token_exchange: "App sign-in",
+};
+
 export function ServerConnectionsPanel({
   server,
   onWake,
@@ -221,6 +233,7 @@ export function ServerConnectionsPanel({
   onLinkChange: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<ServerConnections | null>(null);
+  const [recentActivity, setRecentActivity] = useState<EdgeConnectionEvent[]>([]);
   const [sleeping, setSleeping] = useState(server.status === "sleeping");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -239,8 +252,14 @@ export function ServerConnectionsPanel({
     setError(null);
     if (target?.kind === "pairing" || revokeAll) onLinkChange();
     try {
-      const { connections } = await checkServerConnections(server, wake, target, revokeAll);
+      const { connections, recentActivity: activity } = await checkServerConnections(
+        server,
+        wake,
+        target,
+        revokeAll,
+      );
       setSnapshot(connections);
+      if (activity) setRecentActivity(activity);
       setSleeping(!connections);
       if (wake && connections) onWake();
     } catch (err) {
@@ -255,7 +274,7 @@ export function ServerConnectionsPanel({
   }
 
   useEffect(() => {
-    if (!started.current && !sleeping) void check();
+    if (!started.current) void check(false);
     started.current = true;
   }, []);
 
@@ -563,6 +582,61 @@ export function ServerConnectionsPanel({
               ),
           )}
         </>
+      )}
+      {recentActivity.length > 0 && (
+        <div className="mt-4">
+          <h4 className="mb-2 flex items-center gap-2 text-[13px] font-medium text-[var(--ink-secondary)]">
+            Recent edge activity
+            <span className="rounded-md bg-[var(--surface-hover)] px-1.5 text-[11px] leading-[18px] tabular-nums">
+              {recentActivity.length}
+            </span>
+          </h4>
+          <ul className="divide-y divide-[var(--border-subtle)] rounded-[9px] border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-3 @xl:px-4">
+            {recentActivity.map((event) => {
+              const location = [event.city, event.country].filter(Boolean).join(", ");
+              const network = [event.asOrganization, event.asn ? `AS${event.asn}` : null]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <li
+                  key={event.id}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5 text-xs"
+                >
+                  <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-[var(--surface-recessed)] text-[var(--ink-secondary)]">
+                    <Globe className="size-3.5" strokeWidth={1.8} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-medium text-[var(--ink-primary)]">
+                        {edgeEventLabels[event.eventType]}
+                      </span>
+                      {event.clientIp && (
+                        <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
+                          {event.clientIp}
+                        </span>
+                      )}
+                      {event.clientSummary && (
+                        <span className="text-[var(--ink-muted)]">{event.clientSummary}</span>
+                      )}
+                    </span>
+                    {(location || network) && (
+                      <span className="mt-0.5 block text-[11px] text-[var(--ink-muted)]">
+                        {[location, network].filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                  </span>
+                  <time
+                    dateTime={event.createdAt}
+                    title={when(event.createdAt)}
+                    className="tabular-nums text-[var(--ink-muted)]"
+                  >
+                    {activityTime(event.createdAt)}
+                  </time>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
     </section>
   );
