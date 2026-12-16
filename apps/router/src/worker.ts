@@ -370,7 +370,8 @@ export const layer = Router.make(
           catch: (cause) => cause,
         }).pipe(
           Effect.catch((cause) => {
-            const detail = cause instanceof Error ? cause.message : String(cause);
+            // Fetch errors can include signed URLs, file names and WebSocket tickets.
+            const detail = cause instanceof Error ? cause.name : "Upstream fetch failed";
             const latencyMs = Date.now() - startedAt;
             execCtx.raw.waitUntil(
               db
