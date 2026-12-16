@@ -22,6 +22,7 @@ import {
   WorkspaceEncryptionKey,
 } from "./infra/resources.ts";
 import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
+import { pruneOperatorActivity, recordOperatorActivity } from "./operator-activity.ts";
 import {
   buildPublicDemoUpstreamRequest,
   buildUpstreamRequest,
@@ -148,6 +149,7 @@ export const layer = Router.make(
           : undefined;
         yield* Effect.promise(() =>
           Promise.allSettled([
+            pruneOperatorActivity(db),
             config && syncWorkOS({ db, stage, client: identityClient(config) }),
             token && runFleetBatch({ db, kv, production, sprites: new Sprites2Client(token) }),
           ]).then((results) => {
@@ -283,7 +285,16 @@ export const layer = Router.make(
         }
 
         const route = parsedRoute.value;
+        const startedAt = Date.now();
+        const observe = (source: "router" | "proxy" | "upstream", status: number) => {
+          execCtx.raw.waitUntil(
+            recordOperatorActivity(db, route, request, source, status, startedAt).catch(() =>
+              console.warn("Could not record operator activity"),
+            ),
+          );
+        };
         if (route.status === "suspended") {
+          observe("router", 402);
           return toEffectResponse(
             renderStatusPage({
               status: 402,
@@ -307,6 +318,7 @@ export const layer = Router.make(
             );
           }
         } else if (!shouldAllowTenantRequest(request)) {
+          observe("router", 401);
           // Edge wake-protection gate: block unauthenticated bots/scanners before waking the Sprite.
           return toEffectResponse(
             renderStatusPage({
@@ -325,6 +337,7 @@ export const layer = Router.make(
             .limit({ key: `${clientIp}:${route.handle}` })
             .pipe(Effect.catch(() => Effect.succeed({ success: true })));
           if (!limit.success) {
+            observe("router", 429);
             return toEffectResponse(
               new Response(
                 JSON.stringify({ error: "Too many sign-in attempts. Try again in a minute." }),
@@ -351,7 +364,7 @@ export const layer = Router.make(
           if (asset) return toEffectResponse(asset);
         }
 
-        const startedAt = Date.now();
+        let proxyFailed = false;
         const upstreamOptions = route.originSecret
           ? { originSecret: route.originSecret }
           : undefined;
@@ -370,6 +383,7 @@ export const layer = Router.make(
           catch: (cause) => cause,
         }).pipe(
           Effect.catch((cause) => {
+            proxyFailed = true;
             // Fetch errors can include signed URLs, file names and WebSocket tickets.
             const detail = cause instanceof Error ? cause.name : "Upstream fetch failed";
             const latencyMs = Date.now() - startedAt;
@@ -419,6 +433,7 @@ export const layer = Router.make(
           );
         }
 
+        observe(proxyFailed ? "proxy" : "upstream", upstreamResponse.status);
         const edgeEvent = classifyEdgeConnectionEvent(
           incomingUrl.pathname,
           request.method,

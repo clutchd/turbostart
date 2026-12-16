@@ -691,6 +691,17 @@ export function DashboardPage({
     }
   }
 
+  useEffect(() => {
+    if (
+      data?.account.isPlatformOperator &&
+      params.has("inspect") &&
+      !approvalId &&
+      !params.has("connect")
+    ) {
+      setActiveTab("devtools");
+    }
+  }, [data?.account.isPlatformOperator, params, approvalId]);
+
   // Deep-link from safe invite emails: /dashboard?connect=<handle>
   useEffect(() => {
     if (!data || approvalId) return;

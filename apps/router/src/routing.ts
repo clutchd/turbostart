@@ -59,7 +59,7 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
 const SESSION_COOKIE_PATTERN = /(?:^|;\s*)t3_session(?:_[a-zA-Z0-9_-]+)?=[^\s;]{16,}/;
 const AUTH_HEADER_PATTERN = /^(?:Bearer|DPoP)\s+\S{16,}$/i;
 const DPOP_JWT_PATTERN = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
-const T3_UPLOAD_PATH = /^\/api\/attachments\/upload\/eyJ[\w-]{32,}\.[\w-]{43}$/;
+export const T3_UPLOAD_PATH = /^\/api\/attachments\/upload\/eyJ[\w-]{32,}\.[\w-]{43}$/;
 const T3_ASSET_PATH = /^\/api\/assets\/eyJ[\w-]{32,}\.[\w-]{43}\/[^/]+$/;
 
 // T3 Desktop strips its synthetic Origin but keeps the requested method on preflights.

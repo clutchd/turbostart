@@ -15,6 +15,7 @@ import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./blueprint.ts
 import { checkConnections, connectionOrigins, ConnectionsRequest } from "./connections.ts";
 import { type DashboardDeps, corsHeadersForRequest } from "./dashboard-api.ts";
 import { getActiveSpritesClient } from "./onboarding.ts";
+import { listOperatorActivity } from "./operator-activity.ts";
 import { hardenSpriteOrigin } from "./origin-hardening.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
@@ -224,6 +225,13 @@ export async function handleOperatorRequest(
     return jsonWithCors(request, deps.baseDomain, { error: "Unexpected origin." }, 403);
   }
 
+  if (pathname === "/api/operator/activity" && method === "GET") {
+    const activity = await listOperatorActivity(deps.db).catch(() => null);
+    return activity
+      ? jsonWithCors(request, deps.baseDomain, activity)
+      : jsonWithCors(request, deps.baseDomain, { error: "Activity is unavailable." }, 503);
+  }
+
   // --- GET /api/operator/overview ---
   if (pathname === "/api/operator/overview" && method === "GET") {
     const [instanceRows, rollouts, liveInventory] = await Promise.all([
@@ -302,8 +310,6 @@ export async function handleOperatorRequest(
       totalInstances: instances.length,
       running: instances.filter((i) => i.status === "running").length,
       sleeping: instances.filter((i) => i.status === "sleeping").length,
-      hardened: instances.filter((i) => i.originHardened).length,
-      unhardened: instances.filter((i) => i.hasKvRoute && !i.originHardened).length,
       routeDrift: instances.filter((i) => !i.hasKvRoute || !i.routeMatchesSprite).length,
       workspaces: workspaceIds.size,
     };
