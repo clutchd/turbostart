@@ -1,9 +1,17 @@
 import type { D1Database } from "@cloudflare/workers-types";
-import { compareServerVersion, T3_RELEASE } from "@turbostart/core";
+import { compareServerVersion, T3_RELEASE, type TenantRouteRecord } from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import { sha256Hex } from "./auth.ts";
-import { PINNED_PROVIDERS, T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./blueprint.ts";
+import {
+  PINNED_PROVIDERS,
+  T3_HEALTH_PATH,
+  T3_SERVICE_NAME,
+  T3_SERVICE_PORT,
+  T3_UPSTREAM_PORT,
+  T3_SERVICE_COMMAND_GO,
+} from "./blueprint.ts";
 import type { ActiveSpritesClient } from "./onboarding.ts";
+import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
 
 const environment = `set -euo pipefail
 export HOME=/home/sprite
@@ -12,10 +20,28 @@ cd "$HOME"
 test "$(id -un)" = sprite
 `;
 
+// On a managed server, the service owns the active runtime. Updating only the
+// shell launcher would leave the old server selected after a restart.
+function serviceUpdate(stageOnly: boolean) {
+  return (
+    environment +
+    `node - <<'T3_RPC'
+${T3_LOCAL_RPC}
+const payload = {targetVersion:"${T3_RELEASE}",stageOnly:${stageOnly}};
+localRpc("server.updateServer", payload, "environment:maintain", "6m", "Turbostart update", 320000)
+  .then(({result}) => {
+    if (result?.targetVersion !== payload.targetVersion || result.method !== "boot-service") throw Error();
+  }).catch(() => { process.exitCode = 1; });
+T3_RPC`
+  );
+}
+
 // The operator selects a name. Neither requests nor database rows supply executable code.
 export const serverUpdate = {
   id: "t3-" + T3_RELEASE,
   kind: "server",
+  prepare: serviceUpdate(true),
+  activate: serviceUpdate(false),
   script:
     environment +
     `t3 update ${T3_RELEASE} --yes
@@ -26,7 +52,50 @@ export const providerUpdate = {
   kind: "providers",
   script: environment + PINNED_PROVIDERS,
 } as const;
-export const releases = [serverUpdate, providerUpdate];
+// Only replace our original proxy. Keep the runner (including shared credentials)
+// and the installed T3 version. Without service state T3 selects the newest runtime.
+export const nativeUpdates = {
+  id: "native-updates-v1",
+  kind: "launcher",
+  script:
+    environment +
+    `
+version=$(t3 --version)
+version=\${version#t3 v}
+[[ "$version" == "0.1.15" || "$version" == "0.1.16" ]]
+test ! -e .t3/runtime/service-state.json
+test -x ".t3/runtime/versions/$version/t3"
+test "$(cat ".t3/runtime/versions/$version/.install-complete")" = "$version"
+for file in .t3/runtime/versions/*/.install-complete; do
+  installed=$(basename "$(dirname "$file")")
+  [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]
+  test "$(printf '%s\\n' "$version" "$installed" | sort -V | tail -1)" = "$version"
+done
+test "$(cat .t3/service.env)" = "T3CODE_HOST=127.0.0.1
+T3CODE_PORT=${T3_UPSTREAM_PORT}"
+cd .turbostart
+tmp=$(mktemp -d ./launcher.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+python3 -I - "$tmp/host-proxy.go" <<'MIGRATE'
+from hashlib import sha256
+from pathlib import Path
+import sys
+old = b'cmd := exec.Command("t3", "serve", "--host", "127.0.0.1", "--port", upstreamPort)'
+new = b'${T3_SERVICE_COMMAND_GO}'
+# Preserve the proxy generation on this server, including origin verification.
+source = Path("host-proxy.go").read_bytes().replace(new, old)
+if sha256(source).hexdigest() not in {
+    "fd8bb92943714817d129206a9cb335bc836297636e2d0e8b2795e3dcc2cde09a",
+    "a36334381bdb89b8f97e6e24c442edb96a7dbdcfab9b81693f7cab984e5b7a31"
+} or source.count(old) != 1:
+    raise SystemExit(1)
+Path(sys.argv[1]).write_bytes(source.replace(old, new))
+MIGRATE
+GOCACHE="$PWD/$tmp/cache" go build -ldflags="-s -w" -o "$tmp/host-proxy" "$tmp/host-proxy.go"
+mv -fT "$tmp/host-proxy.go" host-proxy.go
+mv -fT "$tmp/host-proxy" host-proxy`,
+} as const;
+export const releases = [serverUpdate, providerUpdate, nativeUpdates];
 export type Release = (typeof releases)[number];
 
 const inspect = `import json, os, shutil, sqlite3, subprocess, sys, time, urllib.request
@@ -58,18 +127,21 @@ deadline=time.monotonic()+(45 if expected else 12)
 while True:
     try:
         with urllib.request.urlopen("http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}",timeout=2) as r:
-            version=json.load(r)["serverVersion"]
+            descriptor=json.load(r)
+            version=descriptor["serverVersion"]
+            managed=descriptor.get("capabilities",{}).get("serverSelfUpdate")=="boot-service"
         providers=[provider("codex","codex"),provider("claude","claudeAgent")] if kind=="providers" else []
-        if not expected or (expected==version and all(p=="ready" for p in providers)): break
+        if not expected or (expected==version and (kind!="launcher" or managed) and all(p=="ready" for p in providers)): break
     except (OSError,ValueError,KeyError): pass
     if time.monotonic()>=deadline: raise SystemExit(1)
     time.sleep(1)
 launcher=subprocess.check_output(["t3","--version"],timeout=8,text=True).strip()
-print(json.dumps(dict(version=version,launcher=launcher,busy=busy(),providers=providers)))`;
+print(json.dumps(dict(version=version,launcher=launcher,managed=managed,busy=busy(),providers=providers)))`;
 
 const snapshot = Schema.Struct({
   version: Schema.String,
   launcher: Schema.String,
+  managed: Schema.Boolean,
   busy: Schema.Boolean,
   providers: Schema.Array(Schema.Literals(["ready", "bundled", "custom"])),
 });
@@ -100,11 +172,11 @@ for _ in {1..15}; do
 done
 echo pending`;
 
-async function install(sprites: Host, name: string, release: Release) {
+async function install(sprites: Host, name: string, script: string) {
   const job = "/tmp/turbostart-update-" + crypto.randomUUID();
   const started = await sprites.exec({
     name,
-    cmd: ["bash", "-c", launch, "update", job, release.script],
+    cmd: ["bash", "-c", launch, "update", job, script],
   });
   if (started.exitCode !== 0 || started.stdout.trim() !== "started") return false;
   for (let i = 0; i < 26; i++) {
@@ -124,6 +196,46 @@ type Host = Pick<ActiveSpritesClient, "exec" | "restartService" | "createCheckpo
 export type UpdateResult =
   | { status: "verified"; version: string }
   | { status: "busy" | "failed"; reason: string };
+
+const managedDescriptor = Schema.is(
+  Schema.Struct({
+    serverVersion: Schema.String.check(Schema.isPattern(/^\d{1,6}\.\d{1,6}\.\d{1,6}$/)),
+    capabilities: Schema.Struct({ serverSelfUpdate: Schema.Literal("boot-service") }),
+  }),
+);
+
+// A paired client reads this public descriptor when it reconnects. Reuse that
+// response instead of polling (and waking) every server from the dashboard.
+export async function observeServerVersion(
+  db: D1Database,
+  route: Pick<TenantRouteRecord, "handle" | "spriteName" | "orgSlug">,
+  response: Response,
+) {
+  const length = Number(response.headers.get("content-length"));
+  if (
+    response.status !== 200 ||
+    !(length > 0 && length <= 16384) ||
+    response.headers.has("content-encoding") ||
+    !response.headers.get("content-type")?.startsWith("application/json")
+  )
+    return;
+  const descriptor: unknown = await response.clone().json();
+  if (!managedDescriptor(descriptor)) return;
+  const record = "t3 v" + descriptor.serverVersion;
+  const now = new Date().toISOString();
+  const { handle, spriteName, orgSlug } = route;
+  await db.batch([
+    db
+      .prepare(`UPDATE instances SET t3_version=?,updated_at=?
+      WHERE handle=? AND sprite_name=? AND status IN ('running','sleeping')
+      AND org_id=(SELECT id FROM organizations WHERE slug=?) AND t3_version IS NOT ?`)
+      .bind(record, now, handle, spriteName, orgSlug, record),
+    db
+      .prepare(`UPDATE onboarding_sessions SET t3_version=?,updated_at=?
+      WHERE handle=? AND sprite_name=? AND org_slug=? AND status='ready' AND t3_version IS NOT ?`)
+      .bind(record, now, handle, spriteName, orgSlug, record),
+  ]);
+}
 
 export async function applyUpdate(
   sprites: Host,
@@ -146,14 +258,20 @@ export async function applyUpdate(
     const relative = compareServerVersion(before.version);
     const target = release.kind === "server" ? T3_RELEASE : before.version;
     // A previous attempt may have finished the download just before a user started work.
+    const native = release.kind === "server" && before.managed ? release : undefined;
     const staged =
-      release.kind === "server" && relative === -1 && before.launcher === "t3 v" + target;
+      release.kind === "server" &&
+      !native &&
+      relative === -1 &&
+      before.launcher === "t3 v" + target;
     if (relative === undefined || (before.launcher !== version && !staged))
       return { status: "failed", reason: "Check the installed and running versions." };
     if (release.kind === "providers") {
       if (before.providers.length !== 2 || before.providers.includes("custom"))
         return { status: "failed", reason: "Review custom provider installation." };
       if (!before.providers.includes("bundled")) return { status: "verified", version };
+    } else if (release.kind === "launcher") {
+      if (before.managed) return { status: "verified", version };
     } else if (relative >= 0) return { status: "verified", version };
     if (before.busy) return { status: "busy", reason: "An agent is working." };
     step = "checkpoint";
@@ -168,22 +286,31 @@ export async function applyUpdate(
     if (fresh.busy) return { status: "busy", reason: "An agent started working." };
     if (JSON.stringify(fresh) !== JSON.stringify(before)) throw new Error(step);
     step = "installation";
-    if (!staged) {
-      if (!(await install(sprites, name, release))) throw new Error(step);
-    }
+    if (!staged && !(await install(sprites, name, native?.prepare ?? release.script)))
+      throw new Error(step);
     // A download can outlast the gap between turns. Do not interrupt a newly started one.
     step = "pre-restart check";
     const installedState = await probe();
     if (installedState.busy)
       return { status: "busy", reason: "Work started during installation. Retry when idle." };
-    if (installedState.launcher !== "t3 v" + target) throw new Error(step);
+    if (
+      installedState.version !== before.version ||
+      installedState.managed !== before.managed ||
+      installedState.launcher !== (native ? version : "t3 v" + target)
+    )
+      throw new Error(step);
     step = "restart";
-    await sprites.restartService(name, T3_SERVICE_NAME);
+    if (native) {
+      if (!(await install(sprites, name, native.activate))) throw new Error(step);
+    } else {
+      await sprites.restartService(name, T3_SERVICE_NAME);
+    }
     step = "health check";
     const after = await probe(target);
     if (
       after.version !== target ||
       after.launcher !== "t3 v" + target ||
+      ((release.kind === "launcher" || before.managed) && !after.managed) ||
       (release.kind === "providers" &&
         (after.providers.length !== 2 || after.providers.some((p) => p !== "ready")))
     )

@@ -2,8 +2,17 @@
 
 Turbostart operators can deploy a reviewed fix to existing private Sprites 2 servers. A release of the dashboard alone leaves customer machines unchanged. Workspace owners, teammates and MCP clients cannot start a fleet rollout. The operator CLI uses the Cloudflare account and D1 permissions of the hosting operator. Restrict those credentials to operators who may maintain every tenant.
 
+## Updates inside T3 Code
+
+The host proxy runs the unmodified T3 service launcher under the Sprite supervisor. Paired clients with `environment:maintain` can use [Settings → Environments](https://t3.codes/docs/updating) to update an older server. Switch from **Map** to **List** to see the update arrow beside one server. The desktop client determines which version it offers. The About page describes the app itself. A browser served by the same machine can have a matching version even when a newer release exists.
+
+T3 can download a release in advance. The user chooses when to install it. A direct update uses T3's own checks, handoff and recovery. It bypasses the turbostart release pin, idle check and VM checkpoint. The dashboard and fleet still use the reviewed release, take a checkpoint, stage the download, check again for active work and let T3 activate it. The router refreshes the displayed version from the public environment descriptor on reconnect without polling sleeping servers.
+
+Sprites has no persistent user systemd session. The proxy runs the same `t3 __service-launcher` entry point used by T3's systemd unit. This is internal to T3. Before changing the pin, test an older private image through update, reconnect and a full proxy restart. Check that the environment ID survives, the CLI agrees with the running version and `capabilities.serverSelfUpdate` remains `boot-service`. Build and publish the tested golden checkpoint for new servers separately from rollout to existing machines.
+
 ## Choose the patch
 
+- `native-updates-v1` enables in-app updates on the original 0.1.15 and 0.1.16 hosting images. It replaces the turbostart proxy and briefly restarts T3 at its current version. It skips enabled servers and stops on an unexpected proxy source, service configuration, or newer staged runtime. Existing pairings and provider credentials stay in place.
 - `t3-0.1.16` checks the running server and launcher. Older stable servers install the official pinned T3 release. Newer stable servers remain on their current version. An unrecognized track or an unexpected launcher mismatch requires review.
 - `provider-updates-v1` repairs bundled provider executables on managed Linux x64 servers. It checks the downloaded Codex installer and Claude binary against pinned SHA-256 hashes. The initial versions are Codex 0.178.0 and Claude Code 2.1.348. Working installations keep their versions. Custom or unrecognized installations require review.
 

@@ -2,10 +2,18 @@ import { expect, test } from "bun:test";
 import type { KVNamespace } from "@cloudflare/workers-types";
 import { T3_RELEASE } from "@turbostart/core";
 import { runFleetBatch } from "./fleet.ts";
-import { applyUpdate, providerUpdate, releaseDigest, serverUpdate } from "./server-updates.ts";
+import {
+  applyUpdate,
+  nativeUpdates,
+  observeServerVersion,
+  providerUpdate,
+  releaseDigest,
+  serverUpdate,
+  type Release,
+} from "./server-updates.ts";
 import { testDatabase } from "./test-database.ts";
 
-async function fixture(count = 3) {
+async function fixture(count = 3, release: Release = serverUpdate) {
   const { sqlite, db } = testDatabase();
   const machines = Array.from({ length: count }, (_, index) => "host" + (100 + index));
   sqlite.exec(
@@ -13,7 +21,7 @@ async function fixture(count = 3) {
   );
   sqlite.run(
     "INSERT INTO fleet_rollouts(id,release,digest,pilot,wake,state) VALUES('run',?,?,?,0,'running')",
-    [serverUpdate.id, await releaseDigest(serverUpdate), machines[0]!],
+    [release.id, await releaseDigest(release), machines[0]!],
   );
   for (const handle of machines) {
     sqlite.run(
@@ -27,6 +35,7 @@ async function fixture(count = 3) {
     );
   }
   const versions = new Map<string, string>();
+  const managed = new Set<string>();
   const installs: string[] = [];
   const checked = new Set<string>();
   const busy = new Set<string>();
@@ -48,7 +57,9 @@ async function fixture(count = 3) {
       })),
     createCheckpoint: async () => ({ id: "v9" }),
     restartService: async (name: string) => {
-      if (!offline.has(name)) versions.set(name, T3_RELEASE);
+      if (offline.has(name)) return;
+      if (release.kind === "launcher") managed.add(name);
+      else versions.set(name, T3_RELEASE);
     },
     exec: async ({ name, cmd }: { name: string; cmd: readonly string[] }) => {
       const version = versions.get(name) ?? "0.1.15";
@@ -62,7 +73,12 @@ async function fixture(count = 3) {
         stderr: "",
         stdout: JSON.stringify({
           version,
-          launcher: "t3 v" + (installs.includes(name) ? T3_RELEASE : version),
+          launcher:
+            "t3 v" +
+            (installs.includes(name) && release.kind === "server" && !managed.has(name)
+              ? T3_RELEASE
+              : version),
+          managed: managed.has(name),
           busy: busy.has(name),
           providers: [],
         }),
@@ -74,7 +90,20 @@ async function fixture(count = 3) {
     sqlite.exec("UPDATE fleet_rollouts SET next_batch_at=0");
   };
   const state = () => sqlite.query("SELECT state FROM fleet_rollouts").get();
-  return { sqlite, versions, installs, busy, sleeping, offline, checked, sprites, tick, state };
+  return {
+    sqlite,
+    db,
+    managed,
+    versions,
+    installs,
+    busy,
+    sleeping,
+    offline,
+    checked,
+    sprites,
+    tick,
+    state,
+  };
 }
 
 test("100 targets advance from one pilot to five at a time, with overlapping ticks and no downgrades", async () => {
@@ -154,6 +183,7 @@ test("provider repair refuses custom installations and never touches a working o
             stderr: "",
             stdout: JSON.stringify({
               launcher: "t3 v0.1.15",
+              managed: false,
               version: "0.1.15",
               busy: false,
               providers: [status, "ready"],
@@ -190,6 +220,92 @@ test("a new active turn defers restart and the next attempt uses the staged rele
     await f.tick();
     expect(f.installs.length).toBe(1);
     expect(f.state()).toEqual({ state: "complete" });
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("launcher rollout keeps each server version, skips enabled servers and requires the capability after restart", async () => {
+  const f = await fixture(3, nativeUpdates);
+  try {
+    f.managed.add("ts-host101");
+    f.offline.add("ts-host102");
+    await f.tick();
+    expect(f.managed.has("ts-host100")).toBe(true);
+    expect(f.sqlite.query("SELECT t3_version FROM instances WHERE handle='host100'").get()).toEqual(
+      { t3_version: "t3 v0.1.15" },
+    );
+    await f.tick();
+    expect(f.installs).toEqual(["ts-host100", "ts-host102"]);
+    expect(f.state()).toEqual({ state: "paused" });
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("a hosted update prepares the exact release, rechecks for work and lets T3 do its own restart", async () => {
+  const f = await fixture(1);
+  try {
+    const name = "ts-host100";
+    f.managed.add(name);
+    const commands: string[] = [];
+    const exec = f.sprites.exec;
+    f.sprites.restartService = async () => {
+      throw Error("unexpected outer restart");
+    };
+    f.sprites.exec = async (input) => {
+      const script = input.cmd[5];
+      if (input.cmd[0] === "bash" && script) {
+        commands.push(script);
+        if (commands.length === 1) f.busy.add(name);
+        if (script === serverUpdate.activate) f.versions.set(name, T3_RELEASE);
+      }
+      return exec(input);
+    };
+    await f.tick();
+    expect(commands).toEqual([serverUpdate.prepare]);
+    expect(f.versions.has(name)).toBe(false);
+    f.busy.clear();
+    f.sqlite.exec("UPDATE fleet_targets SET updated_at=0");
+    await f.tick();
+    expect(commands.slice(1)).toEqual([serverUpdate.prepare, serverUpdate.activate]);
+    expect(f.state()).toEqual({ state: "complete" });
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("a reconnect updates only the matching server and ready session from the public version field", async () => {
+  const f = await fixture(2);
+  try {
+    f.sqlite
+      .exec(`INSERT INTO onboarding_sessions(id,access_token,handle,display_name,owner_email,org_slug,status,sprite_name,created_at,updated_at)
+      VALUES('one','unused','host100','test','test@example.invalid','team','ready','ts-host100','now','now')`);
+    const route = { handle: "host100", spriteName: "ts-host100", orgSlug: "team" };
+    const description = (serverVersion: string) => {
+      const body = JSON.stringify({
+        serverVersion,
+        capabilities: { serverSelfUpdate: "boot-service" },
+      });
+      return new Response(body, {
+        headers: { "content-type": "application/json", "content-length": String(body.length) },
+      });
+    };
+    await observeServerVersion(
+      f.db,
+      { ...route, spriteName: "ts-host101" },
+      description(T3_RELEASE),
+    );
+    await observeServerVersion(f.db, route, description("invalid"));
+    expect(f.sqlite.query("SELECT COUNT(t3_version) AS n FROM instances").get()).toEqual({ n: 0 });
+    const response = description(T3_RELEASE);
+    await observeServerVersion(f.db, route, response);
+    expect(response.bodyUsed).toBe(false);
+    for (const table of ["instances", "onboarding_sessions"]) {
+      expect(
+        f.sqlite.query("SELECT t3_version FROM " + table + " WHERE t3_version IS NOT NULL").all(),
+      ).toEqual([{ t3_version: "t3 v" + T3_RELEASE }]);
+    }
   } finally {
     f.sqlite.close();
   }
