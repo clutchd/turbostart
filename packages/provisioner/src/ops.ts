@@ -282,6 +282,35 @@ export async function warmPoolSprites(input: {
   return Promise.all(Array.from({ length: input.count }, () => warmOne()));
 }
 
+export async function hardenOriginHandle(input: {
+  readonly handle: string;
+  readonly stage: string;
+}) {
+  const { apiBaseUrl } = resolveCfEnv(input.stage);
+  const adminToken = process.env.ROUTER_ADMIN_TOKEN?.trim();
+  if (!adminToken) {
+    throw new Error("ROUTER_ADMIN_TOKEN must be set in .env");
+  }
+  const handle = input.handle.trim().toLowerCase();
+  const res = await fetch(
+    `${apiBaseUrl}/api/instances/${encodeURIComponent(handle)}/harden-origin`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/json",
+      },
+    },
+  );
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new Error(
+      `harden-origin(${handle}) failed (${res.status}): ${String(body.error ?? body.detail ?? res.statusText)}`,
+    );
+  }
+  return { stage: input.stage, ...body };
+}
+
 export async function requestLoginEmail(input: { readonly email: string; readonly stage: string }) {
   const { apiBaseUrl } = resolveCfEnv(input.stage);
   const response = await fetch(apiBaseUrl + "/api/auth/request-code", {

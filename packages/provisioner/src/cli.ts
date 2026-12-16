@@ -6,6 +6,7 @@ import QRCode from "qrcode";
 import {
   deprovisionHandle,
   getPoolStatus,
+  hardenOriginHandle,
   launchDrizzleStudio,
   requestLoginEmail,
   signupFunnel,
@@ -39,6 +40,7 @@ Usage:
   bun run turbostart rollback   --handle <slug> --checkpoint <id>
   bun run turbostart teardown    --handle <slug>
   bun run turbostart deprovision --handle <slug> [--stage prod]
+  bun run turbostart harden-origin --handle <slug> [--stage prod]
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
   bun run turbostart funnel      [--stage prod]
   bun run turbostart usage       (read-only Fly and D1 audit across production and Canary)
@@ -169,6 +171,16 @@ async function main() {
       process.exit(1);
     }
     const report = await deprovisionHandle({ handle: values.handle, stage: values.stage });
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  if (command === "harden-origin") {
+    if (!values.handle) {
+      console.error("harden-origin requires --handle <slug>");
+      process.exit(1);
+    }
+    const report = await hardenOriginHandle({ handle: values.handle, stage: values.stage });
     console.log(JSON.stringify(report, null, 2));
     return;
   }
