@@ -25,6 +25,7 @@ import {
   countSignupEvent,
   ensureAccountForEmail,
   isEmailTransportConfigured,
+  isPlatformOperator,
   normalizeEmail,
   resolveAppHost,
   randomHex,
@@ -50,6 +51,7 @@ import {
   getActiveSpritesClient,
   runFullProvisioning,
 } from "./onboarding.ts";
+import { handleOperatorRequest } from "./operator-api.ts";
 import { privateServerClient } from "./private-server.ts";
 import { serverUpdate, updateInstance } from "./server-updates.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
@@ -82,6 +84,7 @@ export interface DashboardDeps extends OnboardingDeps {
   readonly stripePrices?: StripePrices;
   readonly stripePortalConfigId?: string;
   readonly testEmails?: readonly string[];
+  readonly operatorEmails?: readonly string[];
   readonly stripeWebhookSecret?: string;
   readonly stage: string;
   readonly scheduleBackground?: (task: Promise<unknown>) => void;
@@ -452,6 +455,10 @@ export async function handleDashboardRequest(
   const { pathname } = url;
   const appHost = resolveAppHost(deps.baseDomain, deps.stage);
 
+  if (pathname.startsWith("/api/operator/")) {
+    return handleOperatorRequest(request, deps);
+  }
+
   const forbidden = (error = "This action requires additional permissions.") =>
     jsonWithCors(request, deps.baseDomain, { error }, 403);
   const agentCredential = /^Bearer\s+ts_agent_/i.test(request.headers.get("authorization") ?? "");
@@ -468,7 +475,9 @@ export async function handleDashboardRequest(
     return jsonWithCors(request, deps.baseDomain, {
       workosConfigured: !!deps.workos,
       workosSession: !!account?.workosSessionId,
-      account: account ? browserAccount(account) : null,
+      account: account
+        ? browserAccount(account, isPlatformOperator(account, deps.operatorEmails))
+        : null,
       emailDeliveryConfigured: !!deps.workos && isEmailTransportConfigured(getEmailTransport(deps)),
     });
   }
@@ -768,7 +777,10 @@ export async function handleDashboardRequest(
     );
 
     return jsonWithCors(request, deps.baseDomain, {
-      account: { ...browserAccount(account), workspaceScoped: !!account.workosOrgId },
+      account: {
+        ...browserAccount(account, isPlatformOperator(account, deps.operatorEmails)),
+        workspaceScoped: !!account.workosOrgId,
+      },
       checkoutEnabled: checkoutEnabled(deps),
       emailDeliveryConfigured: isEmailTransportConfigured(getEmailTransport(deps)),
       spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",

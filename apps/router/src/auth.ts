@@ -50,20 +50,34 @@ export function normalizeEmail(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
-export function browserAccount({
-  id,
-  email,
-  canUseReservedHandles,
-  reservedHandlesRequireSignIn,
-}: Pick<
-  AuthenticatedAccount,
-  "id" | "email" | "canUseReservedHandles" | "reservedHandlesRequireSignIn"
->) {
+export function isPlatformOperator(
+  account: AuthenticatedAccount | null | undefined,
+  operatorEmails?: readonly string[],
+): boolean {
+  if (!account || account.agent || !account.workosSessionId) return false;
+  if (!operatorEmails || operatorEmails.length === 0) return false;
+  const email = normalizeEmail(account.email);
+  return operatorEmails.some((allowed) => normalizeEmail(allowed) === email);
+}
+
+export function browserAccount(
+  {
+    id,
+    email,
+    canUseReservedHandles,
+    reservedHandlesRequireSignIn,
+  }: Pick<
+    AuthenticatedAccount,
+    "id" | "email" | "canUseReservedHandles" | "reservedHandlesRequireSignIn"
+  >,
+  platformOperator = false,
+) {
   return {
     id,
     email,
     canUseReservedHandles: canUseReservedHandles || undefined,
     reservedHandlesRequireSignIn: reservedHandlesRequireSignIn || undefined,
+    isPlatformOperator: platformOperator || undefined,
   };
 }
 

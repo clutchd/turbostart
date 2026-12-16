@@ -6,4 +6,5 @@ export * from "./access.ts";
 export * from "./assistant.ts";
 export * from "./companions.ts";
 export * from "./connections.ts";
+export * from "./operator.ts";
 export * from "./releases.ts";
