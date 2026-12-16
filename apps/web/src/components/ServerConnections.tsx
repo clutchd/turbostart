@@ -1,4 +1,4 @@
-import type { ConnectionTarget, ServerConnections } from "@turbostart/core";
+import type { ConnectionOrigin, ConnectionTarget, ServerConnections } from "@turbostart/core";
 import {
   AppWindow,
   Bot,
@@ -53,12 +53,38 @@ function activityTime(value: string) {
 }
 
 function sourceLabel(label?: string) {
-  switch (label?.toLowerCase()) {
+  switch (label?.replace(/ · [a-f0-9]{16}$/, "").toLowerCase()) {
     case "turbostart dashboard":
       return "Turbostart dashboard";
     case "turbostart onboarding":
       return "Turbostart setup";
   }
+}
+
+function originText(origin: ConnectionOrigin) {
+  const role = { owner: "Owner", admin: "Admin", member: "Member" }[origin.role];
+  if (origin.self) return "You · " + role;
+  return origin.email ? origin.email + " · " + role : "Workspace " + origin.role;
+}
+
+function ConnectionByline({ origin, entry }: { origin?: ConnectionOrigin; entry: Entry }) {
+  if ("approvedAt" in entry) return null;
+  return (
+    <span className="mt-1.5 block min-w-0 text-xs text-[var(--ink-muted)] @3xl:mt-0 @3xl:w-[30%]">
+      {origin ? (
+        <>
+          {origin.source === "confirmed" ? "Device user (confirmed)" : "Link created by"}{" "}
+          <span className="mt-0.5 block font-medium [overflow-wrap:anywhere] text-[var(--ink-secondary)] @3xl:mt-1">
+            {originText(origin)}
+          </span>
+        </>
+      ) : sourceLabel(entry.label) === "Turbostart setup" ? (
+        "Setup link · Creator unknown"
+      ) : (
+        "Origin not recorded"
+      )}
+    </span>
+  );
 }
 
 function clientIdentity(client: Session | Device) {
@@ -114,8 +140,20 @@ function details(entry: Entry) {
   } as const;
 }
 
-function AccessDetails({ entry }: { entry: Entry }) {
+function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOrigin }) {
   const fields: [string, string][] = [];
+  if (origin) {
+    fields.push([
+      origin.source === "confirmed" ? "Device user" : "Link creator",
+      origin.email ?? originText(origin),
+    ]);
+    fields.push([
+      "Source",
+      origin.source === "confirmed"
+        ? "Identified by the workspace owner."
+        : "The person who created the link may have shared it with someone else.",
+    ]);
+  }
   if ("method" in entry) {
     const method =
       entry.method === "browser-session-cookie"
@@ -319,6 +357,7 @@ export function ServerConnectionsPanel({
                       const { kind, name, Icon, status, activity, warning } = details(entry);
                       const target = { kind, id: entry.id };
                       const shortId = entry.id.slice(0, 8);
+                      const origin = snapshot.origins?.[entry.id];
                       const confirming = confirm?.id === entry.id && confirm.kind === kind;
                       const active = "connected" in entry && entry.connected;
                       const access = "permissions" in entry &&
@@ -337,29 +376,32 @@ export function ServerConnectionsPanel({
                               >
                                 <Icon className="size-[18px]" strokeWidth={1.8} />
                               </span>
-                              <span className="min-w-0 flex-1">
-                                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                                  <span className="text-[13px] font-medium [overflow-wrap:anywhere]">
-                                    {name}
+                              <span className="min-w-0 flex-1 @3xl:contents">
+                                <span className="block min-w-0 flex-1">
+                                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                    <span className="text-[13px] font-medium [overflow-wrap:anywhere]">
+                                      {name}
+                                    </span>
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 rounded-full px-2 text-[11px] font-medium leading-5 ${active ? "bg-[var(--signal-bg)] text-[var(--signal-fg)]" : "bg-[var(--surface-recessed)] text-[var(--ink-secondary)]"}`}
+                                    >
+                                      {active && (
+                                        <span className="size-1.5 rounded-full bg-[var(--signal)]" />
+                                      )}
+                                      {status}
+                                    </span>
                                   </span>
-                                  <span
-                                    className={`inline-flex items-center gap-1.5 rounded-full px-2 text-[11px] font-medium leading-5 ${active ? "bg-[var(--signal-bg)] text-[var(--signal-fg)]" : "bg-[var(--surface-recessed)] text-[var(--ink-secondary)]"}`}
-                                  >
-                                    {active && (
-                                      <span className="size-1.5 rounded-full bg-[var(--signal)]" />
-                                    )}
-                                    {status}
+                                  <span className="mt-1 flex flex-wrap items-center gap-x-2 text-xs tabular-nums text-[var(--ink-muted)]">
+                                    {activity}
+                                    <span className="font-mono text-[11px]">ID {shortId}</span>
                                   </span>
                                 </span>
-                                <span className="mt-1 flex flex-wrap items-center gap-x-2 text-xs tabular-nums text-[var(--ink-muted)]">
-                                  {activity}
-                                  <span className="font-mono text-[11px]">ID {shortId}</span>
-                                </span>
+                                <ConnectionByline entry={entry} origin={origin} />
                               </span>
-                              {access && <span className="hidden @xl:inline-flex">{access}</span>}
+                              <span className="hidden @xl:inline-flex @3xl:w-36">{access}</span>
                               <ChevronDown className="size-4 text-[var(--ink-muted)] transition-transform group-open:rotate-180 group-hover:text-[var(--ink-primary)] motion-reduce:transition-none" />
                             </summary>
-                            <AccessDetails entry={entry} />
+                            <AccessDetails entry={entry} origin={origin} />
                           </details>
                           {!confirming && (
                             <div className="mt-2 flex w-full items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-1 @xl:mt-1 @xl:w-auto @xl:border-t-0 @xl:border-l @xl:pt-0 @xl:pl-2 @max-xl:-mb-1.5">
@@ -380,6 +422,14 @@ export function ServerConnectionsPanel({
                               <p className="font-semibold [overflow-wrap:anywhere]">
                                 Revoke {name} ({shortId}) on {server.handle}?
                               </p>
+                              {origin && (
+                                <p className="mt-1 [overflow-wrap:anywhere]">
+                                  {origin.source === "confirmed"
+                                    ? "Device user"
+                                    : "Link created by"}{" "}
+                                  {originText(origin)}
+                                </p>
+                              )}
                               <p className="mt-1">{warning}</p>
                               <label className="mt-3 flex cursor-pointer items-start gap-2">
                                 <input

@@ -27,6 +27,7 @@ import {
   normalizeEmail,
   resolveAppHost,
   randomHex,
+  sha256Hex,
   revokeAccountSession,
   sendTeamMemberInviteEmail,
   sendServerReadyEmail,
@@ -40,7 +41,7 @@ import {
   startCheckout,
   type StripePrices,
 } from "./checkout.ts";
-import { checkConnections, ConnectionsRequest } from "./connections.ts";
+import { checkConnections, connectionOrigins, ConnectionsRequest } from "./connections.ts";
 import { workspaceCredentials, syncPrivateServer } from "./credentials.ts";
 import {
   type OnboardingDeps,
@@ -1639,7 +1640,14 @@ export async function handleDashboardRequest(
         const sprites = await privateServerClient(deps, access.team.slug, instance);
         if (!sprites)
           return forbidden("Couldn’t verify this server’s workspace. Reload and try again.");
-        const connections = await checkConnections(sprites, instance.sprite_name, input.data);
+        const snapshot = await checkConnections(sprites, instance.sprite_name, input.data);
+        const connections = snapshot && {
+          ...snapshot,
+          origins: await connectionOrigins(deps.db, instance, snapshot, {
+            id: account.id,
+            canSeeAll: access.canSeeAll,
+          }),
+        };
         if (connections && input.data.revoke?.expireSetup) {
           const rotated = await deps.db
             .prepare(`UPDATE onboarding_sessions
@@ -1682,28 +1690,45 @@ export async function handleDashboardRequest(
 
     try {
       if (parsed.data.action === "pair") {
-        const sprites = getSprites();
+        if (request.headers.get("origin") !== "https://" + appHost) return forbidden();
+        const sprites = await privateServerClient(deps, access.team.slug, instance);
+        if (!sprites)
+          return forbidden("Couldn’t verify this server’s workspace. Reload and try again.");
+        const label = "Turbostart dashboard · " + randomHex(8);
         const execRes = await sprites.exec({
           name: instance.sprite_name,
           cmd: [
             "bash",
             "-c",
-            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(instance.public_url)} --ttl 30m --label ${shellQuote("turbostart dashboard")} --json`,
+            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(instance.public_url)} --ttl 30m --label ${shellQuote(label)} --json`,
           ],
         });
         if (execRes.exitCode !== 0) {
-          throw new Error(
-            `Pairing create failed (${execRes.exitCode}): ${(execRes.stderr || execRes.stdout).slice(0, 200)}`,
-          );
+          throw new Error("T3 Code couldn’t create the pairing link.");
         }
         const data = JSON.parse(execRes.stdout.trim()) as {
+          readonly id?: string;
           readonly credential?: string;
           readonly pairUrl?: string;
           readonly expiresAt?: string;
         };
-        if (!data.credential || !data.expiresAt) {
+        if (!data.id || !data.credential || !data.expiresAt) {
           throw new Error("Unexpected pairing output from T3 Code.");
         }
+        await deps.db
+          .prepare(
+            `INSERT INTO connection_origins (instance_id,org_id,fingerprint,source,account_id,role,recorded_by)
+           VALUES (?,?,?,'link',?,?,?)`,
+          )
+          .bind(
+            instance.id,
+            instance.org_id,
+            await sha256Hex(data.id),
+            account.id,
+            access.role,
+            account.id,
+          )
+          .run();
         const pairUrl = data.pairUrl ?? buildDirectPairUrl(instance.public_url, data.credential);
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,

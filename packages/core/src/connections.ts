@@ -1,4 +1,5 @@
 import * as S from "effect/Schema";
+import type { TeamRole } from "./access.ts";
 
 const fingerprint = S.String.check(S.isPattern(/^[0-9a-f]{64}$/));
 const timestamp = S.String.check(S.makeFilter((v) => Number.isFinite(Date.parse(v))));
@@ -31,6 +32,7 @@ export const ConnectionSnapshot = S.Struct({
     S.Struct({
       ...grant,
       ...client,
+      pairingFingerprint: S.optionalKey(fingerprint),
       method: S.String.check(S.isPattern(/^[a-z-]{1,40}$/)),
       connected: S.NullOr(S.Boolean),
       lastConnectedAt: S.NullOr(timestamp),
@@ -39,7 +41,15 @@ export const ConnectionSnapshot = S.Struct({
   pairings: S.Array(S.Struct({ ...grant, label, approvalPending: S.Boolean })),
   devices: S.Array(S.Struct({ ...client, id: fingerprint, approvedAt: timestamp })),
 });
+// Only the control plane can attribute a session. Never accept identities from the VM.
+export interface ConnectionOrigin {
+  readonly source: "link" | "confirmed";
+  readonly role: TeamRole;
+  readonly email?: string;
+  readonly self: boolean;
+}
 export type ServerConnections = typeof ConnectionSnapshot.Type & {
   readonly checkedAt: string;
   readonly setupLinksExpired?: boolean;
+  readonly origins?: Readonly<Record<string, ConnectionOrigin>>;
 };

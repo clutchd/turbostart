@@ -64,6 +64,8 @@ The `signIns` section counts starts and completed sign-ins by method across logi
 
 Open **Dashboard → Team & settings** to assign servers, grant roles or change member permissions. Existing workspaces keep their previous sharing and deletion defaults. On new workspaces members start with access to their own servers. Owners can override server creation per member.
 
+Under **Servers → Connections**, the assigned user, workspace owner and admins can review sessions and unused links. **Link created by** identifies the signed-in account that requested a dashboard link. Someone else can use a shared link. **Device user (confirmed)** means the workspace owner identified that specific session. Setup links, direct T3 pairings and older sessions may have no recorded creator. Members with a private roster see their own email and other people's roles.
+
 **Workspace → Shared API keys** distributes environment variables such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or a custom `*_API_KEY` to existing and future private T3 Code servers. This is optional. Providers with their own login flows can ignore these variables. Saving or removing a key can wake machines and restart T3 Code. Retry any pending servers in the same panel.
 
 Workspace keys use AES-GCM in D1 with a separate random Worker secret per stage. Preserve the Alchemy state and its `WorkspaceEncryptionKey`. Servers receive the values in a mode-0600 file outside the project. Anyone who can run commands there can use or copy them. Set provider spending limits and revoke replaced keys at the provider, since active sessions or disk snapshots can retain copies. Review paired devices in T3 Code when someone leaves.
