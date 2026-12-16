@@ -99,17 +99,14 @@ export async function authorizeSetup(
   resolve: () => Promise<AuthenticatedAccount | null>,
   session: { org_slug: string; owner_email: string; handle: string },
 ) {
-  const db = deps.db;
-  const team = await db
-    .prepare(
-      "SELECT id,login_policy,EXISTS(SELECT 1 FROM workspace_credentials c WHERE c.org_id=organizations.id) AS managed FROM organizations WHERE slug=?",
-    )
-    .bind(session.org_slug)
-    .first<{ id: string; managed: number; login_policy: string }>();
-  if (!team || (!team.managed && team.login_policy === "optional")) return true;
   const account = await resolve();
   if (!account || account.agent) return false;
-  const current = (await teamsFor(db, account)).find((t) => t.id === team.id);
+  const team = await deps.db
+    .prepare("SELECT id FROM organizations WHERE slug = ?")
+    .bind(session.org_slug)
+    .first<{ id: string }>();
+  if (!team) return normalizeEmail(session.owner_email) === account.email;
+  const current = (await teamsFor(deps.db, account)).find((t) => t.id === team.id);
   if (!current) return false;
   const access = accessFor(current, account);
   return (
