@@ -1868,12 +1868,14 @@ describe("control API auth & routes", () => {
       const url = new URL(String(input));
       if (url.pathname.endsWith("/fs/write")) {
         const path = url.searchParams.get("path") ?? "";
-        events.push(`write:${path}`);
-        if (path.endsWith("/origin-secret")) {
+        if (path.startsWith("/home/sprite/.turbostart/origin-secret.")) {
+          events.push("stage-origin-secret");
           const kvNow = JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string };
           expect(kvNow.originSecret).toMatch(/^[0-9a-f]{64}$/);
           writtenSecret = (await new Response(init?.body).text()).trim();
           expect(writtenSecret).toBe(kvNow.originSecret ?? "");
+        } else {
+          events.push(`write:${path}`);
         }
         return new Response("");
       }
@@ -1887,6 +1889,10 @@ describe("control API auth & routes", () => {
           events.push("build-proxy");
           const kvNow = JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string };
           expect(kvNow.originSecret).toBeUndefined();
+          return Response.json({ type: "exec", exit_status: 0 });
+        }
+        if (cmd.includes("chmod 600") && cmd.includes("origin-secret")) {
+          events.push("install-origin-secret");
           return Response.json({ type: "exec", exit_status: 0 });
         }
         events.push("health");
@@ -1928,7 +1934,8 @@ describe("control API auth & routes", () => {
         "check-runner",
         "write:/home/sprite/.turbostart/host-proxy.go",
         "build-proxy",
-        "write:/home/sprite/.turbostart/origin-secret",
+        "stage-origin-secret",
+        "install-origin-secret",
         "put-service",
         "restart",
         "health",

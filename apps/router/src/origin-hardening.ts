@@ -39,6 +39,36 @@ export type HardenOriginResult =
       readonly detail?: string;
     };
 
+export async function writeOriginSecretFile(
+  sprites: Pick<Sprites2Client, "writeFile" | "exec">,
+  spriteName: string,
+  originSecret: string,
+): Promise<void> {
+  const tempPath = `${REMOTE_ORIGIN_SECRET_PATH}.${crypto.randomUUID()}`;
+  // Fly Sprites 2 `/fs/write` creates files owned by root:root, which the `sprite` user
+  // running host-proxy cannot read if mode 0600. Stage inside 0750 /home/sprite/.turbostart
+  // then copy + chmod 0600 + atomic swap as `sprite` so host-proxy owns and reads it cleanly.
+  await sprites.writeFile({
+    name: spriteName,
+    path: tempPath,
+    content: `${originSecret}\n`,
+    mode: "0644",
+  });
+  const install = await sprites.exec({
+    name: spriteName,
+    cmd: [
+      "bash",
+      "-c",
+      `set -euo pipefail; umask 077; tmp='${tempPath}'; dest='${REMOTE_ORIGIN_SECRET_PATH}'; trap 'rm -f -- "$tmp" "$dest.new"' EXIT; cat "$tmp" > "$dest.new"; chmod 600 "$dest.new"; mv -fT "$dest.new" "$dest"; rm -f -- "$tmp"`,
+    ],
+  });
+  if (install.exitCode !== 0) {
+    throw new Error(
+      `Failed to install origin-secret on ${spriteName}: ${(install.stderr || install.stdout).slice(-200)}`,
+    );
+  }
+}
+
 export async function hardenSpriteOrigin(
   deps: HardenOriginDeps,
   handle: string,
@@ -118,13 +148,8 @@ export async function hardenSpriteOrigin(
   };
   await deps.kv.put(routeKeyForHandle(handle), JSON.stringify(updatedRoute));
 
-  // 3. Write the secret to disk, ensure the service runs host-proxy, restart, and verify local health.
-  await sprites.writeFile({
-    name: spriteName,
-    path: REMOTE_ORIGIN_SECRET_PATH,
-    content: `${originSecret}\n`,
-    mode: "0600",
-  });
+  // 3. Write the secret to disk owned by `sprite` (0600), ensure the service runs host-proxy, restart, and verify local health.
+  await writeOriginSecretFile(sprites, spriteName, originSecret);
   const appHost = resolveAppHost(deps.baseDomain, deps.stage);
   const canary = appHost !== deps.baseDomain;
   await sprites.putService({

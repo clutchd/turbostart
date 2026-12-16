@@ -42,6 +42,7 @@ import {
   shellQuote,
 } from "./blueprint.ts";
 import { syncPrivateServer } from "./credentials.ts";
+import { writeOriginSecretFile } from "./origin-hardening.ts";
 import { privateServerClient } from "./private-server.ts";
 import { serverUpdate, updateInstance } from "./server-updates.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
@@ -709,12 +710,7 @@ export async function runFullProvisioning(
           ownerEmail: initial.owner_email,
           publicUrl,
         }),
-        sprites.writeFile({
-          name: forked.name,
-          path: REMOTE_ORIGIN_SECRET_PATH,
-          content: `${originSecret}\n`,
-          mode: "0600",
-        }),
+        writeOriginSecretFile(sprites, forked.name, originSecret),
       ]);
 
       const readySession = await persistReadyInstance(deps, initial, {
@@ -779,12 +775,7 @@ export async function runFullProvisioning(
             ownerEmail: initial.owner_email,
             publicUrl,
           }),
-          sprites.writeFile({
-            name: warm.sprite_name,
-            path: REMOTE_ORIGIN_SECRET_PATH,
-            content: `${originSecret}\n`,
-            mode: "0600",
-          }),
+          writeOriginSecretFile(sprites, warm.sprite_name, originSecret),
         ]);
 
         const readySession = await persistReadyInstance(deps, initial, {
@@ -929,12 +920,7 @@ export async function runFullProvisioning(
     }
 
     const originSecret = randomHex(32);
-    await sprites.writeFile({
-      name: sprite.name,
-      path: REMOTE_ORIGIN_SECRET_PATH,
-      content: `${originSecret}\n`,
-      mode: "0600",
-    });
+    await writeOriginSecretFile(sprites, sprite.name, originSecret);
 
     const [checkpoint, pairing] = await Promise.all([
       sprites.createCheckpoint(sprite.name, `baseline (${t3Version})`),
