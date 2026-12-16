@@ -298,9 +298,25 @@ test("a reconnect updates only the matching server and ready session from the pu
     );
     await observeServerVersion(f.db, route, description("invalid"));
     expect(f.sqlite.query("SELECT COUNT(t3_version) AS n FROM instances").get()).toEqual({ n: 0 });
-    const response = description(T3_RELEASE);
+    const payload = await description(T3_RELEASE).text();
+    const stream = (body: string) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            for (const part of [body.slice(0, 10), body.slice(10)]) {
+              controller.enqueue(new TextEncoder().encode(part));
+            }
+            controller.close();
+          },
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    await observeServerVersion(f.db, route, stream(payload.padEnd(16385)));
+    expect(f.sqlite.query("SELECT COUNT(t3_version) AS n FROM instances").get()).toEqual({ n: 0 });
+    const response = stream(payload);
+    expect(response.headers.has("content-length")).toBe(false);
     await observeServerVersion(f.db, route, response);
-    expect(response.bodyUsed).toBe(false);
+    expect(await response.text()).toBe(payload);
     for (const table of ["instances", "onboarding_sessions"]) {
       expect(
         f.sqlite.query("SELECT t3_version FROM " + table + " WHERE t3_version IS NOT NULL").all(),

@@ -211,15 +211,28 @@ export async function observeServerVersion(
   route: Pick<TenantRouteRecord, "handle" | "spriteName" | "orgSlug">,
   response: Response,
 ) {
-  const length = Number(response.headers.get("content-length"));
   if (
     response.status !== 200 ||
-    !(length > 0 && length <= 16384) ||
-    response.headers.has("content-encoding") ||
     !response.headers.get("content-type")?.startsWith("application/json")
   )
     return;
-  const descriptor: unknown = await response.clone().json();
+  // The edge can stream or decompress this response without Content-Length.
+  // Bound the bytes we actually read and leave the client's stream untouched.
+  const reader = response.clone().body?.getReader();
+  if (!reader) return;
+  const buffer = new Uint8Array(16 * 1024);
+  let size = 0;
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    if (chunk.value.byteLength > buffer.length - size) {
+      void reader.cancel().catch(() => undefined);
+      return;
+    }
+    buffer.set(chunk.value, size);
+    size += chunk.value.byteLength;
+  }
+  const descriptor: unknown = JSON.parse(new TextDecoder().decode(buffer.subarray(0, size)));
   if (!managedDescriptor(descriptor)) return;
   const record = "t3 v" + descriptor.serverVersion;
   const now = new Date().toISOString();
