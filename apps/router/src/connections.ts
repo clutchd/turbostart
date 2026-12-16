@@ -6,8 +6,8 @@ import {
   type ConnectionOrigin,
 } from "@turbostart/core";
 import * as Schema from "effect/Schema";
-import { T3_SERVICE_PORT } from "./blueprint.ts";
 import type { ActiveSpritesClient } from "./onboarding.ts";
+import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
 
 export const ConnectionsRequest = Schema.Struct({
   serverId: Schema.String,
@@ -18,54 +18,18 @@ export const ConnectionsRequest = Schema.Struct({
 // Run on the Sprite. The CLI alone cannot see open sockets in the server process.
 // Only metadata and opaque handles leave the machine, including on error.
 const inspector = String.raw`
-const { execFileSync } = require("node:child_process");
+${T3_LOCAL_RPC}
 const { createHash } = require("node:crypto");
 const { isIP } = require("node:net");
-const auth = (...args) => execFileSync("t3", ["auth", ...args], {
-  encoding: "utf8", timeout: 6000, stdio: ["ignore","pipe","pipe"]
-});
 const list = kind => JSON.parse(auth(kind, "list", "--json"));
 const hash = id => createHash("sha256").update(id).digest("hex");
-const host = "127.0.0.1:${T3_SERVICE_PORT}";
 
 async function liveAccess() {
-  if (typeof WebSocket === "undefined") throw Error();
-  const reader = JSON.parse(auth("session", "issue", "--scope", "access:read",
-    "--ttl", "30s", "--label", "Turbostart access check", "--json"));
-  let ws, timer;
-  try {
-    const res = await fetch("http://" + host + "/api/auth/websocket-ticket/rpc", {
-      method: "POST", headers: {authorization: "Bearer " + reader.token},
-      signal: AbortSignal.timeout(3500), redirect: "error"
-    });
-    if (!res.ok) throw Error();
-    const {ticket} = await res.json();
-    const payload = await new Promise((resolve, reject) => {
-      timer = setTimeout(reject, 3500);
-      ws = new WebSocket("ws://" + host + "/ws?orchestrationProtocol=2&wsTicket=" + encodeURIComponent(ticket));
-      ws.onerror = ws.onclose = reject;
-      ws.onopen = () => ws.send(JSON.stringify({
-        _tag:"Request",id:"1",tag:"subscribeAuthAccess",payload:{},headers:[]
-      }));
-      ws.onmessage = event => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.requestId !== "1") return;
-          const first = data.values?.[0];
-          if (first?.type !== "snapshot") return reject();
-          resolve(first.payload);
-        } catch { reject(); }
-      };
-    });
-    return {
-      live: true, sessions: payload.clientSessions.filter(s => s.sessionId !== reader.sessionId),
-      links: payload.pairingLinks, devices: payload.connectDevices
-    };
-  } finally {
-    clearTimeout(timer);
-    ws?.close();
-    auth("session", "revoke", reader.sessionId);
-  }
+  const {result, sessionId} = await localRpc("subscribeAuthAccess", {}, "access:read", "30s", "Turbostart access check", 3500);
+  return {
+    live: true, sessions: result.clientSessions.filter(s => s.sessionId !== sessionId),
+    links: result.pairingLinks, devices: result.connectDevices
+  };
 }
 
 function revoke(kind, target) {

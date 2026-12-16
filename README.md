@@ -52,7 +52,11 @@ Once the server is ready, choose **Copy pairing link** and then **Open T3 Code**
 
 To pair another device, open **Add environment** on that device and scan the QR code. Choose **New link** if you need another pairing link. Keep the setup URL and pairing link private.
 
-The golden image runs T3 Code 0.1.16 and includes the official Codex and Claude Code CLIs. Open **Settings → Providers** in T3 Code and choose **Update** when a new provider version is available. Use **Dashboard → Servers → Update to 0.1.16** when a server is behind. **⋯ → Update T3 Code** checks the running version. An update saves a checkpoint and briefly restarts the server.
+The golden image runs T3 Code 0.1.16 and includes the official Codex and Claude Code CLIs. Open **Settings → Providers** in T3 Code to update those tools.
+
+To update a hosted server from a newer T3 Code desktop app, open **Settings → Environments**. If you see a map, switch to **List**. Select the **Update** arrow beside the server. Finish active work first. T3 restarts the server and reconnects. This requires a pairing with maintenance permission and the [T3 background service](docs/fleet.md#updates-inside-t3-code).
+
+A browser opened directly on the server usually runs the same version, so it may show no update. **Dashboard → Servers → ⋯ → Update T3 Code** checks the running version against the release tested by turbostart. When an update is needed, the dashboard checks for active work and saves a VM checkpoint before installing.
 
 For live billing use an account-scoped restricted key with Write access for Products, Prices, Checkout Sessions, Subscriptions, Customer Portal and Webhook Endpoints. Alchemy creates personal and business products and recurring prices for each size, a billing portal configuration and a signed webhook at `/api/webhooks/stripe`. It passes the signing secret directly to the worker. Allow Stripe to reach that path on the API host if Canary is behind Cloudflare Access. The redirect and webhook both verify the Stripe order before starting a server, so closing the checkout tab cannot interrupt fulfillment.
 

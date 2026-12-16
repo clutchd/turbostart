@@ -39,14 +39,16 @@ deadline = time.monotonic() + 30
 while time.monotonic() < deadline:
     try:
         with urllib.request.urlopen("http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}", timeout=2) as response:
-            version = json.load(response).get("serverVersion")
-        if version == "${GOLDEN_T3_VERSION}" and ready("codex") and ready("claudeAgent"):
+            descriptor = json.load(response)
+            version = descriptor.get("serverVersion")
+            managed = descriptor.get("capabilities", {}).get("serverSelfUpdate") == "boot-service"
+        if version == "${GOLDEN_T3_VERSION}" and managed and ready("codex") and ready("claudeAgent"):
             break
     except (OSError, ValueError):
         pass
     time.sleep(0.5)
 else:
-    raise SystemExit("Timed out waiting for T3 Code and updatable Codex and Claude installs")
+    raise SystemExit("Timed out waiting for updatable T3 Code, Codex and Claude installs")
 `;
 
 /**
@@ -206,11 +208,16 @@ You are working inside a private, managed cloud workspace running official T3 Co
 - Never print or exfiltrate local secrets, OAuth tokens, or API keys.
 `;
 
+// Sprites supervises the same launcher T3 runs under systemd. The service reads
+// its loopback host and port from ~/.t3/service.env and owns update handoff.
+export const T3_SERVICE_COMMAND_GO =
+  'cmd := exec.Command("t3", "__service-launcher", "--base-dir", os.Getenv("HOME")+"/.t3")';
+
 /**
- * Tiny stdlib Go loopback reverse proxy + process supervisor for `t3 serve`.
+ * Tiny stdlib Go loopback reverse proxy + process supervisor for the T3 service.
  * Fly.io Sprites rewrites `Host` and `X-Forwarded-Host` to `*.sprites.app` before
  * traffic reaches port 3773, which breaks T3 Code's DPoP `htu` validation on iOS.
- * This shim listens on 0.0.0.0:3773, runs `t3 serve` on 127.0.0.1:3774 (with Linux
+ * This shim listens on 0.0.0.0:3773, runs T3 on 127.0.0.1:3774 (with Linux
  * Pdeathsig so it can never orphan), and restores `Host` + same-origin `Origin`
  * from the edge router's validated `X-Turbostart-Host` header.
  */
@@ -282,7 +289,7 @@ func main() {
 	baseDomain := envOr("TURBOSTART_BASE_DOMAIN", "turbostart.dev")
 	upstreamAddr := "127.0.0.1:" + upstreamPort
 
-	cmd := exec.Command("t3", "serve", "--host", "127.0.0.1", "--port", upstreamPort)
+	${T3_SERVICE_COMMAND_GO}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
