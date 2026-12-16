@@ -8,7 +8,7 @@ import {
   validateHandle,
   validateManagedHandle,
 } from "@turbostart/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   type AccountInfo,
@@ -60,6 +60,10 @@ import { MachinePicker } from "./MachinePicker.tsx";
 import { PairingPanel } from "./PairingPanel.tsx";
 import { ServerConnectionsPanel } from "./ServerConnections.tsx";
 import { TeamSettings, WorkspaceGate, type SettingsPage } from "./TeamSettings.tsx";
+
+const DevToolsPanel = lazy(() =>
+  import("./DevToolsPanel.tsx").then((m) => ({ default: m.DevToolsPanel })),
+);
 
 interface DashboardPageProps {
   readonly onSignedIn: (account: AccountInfo) => void;
@@ -212,7 +216,7 @@ export function DashboardPage({
   const [showColdLoading, setShowColdLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedTeamSlug, setSelectedTeamSlug] = useState(params.get("workspace") ?? "");
-  const [activeTab, setActiveTab] = useState<"servers" | "team">("servers");
+  const [activeTab, setActiveTab] = useState<"servers" | "team" | "devtools">("servers");
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [billingBusy, setBillingBusy] = useState(false);
@@ -1084,6 +1088,22 @@ export function DashboardPage({
                 {activeTeam.members.length}
               </span>
             </button>
+
+            {data.account.isPlatformOperator && (
+              <button
+                type="button"
+                aria-pressed={activeTab === "devtools"}
+                onClick={() => setActiveTab("devtools")}
+                className={`nav-tab relative -mb-px inline-flex h-11 cursor-pointer items-center gap-1.5 border-b-2 text-[13px] leading-none font-medium sm:gap-2 sm:text-sm ${
+                  activeTab === "devtools"
+                    ? "border-[var(--ink-primary)] text-[var(--ink-primary)]"
+                    : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                <ShieldIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>Dev tools</span>
+              </button>
+            )}
           </div>
 
           {banner && (
@@ -1770,6 +1790,18 @@ export function DashboardPage({
                 );
               }}
             />
+          )}
+
+          {data.account.isPlatformOperator && activeTab === "devtools" && (
+            <Suspense
+              fallback={
+                <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
+                  Loading dev tools…
+                </div>
+              }
+            >
+              <DevToolsPanel />
+            </Suspense>
           )}
         </>
       )}

@@ -55,6 +55,7 @@ export interface ControlPlaneDeps {
   readonly stripeWebhookSecret?: string;
   readonly stripeApiKey?: string;
   readonly testEmails?: readonly string[];
+  readonly operatorEmails?: readonly string[];
   readonly stripePrices?: DashboardDeps["stripePrices"];
   readonly stripePortalConfigId?: string;
   readonly flyApiToken?: string;
@@ -394,7 +395,8 @@ export const handleControlRequest = async (
       pathname === "/api/dashboard" ||
       pathname.startsWith("/api/teams") ||
       pathname.startsWith("/api/servers/") ||
-      pathname.startsWith("/api/billing/"))
+      pathname.startsWith("/api/billing/") ||
+      pathname.startsWith("/api/operator/"))
   ) {
     return new Response(null, {
       status: 204,

@@ -102,6 +102,12 @@ export const layer = Router.make(
           .split(",")
           .map((email) => email.trim().toLowerCase())
           .filter(Boolean);
+    const operatorEmails = (yield* Config.String("PLATFORM_OPERATOR_EMAILS").pipe(
+      Config.withDefault(""),
+    ))
+      .split(",")
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean);
     const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
     const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
     const mailClient = yield* Cloudflare.Email.Send(yield* MailSender);
@@ -218,6 +224,7 @@ export const layer = Router.make(
               stripeWebhookSecret,
               stripeApiKey,
               testEmails,
+              operatorEmails,
               stripePrices,
               stripePortalConfigId,
               flyApiToken,

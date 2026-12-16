@@ -4,6 +4,10 @@ import {
   type AgentScope,
   type ConnectionTarget,
   type EdgeConnectionEvent,
+  type OperatorEdgeActivityItem,
+  type OperatorHealthEvent,
+  type OperatorInstanceAction,
+  type OperatorOverviewPayload,
   type ServerConnections,
 } from "@turbostart/core";
 
@@ -42,6 +46,7 @@ export interface OnboardingView {
 export interface AccountInfo {
   readonly canUseReservedHandles?: boolean;
   readonly reservedHandlesRequireSignIn?: boolean;
+  readonly isPlatformOperator?: boolean;
   readonly workspaceScoped?: boolean;
   readonly id: string;
   readonly email: string;
@@ -916,5 +921,61 @@ export function sharedKeys(slug: string, change?: SharedKeyChange) {
     "teams/" + encodeURIComponent(slug) + "/credentials",
     change ? "POST" : "GET",
     change,
+  );
+}
+
+export function fetchOperatorOverview() {
+  return workspaceRequest<OperatorOverviewPayload>("operator/overview", "GET");
+}
+
+export function hardenOperatorOrigin(handle: string) {
+  return workspaceRequest<{
+    readonly ok: boolean;
+    readonly handle: string;
+    readonly spriteName: string;
+    readonly hardened: boolean;
+    readonly latencyMs: number;
+  }>("operator/instances/" + encodeURIComponent(handle) + "/harden-origin", "POST");
+}
+
+export function checkOperatorConnections(
+  handle: string,
+  serverId: string,
+  wake: boolean,
+  revoke?: ConnectionTarget,
+) {
+  return workspaceRequest<{
+    readonly connections: ServerConnections | null;
+    readonly recentActivity?: readonly OperatorEdgeActivityItem[];
+  }>("operator/instances/" + encodeURIComponent(handle) + "/connections", "POST", {
+    serverId,
+    wake,
+    ...(revoke ? { revoke } : {}),
+  });
+}
+
+export function runOperatorInstanceAction(
+  handle: string,
+  serverId: string,
+  action: OperatorInstanceAction,
+) {
+  return workspaceRequest<{
+    readonly ok: boolean;
+    readonly action: OperatorInstanceAction;
+    readonly status?: string;
+    readonly routeStatus?: "active" | "suspended";
+    readonly t3Version?: string | null;
+    readonly latencyMs: number;
+    readonly message: string;
+  }>("operator/instances/" + encodeURIComponent(handle) + "/action", "POST", {
+    serverId,
+    action,
+  });
+}
+
+export function fetchOperatorInstanceEvents(handle: string) {
+  return workspaceRequest<{ readonly events: readonly OperatorHealthEvent[] }>(
+    "operator/instances/" + encodeURIComponent(handle) + "/events",
+    "GET",
   );
 }
