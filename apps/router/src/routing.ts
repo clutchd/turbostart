@@ -62,10 +62,9 @@ const DPOP_JWT_PATTERN = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8
 const T3_UPLOAD_PATH = /^\/api\/attachments\/upload\/eyJ[\w-]{32,}\.[\w-]{43}$/;
 const T3_ASSET_PATH = /^\/api\/assets\/eyJ[\w-]{32,}\.[\w-]{43}\/[^/]+$/;
 
+// T3 Desktop strips its synthetic Origin but keeps the requested method on preflights.
 const isPreflightFor = (request: Request, method: "POST" | "GET"): boolean =>
-  request.method === "OPTIONS" &&
-  request.headers.has("origin") &&
-  request.headers.get("access-control-request-method") === method;
+  request.method === "OPTIONS" && request.headers.get("access-control-request-method") === method;
 
 export const hasTenantCredentialShape = (request: Request): boolean => {
   const cookie = request.headers.get("cookie") ?? "";
