@@ -691,6 +691,7 @@ describe("control API auth & routes", () => {
       "0015_reserved_server_handles.sql",
       "0016_connection_origins.sql",
       "0017_fleet_rollouts.sql",
+      "0018_connection_activity.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1541,6 +1542,7 @@ describe("control API auth & routes", () => {
       "0015_reserved_server_handles.sql",
       "0016_connection_origins.sql",
       "0017_fleet_rollouts.sql",
+      "0018_connection_activity.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }

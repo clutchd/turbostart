@@ -467,7 +467,10 @@ test("connection checks require a private matching route and an assigned member 
         .status,
     ).toBe(400);
     expect(calls).toBe(0);
-    expect(await (await api("member", path, "POST", check)).json()).toEqual({ connections: null });
+    expect(await (await api("member", path, "POST", check)).json()).toEqual({
+      connections: null,
+      recentActivity: [],
+    });
     expect(calls).toBe(1);
     expect(commands).toHaveLength(0);
     const report = await api("member", path, "POST", { ...check, wake: true });

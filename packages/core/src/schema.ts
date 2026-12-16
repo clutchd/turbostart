@@ -122,6 +122,27 @@ export const instances = sqliteTable(
   ],
 );
 
+export const connectionEvents = sqliteTable(
+  "connection_events",
+  {
+    id: text("id").primaryKey(),
+    instanceHandle: text("instance_handle").notNull(),
+    eventType: text("event_type", {
+      enum: ["ws_connect", "browser_pair", "token_exchange"],
+    }).notNull(),
+    clientIp: text("client_ip"),
+    country: text("country"),
+    city: text("city"),
+    asn: integer("asn"),
+    asOrganization: text("as_organization"),
+    clientSummary: text("client_summary"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    index("idx_connection_events_handle_created").on(table.instanceHandle, table.createdAt),
+  ],
+);
+
 export const healthEvents = sqliteTable(
   "health_events",
   {

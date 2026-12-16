@@ -3,6 +3,7 @@ import {
   type TeamPolicy,
   type AgentScope,
   type ConnectionTarget,
+  type EdgeConnectionEvent,
   type ServerConnections,
 } from "@turbostart/core";
 
@@ -866,11 +867,14 @@ export function checkServerConnections(
   wake: boolean,
   revoke?: ConnectionTarget,
 ) {
-  return workspaceRequest<{ connections: ServerConnections | null }>(
-    "servers/" + encodeURIComponent(server.handle) + "/connections",
-    "POST",
-    { serverId: server.id, wake, revoke },
-  );
+  return workspaceRequest<{
+    connections: ServerConnections | null;
+    recentActivity?: EdgeConnectionEvent[];
+  }>("servers/" + encodeURIComponent(server.handle) + "/connections", "POST", {
+    serverId: server.id,
+    wake,
+    revoke,
+  });
 }
 
 export function listAgentKeys(slug: string) {

@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { handleControlRequest } from "./control-api.ts";
+import { classifyEdgeConnectionEvent, recordEdgeConnectionEvent } from "./edge-activity.ts";
 import { runFleetBatch } from "./fleet.ts";
 import {
   ControlPlaneDb,
@@ -341,6 +342,17 @@ export const layer = Router.make(
             decoratePublicDemoResponse(upstreamResponse, request, baseDomain),
           );
           return toEffectResponse(decorated);
+        }
+
+        const edgeEvent = classifyEdgeConnectionEvent(
+          incomingUrl.pathname,
+          request.method,
+          upstreamResponse.status,
+        );
+        if (edgeEvent) {
+          execCtx.raw.waitUntil(
+            recordEdgeConnectionEvent(db, route.handle, request, edgeEvent).catch(() => undefined),
+          );
         }
 
         if (upstreamResponse.status === 101 && incomingUrl.pathname === "/ws") {
