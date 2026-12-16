@@ -42,7 +42,12 @@ import {
   startCheckout,
   type StripePrices,
 } from "./checkout.ts";
-import { checkConnections, connectionOrigins, ConnectionsRequest } from "./connections.ts";
+import {
+  checkConnections,
+  connectionOrigins,
+  ConnectionsRequest,
+  revokeAllConnections,
+} from "./connections.ts";
 import { workspaceCredentials, syncPrivateServer } from "./credentials.ts";
 import {
   type OnboardingDeps,
@@ -155,6 +160,7 @@ const UpdateTeamMemberPayload = Schema.Struct({
 
 const UpdateServerPayload = Schema.Struct({
   ownerEmail: Schema.String,
+  revokeExistingAccess: Schema.optional(Schema.Boolean),
 });
 
 const ServerRequestItem = Schema.Struct({
@@ -196,6 +202,7 @@ const ServerActionPayload = Schema.Struct({
   ]),
   recipientEmail: Schema.optional(Schema.String),
   transferOwnership: Schema.optional(Schema.Boolean),
+  revokeExistingAccess: Schema.optional(Schema.Boolean),
 });
 
 const BillingPortalPayload = Schema.Struct({
@@ -438,7 +445,7 @@ async function transferServer(
       .bind(email, now, instance.id),
     db
       .prepare(
-        "UPDATE onboarding_sessions SET owner_email=?, access_token=?, updated_at=? WHERE handle=?",
+        "UPDATE onboarding_sessions SET owner_email=?, access_token=?, pair_url=NULL, mobile_app_link=NULL, pair_expires_at=NULL, updated_at=? WHERE handle=?",
       )
       .bind(email, randomHex(32), now, instance.handle),
   ]);
@@ -1631,7 +1638,7 @@ export async function handleDashboardRequest(
       )
         return forbidden();
       const input = await parseJson(request, ConnectionsRequest);
-      if (!input.ok)
+      if (!input.ok || (input.data.revoke && input.data.revokeAll))
         return jsonWithCors(request, deps.baseDomain, { error: "Invalid access check." }, 400);
       if (input.data.serverId !== instance.id)
         return jsonWithCors(
@@ -1652,7 +1659,10 @@ export async function handleDashboardRequest(
             canSeeAll: access.canSeeAll,
           }),
         };
-        if (connections && input.data.revoke?.expireSetup) {
+        const shouldExpireSetup = Boolean(
+          input.data.revoke?.expireSetup || input.data.revokeAll?.expireSetup,
+        );
+        if (connections && shouldExpireSetup) {
           const rotated = await deps.db
             .prepare(`UPDATE onboarding_sessions
             SET access_token=?, pair_url=NULL, mobile_app_link=NULL, pair_expires_at=NULL, updated_at=?
@@ -1671,9 +1681,10 @@ export async function handleDashboardRequest(
         }
         return jsonWithCors(request, deps.baseDomain, { connections });
       } catch {
-        const error = input.data.revoke
-          ? "Couldn’t confirm the change. Check connections again before retrying."
-          : "Couldn’t check access on this server. Try again when T3 Code is ready.";
+        const error =
+          input.data.revoke || input.data.revokeAll
+            ? "Couldn’t confirm the change. Check connections again before retrying."
+            : "Couldn’t check access on this server. Try again when T3 Code is ready.";
         return jsonWithCors(request, deps.baseDomain, { error }, 502);
       }
     }
@@ -1893,6 +1904,7 @@ export async function handleDashboardRequest(
         }
 
         let transferred = false;
+        let accessRevoked: boolean | undefined;
         if (
           parsed.data.transferOwnership &&
           rawRecipient &&
@@ -1900,6 +1912,14 @@ export async function handleDashboardRequest(
         ) {
           await transferServer(deps.db, instance, recipientEmail, nowIso);
           transferred = true;
+          if (parsed.data.revokeExistingAccess) {
+            const sprites = await privateServerClient(deps, access.team.slug, instance);
+            accessRevoked = sprites
+              ? await revokeAllConnections(sprites, instance.sprite_name)
+                  .then(() => true)
+                  .catch(() => false)
+              : false;
+          }
         }
 
         const teamRow = await deps.db
@@ -1968,6 +1988,7 @@ export async function handleDashboardRequest(
             ...(messageId ? { messageId } : {}),
             ...(emailError ? { emailError } : {}),
             transferred,
+            ...(accessRevoked !== undefined ? { accessRevoked } : {}),
             connectUrl,
             shareText,
           },
@@ -2036,11 +2057,21 @@ export async function handleDashboardRequest(
       .bind(crypto.randomUUID(), target.team.id, nextOwner, now)
       .run();
     await transferServer(deps.db, target.instance, nextOwner, now);
+    let accessRevoked: boolean | undefined;
+    if (parsed.data.revokeExistingAccess) {
+      const sprites = await privateServerClient(deps, access.team.slug, target.instance);
+      accessRevoked = sprites
+        ? await revokeAllConnections(sprites, target.instance.sprite_name)
+            .then(() => true)
+            .catch(() => false)
+        : false;
+    }
 
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
       handle: target.instance.handle,
       ownerEmail: nextOwner,
+      ...(accessRevoked !== undefined ? { accessRevoked } : {}),
     });
   }
 

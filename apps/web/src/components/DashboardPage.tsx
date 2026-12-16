@@ -257,6 +257,7 @@ export function DashboardPage({
   const [sendTransferDraft, setSendTransferDraft] = useState<Record<string, boolean | undefined>>(
     {},
   );
+  const [sendRevokeDraft, setSendRevokeDraft] = useState<Record<string, boolean | undefined>>({});
 
   const handledConnectParamRef = useRef<string | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
@@ -583,6 +584,7 @@ export function DashboardPage({
       readonly serverId?: string;
       readonly recipientEmail?: string;
       readonly transferOwnership?: boolean;
+      readonly revokeExistingAccess?: boolean;
     },
   ) {
     if (busyMap[handle]) return;
@@ -611,6 +613,7 @@ export function DashboardPage({
         serverId: options?.serverId,
         targetVersion: action === "update" ? T3_RELEASE : undefined,
         transferOwnership: options?.transferOwnership,
+        revokeExistingAccess: options?.revokeExistingAccess,
       });
       if (
         !options?.openWebAfterPair &&
@@ -1542,6 +1545,9 @@ export function DashboardPage({
                                   recipientEmail:
                                     sendEmailDraft[server.handle]?.trim() || server.ownerEmail,
                                   transferOwnership: Boolean(sendTransferDraft[server.handle]),
+                                  revokeExistingAccess:
+                                    Boolean(sendTransferDraft[server.handle]) &&
+                                    sendRevokeDraft[server.handle] !== false,
                                 });
                               }}
                               className="max-w-[620px] space-y-4"
@@ -1603,20 +1609,40 @@ export function DashboardPage({
                               )}
 
                               {isTeamAdmin && (
-                                <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(sendTransferDraft[server.handle])}
-                                    onChange={(e) =>
-                                      setSendTransferDraft((prev) => ({
-                                        ...prev,
-                                        [server.handle]: e.target.checked,
-                                      }))
-                                    }
-                                    className="h-3.5 w-3.5 accent-[var(--ink-primary)]"
-                                  />
-                                  <span>Assign server ownership to this person</span>
-                                </label>
+                                <div className="flex flex-col gap-2">
+                                  <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(sendTransferDraft[server.handle])}
+                                      onChange={(e) =>
+                                        setSendTransferDraft((prev) => ({
+                                          ...prev,
+                                          [server.handle]: e.target.checked,
+                                        }))
+                                      }
+                                      className="h-3.5 w-3.5 accent-[var(--ink-primary)]"
+                                    />
+                                    <span>Assign server ownership to this person</span>
+                                  </label>
+                                  {sendTransferDraft[server.handle] && (
+                                    <label className="ml-5 inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-muted)]">
+                                      <input
+                                        type="checkbox"
+                                        checked={sendRevokeDraft[server.handle] !== false}
+                                        onChange={(e) =>
+                                          setSendRevokeDraft((prev) => ({
+                                            ...prev,
+                                            [server.handle]: e.target.checked,
+                                          }))
+                                        }
+                                        className="h-3.5 w-3.5 accent-[var(--ink-primary)]"
+                                      />
+                                      <span>
+                                        Revoke existing T3 Code sessions and paired devices
+                                      </span>
+                                    </label>
+                                  )}
+                                </div>
                               )}
                             </form>
 

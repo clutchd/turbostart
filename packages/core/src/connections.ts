@@ -27,7 +27,7 @@ export type ConnectionTarget = typeof ConnectionTarget.Type;
 
 export const ConnectionSnapshot = S.Struct({
   live: S.Boolean,
-  revocation: S.NullOr(S.Literals(["revoked", "gone"])),
+  revocation: S.NullOr(S.Literals(["revoked", "gone", "revoked_all"])),
   sessions: S.Array(
     S.Struct({
       ...grant,

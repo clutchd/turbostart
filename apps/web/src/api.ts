@@ -719,6 +719,7 @@ export async function runServerAction(
     readonly targetVersion?: string;
     readonly recipientEmail?: string;
     readonly transferOwnership?: boolean;
+    readonly revokeExistingAccess?: boolean;
   },
 ): Promise<{
   readonly ok: boolean;
@@ -732,6 +733,7 @@ export async function runServerAction(
     readonly messageId?: string;
     readonly emailError?: string;
     readonly transferred?: boolean;
+    readonly accessRevoked?: boolean;
     readonly connectUrl?: string;
     readonly shareText: string;
   };
@@ -748,6 +750,7 @@ export async function runServerAction(
       targetVersion: extra?.targetVersion,
       ...(extra?.recipientEmail ? { recipientEmail: extra.recipientEmail } : {}),
       ...(extra?.transferOwnership ? { transferOwnership: true } : {}),
+      ...(extra?.revokeExistingAccess ? { revokeExistingAccess: true } : {}),
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
@@ -762,6 +765,7 @@ export async function runServerAction(
       readonly messageId?: string;
       readonly emailError?: string;
       readonly transferred?: boolean;
+      readonly accessRevoked?: boolean;
       readonly connectUrl?: string;
       readonly shareText: string;
     };
@@ -865,11 +869,17 @@ export function checkServerConnections(
   server: DashboardServer,
   wake: boolean,
   revoke?: ConnectionTarget,
+  revokeAll?: { readonly expireSetup?: boolean },
 ) {
   return workspaceRequest<{ connections: ServerConnections | null }>(
     "servers/" + encodeURIComponent(server.handle) + "/connections",
     "POST",
-    { serverId: server.id, wake, revoke },
+    {
+      serverId: server.id,
+      wake,
+      ...(revoke ? { revoke } : {}),
+      ...(revokeAll ? { revokeAll } : {}),
+    },
   );
 }
 
