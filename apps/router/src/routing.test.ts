@@ -689,6 +689,8 @@ describe("control API auth & routes", () => {
       "0013_social_login.sql",
       "0014_workos_email.sql",
       "0015_reserved_server_handles.sql",
+      "0016_connection_origins.sql",
+      "0017_fleet_rollouts.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -719,7 +721,7 @@ describe("control API auth & routes", () => {
     const { sqlite, d1 } = billingDatabase();
     const name = "ts-golden-t3code";
     sqlite.exec(
-      `INSERT INTO golden_checkpoints VALUES ('t3code','${name}','v4','t3 v0.1.15','now')`,
+      `INSERT INTO golden_checkpoints (package,sprite_name,checkpoint_id,version,updated_at) VALUES ('t3code','${name}','v4','t3 v0.1.15','now')`,
     );
     const client = new Sprites2Client("test");
     const originalFetch = globalThis.fetch;
@@ -761,6 +763,9 @@ describe("control API auth & routes", () => {
       expect(await ensureGoldenSprites2Checkpoint(d1, client)).toEqual(upgraded);
       expect(restarts).toBe(2);
       expect(checkpoints).toBe(1);
+      sqlite.run("UPDATE golden_checkpoints SET build_hash='older-hosting-code'");
+      await ensureGoldenSprites2Checkpoint(d1, client);
+      expect(checkpoints).toBe(2);
     } finally {
       globalThis.fetch = originalFetch;
       sqlite.close();
@@ -773,7 +778,7 @@ describe("control API auth & routes", () => {
       INSERT INTO organizations
         (id,slug,name,kind,owner_email,stripe_subscription_id,subscription_status,created_at,updated_at)
         VALUES ('org','acme','Acme','personal','owner@example.org','sub','active','now','now');
-      INSERT INTO golden_checkpoints VALUES ('t3code','golden','v1','t3 v0.1.15','now');
+      INSERT INTO golden_checkpoints (package,sprite_name,checkpoint_id,version,updated_at) VALUES ('t3code','golden','v1','t3 v0.1.15','now');
       INSERT INTO subscription_checkouts (id,org_id,stripe_session_id,created_at,paid_at)
         VALUES ('paid','org','cs_paid','now','now');
       INSERT INTO onboarding_sessions
@@ -1534,6 +1539,8 @@ describe("control API auth & routes", () => {
       "0013_social_login.sql",
       "0014_workos_email.sql",
       "0015_reserved_server_handles.sql",
+      "0016_connection_origins.sql",
+      "0017_fleet_rollouts.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }

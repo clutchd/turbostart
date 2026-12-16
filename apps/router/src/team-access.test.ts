@@ -1,33 +1,12 @@
-import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
-import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
 import { sha256Hex } from "./auth.ts";
 import { handleControlRequest } from "./control-api.ts";
 import { syncPrivateServer } from "./credentials.ts";
+import { testDatabase } from "./test-database.ts";
 
 async function workspace(sprites2ApiToken?: string) {
-  const sqlite = new Database(":memory:");
-  const dir = resolve(import.meta.dir, "../../../migrations");
-  for (const file of readdirSync(dir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort()) {
-    sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
-  }
-  const db = {
-    batch: async (items: { run: () => unknown }[]) =>
-      sqlite.transaction(() => items.map((i) => i.run()))(),
-    prepare(sql: string) {
-      const query = sqlite.query(sql);
-      const bind = (...args: SQLQueryBindings[]) => ({
-        first: async () => query.get(...args),
-        all: async () => ({ results: query.all(...args) }),
-        run: () => ({ meta: { changes: query.run(...args).changes } }),
-      });
-      return { ...bind(), bind };
-    },
-  } as unknown as cf.D1Database;
+  const { sqlite, db } = testDatabase();
   sqlite.exec(`
     INSERT INTO organizations (id,slug,name,kind,owner_email,members_can_provision,created_at,updated_at,workos_org_id)
     VALUES ('team','acme','Acme','business','owner@example.org',0,'now','now','org_acme'),
@@ -616,6 +595,23 @@ test("connection origins follow the issuing account, stay server-local and never
     );
   } finally {
     globalThis.fetch = original;
+    sqlite.close();
+  }
+});
+
+test("server updates reject stale confirmations and another member's server", async () => {
+  const { sqlite, api } = await workspace("test");
+  try {
+    sqlite.run("UPDATE organizations SET members_see_all=1 WHERE id='team'");
+    const path = "servers/ownerbox/actions";
+    expect((await api("member", path, "POST", { action: "update" })).status).toBe(403);
+    expect(
+      (await api("owner", path, "POST", { action: "update", serverId: "old-id" })).status,
+    ).toBe(409);
+    expect(
+      (await api("owner", path, "POST", { action: "update", targetVersion: "latest" })).status,
+    ).toBe(409);
+  } finally {
     sqlite.close();
   }
 });

@@ -15,6 +15,7 @@ import {
   normalizeEmail,
   resolveAppHost,
   sendServerReadyEmail,
+  sha256Hex,
 } from "./auth.ts";
 import {
   DEFAULT_AGENTS_MD,
@@ -39,6 +40,8 @@ import {
   shellQuote,
 } from "./blueprint.ts";
 import { syncPrivateServer } from "./credentials.ts";
+import { privateServerClient } from "./private-server.ts";
+import { serverUpdate, updateInstance } from "./server-updates.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import {
   DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
@@ -175,7 +178,32 @@ export async function ensureGoldenSprites2Checkpoint(
 ) {
   const existing = await publishedGoldenCheckpoint(db, pkg);
   const version = `t3 v${GOLDEN_T3_VERSION}`;
-  if (existing?.version === version) return existing;
+  const wrapper = buildBootstrapWrapper({
+    displayName: "turbostart",
+    publicUrl: "",
+    ownerEmail: "workspace@turbostart.dev",
+  });
+
+  const buildHash = await sha256Hex(
+    JSON.stringify([
+      version,
+      T3_SETUP_SCRIPT,
+      TURBOSTART_HOST_PROXY_GO,
+      TURBOSTART_RUN_T3_SCRIPT,
+      TURBOSTART_KEEPALIVE_SCRIPT,
+      DEFAULT_AGENTS_MD,
+      wrapper,
+    ]),
+  );
+  if (existing?.version === version) {
+    const match = await db
+      .prepare(
+        "SELECT 1 FROM golden_checkpoints WHERE package=? AND checkpoint_id=? AND build_hash=?",
+      )
+      .bind(pkg, existing.checkpointId, buildHash)
+      .first();
+    if (match) return existing;
+  }
 
   const goldenName = `ts-golden-${pkg}`;
   const sprite = await sprites2.ensureSprite(
@@ -188,12 +216,6 @@ export async function ensureGoldenSprites2Checkpoint(
       idleTimeoutMs: DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
     },
   );
-
-  const wrapper = buildBootstrapWrapper({
-    displayName: "turbostart",
-    publicUrl: "",
-    ownerEmail: "workspace@turbostart.dev",
-  });
 
   await Promise.all([
     sprites2.writeFile({
@@ -274,20 +296,24 @@ export async function ensureGoldenSprites2Checkpoint(
   if (health.exitCode !== 0) {
     throw new Error(`Golden S2 Sprite ${sprite.name} failed T3 or provider health checks`);
   }
-  const checkpoint = await sprites2.createCheckpoint(sprite.name, `golden ${pkg} (${version})`);
+  const checkpoint = await sprites2.createCheckpoint(
+    sprite.name,
+    `golden ${pkg} (${version}, ${buildHash.slice(0, 12)})`,
+  );
   const now = new Date().toISOString();
 
   await db
     .prepare(
-      `INSERT INTO golden_checkpoints (package, sprite_name, checkpoint_id, version, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO golden_checkpoints (package, sprite_name, checkpoint_id, version, updated_at, build_hash)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(package) DO UPDATE SET
         sprite_name = excluded.sprite_name,
         checkpoint_id = excluded.checkpoint_id,
+        build_hash = excluded.build_hash,
         version = excluded.version,
         updated_at = excluded.updated_at`,
     )
-    .bind(pkg, sprite.name, checkpoint.id, version, now)
+    .bind(pkg, sprite.name, checkpoint.id, version, now, buildHash)
     .run();
 
   return { spriteName: sprite.name, checkpointId: checkpoint.id, version };
@@ -1006,27 +1032,25 @@ export async function runOnboardingAction(
   }
 
   if (action === "update") {
-    const updateRes = await sprites.exec({
-      name: spriteName,
-      cmd: [
-        "bash",
-        "-c",
-        'export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 update --yes && t3 --version',
-      ],
-    });
-    if (updateRes.exitCode !== 0) {
-      throw new Error(`t3 update failed: ${(updateRes.stderr || updateRes.stdout).slice(0, 240)}`);
-    }
-    await sprites.restartService(spriteName, T3_SERVICE_NAME);
-    const version = updateRes.stdout.trim().split("\n").at(-1) ?? session.t3_version ?? "t3";
-    const now = new Date().toISOString();
-    await deps.db
-      .prepare("UPDATE onboarding_sessions SET t3_version = ?, updated_at = ? WHERE id = ?")
-      .bind(version, now, session.id)
-      .run();
+    const instance = await deps.db
+      .prepare(`SELECT i.id,i.org_id,i.handle,i.sprite_name,i.provider FROM instances i
+      JOIN organizations o ON o.id=i.org_id WHERE i.handle=? AND i.sprite_name=? AND o.slug=? AND i.status!='deleted'`)
+      .bind(session.handle, spriteName, session.org_slug)
+      .first<{
+        id: string;
+        org_id: string;
+        handle: string;
+        sprite_name: string;
+        provider: string;
+      }>();
+    if (!instance) throw new Error("Server changed. Reload your dashboard.");
+    const client = await privateServerClient(deps, session.org_slug, instance);
+    if (!client) throw new Error("Couldn’t verify this server’s workspace.");
+    const result = await updateInstance(deps.db, client, instance, serverUpdate);
+    if (result.status !== "verified") throw new Error(result.reason);
     return {
       ok: true,
-      message: `Updated to ${version}.`,
+      message: "Running " + result.version + ".",
       latencyMs: Date.now() - startedAt,
       session: await reloadSession(deps.db, session.id),
     };

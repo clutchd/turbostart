@@ -714,7 +714,12 @@ export async function completeCheckout(sessionId: string): Promise<{
 export async function runServerAction(
   handle: string,
   action: DashboardServerAction,
-  extra?: { readonly recipientEmail?: string; readonly transferOwnership?: boolean },
+  extra?: {
+    readonly serverId?: string;
+    readonly targetVersion?: string;
+    readonly recipientEmail?: string;
+    readonly transferOwnership?: boolean;
+  },
 ): Promise<{
   readonly ok: boolean;
   readonly message: string;
@@ -739,6 +744,8 @@ export async function runServerAction(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       action,
+      serverId: extra?.serverId,
+      targetVersion: extra?.targetVersion,
       ...(extra?.recipientEmail ? { recipientEmail: extra.recipientEmail } : {}),
       ...(extra?.transferOwnership ? { transferOwnership: true } : {}),
     }),

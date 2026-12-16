@@ -1,3 +1,4 @@
+import { T3_RELEASE } from "@turbostart/core";
 import { useEffect, useState } from "react";
 import {
   InvalidSetupLinkError,
@@ -166,6 +167,15 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
 
   async function runAction(action: RecoveryAction) {
     if (busyAction) return;
+    if (
+      action === "update" &&
+      !window.confirm(
+        "Check for T3 Code " +
+          T3_RELEASE +
+          "? An update saves a snapshot and briefly restarts the server.",
+      )
+    )
+      return;
     setBusyAction(action);
     setActionNotice(null);
     try {

@@ -274,6 +274,7 @@ export const workosSync = sqliteTable(
 );
 
 export const goldenCheckpoints = sqliteTable("golden_checkpoints", {
+  buildHash: text("build_hash"),
   package: text("package").primaryKey(),
   spriteName: text("sprite_name").notNull(),
   checkpointId: text("checkpoint_id").notNull(),

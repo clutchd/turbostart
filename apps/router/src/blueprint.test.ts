@@ -30,7 +30,19 @@ readlink() {
   esac
 }
 t3() { echo "t3 v$T3CODE_VERSION"; }
+uname() { echo "Linux x86_64"; }
+sha256sum() { cat >/dev/null; }
 curl() {
+  if [[ "$*" == *"releases.openai.com/"* || "$*" == *"downloads.claude.ai/"* ]]; then
+    local cli=codex version="codex-cli 0.178.0"
+    if [[ "$*" == *"downloads.claude.ai/"* ]]; then cli=claude; version="2.1.348 (Claude Code)"; fi
+    echo "$cli" >> "$HOME/downloads"
+    printf '#!/bin/sh\\nprintf "%%s" "%s"\\n' "$version" > "$HOME/.local/bin/$cli"
+    chmod 700 "$HOME/.local/bin/$cli"
+    printf '#!/bin/sh\\nexit 0\\n' > "$tmp/$cli"
+    cp "$tmp/$cli" "$tmp/$cli.sh"
+    return
+  fi
   case "$*" in
     *https://chatgpt.com/codex/install.sh*) cli=codex ;;
     *https://claude.ai/install.sh*) cli=claude ;;

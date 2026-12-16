@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { handleControlRequest } from "./control-api.ts";
+import { runFleetBatch } from "./fleet.ts";
 import {
   ControlPlaneDb,
   MailSender,
@@ -27,6 +28,7 @@ import {
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
+import { Sprites2Client } from "./sprites2-worker.ts";
 import { identityClient, syncWorkOS } from "./workos-sync.ts";
 
 const workosConfig = Effect.gen(function* () {
@@ -112,10 +114,21 @@ export const layer = Router.make(
 
     yield* Cloudflare.Workers.cron("*/2 * * * *", () =>
       Effect.gen(function* () {
-        const config = yield* workosConfig;
-        if (!config) return;
         const db = yield* controlDb.raw;
-        yield* Effect.promise(() => syncWorkOS({ db, stage, client: identityClient(config) }));
+        const kv = yield* routesKv.raw;
+        const config = yield* workosConfig;
+        const token = Option.isSome(sprites2ApiTokenConfig)
+          ? Redacted.value(sprites2ApiTokenConfig.value)
+          : undefined;
+        yield* Effect.promise(() =>
+          Promise.allSettled([
+            config && syncWorkOS({ db, stage, client: identityClient(config) }),
+            token && runFleetBatch({ db, kv, production, sprites: new Sprites2Client(token) }),
+          ]).then((results) => {
+            if (results.some((result) => result.status === "rejected"))
+              throw new Error("Scheduled sync or fleet check failed.");
+          }),
+        );
       }),
     );
 

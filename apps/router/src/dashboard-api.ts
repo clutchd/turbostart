@@ -7,6 +7,7 @@ import {
   MachineTier,
   monthlyPriceUsd,
   T3_ADD_ENVIRONMENT_URL,
+  T3_RELEASE,
   buildDirectPairUrl,
   routeKeyForHandle,
   slugFromLabel,
@@ -50,6 +51,7 @@ import {
   runFullProvisioning,
 } from "./onboarding.ts";
 import { privateServerClient } from "./private-server.ts";
+import { serverUpdate, updateInstance } from "./server-updates.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
 import {
@@ -179,6 +181,8 @@ const CompleteCheckoutPayload = Schema.Struct({
 });
 
 const ServerActionPayload = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  targetVersion: Schema.optional(Schema.String),
   action: Schema.Literals([
     "pair",
     "health",
@@ -1792,31 +1796,33 @@ export async function handleDashboardRequest(
       }
 
       if (parsed.data.action === "update") {
-        const sprites = getSprites();
-        const updateRes = await sprites.exec({
-          name: instance.sprite_name,
-          cmd: [
-            "bash",
-            "-c",
-            'export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; t3 update --yes && t3 --version',
-          ],
-        });
-        if (updateRes.exitCode !== 0) {
-          throw new Error(
-            `t3 update failed: ${(updateRes.stderr || updateRes.stdout).slice(0, 240)}`,
+        if (access.role === "member" && normalizeEmail(instance.owner_email) !== account.email)
+          return forbidden();
+        if (
+          (parsed.data.serverId !== undefined && parsed.data.serverId !== instance.id) ||
+          (parsed.data.targetVersion !== undefined && parsed.data.targetVersion !== T3_RELEASE)
+        )
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            { error: "The server or update changed. Reload and try again." },
+            409,
           );
-        }
-        await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
-        const version = updateRes.stdout.trim().split("\n").at(-1) ?? instance.t3_version ?? "t3";
-        await deps.db
-          .prepare("UPDATE instances SET t3_version = ?, updated_at = ? WHERE id = ?")
-          .bind(version, new Date().toISOString(), instance.id)
-          .run();
+        const sprites = await privateServerClient(deps, access.team.slug, instance);
+        if (!sprites) return forbidden("Couldn’t verify this server’s workspace.");
+        const result = await updateInstance(deps.db, sprites, instance, serverUpdate);
+        if (result.status !== "verified")
+          return jsonWithCors(
+            request,
+            deps.baseDomain,
+            { error: result.reason },
+            result.status === "busy" ? 409 : 502,
+          );
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
-          message: `Updated to ${version}.`,
+          message: "Running " + result.version + ".",
           latencyMs: Date.now() - startedAt,
-          t3Version: version,
+          t3Version: result.version,
         });
       }
 

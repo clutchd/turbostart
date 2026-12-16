@@ -52,7 +52,7 @@ Once the server is ready, choose **Copy pairing link** and then **Open T3 Code**
 
 To pair another device, open **Add environment** on that device and scan the QR code. Choose **New link** if you need another pairing link. Keep the setup URL and pairing link private.
 
-The golden image runs T3 Code 0.1.16 and includes the official Codex and Claude Code CLIs. Open **Settings → Providers** in T3 Code and choose **Update** when a new provider version is available. You can update T3 Code separately.
+The golden image runs T3 Code 0.1.16 and includes the official Codex and Claude Code CLIs. Open **Settings → Providers** in T3 Code and choose **Update** when a new provider version is available. Use **Dashboard → Servers → Update to 0.1.16** when a server is behind. **⋯ → Update T3 Code** checks the running version. An update saves a checkpoint and briefly restarts the server.
 
 For live billing use an account-scoped restricted key with Write access for Products, Prices, Checkout Sessions, Subscriptions, Customer Portal and Webhook Endpoints. Alchemy creates personal and business products and recurring prices for each size, a billing portal configuration and a signed webhook at `/api/webhooks/stripe`. It passes the signing secret directly to the worker. Allow Stripe to reach that path on the API host if Canary is behind Cloudflare Access. The redirect and webhook both verify the Stripe order before starting a server, so closing the checkout tab cannot interrupt fulfillment.
 
@@ -81,6 +81,10 @@ WorkOS issues and verifies six-digit codes. TurboStart renders [React Email temp
 The browser receives a secure session cookie after verification. The router checks the corresponding WorkOS session, verified email and active organization memberships. Logout invalidates the local handle and revokes the WorkOS session. Existing email sessions can finish their original lifetime. A failed email delivery or missing configuration prevents new sign-ins.
 
 TurboStart links accounts, workspaces and memberships by ID. The `workos_sync` queue includes existing records at migration, runs after account changes and retries every two minutes with backoff. A member removal deactivates the corresponding WorkOS membership. Sync never marks an imported email verified or reactivates a disabled membership. Roles, server permissions and subscriptions stay in TurboStart. Agent keys and paired T3 Code devices retain their separate access.
+
+## Managed server updates
+
+Hosting operators can [review and stage a pinned fix](docs/fleet.md) across existing servers. The operator chooses a pilot and whether to wake sleeping machines, checks per-server results and can pause or cancel the rollout.
 
 ## Self-service recovery & maintenance
 

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   InvalidHandleError,
   T3_ADD_ENVIRONMENT_URL,
+  T3_RELEASE,
   OFFICIAL_MOBILE_APPS,
   buildDirectPairUrl,
   type MachineTier,
@@ -422,7 +423,7 @@ export const restartT3 = Effect.fn("Provisioner.restartT3")(function* (rawHandle
   return yield* healthCheck(handle);
 });
 
-/** Self-service update: run official `t3 update --yes` inside the Sprite and restart T3 Code. */
+/** Self-service update: run the pinned official update inside the Sprite and restart T3 Code. */
 export const updateT3 = Effect.fn("Provisioner.updateT3")(function* (rawHandle: string) {
   const startedAt = Date.now();
   const handle = yield* resolveValidHandle(rawHandle);
@@ -432,7 +433,11 @@ export const updateT3 = Effect.fn("Provisioner.updateT3")(function* (rawHandle: 
   const output = yield* runCheckedExec({
     step: "update-t3code",
     spriteName,
-    cmd: ["bash", "-lc", 'export PATH="$HOME/.local/bin:$PATH"; t3 update --yes && t3 --version'],
+    cmd: [
+      "bash",
+      "-lc",
+      `export PATH="$HOME/.local/bin:$PATH"; t3 update ${T3_RELEASE} --yes && t3 --version`,
+    ],
   });
 
   const health = yield* restartT3(handle);

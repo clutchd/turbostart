@@ -21,6 +21,7 @@
     "plan:canary": "bun scripts/infra.ts plan --stage canary",
     "destroy": "alchemy destroy",
     "dev": "alchemy dev",
+    "fleet": "bun scripts/fleet.ts",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "lint": "oxlint .",
