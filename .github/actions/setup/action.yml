@@ -1,9 +1,9 @@
-name: Setup Bun and Namespace cache
-description: Configure Bun, mount Namespace dependency/Turbo cache, and install workspace dependencies.
+name: Setup Bun and cache
+description: Configure Bun, restore Bun and Turbo caches, and install workspace dependencies.
 
 inputs:
   use-cache:
-    description: Mount Namespace cache volume for Bun and Turbo
+    description: Restore and save Bun/Turbo cache (accelerated on Namespace runners)
     required: false
     default: "true"
   install:
@@ -18,10 +18,15 @@ runs:
       with:
         bun-version-file: package.json
     - if: inputs.use-cache == 'true'
-      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
       with:
-        cache: bun
-        path: .turbo
+        path: |
+          ~/.bun/install/cache
+          .turbo
+        key: ${{ runner.os }}-${{ runner.arch }}-bun-turbo-v1-${{ hashFiles('bun.lock', 'package.json', 'turbo.json') }}-${{ github.sha }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-bun-turbo-v1-${{ hashFiles('bun.lock', 'package.json', 'turbo.json') }}-
+          ${{ runner.os }}-${{ runner.arch }}-bun-turbo-v1-
     - if: inputs.install == 'true'
       shell: bash
       run: bun install --frozen-lockfile
