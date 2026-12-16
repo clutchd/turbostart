@@ -13,6 +13,11 @@ export const ConnectionsRequest = Schema.Struct({
   serverId: Schema.String,
   wake: Schema.Boolean,
   revoke: Schema.optionalKey(ConnectionTarget),
+  revokeAll: Schema.optionalKey(
+    Schema.Struct({
+      expireSetup: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
 });
 
 // Run on the Sprite. The CLI alone cannot see open sockets in the server process.
@@ -32,15 +37,35 @@ async function liveAccess() {
   };
 }
 
+function revokeId(kind, value) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]+$/.test(value)) throw Error();
+  const result = auth(kind === "device" ? "connect-device" : kind, "revoke", value);
+  if (!result.includes("Revoked ")) throw Error();
+}
+
 function revoke(kind, target) {
+  if (kind === "all") {
+    let count = 0;
+    for (const s of list("session")) {
+      revokeId("session", s.sessionId);
+      count++;
+    }
+    for (const p of list("pairing")) {
+      revokeId("pairing", p.id);
+      count++;
+    }
+    for (const d of list("connect-device").trusted) {
+      revokeId("device", d.verificationCode);
+      count++;
+    }
+    return count > 0 ? "revoked_all" : "gone";
+  }
   let value;
   if (kind === "session") value = list("session").find(s => hash(s.sessionId) === target)?.sessionId;
   if (kind === "pairing") value = list("pairing").find(p => hash(p.id) === target)?.id;
   if (kind === "device") value = list("connect-device").trusted.find(d => hash(d.proofKeyThumbprint) === target)?.verificationCode;
   if (!value) return "gone";
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]+$/.test(value)) throw Error();
-  const result = auth(kind === "device" ? "connect-device" : kind, "revoke", value);
-  if (!result.includes("Revoked ")) throw Error();
+  revokeId(kind, value);
   return "revoked";
 }
 
@@ -80,7 +105,7 @@ function originatingGrants(sessions) {
 
 async function run() {
   const [kind, target] = process.argv.slice(1);
-  const revocation = target ? revoke(kind, target) : null;
+  const revocation = kind === "all" ? revoke("all") : target ? revoke(kind, target) : null;
   const data = await liveAccess().catch(() => ({
     live: false, sessions: list("session"), links: list("pairing"), devices: list("connect-device").trusted
   }));
@@ -154,27 +179,30 @@ export async function connectionOrigins(
 export async function checkConnections(
   sprites: Pick<ActiveSpritesClient, "exec" | "getSprite">,
   name: string,
-  { wake, revoke }: typeof ConnectionsRequest.Type,
+  { wake, revoke, revokeAll }: typeof ConnectionsRequest.Type,
 ): Promise<ServerConnections | null> {
-  if (!wake) {
+  if (!wake && !revokeAll) {
     const sprite = await sprites.getSprite(name);
     if (!sprite) throw new Error("Server unavailable");
     if (sprite.status !== "running") return null;
   }
+  const args = revokeAll ? ["all"] : revoke ? [revoke.kind, revoke.id] : [];
   const result = await sprites.exec({
     name,
-    cmd: [
-      "bash",
-      "-c",
-      launch,
-      "connections",
-      inspector,
-      ...(revoke ? [revoke.kind, revoke.id] : []),
-    ],
+    cmd: ["bash", "-c", launch, "connections", inspector, ...args],
   });
   if (result.exitCode !== 0) throw new Error("Access check failed");
   const snapshot = decode(JSON.parse(result.stdout));
-  if (revoke) {
+  if (revokeAll) {
+    if (
+      !snapshot.revocation ||
+      snapshot.sessions.length > 0 ||
+      snapshot.pairings.length > 0 ||
+      snapshot.devices.length > 0
+    ) {
+      throw new Error("Unconfirmed revocation");
+    }
+  } else if (revoke) {
     const rows =
       revoke.kind === "session"
         ? snapshot.sessions
@@ -185,4 +213,15 @@ export async function checkConnections(
       throw new Error("Unconfirmed revocation");
   }
   return { ...snapshot, checkedAt: new Date().toISOString() };
+}
+
+export async function revokeAllConnections(
+  sprites: Pick<ActiveSpritesClient, "exec" | "getSprite">,
+  name: string,
+): Promise<ServerConnections | null> {
+  return checkConnections(sprites, name, {
+    serverId: name,
+    wake: true,
+    revokeAll: {},
+  });
 }

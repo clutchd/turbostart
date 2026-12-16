@@ -306,6 +306,19 @@ export class Sprites2Client {
     await res.text().catch(() => undefined);
   }
 
+  async setUrlAuth(name: string, auth: "public" | "sprite"): Promise<void> {
+    const res = await this.#request(`/sprites/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url_settings: { auth } }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`S2 setUrlAuth(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    await res.text().catch(() => undefined);
+  }
+
   async deleteSprite(name: string): Promise<void> {
     const res = await this.#request(`/sprites/${encodeURIComponent(name)}`, {
       method: "DELETE",

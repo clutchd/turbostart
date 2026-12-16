@@ -100,7 +100,11 @@ describe("edge host classification & proxying", () => {
       headers: {
         host: "jake.turbostart.dev",
         origin: "https://jake.turbostart.dev",
+        "cf-connecting-ip": "203.0.113.42",
+        "cf-ray": "9abc1234def5-SJC",
         "x-turbostart-host": "spoofed.example",
+        "x-turbostart-client-ip": "127.0.0.1",
+        "x-turbostart-origin-secret": "forged-secret",
         "cf-access-jwt-assertion": "edge",
         "cf-access-authenticated-user-email": "member@example.org",
         cookie:
@@ -110,18 +114,27 @@ describe("edge host classification & proxying", () => {
         "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
       },
     });
-    const upstream = buildUpstreamRequest(incoming, "https://ts-jake-xyz.sprites.app");
+    const upstream = buildUpstreamRequest(incoming, "https://ts-jake-xyz.sprites.app", {
+      originSecret: "per-sprite-secret",
+    });
     expect(upstream.url).toBe("https://ts-jake-xyz.sprites.app/ws?token=abc");
     expect(upstream.headers.get("upgrade")).toBe("websocket");
     expect(upstream.headers.get("origin")).toBe("https://ts-jake-xyz.sprites.app");
     expect(upstream.headers.get("x-forwarded-host")).toBe("jake.turbostart.dev");
     expect(upstream.headers.get("x-turbostart-host")).toBe("jake.turbostart.dev");
     expect(upstream.headers.get("x-turbostart-origin-same")).toBe("1");
+    expect(upstream.headers.get("x-turbostart-client-ip")).toBe("203.0.113.42");
+    expect(upstream.headers.get("x-turbostart-cf-ray")).toBe("9abc1234def5-SJC");
+    expect(upstream.headers.get("x-turbostart-origin-secret")).toBe("per-sprite-secret");
     expect(upstream.headers.get("x-forwarded-proto")).toBe("https");
     expect(upstream.headers.get("host")).toBeNull();
     expect(upstream.headers.get("cf-access-jwt-assertion")).toBeNull();
     expect(upstream.headers.get("cf-access-authenticated-user-email")).toBeNull();
     expect(upstream.headers.get("cookie")).toBe("t3_session_id=client");
+
+    const legacyUpstream = buildUpstreamRequest(incoming, "https://ts-jake-xyz.sprites.app");
+    expect(legacyUpstream.headers.get("x-turbostart-origin-secret")).toBeNull();
+    expect(legacyUpstream.headers.get("x-turbostart-client-ip")).toBe("203.0.113.42");
 
     const crossOrigin = new Request("https://jake.turbostart.dev/ws?orchestrationProtocol=2", {
       method: "GET",
@@ -470,14 +483,48 @@ describe("control API auth & routes", () => {
     expect(
       shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/", {
-          headers: { cookie: "t3_session_abc123=secret" },
+          headers: { cookie: "t3_session_abc123=0123456789abcdef0123456789abcdef" },
         }),
       ),
     ).toBe(true);
     expect(
       shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { cookie: "t3_session_=1" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { authorization: "x" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/", {
+          headers: { dpop: "invalid" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/secret", {
+          headers: { referer: "https://clutchd.turbostart.dev/pair" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/api/auth/unknown")),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(new Request("https://clutchd.turbostart.dev/oauth/token")),
+    ).toBe(false);
+    expect(
+      shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/ws?orchestrationProtocol=2", {
-          headers: { authorization: "Bearer some-mobile-token" },
+          headers: { authorization: "Bearer some-mobile-token-12345" },
         }),
       ),
     ).toBe(true);
@@ -498,6 +545,13 @@ describe("control API auth & routes", () => {
         ),
       ),
     ).toBe(true);
+    expect(
+      shouldAllowTenantRequest(
+        new Request("https://clutchd.turbostart.dev/ws?token=1", {
+          headers: { upgrade: "websocket" },
+        }),
+      ),
+    ).toBe(false);
     expect(
       shouldAllowTenantRequest(
         new Request("https://clutchd.turbostart.dev/ws", {
@@ -691,6 +745,7 @@ describe("control API auth & routes", () => {
       "0015_reserved_server_handles.sql",
       "0016_connection_origins.sql",
       "0017_fleet_rollouts.sql",
+      "0018_connection_activity.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -796,11 +851,16 @@ describe("control API auth & routes", () => {
       flyOrg: "test",
       resendApiKey: "test",
     };
-    const retry = () =>
+    const ownerCookie = await legacyCookie(d1, "owner@example.org");
+    const retry = (cookie?: string) =>
       handleControlRequest(
         new Request("https://api.turbostart.dev/api/public/onboarding/paid/actions", {
           method: "POST",
-          headers: { origin: "https://turbostart.dev", "content-type": "application/json" },
+          headers: {
+            origin: "https://turbostart.dev",
+            "content-type": "application/json",
+            ...(cookie ? { cookie } : {}),
+          },
           body: JSON.stringify({ token: "token", action: "retry" }),
         }),
         deps,
@@ -819,7 +879,7 @@ describe("control API auth & routes", () => {
         forks.push(new_sprite_name);
         return Response.json({ sprite: sprite(new_sprite_name) });
       }
-      if (init?.method === "PUT" && ++configurations === 1)
+      if (init?.method === "PUT" && !url.pathname.endsWith("/fs/write") && ++configurations === 1)
         return new Response(null, { status: 503 });
       if (name === "exec")
         return Response.json({
@@ -848,14 +908,15 @@ describe("control API auth & routes", () => {
       expect(failed.sprite_name).toBe(forks[0]!);
       expect(emails).toHaveLength(0);
       sqlite.exec("INSERT INTO billing_locks VALUES ('org', 'updating', unixepoch() + 60)");
-      expect((await retry()).status).toBe(409);
+      expect((await retry()).status).toBe(403);
+      expect((await retry(ownerCookie)).status).toBe(409);
       expect(configurations).toBe(1);
       sqlite.exec("UPDATE billing_locks SET expires_at = unixepoch() - 1");
-      expect(await (await retry()).json()).toMatchObject({
+      expect(await (await retry(ownerCookie)).json()).toMatchObject({
         ok: true,
         session: { status: "ready" },
       });
-      expect((await retry()).status).toBe(409);
+      expect((await retry(ownerCookie)).status).toBe(409);
       expect(forks).toHaveLength(1);
       expect(configurations).toBe(2);
       expect(
@@ -1541,6 +1602,7 @@ describe("control API auth & routes", () => {
       "0015_reserved_server_handles.sql",
       "0016_connection_origins.sql",
       "0017_fleet_rollouts.sql",
+      "0018_connection_activity.sql",
     ]) {
       sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
     }
@@ -1811,6 +1873,180 @@ describe("control API auth & routes", () => {
     } finally {
       proceed.resolve();
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("redacts and preserves originSecret, locks Fly URL auth on suspension, and hardens existing Sprites in zero-downtime order", async () => {
+    const { sqlite, d1 } = billingDatabase();
+    const { kv, store } = makeFakeKv();
+    sqlite.exec(`
+      INSERT INTO organizations
+        (id,slug,name,kind,owner_email,stripe_customer_id,stripe_subscription_id,subscription_status,created_at,updated_at)
+        VALUES ('org1','acme','Acme','personal','owner@example.org','cus_1','sub_1','active','now','now');
+      INSERT INTO instances
+        (id,org_id,owner_email,handle,display_name,provider,machine_tier,sprite_name,sprite_url,public_url,status,created_at,updated_at)
+        VALUES ('i1','org1','owner@example.org','devbox','Dev','fly-sprite-v2','starter','ts-devbox','https://ts-devbox.sprites.app','https://devbox.turbostart.dev','running','now','now');
+    `);
+    store.set(
+      "route:devbox",
+      JSON.stringify({
+        handle: "devbox",
+        orgSlug: "acme",
+        spriteName: "ts-devbox",
+        spriteUrl: "https://ts-devbox.sprites.app",
+        status: "active",
+        updatedAt: "2026-12-15T00:00:00Z",
+      }),
+    );
+
+    const deps = {
+      kv,
+      db: d1,
+      adminToken: "admin-secret",
+      stripeApiKey: "rk_test_123",
+      stripeWebhookSecret: "whsec_test",
+      sprites2ApiToken: "s2_test_token",
+      stage: "prod",
+      baseDomain: "turbostart.dev",
+    };
+
+    const events: string[] = [];
+    let writtenSecret = "";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/fs/write")) {
+        const path = url.searchParams.get("path") ?? "";
+        if (path.startsWith("/home/sprite/.turbostart/origin-secret.")) {
+          events.push("stage-origin-secret");
+          const kvNow = JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string };
+          expect(kvNow.originSecret).toMatch(/^[0-9a-f]{64}$/);
+          writtenSecret = (await new Response(init?.body).text()).trim();
+          expect(writtenSecret).toBe(kvNow.originSecret ?? "");
+        } else {
+          events.push(`write:${path}`);
+        }
+        return new Response("");
+      }
+      if (url.pathname.endsWith("/exec")) {
+        const cmd = url.searchParams.getAll("cmd").join(" ");
+        if (cmd.includes("test -x")) {
+          events.push("check-runner");
+          return Response.json({ type: "exec", exit_status: 0 });
+        }
+        if (cmd.includes("go build")) {
+          events.push("build-proxy");
+          const kvNow = JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string };
+          expect(kvNow.originSecret).toBeUndefined();
+          return Response.json({ type: "exec", exit_status: 0 });
+        }
+        if (cmd.includes("chmod 600") && cmd.includes("origin-secret")) {
+          events.push("install-origin-secret");
+          return Response.json({ type: "exec", exit_status: 0 });
+        }
+        events.push("health");
+        return Response.json({ type: "exec", exit_status: 0 });
+      }
+      if (url.pathname.endsWith("/services/http")) {
+        events.push("put-service");
+        return new Response("");
+      }
+      if (url.pathname.endsWith("/services/http/restart")) {
+        events.push("restart");
+        return new Response("");
+      }
+      if (url.pathname === "/v1/sprites/ts-devbox" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { url_settings?: { auth?: string } };
+        events.push(`url-auth:${body.url_settings?.auth ?? "unknown"}`);
+        return new Response("");
+      }
+      if (url.pathname === "/v1/sprites/ts-devbox/suspend") {
+        events.push("suspend");
+        return new Response("");
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    try {
+      const hardenRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/instances/devbox/harden-origin", {
+          method: "POST",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        deps,
+      );
+      expect(hardenRes.status).toBe(200);
+      const hardenBody = await hardenRes.text();
+      expect(hardenBody).not.toContain(writtenSecret);
+      expect(JSON.parse(hardenBody)).toMatchObject({ ok: true, handle: "devbox", hardened: true });
+      expect(events).toEqual([
+        "check-runner",
+        "write:/home/sprite/.turbostart/host-proxy.go",
+        "build-proxy",
+        "stage-origin-secret",
+        "install-origin-secret",
+        "put-service",
+        "restart",
+        "health",
+      ]);
+
+      const getRoute = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/routes/devbox", {
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        deps,
+      );
+      expect(getRoute.status).toBe(200);
+      expect(await getRoute.text()).not.toContain(writtenSecret);
+
+      const putRoute = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/routes/devbox", {
+          method: "PUT",
+          headers: {
+            authorization: "Bearer admin-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            orgSlug: "acme",
+            spriteName: "ts-devbox",
+            spriteUrl: "https://ts-devbox.sprites.app",
+            status: "active",
+          }),
+        }),
+        deps,
+      );
+      expect(putRoute.status).toBe(200);
+      expect(await putRoute.text()).not.toContain(writtenSecret);
+      expect(
+        (JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string }).originSecret,
+      ).toBe(writtenSecret);
+
+      // Simulate Stripe subscription cancellation webhook and verify Fly URL auth + suspend + secret preservation.
+      const payload = JSON.stringify({
+        type: "customer.subscription.deleted",
+        data: { object: { id: "sub_1", customer: "cus_1" } },
+      });
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = createHmac("sha256", "whsec_test").update(`${ts}.${payload}`).digest("hex");
+      const webhookRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": `t=${ts},v1=${sig}` },
+          body: payload,
+        }),
+        deps,
+      );
+      expect(webhookRes.status).toBe(200);
+      const suspendedRoute = JSON.parse(store.get("route:devbox") ?? "{}") as {
+        status?: string;
+        originSecret?: string;
+      };
+      expect(suspendedRoute.status).toBe("suspended");
+      expect(suspendedRoute.originSecret).toBe(writtenSecret);
+      expect(events.slice(-2)).toEqual(["url-auth:sprite", "suspend"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
     }
   });
 });

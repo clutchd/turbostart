@@ -39,6 +39,7 @@ import {
   runOnboardingAction,
   toPublicOnboardingView,
 } from "./onboarding.ts";
+import { hardenSpriteOrigin } from "./origin-hardening.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
 import { authorizeSetup, teamsFor } from "./team-access.ts";
@@ -54,6 +55,7 @@ export interface ControlPlaneDeps {
   readonly stripeWebhookSecret?: string;
   readonly stripeApiKey?: string;
   readonly testEmails?: readonly string[];
+  readonly operatorEmails?: readonly string[];
   readonly stripePrices?: DashboardDeps["stripePrices"];
   readonly stripePortalConfigId?: string;
   readonly flyApiToken?: string;
@@ -105,6 +107,7 @@ const PutRoutePayload = Schema.Struct({
   spriteName: Schema.String,
   spriteUrl: Schema.String,
   status: Schema.optional(Schema.Literals(["active", "suspended"])),
+  originSecret: Schema.optional(Schema.String),
 });
 
 const PublicSignupPayload = Schema.Struct({
@@ -299,26 +302,44 @@ const syncOrgRouteStatus = async (
   const entitled = isSubscriptionEntitled(status);
   const rows = await deps.db
     .prepare(
-      `SELECT i.handle, i.sprite_name, i.sprite_url FROM instances i
+      `SELECT i.handle, i.sprite_name, i.sprite_url, i.provider FROM instances i
        WHERE i.org_id = ? AND i.status != 'deleted'
          AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.handle = i.handle
                          AND (s.promo_code IS NOT NULL OR s.status = 'deleting'))`,
     )
     .bind(orgId)
-    .all<{ handle: string; sprite_name: string; sprite_url: string }>();
+    .all<{ handle: string; sprite_name: string; sprite_url: string; provider: string }>();
 
   const now = new Date().toISOString();
   const routeStatus = entitled ? "active" : "suspended";
+  const s2 = deps.sprites2ApiToken ? new Sprites2Client(deps.sprites2ApiToken) : undefined;
+  const s1 = deps.flyApiToken
+    ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart")
+    : undefined;
   for (const row of rows.results ?? []) {
+    const existing = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(row.handle), "json");
     const record: TenantRouteRecord = {
       handle: row.handle,
       orgSlug,
       spriteName: row.sprite_name,
       spriteUrl: row.sprite_url,
       status: routeStatus,
+      ...(existing?.originSecret ? { originSecret: existing.originSecret } : {}),
+      ...(existing?.publicDemo ? { publicDemo: existing.publicDemo } : {}),
+      ...(existing?.demoBearerToken ? { demoBearerToken: existing.demoBearerToken } : {}),
       updatedAt: now,
     };
     await deps.kv.put(routeKeyForHandle(row.handle), JSON.stringify(record));
+    // Enforce suspension/reactivation at Fly's edge too so direct *.sprites.app access cannot bypass billing.
+    const urlAuth = entitled ? "public" : "sprite";
+    if (row.provider === "fly-sprite-v2" && s2) {
+      await s2.setUrlAuth(row.sprite_name, urlAuth).catch(() => undefined);
+      if (!entitled) {
+        await s2.suspendSprite(row.sprite_name).catch(() => undefined);
+      }
+    } else if (row.provider === "fly-sprite" && s1) {
+      await s1.setUrlAuth(row.sprite_name, urlAuth).catch(() => undefined);
+    }
   }
 };
 
@@ -374,7 +395,8 @@ export const handleControlRequest = async (
       pathname === "/api/dashboard" ||
       pathname.startsWith("/api/teams") ||
       pathname.startsWith("/api/servers/") ||
-      pathname.startsWith("/api/billing/"))
+      pathname.startsWith("/api/billing/") ||
+      pathname.startsWith("/api/operator/"))
   ) {
     return new Response(null, {
       status: 204,
@@ -1186,6 +1208,19 @@ export const handleControlRequest = async (
     return json({ ok: true, golden }, 201);
   }
 
+  // --- Admin zero-downtime origin hardening rollout for existing Sprites ---
+  const hardenOriginMatch = /^\/api\/instances\/([a-z0-9-]+)\/harden-origin$/.exec(pathname);
+  if (hardenOriginMatch && method === "POST") {
+    const result = await hardenSpriteOrigin(deps, hardenOriginMatch[1]!);
+    if (!result.ok) {
+      return json(
+        { error: result.error, ...(result.detail ? { detail: result.detail } : {}) },
+        result.status,
+      );
+    }
+    return json(result);
+  }
+
   // --- Direct KV routes (for fast CLI/provisioner sync) ---
   const routeMatch = /^\/api\/routes\/([a-z0-9-]+)$/.exec(pathname);
   if (routeMatch) {
@@ -1201,7 +1236,7 @@ export const handleControlRequest = async (
         "json",
       );
       if (!value) return json({ error: "Route not found" }, 404);
-      const { demoBearerToken: _redacted, ...safeRoute } = value;
+      const { demoBearerToken: _redacted, originSecret: _originSecret, ...safeRoute } = value;
       return json({ route: safeRoute });
     }
 
@@ -1210,16 +1245,25 @@ export const handleControlRequest = async (
       if (!parsed.ok) return parsed.response;
       const orgSlug = parsed.value.orgSlug ?? "default";
       if (!TEAM_SLUG_PATTERN.test(orgSlug)) return json({ error: "Invalid team slug." }, 400);
+      const existing = await deps.kv.get<TenantRouteRecord>(
+        routeKeyForHandle(handleCheck.handle),
+        "json",
+      );
+      const originSecret = parsed.value.originSecret ?? existing?.originSecret;
       const record: TenantRouteRecord = {
         handle: handleCheck.handle,
         orgSlug,
         spriteName: parsed.value.spriteName,
         spriteUrl: parsed.value.spriteUrl,
         status: parsed.value.status ?? "active",
+        ...(originSecret ? { originSecret } : {}),
+        ...(existing?.publicDemo ? { publicDemo: existing.publicDemo } : {}),
+        ...(existing?.demoBearerToken ? { demoBearerToken: existing.demoBearerToken } : {}),
         updatedAt: new Date().toISOString(),
       };
       await deps.kv.put(routeKeyForHandle(handleCheck.handle), JSON.stringify(record));
-      return json({ route: record });
+      const { demoBearerToken: _redacted, originSecret: _originSecret, ...safeRoute } = record;
+      return json({ route: safeRoute });
     }
 
     if (method === "DELETE") {

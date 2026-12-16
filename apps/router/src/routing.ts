@@ -56,65 +56,93 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
   return { kind: "tenant", handle: label };
 };
 
+const SESSION_COOKIE_PATTERN = /(?:^|;\s*)t3_session(?:_[a-zA-Z0-9_-]+)?=[^\s;]{16,}/;
+const AUTH_HEADER_PATTERN = /^(?:Bearer|DPoP)\s+\S{16,}$/i;
+const DPOP_JWT_PATTERN = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+
+export const hasTenantCredentialShape = (request: Request): boolean => {
+  const cookie = request.headers.get("cookie") ?? "";
+  if (SESSION_COOKIE_PATTERN.test(cookie)) return true;
+
+  const authorization = request.headers.get("authorization")?.trim() ?? "";
+  if (AUTH_HEADER_PATTERN.test(authorization)) return true;
+
+  const dpop = request.headers.get("dpop")?.trim() ?? "";
+  if (DPOP_JWT_PATTERN.test(dpop)) return true;
+
+  return false;
+};
+
+/** Whether an incoming tenant request hits an unauthenticated T3 auth/pairing handshake route. */
+export const isTenantAuthHandshakeRequest = (request: Request): boolean => {
+  const method = request.method.toUpperCase();
+  const path = new URL(request.url).pathname;
+  if (
+    (method === "GET" || method === "HEAD" || method === "OPTIONS") &&
+    (path === "/pair" || path === "/pair/" || path === "/api/auth/session")
+  ) {
+    return true;
+  }
+  if (
+    (method === "POST" || method === "OPTIONS") &&
+    (path === "/api/auth/browser-session" || path === "/oauth/token")
+  ) {
+    return true;
+  }
+  return false;
+};
+
 /**
  * Edge wake-protection gate for `<handle>.turbostart.dev`:
  * Prevents unauthenticated bots, scanners, and random visits to `/` from waking
  * a sleeping Fly Sprite (and costing CPU/RAM). Legitimate paired browsers
- * (`t3_session_*` cookie), official mobile/desktop apps (`Authorization` header),
- * and the `/pair` / `/api/auth/*` / `/.well-known/*` handshake routes pass straight through.
+ * (`t3_session_*` cookie), official mobile/desktop apps (`Authorization` / `DPoP`
+ * headers), WebSocket ticket upgrades, and exact T3 pairing/metadata/asset routes
+ * pass through.
  */
 export const shouldAllowTenantRequest = (request: Request): boolean => {
-  const cookie = request.headers.get("cookie") ?? "";
-  if (cookie.includes("t3_session_")) return true;
-
-  if (request.headers.has("authorization") || request.headers.has("dpop")) return true;
+  if (hasTenantCredentialShape(request)) return true;
 
   const url = new URL(request.url);
   const path = url.pathname;
+  const method = request.method.toUpperCase();
+
   if (
     request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
-    (url.searchParams.has("token") ||
-      url.searchParams.has("wsTicket") ||
-      url.searchParams.has("dpop"))
-  ) {
-    return true;
-  }
-  if (
-    path === "/pair" ||
-    path === "/pair/" ||
-    path.startsWith("/api/auth/") ||
-    path.startsWith("/oauth/") ||
-    path.startsWith("/.well-known/") ||
-    path.startsWith("/assets/") ||
-    path.startsWith("/favicon") ||
-    path.startsWith("/icon") ||
-    path.startsWith("/manifest") ||
-    path.startsWith("/apple-touch-icon") ||
-    path === "/robots.txt"
+    (path === "/ws" || path.startsWith("/ws/")) &&
+    ["token", "wsTicket", "dpop"].some((param) => (url.searchParams.get(param)?.length ?? 0) >= 8)
   ) {
     return true;
   }
 
-  const referer = request.headers.get("referer");
-  if (referer) {
-    try {
-      const refUrl = new URL(referer);
-      if (
-        refUrl.host === url.host &&
-        (refUrl.pathname === "/pair" || refUrl.pathname === "/pair/")
-      ) {
-        return true;
-      }
-    } catch {
-      // Ignore malformed Referer
-    }
+  if (isTenantAuthHandshakeRequest(request)) return true;
+
+  if (
+    (method === "GET" || method === "HEAD" || method === "OPTIONS") &&
+    (path.startsWith("/.well-known/") ||
+      path.startsWith("/assets/") ||
+      path.startsWith("/favicon") ||
+      path.startsWith("/icon") ||
+      path.startsWith("/manifest") ||
+      path.startsWith("/apple-touch-icon") ||
+      path === "/robots.txt")
+  ) {
+    return true;
   }
 
   return false;
 };
 
+export interface UpstreamRequestOptions {
+  readonly originSecret?: string;
+}
+
 /** Rewrite an incoming browser or T3 Code mobile request onto the customer's Fly Sprite origin. */
-export const buildUpstreamRequest = (request: Request, spriteUrl: string): Request => {
+export const buildUpstreamRequest = (
+  request: Request,
+  spriteUrl: string,
+  options?: UpstreamRequestOptions,
+): Request => {
   const incomingUrl = new URL(request.url);
   const upstreamBase = new URL(spriteUrl);
   const targetUrl = new URL(upstreamBase);
@@ -122,9 +150,9 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   targetUrl.search = incomingUrl.search;
 
   const headers = new Headers(request.headers);
-  // The tenant needs T3 credentials only. Keep Cloudflare Access and dashboard sessions at the edge.
-  for (const key of [...headers.keys()]) {
-    if (key.startsWith("cf-access-")) headers.delete(key);
+  // The tenant needs T3 credentials only. Keep Cloudflare Access, dashboard sessions, and client-forged edge headers out.
+  for (const key of Array.from(headers.keys())) {
+    if (key.startsWith("cf-access-") || key.startsWith("x-turbostart-")) headers.delete(key);
   }
   const tenantCookies = headers
     .get("cookie")
@@ -136,11 +164,21 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   if (tenantCookies) headers.set("cookie", tenantCookies);
   else headers.delete("cookie");
   headers.delete("host");
-  headers.delete("x-turbostart-host");
-  headers.delete("x-turbostart-origin-same");
   headers.set("x-forwarded-host", incomingUrl.host);
   headers.set("x-turbostart-host", incomingUrl.host);
   headers.set("x-forwarded-proto", incomingUrl.protocol.replace(":", "") || "https");
+
+  const clientIp = headers.get("cf-connecting-ip")?.trim();
+  if (clientIp && /^[\da-fA-F.:]{2,45}$/.test(clientIp)) {
+    headers.set("x-turbostart-client-ip", clientIp);
+  }
+  const cfRay = headers.get("cf-ray")?.trim();
+  if (cfRay && /^[a-zA-Z0-9-]{4,64}$/.test(cfRay)) {
+    headers.set("x-turbostart-cf-ray", cfRay);
+  }
+  if (options?.originSecret) {
+    headers.set("x-turbostart-origin-secret", options.originSecret);
+  }
 
   // Fly.io overwrites Host and X-Forwarded-Host with *.sprites.app before reaching the Sprite.
   // Translate Origin ONLY when it strictly matches the tenant's public origin so legacy Sprites
@@ -186,8 +224,9 @@ export const buildPublicDemoUpstreamRequest = (
   request: Request,
   spriteUrl: string,
   bearerToken: string,
+  options?: UpstreamRequestOptions,
 ): Request => {
-  const upstream = buildUpstreamRequest(request, spriteUrl);
+  const upstream = buildUpstreamRequest(request, spriteUrl, options);
   const headers = new Headers(upstream.headers);
   headers.delete("cookie");
   headers.set("authorization", `Bearer ${bearerToken}`);

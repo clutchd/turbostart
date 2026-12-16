@@ -11,6 +11,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { T3_HEALTH_PATH } from "./blueprint.ts";
 import { handleControlRequest } from "./control-api.ts";
+import { classifyEdgeConnectionEvent, recordEdgeConnectionEvent } from "./edge-activity.ts";
 import { runFleetBatch } from "./fleet.ts";
 import {
   ControlPlaneDb,
@@ -25,7 +26,9 @@ import {
   buildUpstreamRequest,
   classifyHost,
   decoratePublicDemoResponse,
+  hasTenantCredentialShape,
   isAllowedPublicDemoRequest,
+  isTenantAuthHandshakeRequest,
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
@@ -99,9 +102,19 @@ export const layer = Router.make(
           .split(",")
           .map((email) => email.trim().toLowerCase())
           .filter(Boolean);
+    const operatorEmails = (yield* Config.String("PLATFORM_OPERATOR_EMAILS").pipe(
+      Config.withDefault(""),
+    ))
+      .split(",")
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean);
     const routesKv = yield* Cloudflare.KV.ReadWriteNamespace(yield* TenantRoutes);
     const controlDb = yield* Cloudflare.D1.QueryDatabase(yield* ControlPlaneDb);
     const mailClient = yield* Cloudflare.Email.Send(yield* MailSender);
+    const tenantAuthLimiter = yield* Cloudflare.Workers.RateLimit("TENANT_AUTH_LIMITER", {
+      namespaceId: 1001,
+      simple: { limit: 30, period: 60 },
+    });
     const randomAdminSecret = yield* RouterAdminSecret;
     const adminSecret = yield* randomAdminSecret;
     const encryptionSecret = yield* yield* WorkspaceEncryptionKey;
@@ -211,6 +224,7 @@ export const layer = Router.make(
               stripeWebhookSecret,
               stripeApiKey,
               testEmails,
+              operatorEmails,
               stripePrices,
               stripePortalConfigId,
               flyApiToken,
@@ -294,13 +308,41 @@ export const layer = Router.make(
               detail: `${route.handle}.${tenantDomain}`,
             }),
           );
+        } else if (!hasTenantCredentialShape(request) && isTenantAuthHandshakeRequest(request)) {
+          const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown";
+          const limit = yield* tenantAuthLimiter
+            .limit({ key: `${clientIp}:${route.handle}` })
+            .pipe(Effect.catch(() => Effect.succeed({ success: true })));
+          if (!limit.success) {
+            return toEffectResponse(
+              new Response(
+                JSON.stringify({ error: "Too many sign-in attempts. Try again in a minute." }),
+                {
+                  status: 429,
+                  headers: {
+                    "content-type": "application/json; charset=utf-8",
+                    "retry-after": "60",
+                    "cache-control": "no-store",
+                  },
+                },
+              ),
+            );
+          }
         }
 
         const startedAt = Date.now();
+        const upstreamOptions = route.originSecret
+          ? { originSecret: route.originSecret }
+          : undefined;
         const upstreamRequest =
           isPublicDemo && route.demoBearerToken
-            ? buildPublicDemoUpstreamRequest(request, route.spriteUrl, route.demoBearerToken)
-            : buildUpstreamRequest(request, route.spriteUrl);
+            ? buildPublicDemoUpstreamRequest(
+                request,
+                route.spriteUrl,
+                route.demoBearerToken,
+                upstreamOptions,
+              )
+            : buildUpstreamRequest(request, route.spriteUrl, upstreamOptions);
 
         const upstreamResponse = yield* Effect.tryPromise({
           try: () => fetch(upstreamRequest),
@@ -332,7 +374,7 @@ export const layer = Router.make(
                 actionLabel: "Check service status",
                 message:
                   "Your cloud workspace did not answer yet. Refresh in a few seconds, or use turbostart recovery to restart T3 Code.",
-                detail: `Sprite: ${route.spriteName}`,
+                detail: `${route.handle}.${tenantDomain}`,
               }),
             );
           }),
@@ -355,14 +397,33 @@ export const layer = Router.make(
           );
         }
 
+        const edgeEvent = classifyEdgeConnectionEvent(
+          incomingUrl.pathname,
+          request.method,
+          upstreamResponse.status,
+        );
+        if (edgeEvent) {
+          execCtx.raw.waitUntil(
+            recordEdgeConnectionEvent(db, route.handle, request, edgeEvent).catch(() => undefined),
+          );
+        }
+
         if (upstreamResponse.status === 101 && incomingUrl.pathname === "/ws") {
           execCtx.raw.waitUntil(
-            db
-              .prepare(`UPDATE subscription_checkouts SET connected_at = ?
-              WHERE connected_at IS NULL AND paid_at IS NOT NULL AND stripe_session_id =
-                (SELECT stripe_session_id FROM onboarding_sessions WHERE handle = ? AND status = 'ready')`)
-              .bind(new Date().toISOString(), route.handle)
-              .run(),
+            Promise.all([
+              db
+                .prepare(`UPDATE subscription_checkouts SET connected_at = ?
+                WHERE connected_at IS NULL AND paid_at IS NOT NULL AND stripe_session_id =
+                  (SELECT stripe_session_id FROM onboarding_sessions WHERE handle = ? AND status = 'ready')`)
+                .bind(new Date().toISOString(), route.handle)
+                .run(),
+              db
+                .prepare(`UPDATE onboarding_sessions
+                SET pair_url = NULL, mobile_app_link = NULL, pair_expires_at = NULL
+                WHERE handle = ? AND status = 'ready' AND pair_url IS NOT NULL`)
+                .bind(route.handle)
+                .run(),
+            ]).catch(() => undefined),
           );
         }
 
@@ -376,6 +437,7 @@ export const layer = Router.make(
         Cloudflare.KV.ReadWriteNamespaceBinding,
         Cloudflare.D1.QueryDatabaseBinding,
         Cloudflare.Email.SendBinding,
+        Cloudflare.Workers.RateLimitBinding,
       ),
     ),
   ),

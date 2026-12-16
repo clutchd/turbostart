@@ -399,7 +399,7 @@ test("shared API keys stay encrypted, owner-only, and scoped to private workspac
 });
 
 test("connection checks require a private matching route and an assigned member or manager", async () => {
-  const { api, sqlite } = await workspace("fixture-provider");
+  const { api, sqlite, providers } = await workspace("fixture-provider");
   sqlite.exec(
     "UPDATE organizations SET members_see_all=1; UPDATE instances SET provider='fly-sprite-v2'",
   );
@@ -467,7 +467,10 @@ test("connection checks require a private matching route and an assigned member 
         .status,
     ).toBe(400);
     expect(calls).toBe(0);
-    expect(await (await api("member", path, "POST", check)).json()).toEqual({ connections: null });
+    expect(await (await api("member", path, "POST", check)).json()).toEqual({
+      connections: null,
+      recentActivity: [],
+    });
     expect(calls).toBe(1);
     expect(commands).toHaveLength(0);
     const report = await api("member", path, "POST", { ...check, wake: true });
@@ -498,6 +501,17 @@ test("connection checks require a private matching route and an assigned member 
     });
     expect((await api("member", oldSetup)).status).toBe(404);
     expect((await api("owner", "public/onboarding/private?token=owner-secret")).status).toBe(200);
+    expect(
+      (
+        await handleControlRequest(
+          new Request(
+            "https://api.turbostart.dev/api/public/onboarding/private?token=owner-secret",
+          ),
+          { ...providers, adminToken: "test", baseDomain: "turbostart.dev", stage: "prod" },
+        )
+      ).status,
+    ).toBe(403);
+    expect((await api("member", "public/onboarding/private?token=owner-secret")).status).toBe(403);
   } finally {
     globalThis.fetch = original;
     sqlite.close();
@@ -593,6 +607,101 @@ test("connection origins follow the issuing account, stay server-local and never
     expect(JSON.stringify(sqlite.query("SELECT * FROM connection_origins").all())).not.toMatch(
       /pairing-id|secret|@example.org/,
     );
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});
+
+test("pairing verifies route ownership and origin, and revokeAll / reassignment clear existing T3 access", async () => {
+  const { api, sqlite, providers } = await workspace("fixture-provider");
+  sqlite.exec("UPDATE instances SET provider='fly-sprite-v2'");
+  sqlite.exec(`INSERT INTO onboarding_sessions(id, access_token, handle, display_name, owner_email, org_slug, status, sprite_name, pair_url, created_at, updated_at)
+    VALUES ('ready','old-setup','memberbox','Shared','member@example.org','acme','ready','memberbox','https://memberbox.turbostart.dev/pair#token=stale','now','now')`);
+
+  const original = globalThis.fetch;
+  const commands: string[][] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (!url.pathname.endsWith("/exec")) throw new Error("Unexpected call: " + url.pathname);
+    const cmd = url.searchParams.getAll("cmd");
+    commands.push(cmd);
+    if (cmd.join(" ").includes("pairing create")) {
+      return Response.json({
+        type: "exec",
+        exit_status: 0,
+        stdout: JSON.stringify({
+          id: "pairing-test-1",
+          credential: "tok",
+          expiresAt: "2030-01-01T00:00:00Z",
+        }),
+      });
+    }
+    return Response.json({
+      type: "exec",
+      exit_status: 0,
+      stdout: JSON.stringify({
+        live: true,
+        revocation: "revoked_all",
+        sessions: [],
+        pairings: [],
+        devices: [],
+      }),
+    });
+  }) as typeof fetch;
+
+  try {
+    // Missing Origin header on pair is rejected.
+    const noOriginPair = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/servers/memberbox/actions", {
+        method: "POST",
+        headers: {
+          cookie: "turbostart_session=owner",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "pair" }),
+      }),
+      { ...providers, adminToken: "test", baseDomain: "turbostart.dev", stage: "prod" },
+    );
+    expect(noOriginPair.status).toBe(403);
+
+    // Mismatched KV route org ('outside' belongs to 'other', KV fixture says 'acme') is rejected.
+    expect((await api("owner", "servers/outside/actions", "POST", { action: "pair" })).status).toBe(
+      403,
+    );
+
+    // Matching private route + app Origin succeeds.
+    expect(
+      (await api("owner", "servers/memberbox/actions", "POST", { action: "pair" })).status,
+    ).toBe(200);
+
+    // Revoke all via Connections clears sessions/links/devices and expires setup links when requested.
+    const revokeAllRes = await api("owner", "servers/memberbox/connections", "POST", {
+      serverId: "own",
+      wake: true,
+      revokeAll: { expireSetup: true },
+    });
+    expect(revokeAllRes.status).toBe(200);
+    expect(await revokeAllRes.json()).toMatchObject({
+      connections: { revocation: "revoked_all", setupLinksExpired: true, sessions: [] },
+    });
+    expect(commands.at(-1)?.at(-1)).toBe("all");
+    expect(sqlite.query("SELECT pair_url FROM onboarding_sessions WHERE id='ready'").get()).toEqual(
+      { pair_url: null },
+    );
+
+    // Reassigning with revokeExistingAccess wipes T3 access on the Sprite too.
+    const reassignRes = await api("owner", "servers/memberbox", "PATCH", {
+      ownerEmail: "owner@example.org",
+      revokeExistingAccess: true,
+    });
+    expect(reassignRes.status).toBe(200);
+    expect(await reassignRes.json()).toMatchObject({
+      ok: true,
+      ownerEmail: "owner@example.org",
+      accessRevoked: true,
+    });
+    expect(commands.at(-1)?.at(-1)).toBe("all");
   } finally {
     globalThis.fetch = original;
     sqlite.close();
