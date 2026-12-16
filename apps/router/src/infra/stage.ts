@@ -47,6 +47,12 @@ export const StageSettings = Effect.gen(function* () {
   return {
     stage,
     canaryServers,
+    hostedWeb:
+      (production || canary) && !dev
+        ? yield* Config.Literals(["off", "stock", "notes"], "T3_WEB_UPDATES").pipe(
+            Config.withDefault("notes"),
+          )
+        : ("off" as const),
     safeStage,
     dev,
     production,

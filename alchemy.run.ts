@@ -17,6 +17,7 @@ import {
 } from "./apps/router/src/infra/resources.ts";
 import { StageSettings } from "./apps/router/src/infra/stage.ts";
 import * as RouterWorker from "./apps/router/src/worker.ts";
+import { prepareHostedWeb } from "./scripts/prepare-hosted-web.ts";
 
 export default Alchemy.Stack(
   "turbostart",
@@ -33,6 +34,7 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     const {
       stage,
+      hostedWeb,
       safeStage,
       dev,
       production,
@@ -44,6 +46,7 @@ export default Alchemy.Stack(
       attachCustomDomains,
       attachLiveDomains,
     } = yield* StageSettings;
+    if (hostedWeb !== "off") yield* Effect.promise(prepareHostedWeb);
     const routesKv = yield* TenantRoutes;
     const controlDb = yield* ControlPlaneDb;
     const adminToken = yield* RouterAdminSecret;

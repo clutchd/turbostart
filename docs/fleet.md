@@ -10,6 +10,16 @@ T3 can download a release in advance. The user chooses when to install it. A dir
 
 Sprites has no persistent user systemd session. The proxy runs the same `t3 __service-launcher` entry point used by T3's systemd unit. This is internal to T3. Before changing the pin, test an older private image through update, reconnect and a full proxy restart. Check that the environment ID survives, the CLI agrees with the running version and `capabilities.serverSelfUpdate` remains `boot-service`. Build and publish the tested golden checkpoint for new servers separately from rollout to existing machines.
 
+## Browser update discovery
+
+At a hosted server URL, the sidebar compares the running server with the browser build. When both are 0.1.15, it can offer a Claude update while missing T3 Code 0.1.16. Downloading the new server in advance leaves the browser on 0.1.15. The [desktop release notes](https://github.com/pingdotgg/t3code/blob/v0.1.15/apps/web/src/state/desktopUpdate.ts) depend on a desktop bridge that browsers lack.
+
+Set `T3_WEB_UPDATES` in the router deployment environment. Use `off` to keep each server’s bundled site. With `stock`, Alchemy verifies the pinned upstream archive and packages the official web client as Worker assets. The default `notes` mode also adds a dismissible **What’s new** panel and links to the [official changelog](https://github.com/pingdotgg/t3code/releases/tag/v0.1.16). The panel runs no JavaScript. The demo and native clients keep their existing behavior.
+
+For the tested 0.1.15 → 0.1.16 combination, the router checks the original page fingerprint and live service capability before serving the newer browser build. Other pages and failed checks keep the original response. **About** now reports the browser build. Use the sidebar arrow to review the server and any provider updates, then choose **Update**. T3 still checks the session’s maintenance permissions. Reload after reconnecting to see the server’s own site again.
+
+Before changing the pin, check the archive checksum in [the build script](../scripts/prepare-hosted-web.ts), the two index hashes in [the router](../apps/router/src/hosted-web.ts), the asset types used by both clients and [release highlights](../apps/router/src/web-release-notes.ts). Test the previous server at its own URL through pairing, confirmation and reconnect. Set `T3_WEB_UPDATES=off` and redeploy the router to withdraw the hosted client without restarting servers.
+
 ## Choose the patch
 
 - `native-updates-v1` enables in-app updates on the original 0.1.15 and 0.1.16 hosting images. It replaces the turbostart proxy and briefly restarts T3 at its current version. It skips enabled servers and stops on an unexpected proxy source, service configuration, or newer staged runtime. Existing pairings and provider credentials stay in place.

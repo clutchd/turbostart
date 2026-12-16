@@ -13,6 +13,7 @@ import { T3_HEALTH_PATH } from "./blueprint.ts";
 import { handleControlRequest } from "./control-api.ts";
 import { classifyEdgeConnectionEvent, recordEdgeConnectionEvent } from "./edge-activity.ts";
 import { runFleetBatch } from "./fleet.ts";
+import { hostedAsset, hostedDocument, webAssetsDir, type WebAssets } from "./hosted-web.ts";
 import {
   ControlPlaneDb,
   MailSender,
@@ -32,7 +33,7 @@ import {
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
-import { observeServerVersion } from "./server-updates.ts";
+import { managedServerVersion, observeServerVersion } from "./server-updates.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
 import { identityClient, syncWorkOS } from "./workos-sync.ts";
 
@@ -69,6 +70,7 @@ export const layer = Router.make(
     Effect.map(
       ({
         workerName,
+        hostedWeb,
         apiDomain,
         legacyApiDomain,
         baseDomain,
@@ -78,6 +80,15 @@ export const layer = Router.make(
         name: workerName,
         main: import.meta.filename,
         compatibility: COMPATIBILITY,
+        ...(hostedWeb !== "off"
+          ? {
+              assets: {
+                directory: webAssetsDir,
+                runWorkerFirst: true,
+                htmlHandling: "none" as const,
+              },
+            }
+          : {}),
         ...(attachCustomDomains && apiDomain
           ? {
               domain: legacyApiDomain
@@ -93,7 +104,7 @@ export const layer = Router.make(
     ),
   ),
   Effect.gen(function* () {
-    const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain } =
+    const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain, hostedWeb } =
       yield* StageSettings;
     const tenantDomain = webDomain ?? baseDomain;
     const testEmails = production
@@ -330,6 +341,16 @@ export const layer = Router.make(
           }
         }
 
+        const runtime = yield* RuntimeContext;
+        const webAssets =
+          route.publicDemo || hostedWeb === "off"
+            ? undefined
+            : yield* runtime.get<WebAssets>("ASSETS");
+        if (webAssets && incomingUrl.pathname.startsWith("/assets/")) {
+          const asset = yield* Effect.promise(() => hostedAsset(request, webAssets));
+          if (asset) return toEffectResponse(asset);
+        }
+
         const startedAt = Date.now();
         const upstreamOptions = route.originSecret
           ? { originSecret: route.originSecret }
@@ -427,6 +448,25 @@ export const layer = Router.make(
           );
         }
 
+        if (
+          webAssets &&
+          hostedWeb !== "off" &&
+          request.headers.get("sec-fetch-dest") === "document"
+        ) {
+          const page = yield* Effect.promise(() =>
+            hostedDocument(request, upstreamResponse, webAssets, hostedWeb, async () => {
+              const health = new Request(new URL(T3_HEALTH_PATH, request.url).href);
+              const result = await fetch(
+                buildUpstreamRequest(health, route.spriteUrl, upstreamOptions),
+                {
+                  signal: AbortSignal.timeout(1800),
+                },
+              );
+              return managedServerVersion(result);
+            }),
+          );
+          return toEffectResponse(page);
+        }
         return toEffectResponse(upstreamResponse);
       }),
     };
