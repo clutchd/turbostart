@@ -1,0 +1,134 @@
+name: Deploy
+
+on:
+  push:
+    branches: [canary, main]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Deploy canary from canary or production from main
+        type: choice
+        options: [canary, prod]
+        default: canary
+        required: true
+      with_router:
+        description: Include the canary router Worker (canary stage only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'clutchd/turbostart' &&
+      ((github.ref == 'refs/heads/canary' && (github.event_name == 'push' || inputs.stage == 'canary')) ||
+       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.stage == 'prod')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run test
+
+  deploy:
+    needs: check
+    concurrency:
+      group: deploy-turbostart-${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.stage == 'prod') && 'prod' || 'canary' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.stage == 'prod') && 'Production' || 'canary' }}
+    env:
+      STAGE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.stage == 'prod') && 'prod' || 'canary' }}
+      WITH_ROUTER: ${{ github.event_name == 'push' || inputs.with_router != false }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Skip superseded revisions
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -c credential.https://github.com.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          latest=$(git rev-parse FETCH_HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$latest" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded $STAGE deploy ($GITHUB_SHA). Current tip is $latest."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.revision.outputs.skip != 'true'
+        with:
+          bun-version-file: package.json
+      - if: steps.revision.outputs.skip != 'true'
+        run: bun install --frozen-lockfile
+      - name: Deploy with Alchemy
+        if: steps.revision.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TURBOSTART_DOMAIN: ${{ vars.TURBOSTART_DOMAIN || 'turbostart.dev' }}
+          TURBOSTART_ZONE_ID: ${{ vars.TURBOSTART_ZONE_ID }}
+          CLOUDFLARE_EMAIL_SENDING_ENABLED: ${{ vars.CLOUDFLARE_EMAIL_SENDING_ENABLED || '0' }}
+          SPRITES2_API_TOKEN: ${{ secrets.SPRITES2_API_TOKEN }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+          STRIPE_TEST_EMAILS: ${{ vars.STRIPE_TEST_EMAILS }}
+          CANARY_SERVER_HANDLES: ${{ vars.CANARY_SERVER_HANDLES }}
+          PLATFORM_OPERATOR_EMAILS: ${{ vars.PLATFORM_OPERATOR_EMAILS }}
+          T3_WEB_UPDATES: ${{ vars.T3_WEB_UPDATES || 'notes' }}
+          WORKOS_CANARY_CLIENT_ID: ${{ vars.WORKOS_CANARY_CLIENT_ID }}
+          WORKOS_CANARY_API_KEY: ${{ secrets.WORKOS_CANARY_API_KEY }}
+          WORKOS_PROD_CLIENT_ID: ${{ vars.WORKOS_PROD_CLIENT_ID }}
+          WORKOS_PROD_API_KEY: ${{ secrets.WORKOS_PROD_API_KEY }}
+          WORKOS_ENTERPRISE_ORGS: ${{ vars.WORKOS_ENTERPRISE_ORGS }}
+          CANARY_ACCESS_AUD: ${{ vars.CANARY_ACCESS_AUD }}
+          CANARY_ACCESS_ISSUER: ${{ vars.CANARY_ACCESS_ISSUER }}
+          CANARY_GOOGLE_CLIENT_ID: ${{ vars.CANARY_GOOGLE_CLIENT_ID }}
+        run: |
+          required=(CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN SPRITES2_API_TOKEN)
+          if [[ "$STAGE" == prod ]]; then
+            required+=(STRIPE_API_KEY WORKOS_PROD_CLIENT_ID WORKOS_PROD_API_KEY)
+          else
+            required+=(CANARY_ACCESS_AUD CANARY_ACCESS_ISSUER WORKOS_CANARY_CLIENT_ID WORKOS_CANARY_API_KEY)
+          fi
+          for name in "${required[@]}"; do
+            if [[ ! ${!name} =~ [^[:space:]] ]]; then
+              echo "::error::Missing $STAGE environment setting for $name"
+              exit 1
+            fi
+          done
+          args=(deploy --stage "$STAGE" --no-input --yes)
+          if [[ "$STAGE" == canary && "$WITH_ROUTER" == true ]]; then
+            args+=(--with-router)
+          fi
+          PATH="$PWD/node_modules/.bin:$PATH" bun scripts/infra.ts "${args[@]}"
+      - name: Verify deployed health and Access protection
+        if: steps.revision.outputs.skip != 'true'
+        env:
+          DOMAIN: ${{ vars.TURBOSTART_DOMAIN || 'turbostart.dev' }}
+        run: |
+          if [[ "$STAGE" == prod ]]; then
+            curl --fail --silent --show-error --retry 5 --max-time 15 --retry-all-errors "https://api.$DOMAIN/api/health" |
+              jq -e --arg domain "$DOMAIN" '.ok == true and .service == "turbostart-router" and .stage == "prod" and .domain == $domain'
+            code=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "https://$DOMAIN/")
+            [[ "$code" == 200 ]]
+          else
+            for url in "https://canary.$DOMAIN/" "https://api.canary.$DOMAIN/api/health"; do
+              result=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code} %{redirect_url}' "$url")
+              [[ "$result" == '302 https://'*'.cloudflareaccess.com/'* || "$result" == '403 '* ]]
+            done
+          fi
