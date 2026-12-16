@@ -1,4 +1,10 @@
-import { ConnectionTarget, ConnectionSnapshot, type ServerConnections } from "@turbostart/core";
+import type { D1Database } from "@cloudflare/workers-types";
+import {
+  ConnectionTarget,
+  ConnectionSnapshot,
+  type ServerConnections,
+  type ConnectionOrigin,
+} from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import { T3_SERVICE_PORT } from "./blueprint.ts";
 import type { ActiveSpritesClient } from "./onboarding.ts";
@@ -81,14 +87,43 @@ const client = (c = {}) => ({
 });
 const grant = g => ({createdAt: g.issuedAt ?? g.createdAt, expiresAt: g.expiresAt, permissions: g.permissions ?? g.scopes});
 
+// T3 copies the link label to the session but omits the grant ID. Look up only
+// consumed grant metadata, never credentials. Unknown schemas leave sessions unattributed.
+function originatingGrants(sessions) {
+  const grants = new Map();
+  const tagged = sessions.filter(s => /^Turbostart dashboard · [a-f0-9]{16}$/.test(s.client?.label));
+  if (!tagged.length) return grants;
+  let db;
+  try {
+    const file = "/home/sprite/.t3/userdata/statev2.sqlite";
+    db = typeof Bun === "undefined"
+      ? new (require("node:sqlite").DatabaseSync)(file, {readOnly:true})
+      : new (require("bun:sqlite").Database)(file, {readonly:true});
+    const query = db.prepare("SELECT id, consumed_at FROM auth_pairing_links WHERE label=? LIMIT 2");
+    for (const s of tagged) {
+      const matches = query.all(s.client.label);
+      if (matches.length !== 1 || !matches[0].consumed_at) continue;
+      const delay = Date.parse(s.issuedAt ?? s.createdAt) - Date.parse(matches[0].consumed_at);
+      if (delay >= 0 && delay <= 5000) grants.set(s.sessionId, hash(matches[0].id));
+    }
+  } catch {
+    grants.clear();
+  } finally {
+    db?.close();
+  }
+  return grants;
+}
+
 async function run() {
   const [kind, target] = process.argv.slice(1);
   const revocation = target ? revoke(kind, target) : null;
   const data = await liveAccess().catch(() => ({
     live: false, sessions: list("session"), links: list("pairing"), devices: list("connect-device").trusted
   }));
+  const origins = originatingGrants(data.sessions);
   const sessions = data.sessions.map(s => ({
     ...grant(s), ...client(s.client), id: hash(s.sessionId), method: s.method,
+    pairingFingerprint: origins.get(s.sessionId),
     connected: data.live ? s.connected : null, lastConnectedAt: s.lastConnectedAt
   }));
   const pairings = data.links.map(p => ({
@@ -107,6 +142,50 @@ export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/share/mise/shims:/usr/lo
 if command -v bun >/dev/null; then exec bun -e "$@"; else exec node -e "$@"; fi`;
 
 const decode = Schema.decodeUnknownSync(ConnectionSnapshot);
+
+export async function connectionOrigins(
+  db: D1Database,
+  instance: { id: string; org_id: string },
+  snapshot: ServerConnections,
+  viewer: { id: string; canSeeAll: boolean },
+) {
+  const links = new Map<string, string | null>();
+  for (const p of snapshot.pairings) links.set(p.id, p.id);
+  for (const s of snapshot.sessions) {
+    const key = s.pairingFingerprint;
+    if (key) links.set(key, links.has(key) ? null : s.id);
+  }
+  const sessions = new Set(snapshot.sessions.map((s) => s.id));
+  const ids = [...links.keys(), ...sessions];
+  const origins: Record<string, ConnectionOrigin> = {};
+  if (!ids.length) return origins;
+  const { results } = await db
+    .prepare(
+      `SELECT c.fingerprint,c.source,c.role,a.email,a.id
+     FROM connection_origins c JOIN accounts a ON a.id=c.account_id
+     WHERE c.instance_id=? AND c.org_id=? AND c.fingerprint IN (SELECT value FROM json_each(?))`,
+    )
+    .bind(instance.id, instance.org_id, JSON.stringify(ids))
+    .all<{
+      fingerprint: string;
+      source: ConnectionOrigin["source"];
+      role: ConnectionOrigin["role"];
+      email: string;
+      id: string;
+    }>();
+  for (const row of results) {
+    const id = row.source === "link" ? links.get(row.fingerprint) : row.fingerprint;
+    if (!id || (row.source === "confirmed" && !sessions.has(id))) continue;
+    const self = row.id === viewer.id;
+    origins[id] = {
+      source: row.source,
+      role: row.role,
+      self,
+      ...(self || viewer.canSeeAll ? { email: row.email } : {}),
+    };
+  }
+  return origins;
+}
 
 export async function checkConnections(
   sprites: Pick<ActiveSpritesClient, "exec" | "getSprite">,

@@ -524,3 +524,98 @@ test("connection checks require a private matching route and an assigned member 
     sqlite.close();
   }
 });
+
+test("connection origins follow the issuing account, stay server-local and never trust guest identities", async () => {
+  const { api, sqlite } = await workspace("fixture-provider");
+  sqlite.exec("UPDATE instances SET provider='fly-sprite-v2'");
+  const original = globalThis.fetch;
+  const grant = await sha256Hex("pairing-id");
+  const browser = "a".repeat(64);
+  const phone = "b".repeat(64);
+  const spoof = "c".repeat(64);
+  const timestamps = {
+    createdAt: "2026-12-01T10:00:00Z",
+    expiresAt: "2027-01-01T10:00:00Z",
+    permissions: ["access:read"],
+  };
+  const session = {
+    ...timestamps,
+    method: "browser-session-cookie",
+    connected: false,
+    lastConnectedAt: null,
+  };
+  let pending = true;
+  let command = "";
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const cmd = new URL(String(input)).searchParams.getAll("cmd");
+    const issue = cmd.at(-1)?.includes("t3 auth pairing create");
+    if (issue) command = cmd.at(-1)!;
+    const stdout = JSON.stringify(
+      issue
+        ? {
+            id: "pairing-id",
+            credential: "secret",
+            expiresAt: timestamps.expiresAt,
+          }
+        : {
+            live: true,
+            revocation: null,
+            devices: [],
+            pairings: pending ? [{ ...timestamps, id: grant, approvalPending: false }] : [],
+            sessions: pending
+              ? []
+              : [
+                  { ...session, id: browser, pairingFingerprint: grant },
+                  { ...session, id: phone, method: "dpop-access-token" },
+                  {
+                    ...session,
+                    id: spoof,
+                    label: "owner@example.org",
+                    origin: { source: "link", email: "owner@example.org" },
+                  },
+                ],
+            origins: { [spoof]: { source: "link", email: "owner@example.org" } },
+          },
+    );
+    return Response.json({ type: "exec", exit_status: 0, stdout });
+  }) as typeof fetch;
+  try {
+    const issue = await api("admin", "servers/memberbox/actions", "POST", {
+      action: "pair",
+      email: "owner@example.org",
+    });
+    expect(issue.status).toBe(200);
+    expect(command).toMatch(/Turbostart dashboard · [0-9a-f]{16}/);
+    expect(command).not.toContain("@example.org");
+    const read = async (who: string, handle = "memberbox", serverId = "own") => {
+      const res = await api(who, "servers/" + handle + "/connections", "POST", {
+        serverId,
+        wake: true,
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { connections: { origins?: unknown } }).connections.origins;
+    };
+    const admin = { source: "link", role: "admin", email: "admin@example.org", self: false };
+    expect(await read("owner")).toEqual({ [grant]: admin });
+    pending = false;
+    sqlite.run(
+      "INSERT INTO connection_origins(instance_id,org_id,fingerprint,source,account_id,role,recorded_by) VALUES ('own','team',?,'confirmed','member','member','owner')",
+      [phone],
+    );
+    expect(await read("owner")).toEqual({
+      [browser]: admin,
+      [phone]: { source: "confirmed", role: "member", email: "member@example.org", self: false },
+    });
+    expect(await read("member")).toEqual({
+      [browser]: { role: "admin", self: false, source: "link" },
+      [phone]: { role: "member", self: true, source: "confirmed", email: "member@example.org" },
+    });
+    expect(await read("owner", "ownerbox", "private")).toEqual({});
+    expect(JSON.stringify(sqlite.query("SELECT * FROM connection_origins").all())).not.toMatch(
+      /pairing-id|secret|@example.org/,
+    );
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});
