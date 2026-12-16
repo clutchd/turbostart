@@ -219,16 +219,21 @@ export function ServerConnectionsPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConnectionTarget | null>(null);
+  const [confirmAll, setConfirmAll] = useState<{ expireSetup: boolean } | null>(null);
   const started = useRef(false);
   const refresh = useRef<HTMLButtonElement>(null);
 
-  async function check(wake = false, target?: ConnectionTarget) {
+  async function check(
+    wake = false,
+    target?: ConnectionTarget,
+    revokeAll?: { expireSetup?: boolean },
+  ) {
     if (busy) return;
     setBusy(true);
     setError(null);
-    if (target?.kind === "pairing") onLinkChange();
+    if (target?.kind === "pairing" || revokeAll) onLinkChange();
     try {
-      const { connections } = await checkServerConnections(server, wake, target);
+      const { connections } = await checkServerConnections(server, wake, target, revokeAll);
       setSnapshot(connections);
       setSleeping(!connections);
       if (wake && connections) onWake();
@@ -237,8 +242,9 @@ export function ServerConnectionsPanel({
       setError(err instanceof Error ? err.message : "Couldn’t load connections.");
     } finally {
       setConfirm(null);
+      setConfirmAll(null);
       setBusy(false);
-      if (target) requestAnimationFrame(() => refresh.current?.focus());
+      if (target || revokeAll) requestAnimationFrame(() => refresh.current?.focus());
     }
   }
 
@@ -262,6 +268,11 @@ export function ServerConnectionsPanel({
       ]
     : [];
 
+  const totalEntries =
+    (snapshot?.sessions.length ?? 0) +
+    (snapshot?.pairings.length ?? 0) +
+    (snapshot?.devices.length ?? 0);
+
   return (
     <section
       id={"connections-" + server.id}
@@ -282,21 +293,80 @@ export function ServerConnectionsPanel({
             </p>
           )}
         </div>
-        <button
-          type="button"
-          ref={refresh}
-          disabled={busy}
-          onClick={() => void check(sleeping)}
-          className="btn-secondary min-h-9 min-w-9 cursor-pointer px-2.5 disabled:opacity-60 @md:ml-2"
-        >
-          <RefreshCw
-            className={busy ? "size-3.5 animate-spin motion-reduce:animate-none" : "size-3.5"}
-          />
-          <span className={sleeping ? "" : "max-sm:sr-only"}>
-            {busy ? (confirm ? "Revoking…" : "Checking…") : sleeping ? "Wake and check" : "Refresh"}
-          </span>
-        </button>
+        <div className="flex items-center gap-2 @md:ml-2">
+          {snapshot && totalEntries > 0 && !confirmAll && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setConfirm(null);
+                setConfirmAll({ expireSetup: true });
+              }}
+              className="btn-ghost min-h-9 cursor-pointer gap-1.5 px-2.5 text-xs font-medium hover:!bg-[var(--danger-bg)] hover:!text-[var(--danger-fg)] disabled:opacity-60"
+            >
+              <CircleSlash className="size-3.5" />
+              <span>Revoke all</span>
+            </button>
+          )}
+          <button
+            type="button"
+            ref={refresh}
+            disabled={busy}
+            onClick={() => void check(sleeping)}
+            className="btn-secondary min-h-9 min-w-9 cursor-pointer px-2.5 disabled:opacity-60"
+          >
+            <RefreshCw
+              className={busy ? "size-3.5 animate-spin motion-reduce:animate-none" : "size-3.5"}
+            />
+            <span className={sleeping ? "" : "max-sm:sr-only"}>
+              {busy
+                ? confirm || confirmAll
+                  ? "Revoking…"
+                  : "Checking…"
+                : sleeping
+                  ? "Wake and check"
+                  : "Refresh"}
+            </span>
+          </button>
+        </div>
       </div>
+      {confirmAll && (
+        <div className="mt-3 rounded-lg bg-[var(--danger-bg)] p-3 text-[13px]">
+          <p className="font-semibold">Revoke all access to {server.handle}?</p>
+          <p className="mt-1">
+            This signs out every session, cancels unused pairing links, and removes trusted T3
+            Connect devices. Everyone will need a fresh pairing link to reconnect.
+          </p>
+          <label className="mt-3 flex cursor-pointer items-start gap-2">
+            <input
+              type="checkbox"
+              className="mt-0.5 size-4 shrink-0 accent-[var(--accent)]"
+              disabled={busy}
+              checked={confirmAll.expireSetup}
+              onChange={(event) => setConfirmAll({ expireSetup: event.currentTarget.checked })}
+            />
+            <span>Also expire old Turbostart setup links for this server</span>
+          </label>
+          <div className="mt-3 flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              className="btn-secondary min-h-9 cursor-pointer px-3"
+              disabled={busy}
+              onClick={() => setConfirmAll(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-danger min-h-9 cursor-pointer px-3"
+              disabled={busy}
+              onClick={() => void check(true, undefined, confirmAll)}
+            >
+              {busy ? "Revoking…" : "Confirm revoke all"}
+            </button>
+          </div>
+        </div>
+      )}
       {sleeping && (
         <p className="mt-3 text-[13px] text-[var(--ink-secondary)]">
           This server is asleep. Wake it to check which devices can still connect and review unused
@@ -330,9 +400,11 @@ export function ServerConnectionsPanel({
           )}
           {snapshot.revocation && !busy && (
             <p role="status" className="mt-2 text-[13px]">
-              {snapshot.revocation === "revoked"
-                ? "Access revoked. The list has been refreshed."
-                : "That entry was already gone. Review the refreshed sessions for any new access."}
+              {snapshot.revocation === "revoked_all"
+                ? "All sessions, pairing links and trusted devices were revoked."
+                : snapshot.revocation === "revoked"
+                  ? "Access revoked. The list has been refreshed."
+                  : "That entry was already gone. Review the refreshed sessions for any new access."}
               {snapshot.setupLinksExpired === true && " Previous setup links have expired."}
               {snapshot.setupLinksExpired === false && " No previous setup links were found."}
             </p>
