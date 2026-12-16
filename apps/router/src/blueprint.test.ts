@@ -3,7 +3,12 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GOLDEN_T3_VERSION, T3_SETUP_SCRIPT } from "./blueprint.ts";
+import {
+  GOLDEN_T3_VERSION,
+  REMOTE_ORIGIN_SECRET_PATH,
+  T3_SETUP_SCRIPT,
+  TURBOSTART_HOST_PROXY_GO,
+} from "./blueprint.ts";
 
 const standalone = readFileSync(
   new URL("../../../blueprints/t3code/setup.sh", import.meta.url),
@@ -72,3 +77,17 @@ bootstrap
     }
   },
 );
+
+test("host-proxy uses ReverseProxy.Rewrite, checks origin secret, and forwards verified client IP without leaking secret to t3", () => {
+  expect(TURBOSTART_HOST_PROXY_GO).toContain("Rewrite: func(pr *httputil.ProxyRequest)");
+  expect(TURBOSTART_HOST_PROXY_GO).not.toContain("NewSingleHostReverseProxy");
+  expect(TURBOSTART_HOST_PROXY_GO).toContain("subtle.ConstantTimeCompare");
+  expect(TURBOSTART_HOST_PROXY_GO).toContain("netip.ParseAddr");
+  expect(TURBOSTART_HOST_PROXY_GO).toContain('pr.Out.Header.Del("X-Forwarded-For")');
+  expect(TURBOSTART_HOST_PROXY_GO).toContain('pr.Out.Header.Set("X-Forwarded-For", meta.clientIP)');
+  expect(TURBOSTART_HOST_PROXY_GO).toContain('pr.Out.Header.Set("CF-Ray", meta.cfRay)');
+  expect(TURBOSTART_HOST_PROXY_GO).toContain(REMOTE_ORIGIN_SECRET_PATH);
+  expect(TURBOSTART_HOST_PROXY_GO).toContain(
+    'strings.HasPrefix(entry, "TURBOSTART_ORIGIN_SECRET")',
+  );
+});

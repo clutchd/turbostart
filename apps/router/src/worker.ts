@@ -295,10 +295,18 @@ export const layer = Router.make(
         }
 
         const startedAt = Date.now();
+        const upstreamOptions = route.originSecret
+          ? { originSecret: route.originSecret }
+          : undefined;
         const upstreamRequest =
           isPublicDemo && route.demoBearerToken
-            ? buildPublicDemoUpstreamRequest(request, route.spriteUrl, route.demoBearerToken)
-            : buildUpstreamRequest(request, route.spriteUrl);
+            ? buildPublicDemoUpstreamRequest(
+                request,
+                route.spriteUrl,
+                route.demoBearerToken,
+                upstreamOptions,
+              )
+            : buildUpstreamRequest(request, route.spriteUrl, upstreamOptions);
 
         const upstreamResponse = yield* Effect.tryPromise({
           try: () => fetch(upstreamRequest),
@@ -330,7 +338,7 @@ export const layer = Router.make(
                 actionLabel: "Check service status",
                 message:
                   "Your cloud workspace did not answer yet. Refresh in a few seconds, or use turbostart recovery to restart T3 Code.",
-                detail: `Sprite: ${route.spriteName}`,
+                detail: `${route.handle}.${tenantDomain}`,
               }),
             );
           }),

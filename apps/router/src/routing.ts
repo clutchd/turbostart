@@ -113,8 +113,16 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
   return false;
 };
 
+export interface UpstreamRequestOptions {
+  readonly originSecret?: string;
+}
+
 /** Rewrite an incoming browser or T3 Code mobile request onto the customer's Fly Sprite origin. */
-export const buildUpstreamRequest = (request: Request, spriteUrl: string): Request => {
+export const buildUpstreamRequest = (
+  request: Request,
+  spriteUrl: string,
+  options?: UpstreamRequestOptions,
+): Request => {
   const incomingUrl = new URL(request.url);
   const upstreamBase = new URL(spriteUrl);
   const targetUrl = new URL(upstreamBase);
@@ -122,9 +130,9 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   targetUrl.search = incomingUrl.search;
 
   const headers = new Headers(request.headers);
-  // The tenant needs T3 credentials only. Keep Cloudflare Access and dashboard sessions at the edge.
-  for (const key of [...headers.keys()]) {
-    if (key.startsWith("cf-access-")) headers.delete(key);
+  // The tenant needs T3 credentials only. Keep Cloudflare Access, dashboard sessions, and client-forged edge headers out.
+  for (const key of Array.from(headers.keys())) {
+    if (key.startsWith("cf-access-") || key.startsWith("x-turbostart-")) headers.delete(key);
   }
   const tenantCookies = headers
     .get("cookie")
@@ -136,11 +144,21 @@ export const buildUpstreamRequest = (request: Request, spriteUrl: string): Reque
   if (tenantCookies) headers.set("cookie", tenantCookies);
   else headers.delete("cookie");
   headers.delete("host");
-  headers.delete("x-turbostart-host");
-  headers.delete("x-turbostart-origin-same");
   headers.set("x-forwarded-host", incomingUrl.host);
   headers.set("x-turbostart-host", incomingUrl.host);
   headers.set("x-forwarded-proto", incomingUrl.protocol.replace(":", "") || "https");
+
+  const clientIp = headers.get("cf-connecting-ip")?.trim();
+  if (clientIp && /^[\da-fA-F.:]{2,45}$/.test(clientIp)) {
+    headers.set("x-turbostart-client-ip", clientIp);
+  }
+  const cfRay = headers.get("cf-ray")?.trim();
+  if (cfRay && /^[a-zA-Z0-9-]{4,64}$/.test(cfRay)) {
+    headers.set("x-turbostart-cf-ray", cfRay);
+  }
+  if (options?.originSecret) {
+    headers.set("x-turbostart-origin-secret", options.originSecret);
+  }
 
   // Fly.io overwrites Host and X-Forwarded-Host with *.sprites.app before reaching the Sprite.
   // Translate Origin ONLY when it strictly matches the tenant's public origin so legacy Sprites
@@ -186,8 +204,9 @@ export const buildPublicDemoUpstreamRequest = (
   request: Request,
   spriteUrl: string,
   bearerToken: string,
+  options?: UpstreamRequestOptions,
 ): Request => {
-  const upstream = buildUpstreamRequest(request, spriteUrl);
+  const upstream = buildUpstreamRequest(request, spriteUrl, options);
   const headers = new Headers(upstream.headers);
   headers.delete("cookie");
   headers.set("authorization", `Bearer ${bearerToken}`);

@@ -13,6 +13,7 @@ import {
 import {
   isEmailTransportConfigured,
   normalizeEmail,
+  randomHex,
   resolveAppHost,
   sendServerReadyEmail,
   sha256Hex,
@@ -26,6 +27,7 @@ import {
   REMOTE_HOST_PROXY_SRC,
   REMOTE_KEEPALIVE_PATH,
   REMOTE_LOG_PATH,
+  REMOTE_ORIGIN_SECRET_PATH,
   REMOTE_RUN_T3_PATH,
   REMOTE_SETUP_PATH,
   REMOTE_WRAPPER_PATH,
@@ -442,6 +444,7 @@ async function persistReadyInstance(
     readonly spriteUrl: string;
     readonly publicUrl: string;
     readonly provider?: "fly-sprite" | "fly-sprite-v2";
+    readonly originSecret?: string;
     readonly checkpointId: string;
     readonly t3Version: string;
     readonly pairing: {
@@ -548,6 +551,7 @@ async function persistReadyInstance(
     spriteName: ready.spriteName,
     spriteUrl: ready.spriteUrl,
     status: "active",
+    ...(ready.originSecret ? { originSecret: ready.originSecret } : {}),
     updatedAt: now,
   };
   await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
@@ -697,18 +701,28 @@ export async function runFullProvisioning(
         });
       }
 
-      const pairing = await personalizeAndMintOnWarmSprite(sprites, {
-        spriteName: forked.name,
-        displayName: initial.display_name,
-        ownerEmail: initial.owner_email,
-        publicUrl,
-      });
+      const originSecret = randomHex(32);
+      const [pairing] = await Promise.all([
+        personalizeAndMintOnWarmSprite(sprites, {
+          spriteName: forked.name,
+          displayName: initial.display_name,
+          ownerEmail: initial.owner_email,
+          publicUrl,
+        }),
+        sprites.writeFile({
+          name: forked.name,
+          path: REMOTE_ORIGIN_SECRET_PATH,
+          content: `${originSecret}\n`,
+          mode: "0600",
+        }),
+      ]);
 
       const readySession = await persistReadyInstance(deps, initial, {
         spriteName: forked.name,
         spriteUrl: forked.url,
         publicUrl,
         provider: "fly-sprite-v2",
+        originSecret,
         checkpointId: "v1",
         t3Version: golden.version,
         pairing,
@@ -757,17 +771,27 @@ export async function runFullProvisioning(
           )
           .run();
 
-        const pairing = await personalizeAndMintOnWarmSprite(sprites, {
-          spriteName: warm.sprite_name,
-          displayName: initial.display_name,
-          ownerEmail: initial.owner_email,
-          publicUrl,
-        });
+        const originSecret = randomHex(32);
+        const [pairing] = await Promise.all([
+          personalizeAndMintOnWarmSprite(sprites, {
+            spriteName: warm.sprite_name,
+            displayName: initial.display_name,
+            ownerEmail: initial.owner_email,
+            publicUrl,
+          }),
+          sprites.writeFile({
+            name: warm.sprite_name,
+            path: REMOTE_ORIGIN_SECRET_PATH,
+            content: `${originSecret}\n`,
+            mode: "0600",
+          }),
+        ]);
 
         const readySession = await persistReadyInstance(deps, initial, {
           spriteName: warm.sprite_name,
           spriteUrl: warm.sprite_url,
           publicUrl,
+          originSecret,
           checkpointId: warm.baseline_checkpoint_id,
           t3Version: warm.t3_version,
           pairing,
@@ -904,6 +928,14 @@ export async function runFullProvisioning(
       return markFailed(deps.db, sessionId, "T3 Code service did not become healthy on port 3773.");
     }
 
+    const originSecret = randomHex(32);
+    await sprites.writeFile({
+      name: sprite.name,
+      path: REMOTE_ORIGIN_SECRET_PATH,
+      content: `${originSecret}\n`,
+      mode: "0600",
+    });
+
     const [checkpoint, pairing] = await Promise.all([
       sprites.createCheckpoint(sprite.name, `baseline (${t3Version})`),
       mintPairingOnSprite(sprites, sprite.name, publicUrl),
@@ -913,6 +945,7 @@ export async function runFullProvisioning(
       spriteName: sprite.name,
       spriteUrl: sprite.url,
       publicUrl,
+      originSecret,
       checkpointId: checkpoint.id,
       t3Version,
       pairing,
