@@ -45,7 +45,9 @@ export function summarizeUserAgent(raw: string | null): string | null {
   else if (/linux/.test(lower)) os = "Linux";
 
   let client: string | null = null;
-  if (/t3code|t3 code|cfnetwork|darwin/.test(lower) && !/mozilla/.test(lower)) client = "T3 Code";
+  if (/electron\/|t3code(?:beta)?\//.test(lower) && /mozilla/.test(lower)) client = "T3 desktop";
+  else if (/t3code|t3 code|cfnetwork|darwin/.test(lower) && !/mozilla/.test(lower))
+    client = "T3 Code";
   else if (/edg\//.test(lower)) client = "Edge";
   else if (/firefox\//.test(lower)) client = "Firefox";
   else if (/chrome\/|crios\//.test(lower)) client = "Chrome";

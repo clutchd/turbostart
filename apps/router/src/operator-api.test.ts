@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type * as cf from "@cloudflare/workers-types";
 import { sha256Hex } from "./auth.ts";
 import { handleControlRequest, type ControlPlaneDeps } from "./control-api.ts";
+import { pruneOperatorActivity, recordOperatorActivity } from "./operator-activity.ts";
 import { testDatabase } from "./test-database.ts";
 
 async function setupFixture(operatorEmails?: readonly string[]) {
@@ -173,6 +174,114 @@ async function setupFixture(operatorEmails?: readonly string[]) {
 }
 
 describe("platform operator dev tools API", () => {
+  test("operator activity separates final outcomes by client and server without storing request details", async () => {
+    const { sqlite, deps, handleWorkosFetch } = await setupFixture(["william@clutchd.com"]);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const result = handleWorkosFetch(new URL(new Request(input).url));
+      if (!result) throw new Error("Unexpected provider call");
+      return result;
+    }) as typeof fetch;
+    const route = {
+      handle: "acmebox",
+      orgSlug: "acme",
+      spriteName: "ts-acmebox",
+      status: "active",
+      spriteUrl: "https://example.sprites.app",
+      updatedAt: new Date().toISOString(),
+    } as const;
+    const now = Date.now();
+    const signed = "/api/attachments/upload/eyJ" + "a".repeat(100) + "." + "b".repeat(43);
+    const ticket = "/api/auth/websocket-ticket/rpc";
+    const desktop = "Mozilla/5.0 (Windows NT 10.0) T3CodeBeta/0.1.16 Chrome/152 Electron/44";
+    const request = (path: string, method: string, agent = desktop) =>
+      new Request("https://acmebox.turbostart.dev" + path + "?wsTicket=never-store", {
+        method,
+        headers: {
+          "user-agent": agent,
+          authorization: "Bearer never-store",
+          "cf-connecting-ip": "203.0.113.12",
+          ...(method === "OPTIONS" ? { "access-control-request-method": "POST" } : {}),
+          ...(path === "/ws" ? { upgrade: "websocket" } : {}),
+        },
+      });
+    const read = (cookie: string) =>
+      handleControlRequest(
+        new Request("https://api.turbostart.dev/api/operator/activity", {
+          headers: { cookie: "__Host-turbostart_session=" + cookie },
+        }),
+        deps,
+      );
+    try {
+      for (const cookie of ["op-legacy-cookie", "cust-workos-cookie", "unknown"]) {
+        expect((await read(cookie)).status).toBe(404);
+      }
+      const at = now - 5_000;
+      const save = (req: Request, status: number, offset: number) =>
+        recordOperatorActivity(
+          deps.db,
+          route,
+          req,
+          status === 401 ? "router" : "upstream",
+          status,
+          at + offset - 25,
+          at + offset,
+        );
+      await save(request(ticket, "OPTIONS"), 401, 0);
+      await save(request(ticket, "OPTIONS"), 204, 10);
+      await save(request(ticket, "POST"), 200, 20);
+      await save(request(signed, "OPTIONS"), 401, 30);
+      await save(request(signed, "OPTIONS"), 204, 40);
+      await save(request("/ws", "GET"), 101, 50);
+      await save(request(signed, "POST", "Mozilla/5.0 (Windows NT 10.0) Chrome/152"), 204, 60);
+      await save(request(signed, "POST"), 503, 70);
+      await save(request("/api/attachments/filename.csv", "POST"), 403, 80);
+      await save(request("/ws", "GET"), 101, -90_000_000);
+      await recordOperatorActivity(
+        deps.db,
+        { ...route, spriteName: "retired" },
+        request("/ws", "GET"),
+        "upstream",
+        101,
+        at,
+      );
+      const result = await read("op-workos-cookie");
+      expect(result.status).toBe(200);
+      expect(result.headers.get("cache-control")).toBe("no-store");
+      const payload = (await result.json()) as import("@turbostart/core").OperatorActivity;
+      expect(payload.outcomes).toMatchObject([
+        {
+          operation: "upload",
+          success: false,
+          client: "T3 desktop on Windows",
+          step: "upload",
+          count: 2,
+          statusCode: 503,
+          latencyMs: 25,
+        },
+        { operation: "upload", success: true, client: "Chrome on Windows", count: 1 },
+        { operation: "connect", success: true, step: "socket", count: 1, observedAt: at + 50 },
+        {
+          operation: "connect",
+          success: false,
+          step: "ticket_check",
+          source: "router",
+          statusCode: 401,
+        },
+      ]);
+      expect(payload.outcomes.every((row) => row.instanceId === "inst-cust")).toBe(true);
+      await pruneOperatorActivity(deps.db, now);
+      const stored = sqlite.query("SELECT * FROM operator_activity").all();
+      expect(stored).toHaveLength(5);
+      expect(JSON.stringify(stored)).not.toMatch(/filename|never-store|Mozilla|203\.0\.113|eyJa/);
+      sqlite.exec("DROP TABLE operator_activity");
+      expect((await read("op-workos-cookie")).status).toBe(503);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+
   test("hides operator flag and returns 404 for non-operators, legacy sessions, agent keys, and empty allowlist", async () => {
     const { sqlite, deps, handleWorkosFetch } = await setupFixture(["william@clutchd.com"]);
     const originalFetch = globalThis.fetch;
@@ -355,8 +464,6 @@ describe("platform operator dev tools API", () => {
       const overview = JSON.parse(rawOverview) as {
         summary: {
           totalInstances: number;
-          hardened: number;
-          unhardened: number;
           workspaces: number;
         };
         instances: Array<{
@@ -368,8 +475,6 @@ describe("platform operator dev tools API", () => {
       };
       expect(overview.summary).toMatchObject({
         totalInstances: 2,
-        hardened: 1,
-        unhardened: 1,
         workspaces: 2,
       });
       const acme = overview.instances.find((i) => i.handle === "acmebox");

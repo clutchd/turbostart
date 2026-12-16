@@ -236,6 +236,7 @@ export function App() {
     const approvalId = requestedApproval(params);
     const target = params.get("connect");
     const sessionId = params.get("session_id");
+    const inspect = params.get("inspect");
     const nextPath =
       params.get("checkout") === "success" && sessionId
         ? `/dashboard?checkout=success&session_id=${encodeURIComponent(sessionId)}`
@@ -243,7 +244,9 @@ export function App() {
           ? `/dashboard?approval=${approvalId}`
           : target
             ? `/dashboard?connect=${encodeURIComponent(target)}`
-            : undefined;
+            : inspect
+              ? dashboardReturnPath("/dashboard?inspect=" + inspect)
+              : undefined;
     goLogin({ email: params.get("email") ?? undefined, nextPath });
   }, [goLogin]);
 

@@ -4,6 +4,7 @@ import {
   type AgentScope,
   type ConnectionTarget,
   type EdgeConnectionEvent,
+  type OperatorActivity,
   type OperatorEdgeActivityItem,
   type OperatorHealthEvent,
   type OperatorInstanceAction,
@@ -928,14 +929,8 @@ export function fetchOperatorOverview() {
   return workspaceRequest<OperatorOverviewPayload>("operator/overview", "GET");
 }
 
-export function hardenOperatorOrigin(handle: string) {
-  return workspaceRequest<{
-    readonly ok: boolean;
-    readonly handle: string;
-    readonly spriteName: string;
-    readonly hardened: boolean;
-    readonly latencyMs: number;
-  }>("operator/instances/" + encodeURIComponent(handle) + "/harden-origin", "POST");
+export function fetchOperatorActivity() {
+  return workspaceRequest<OperatorActivity>("operator/activity", "GET");
 }
 
 export function checkOperatorConnections(

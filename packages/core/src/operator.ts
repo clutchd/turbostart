@@ -52,8 +52,6 @@ export interface OperatorOverviewPayload {
     readonly totalInstances: number;
     readonly running: number;
     readonly sleeping: number;
-    readonly hardened: number;
-    readonly unhardened: number;
     readonly routeDrift: number;
     readonly workspaces: number;
   };
@@ -80,4 +78,22 @@ export interface OperatorEdgeActivityItem {
   readonly asOrganization: string | null;
   readonly clientSummary: string | null;
   readonly createdAt: string;
+}
+
+export interface OperatorRequestOutcome {
+  readonly instanceId: string;
+  readonly client: string;
+  readonly operation: "connect" | "upload";
+  readonly step: "ticket_check" | "ticket" | "socket" | "upload_check" | "upload";
+  readonly source: "router" | "upstream" | "proxy";
+  readonly statusCode: number;
+  readonly latencyMs: number;
+  readonly observedAt: number;
+  readonly count: number;
+  readonly success: boolean;
+}
+
+export interface OperatorActivity {
+  readonly checkedAt: number;
+  readonly outcomes: readonly OperatorRequestOutcome[];
 }

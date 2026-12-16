@@ -10,6 +10,14 @@ T3 can download a release in advance. The user chooses when to install it. A dir
 
 Sprites has no persistent user systemd session. The proxy runs the same `t3 __service-launcher` entry point used by T3's systemd unit. This is internal to T3. Before changing the pin, test an older private image through update, reconnect and a full proxy restart. Check that the environment ID survives, the CLI agrees with the running version and `capabilities.serverSelfUpdate` remains `boot-service`. Build and publish the tested golden checkpoint for new servers separately from rollout to existing machines.
 
+## Check a reported connection or upload problem
+
+Sign in with a platform operator account. Open **Dashboard → Dev tools**, search for the server and choose **Inspect**. The link `/dashboard?inspect=<handle>` opens the same panel. Use **Refresh sessions** to see whether the specific app is connected, offline or unavailable, and when it last connected. Sleeping machines require an explicit **Wake and check**.
+
+Activity refreshes every 30 seconds while Dev tools is visible. Over the past 24 hours, a connection success means the WebSocket opened. An upload success means the server accepted the upload. Failed preflights, tickets and final requests retain their own step, response code and time. **Needs attention** includes a client type whose latest attempt failed, plus route and server warnings. A later success for another app or operation does not clear a failure. Multiple devices of the same app and OS share a row.
+
+This history starts at deployment. Requests that never reached the router, including local network failures, leave no record. The public demo is excluded. The operator activity table contains no filenames, contents, raw URLs, IP addresses or credentials. It is separate from the existing network history. Expired rows are removed by the scheduled worker.
+
 ## Browser update discovery
 
 At a hosted server URL, the sidebar compares the running server with the browser build. When both are 0.1.15, it can offer a Claude update while missing T3 Code 0.1.16. Downloading the new server in advance leaves the browser on 0.1.15. The [desktop release notes](https://github.com/pingdotgg/t3code/blob/v0.1.15/apps/web/src/state/desktopUpdate.ts) depend on a desktop bridge that browsers lack.
