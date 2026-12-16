@@ -1,0 +1,53 @@
+# Managed server updates
+
+Turbostart operators can deploy a reviewed fix to existing private Sprites 2 servers. A release of the dashboard alone leaves customer machines unchanged. Workspace owners, teammates and MCP clients cannot start a fleet rollout. The operator CLI uses the Cloudflare account and D1 permissions of the hosting operator. Restrict those credentials to operators who may maintain every tenant.
+
+## Choose the patch
+
+- `t3-0.1.16` checks the running server and launcher. Older stable servers install the official pinned T3 release. Newer stable servers remain on their current version. An unrecognized track or an unexpected launcher mismatch requires review.
+- `provider-updates-v1` repairs bundled provider executables on managed Linux x64 servers. It checks the downloaded Codex installer and Claude binary against pinned SHA-256 hashes. The initial versions are Codex 0.178.0 and Claude Code 2.1.348. Working installations keep their versions. Custom or unrecognized installations require review.
+
+Each patch has a digest of the reviewed installation and check scripts. A worker with a different digest pauses the run. The catalog accepts no caller-supplied command or URL.
+
+## Roll out
+
+Use a checkout matching the deployed router. The migration runs with the router deployment. Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` in the operator environment. Production promotion reads the Canary database as well.
+
+Choose a private pilot handle from the target stage. Inspect the included servers, exclusions and wake policy. A plan is read-only. Replace the example pilot and set `PLAN_HASH` to the approval value printed for that exact plan.
+
+```sh
+bun run fleet plan --stage canary --release t3-0.1.16 --pilot mytest
+bun run fleet start --stage canary --release t3-0.1.16 --pilot mytest --approve "$PLAN_HASH"
+bun run fleet status --stage canary
+```
+
+Use `--wake` on **both** plan and start for urgent repairs that should wake sleeping servers. This can incur compute charges. Otherwise they remain pending until observed running. Busy servers wait, even for urgent repairs. The updater checks for T3 work before installation and again before restarting. A restart briefly disconnects devices.
+
+Verify the repair on an older disposable image as well. A pilot already on the target release exercises the checks without exercising the installer. After Canary completes, deploy the same reviewed code to production and plan again. Set `PROD_PLAN_HASH` from the production plan.
+
+```sh
+bun run fleet plan --stage prod --release t3-0.1.16 --pilot internal --wake
+bun run fleet start --stage prod --release t3-0.1.16 --pilot internal --wake --approve "$PROD_PLAN_HASH"
+bun run fleet status --stage prod
+```
+
+The approval value covers the stage, patch digest, pilot, wake policy and resolved targets. A change requires a new plan. The scheduler runs every two minutes. It verifies the pilot first, then processes up to five servers sequentially per pass. It checks the workspace, current instance and edge route before touching a VM. It takes a checkpoint before installation. Verification checks the live T3 version and launcher, plus the update advisories for a provider repair.
+
+## Operate and recover
+
+Set `ROLLOUT_ID` to the ID returned by start or status.
+
+```sh
+bun run fleet pause  --stage prod --id "$ROLLOUT_ID"
+bun run fleet status --stage prod --id "$ROLLOUT_ID"
+bun run fleet resume --stage prod --id "$ROLLOUT_ID"
+bun run fleet cancel --stage prod --id "$ROLLOUT_ID"
+```
+
+Pause and cancel stop new work. An in-flight operation can finish. The first failure pauses the rollout. An interrupted worker leaves a claim that requires review after 20 minutes. Check the target's reason, checkpoint ID, service health and actual version before resuming. Resume retries failed targets. Cancel and replan if the patch or server assignment changed. A disk restore can overwrite newer work. Review recovery separately with the customer.
+
+Completion applies to that run's target list. Review excluded servers and the `uncovered` list, which includes new or replaced instances. Recheck after restores. For a critical release, also publish and test the golden image used for new signups. Its build hash includes the hosting scripts so the image can be rebuilt even when the T3 version stays the same.
+
+## Add a fix
+
+Change the stable server target in [releases.ts](../packages/core/src/releases.ts) or add a named, narrowly scoped repair in [server-updates.ts](../apps/router/src/server-updates.ts). Include a check that demonstrates the bug is fixed, an idle check, a recovery path and a second-run test. Update the [managed image](../apps/router/src/blueprint.ts) as needed. Keep project files, user credentials and customer-managed software outside the patch.

@@ -1,12 +1,14 @@
+import { T3_RELEASE as GOLDEN_T3_VERSION } from "@turbostart/core";
+
 /**
  * Embedded official T3 Code Sprite bootstrap scripts so the Cloudflare Worker
  * control plane can provision Fly.io Sprites without filesystem reads.
  *
- * Kept in sync with `blueprints/t3code/setup.sh` and `blueprints/t3code/skills-template/AGENTS.md`.
+ * Managed images pin the providers below. The portable Linux setup uses upstream installers.
  */
 
 export const T3_SERVICE_NAME = "t3code";
-export const GOLDEN_T3_VERSION = "0.1.16";
+export { GOLDEN_T3_VERSION };
 export const T3_SERVICE_PORT = 3773;
 export const T3_UPSTREAM_PORT = 3774;
 export const T3_HEALTH_PATH = "/.well-known/t3/environment";
@@ -413,6 +415,30 @@ fi
 exec t3 serve --host 0.0.0.0 --port ${T3_SERVICE_PORT}
 `;
 
+export const PINNED_PROVIDERS = `test "$(uname -sm)" = "Linux x86_64"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+download() {
+  curl --proto '=https' --proto-redir '=https' -fsSL --max-time 150 "$1" -o "$tmp/$2"
+  echo "$3  $tmp/$2" | sha256sum -c -
+}
+needs_provider_install() {
+  local path
+  path=$(command -v "$1") || return 0
+  [[ $(readlink -f "$path") == /opt/s2-default/share/s2-agents/* ]]
+}
+if needs_provider_install codex; then
+  download https://releases.openai.com/codex/releases/0.178.0/install.sh codex.sh a1b306ce2341477eb7d1394055936020e2e1e2889ef02381b2265b57b37b991d
+  CODEX_NON_INTERACTIVE=1 sh "$tmp/codex.sh" --release 0.178.0
+  test "$("$HOME/.local/bin/codex" --version)" = "codex-cli 0.178.0"
+fi
+if needs_provider_install claude; then
+  download https://downloads.claude.ai/claude-code-releases/2.1.348/linux-x64/claude claude 4b9d91c439fe61367d06c797a894a59838b82b8b381425660361cf04cfcc5257
+  chmod 700 "$tmp/claude"
+  "$tmp/claude" install 2.1.348
+  test "$("$HOME/.local/bin/claude" --version)" = "2.1.348 (Claude Code)"
+fi`;
+
 export const T3_SETUP_SCRIPT = `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -432,21 +458,10 @@ if ! command -v t3 >/dev/null 2>&1 || [[ -n "\${T3CODE_VERSION:-}" && "$(t3 --ve
 fi
 export PATH="$HOME/.local/bin:$PATH"
 
-# T3 can update official user installs, but not the CLIs bundled in the Sprite image.
-needs_provider_install() {
-  local path
-  path=$(command -v "$1") || return 0
-  [[ $(readlink -f "$path") == /opt/s2-default/share/s2-agents/* ]]
-}
-
-if needs_provider_install codex; then
-  curl -fsSL --max-time 40 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
-  "$HOME/.local/bin/codex" --version
-fi
-if needs_provider_install claude; then
-  curl -fsSL --max-time 40 https://claude.ai/install.sh | bash -s latest
-  "$HOME/.local/bin/claude" --version
-fi
+# Install pinned upstream CLIs on managed Linux x64 images. Preserve user installs.
+(
+${PINNED_PROVIDERS}
+)
 
 # 2. Build loopback host-proxy shim if source is present (restores Host for iOS DPoP auth)
 if [ -f "${REMOTE_HOST_PROXY_SRC}" ] && command -v go >/dev/null 2>&1; then

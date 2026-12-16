@@ -1,5 +1,7 @@
 import {
   MACHINE_TIER_SPECS,
+  compareServerVersion,
+  T3_RELEASE,
   type MachineTier,
   monthlyPriceUsd,
   slugFromLabel,
@@ -237,6 +239,7 @@ export function DashboardPage({
   const [deleteTeamOpen, setDeleteTeamOpen] = useState(false);
 
   // Per-server row state
+  const [updateTarget, setUpdateTarget] = useState<DashboardServer | null>(null);
   const [openMenuHandle, setOpenMenuHandle] = useState<string | null>(null);
   const [drawerByHandle, setDrawerByHandle] = useState<
     Record<string, ServerDrawerMode | undefined>
@@ -577,6 +580,7 @@ export function DashboardPage({
     action: DashboardServerAction,
     options?: {
       readonly openWebAfterPair?: boolean;
+      readonly serverId?: string;
       readonly recipientEmail?: string;
       readonly transferOwnership?: boolean;
     },
@@ -604,6 +608,8 @@ export function DashboardPage({
     try {
       const result = await runServerAction(handle, action, {
         recipientEmail: options?.recipientEmail,
+        serverId: options?.serverId,
+        targetVersion: action === "update" ? T3_RELEASE : undefined,
         transferOwnership: options?.transferOwnership,
       });
       if (
@@ -1198,6 +1204,21 @@ export function DashboardPage({
                               <span>
                                 {statusMeta.label} · {server.t3Version ?? "Official T3 Code"}
                               </span>
+                              {canCheckConnections &&
+                                compareServerVersion(server.t3Version) === -1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setUpdateTarget(server)}
+                                    disabled={!!busy}
+                                    className="inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-md bg-[var(--surface-recessed)] px-2 font-medium text-[var(--accent)] hover:underline disabled:cursor-wait max-[52rem]:min-h-10"
+                                    aria-label={
+                                      "Update T3 Code on " + server.handle + " to " + T3_RELEASE
+                                    }
+                                  >
+                                    <DownloadIcon className="size-3.5" />
+                                    {busy === "update" ? "Updating…" : "Update to " + T3_RELEASE}
+                                  </button>
+                                )}
                               {canCheckConnections && (
                                 <button
                                   type="button"
@@ -1425,15 +1446,20 @@ export function DashboardPage({
                                     <span>Restart T3 Code</span>
                                   </button>
 
-                                  <button
-                                    type="button"
-                                    role="menuitem"
-                                    onClick={() => void handleServerAction(server.handle, "update")}
-                                    className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
-                                  >
-                                    <DownloadIcon />
-                                    <span>Update T3 Code</span>
-                                  </button>
+                                  {canCheckConnections && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setOpenMenuHandle(null);
+                                        setUpdateTarget(server);
+                                      }}
+                                      className="btn-ghost flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[var(--ink-primary)]"
+                                    >
+                                      <DownloadIcon />
+                                      <span>Update T3 Code</span>
+                                    </button>
+                                  )}
 
                                   <button
                                     type="button"
@@ -2178,6 +2204,50 @@ export function DashboardPage({
                 className="btn-danger h-10 cursor-pointer px-4 text-xs"
               >
                 Delete workspace
+              </button>
+            </div>
+          </div>
+        </dialog>
+      )}
+
+      {updateTarget && (
+        <dialog
+          ref={showDialog}
+          aria-labelledby="update-server-title"
+          onCancel={() => setUpdateTarget(null)}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setUpdateTarget(null);
+          }}
+          className="modal-backdrop fixed inset-0 flex h-dvh max-h-none w-full max-w-none items-center justify-center bg-black/40 p-4 text-inherit backdrop:bg-transparent"
+        >
+          <div className="modal-panel surface-modal w-full max-w-[444px]">
+            <h2 id="update-server-title" className="font-display text-[var(--ink-primary)]">
+              Update T3 Code on {updateTarget.handle}?
+            </h2>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+              We’ll check for active work before installing {T3_RELEASE}. If an update is needed,
+              we’ll save a snapshot and restart the server. Connected devices will briefly
+              disconnect.
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setUpdateTarget(null)}
+                className="btn-secondary h-10 cursor-pointer px-3.5 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUpdateTarget(null);
+                  void handleServerAction(updateTarget.handle, "update", {
+                    serverId: updateTarget.id,
+                  });
+                }}
+                className="btn-primary h-10 cursor-pointer px-4 text-xs"
+              >
+                Check and update
               </button>
             </div>
           </div>
