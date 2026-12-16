@@ -40,14 +40,16 @@ deadline = time.monotonic() + 30
 while time.monotonic() < deadline:
     try:
         with urllib.request.urlopen("http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}", timeout=2) as response:
-            version = json.load(response).get("serverVersion")
-        if version == "${GOLDEN_T3_VERSION}" and ready("codex") and ready("claudeAgent"):
+            descriptor = json.load(response)
+            version = descriptor.get("serverVersion")
+            managed = descriptor.get("capabilities", {}).get("serverSelfUpdate") == "boot-service"
+        if version == "${GOLDEN_T3_VERSION}" and managed and ready("codex") and ready("claudeAgent"):
             break
     except (OSError, ValueError):
         pass
     time.sleep(0.5)
 else:
-    raise SystemExit("Timed out waiting for T3 Code and updatable Codex and Claude installs")
+    raise SystemExit("Timed out waiting for updatable T3 Code, Codex and Claude installs")
 `;
 
 /**
@@ -207,13 +209,18 @@ You are working inside a private, managed cloud workspace running official T3 Co
 - Never print or exfiltrate local secrets, OAuth tokens, or API keys.
 `;
 
+// Sprites supervises the same launcher T3 runs under systemd. The service reads
+// its loopback host and port from ~/.t3/service.env and owns update handoff.
+export const T3_SERVICE_COMMAND_GO =
+  'cmd := exec.Command("t3", "__service-launcher", "--base-dir", os.Getenv("HOME")+"/.t3")';
+
 /**
- * Tiny stdlib Go loopback reverse proxy + process supervisor for `t3 serve`.
+ * Tiny stdlib Go loopback reverse proxy + process supervisor for the T3 service.
  * Fly.io Sprites rewrites `Host` and `X-Forwarded-Host` to `*.sprites.app` before
  * traffic reaches port 3773, which breaks T3 Code's DPoP `htu` validation on iOS,
  * and Go's legacy Director appends `127.0.0.1` to `X-Forwarded-For`, making T3 Code
  * report `127.0.0.1` for every paired session.
- * This shim listens on 0.0.0.0:3773, runs `t3 serve` on 127.0.0.1:3774 (with Linux
+ * This shim listens on 0.0.0.0:3773, runs T3 on 127.0.0.1:3774 (with Linux
  * Pdeathsig so it can never orphan), verifies the per-Sprite origin secret from the
  * Cloudflare edge router when configured, rejects direct `*.sprites.app` callers,
  * and uses `ReverseProxy.Rewrite` to set `Host`, same-origin `Origin`, `CF-Ray`,
@@ -425,7 +432,7 @@ func main() {
 	secrets := &secretStore{path: secretFile}
 	_ = secrets.load(true)
 
-	cmd := exec.Command("t3", "serve", "--host", "127.0.0.1", "--port", upstreamPort)
+	${T3_SERVICE_COMMAND_GO}
 	var childEnv []string
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, "TURBOSTART_ORIGIN_SECRET") {

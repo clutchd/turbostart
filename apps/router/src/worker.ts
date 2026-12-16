@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { T3_HEALTH_PATH } from "./blueprint.ts";
 import { handleControlRequest } from "./control-api.ts";
 import { classifyEdgeConnectionEvent, recordEdgeConnectionEvent } from "./edge-activity.ts";
 import { runFleetBatch } from "./fleet.ts";
@@ -31,6 +32,7 @@ import {
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
+import { observeServerVersion } from "./server-updates.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
 import { identityClient, syncWorkOS } from "./workos-sync.ts";
 
@@ -376,6 +378,16 @@ export const layer = Router.make(
             decoratePublicDemoResponse(upstreamResponse, request, baseDomain),
           );
           return toEffectResponse(decorated);
+        }
+
+        if (
+          request.method === "GET" &&
+          incomingUrl.pathname === T3_HEALTH_PATH &&
+          route.handle === target.handle
+        ) {
+          execCtx.raw.waitUntil(
+            observeServerVersion(db, route, upstreamResponse).catch(() => undefined),
+          );
         }
 
         const edgeEvent = classifyEdgeConnectionEvent(
