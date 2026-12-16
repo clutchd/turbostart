@@ -473,13 +473,14 @@ describe("control API auth & routes", () => {
       [upload, "POST"],
       [asset, "GET"],
     ] as const) {
-      const preflight = (verb: string) =>
+      const preflight = (verb: string, headers: Record<string, string>) =>
         new Request(base + path, {
           method: "OPTIONS",
-          headers: { origin, "access-control-request-method": verb },
+          headers: { ...headers, "access-control-request-method": verb },
         });
-      expect(shouldAllowTenantRequest(preflight(method))).toBe(true);
-      expect(shouldAllowTenantRequest(preflight("DELETE"))).toBe(false);
+      expect(shouldAllowTenantRequest(preflight(method, { origin }))).toBe(true);
+      expect(shouldAllowTenantRequest(preflight(method, {}))).toBe(true);
+      expect(shouldAllowTenantRequest(preflight("DELETE", {}))).toBe(false);
       expect(shouldAllowTenantRequest(new Request(base + path, { method: "OPTIONS" }))).toBe(false);
     }
     for (const [path, method] of [
@@ -500,7 +501,10 @@ describe("control API auth & routes", () => {
     const preflight = (suffix: string, method = "POST") =>
       new Request(base + suffix, {
         method: "OPTIONS",
-        headers: { origin: "t3code://app", "access-control-request-method": method },
+        headers: {
+          "access-control-request-method": method,
+          "access-control-request-headers": "authorization,dpop",
+        },
       });
     for (const suffix of ["", "/rpc", "/media"]) {
       expect(isTenantAuthHandshakeRequest(preflight(suffix))).toBe(true);
@@ -509,6 +513,10 @@ describe("control API auth & routes", () => {
     }
     expect(shouldAllowTenantRequest(preflight("/other"))).toBe(false);
     expect(shouldAllowTenantRequest(preflight("/rpc", "GET"))).toBe(false);
+    const browser = preflight("/rpc");
+    browser.headers.set("origin", "https://app.example.com");
+    expect(shouldAllowTenantRequest(browser)).toBe(true);
+    expect(shouldAllowTenantRequest(new Request(base + "/rpc", { method: "OPTIONS" }))).toBe(false);
   });
 
   test("edge wake-protection gate blocks unauthenticated scanners while allowing paired sessions and pairing routes", () => {
