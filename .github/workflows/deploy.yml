@@ -1,8 +1,13 @@
 name: Deploy
 
 on:
-  push:
-    branches: [canary, main]
+  workflow_call:
+    inputs:
+      stage:
+        description: Alchemy stage
+        type: string
+        default: canary
+        required: false
   workflow_dispatch:
     inputs:
       stage:
@@ -23,8 +28,9 @@ jobs:
   check:
     if: >-
       github.repository == 'clutchd/turbostart' &&
-      ((github.ref == 'refs/heads/canary' && (github.event_name == 'push' || inputs.stage == 'canary')) ||
-       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.stage == 'prod')))
+      github.event_name == 'workflow_dispatch' &&
+      ((github.ref == 'refs/heads/canary' && inputs.stage == 'canary') ||
+       (github.ref == 'refs/heads/main' && inputs.stage == 'prod'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -35,22 +41,41 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - run: bun run format:check
-      - run: bun run lint
-      - run: bun run typecheck
-      - run: bun run test
+      - name: Run format, lint, typecheck, and tests in parallel
+        run: |
+          set -o pipefail
+          names=(format lint root-typecheck turbo)
+          pids=()
+          bun run format:check & pids+=($!)
+          bun run lint & pids+=($!)
+          bun x tsc -p tsconfig.json & pids+=($!)
+          bun x turbo run typecheck test & pids+=($!)
+          failed=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::${names[$i]} check failed"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   deploy:
-    needs: check
+    needs: [check]
+    if: >-
+      !cancelled() &&
+      github.repository == 'clutchd/turbostart' &&
+      (needs.check.result == 'success' || needs.check.result == 'skipped') &&
+      ((github.ref == 'refs/heads/canary' && (inputs.stage || 'canary') == 'canary') ||
+       (github.ref == 'refs/heads/main' && inputs.stage == 'prod'))
     concurrency:
-      group: deploy-turbostart-${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.stage == 'prod') && 'prod' || 'canary' }}
+      group: deploy-turbostart-${{ inputs.stage == 'prod' && 'prod' || 'canary' }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    environment: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.stage == 'prod') && 'Production' || 'canary' }}
+    environment: ${{ inputs.stage == 'prod' && 'Production' || 'canary' }}
     env:
-      STAGE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.stage == 'prod') && 'prod' || 'canary' }}
-      WITH_ROUTER: ${{ github.event_name == 'push' || inputs.with_router != false }}
+      STAGE: ${{ inputs.stage == 'prod' && 'prod' || 'canary' }}
+      WITH_ROUTER: ${{ github.event_name != 'workflow_dispatch' || inputs.with_router != false }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

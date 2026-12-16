@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   check:
@@ -24,8 +24,36 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - run: bun run format:check
-      - run: bun run lint
-      - run: bun run typecheck
-      - run: bun run test
-      - run: bun run build
+      - name: Run format, lint, typecheck, test, and build in parallel
+        run: |
+          set -o pipefail
+          names=(format lint root-typecheck turbo)
+          pids=()
+          bun run format:check & pids+=($!)
+          bun run lint & pids+=($!)
+          bun x tsc -p tsconfig.json & pids+=($!)
+          bun x turbo run typecheck test build & pids+=($!)
+          failed=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::${names[$i]} check failed"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  deploy-canary:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/canary'
+    needs: [check]
+    uses: ./.github/workflows/deploy.yml
+    with:
+      stage: canary
+    secrets: inherit
+
+  deploy-prod:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [check]
+    uses: ./.github/workflows/deploy.yml
+    with:
+      stage: prod
+    secrets: inherit
