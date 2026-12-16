@@ -17,6 +17,7 @@ export const REMOTE_SETUP_PATH = "/home/sprite/.turbostart/setup.sh";
 export const REMOTE_WRAPPER_PATH = "/home/sprite/.turbostart/run-bootstrap.sh";
 export const REMOTE_HOST_PROXY_SRC = "/home/sprite/.turbostart/host-proxy.go";
 export const REMOTE_HOST_PROXY_BIN = "/home/sprite/.turbostart/host-proxy";
+export const REMOTE_ORIGIN_SECRET_PATH = "/home/sprite/.turbostart/origin-secret";
 export const REMOTE_RUN_T3_PATH = "/home/sprite/.turbostart/run-t3.sh";
 export const REMOTE_KEEPALIVE_PATH = "/home/sprite/.turbostart/keepalive.py";
 export const REMOTE_DONE_PATH = "/home/sprite/.turbostart/bootstrap.done";
@@ -209,25 +210,32 @@ You are working inside a private, managed cloud workspace running official T3 Co
 /**
  * Tiny stdlib Go loopback reverse proxy + process supervisor for `t3 serve`.
  * Fly.io Sprites rewrites `Host` and `X-Forwarded-Host` to `*.sprites.app` before
- * traffic reaches port 3773, which breaks T3 Code's DPoP `htu` validation on iOS.
+ * traffic reaches port 3773, which breaks T3 Code's DPoP `htu` validation on iOS,
+ * and Go's legacy Director appends `127.0.0.1` to `X-Forwarded-For`, making T3 Code
+ * report `127.0.0.1` for every paired session.
  * This shim listens on 0.0.0.0:3773, runs `t3 serve` on 127.0.0.1:3774 (with Linux
- * Pdeathsig so it can never orphan), and restores `Host` + same-origin `Origin`
- * from the edge router's validated `X-Turbostart-Host` header.
+ * Pdeathsig so it can never orphan), verifies the per-Sprite origin secret from the
+ * Cloudflare edge router when configured, rejects direct `*.sprites.app` callers,
+ * and uses `ReverseProxy.Rewrite` to set `Host`, same-origin `Origin`, `CF-Ray`,
+ * and `X-Forwarded-For` cleanly from the authenticated edge headers.
  */
 export const TURBOSTART_HOST_PROXY_GO = `package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -258,6 +266,137 @@ func validTenantHost(raw, baseDomain string) string {
 	return h
 }
 
+func isLoopbackAddr(raw string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		host = strings.TrimSpace(raw)
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && addr.IsLoopback()
+}
+
+func isLoopbackHost(raw string) bool {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func isDirectLocalRequest(r *http.Request) bool {
+	if !isLoopbackAddr(r.RemoteAddr) || !isLoopbackHost(r.Host) {
+		return false
+	}
+	for _, header := range []string{
+		"Fly-Request-Id",
+		"Fly-Client-IP",
+		"Fly-Region",
+		"X-Forwarded-For",
+		"Forwarded",
+		"X-Turbostart-Host",
+		"X-Turbostart-Origin-Secret",
+		"X-Turbostart-Client-IP",
+		"X-Turbostart-CF-Ray",
+	} {
+		if r.Header.Get(header) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func validClientIP(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+func validCFRay(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) < 4 || len(s) > 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+			return ""
+		}
+	}
+	return s
+}
+
+func stripTurbostartHeaders(h http.Header) {
+	for key := range h {
+		if strings.HasPrefix(strings.ToLower(key), "x-turbostart-") {
+			h.Del(key)
+		}
+	}
+}
+
+type secretStore struct {
+	mu        sync.RWMutex
+	path      string
+	secret    string
+	modTime   time.Time
+	checkedAt time.Time
+}
+
+func (s *secretStore) load(force bool) string {
+	if s.path == "" {
+		return ""
+	}
+	s.mu.RLock()
+	if !force && s.secret != "" && time.Since(s.checkedAt) < 5*time.Second {
+		cached := s.secret
+		s.mu.RUnlock()
+		return cached
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if !force && s.secret != "" && now.Sub(s.checkedAt) < 5*time.Second {
+		return s.secret
+	}
+	info, err := os.Stat(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.secret = ""
+			s.modTime = time.Time{}
+			s.checkedAt = now
+			return ""
+		}
+		return s.secret
+	}
+	if force || s.secret == "" || !info.ModTime().Equal(s.modTime) {
+		raw, readErr := os.ReadFile(s.path)
+		if readErr == nil {
+			s.secret = strings.TrimSpace(string(raw))
+			s.modTime = info.ModTime()
+		}
+	}
+	s.checkedAt = now
+	return s.secret
+}
+
+type trustedMetaKey struct{}
+
+type trustedMeta struct {
+	authenticated bool
+	publicHost    string
+	sameOrigin    bool
+	clientIP      string
+	cfRay         string
+}
+
 func waitForTCP(addr string, childDone <-chan error, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -280,9 +419,21 @@ func main() {
 	listenAddr := envOr("TURBOSTART_LISTEN_ADDR", "0.0.0.0:${T3_SERVICE_PORT}")
 	upstreamPort := envOr("TURBOSTART_UPSTREAM_PORT", "${T3_UPSTREAM_PORT}")
 	baseDomain := envOr("TURBOSTART_BASE_DOMAIN", "turbostart.dev")
+	secretFile := envOr("TURBOSTART_ORIGIN_SECRET_FILE", "${REMOTE_ORIGIN_SECRET_PATH}")
 	upstreamAddr := "127.0.0.1:" + upstreamPort
 
+	secrets := &secretStore{path: secretFile}
+	_ = secrets.load(true)
+
 	cmd := exec.Command("t3", "serve", "--host", "127.0.0.1", "--port", upstreamPort)
+	var childEnv []string
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "TURBOSTART_ORIGIN_SECRET") {
+			continue
+		}
+		childEnv = append(childEnv, entry)
+	}
+	cmd.Env = childEnv
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -323,39 +474,70 @@ func main() {
 		os.Exit(1)
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1
-	proxy.Transport = &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
-	}
+	proxy := &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     90 * time.Second,
+			DisableCompression:  true,
+		},
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			stripTurbostartHeaders(pr.Out.Header)
+			pr.Out.Header.Del("Forwarded")
+			pr.Out.Header.Del("X-Forwarded-For")
 
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origDirector(req)
-		publicHost := validTenantHost(req.Header.Get("X-Turbostart-Host"), baseDomain)
-		sameOrigin := req.Header.Get("X-Turbostart-Origin-Same") == "1"
-		req.Header.Del("X-Turbostart-Host")
-		req.Header.Del("X-Turbostart-Origin-Same")
-
-		if publicHost != "" {
-			req.Host = publicHost
-			req.Header.Set("X-Forwarded-Host", publicHost)
-			req.Header.Set("X-Forwarded-Proto", "https")
-			if sameOrigin {
-				req.Header.Set("Origin", "https://"+publicHost)
+			meta, _ := pr.In.Context().Value(trustedMetaKey{}).(trustedMeta)
+			if meta.publicHost != "" {
+				pr.Out.Host = meta.publicHost
+				pr.Out.Header.Set("X-Forwarded-Host", meta.publicHost)
+				pr.Out.Header.Set("X-Forwarded-Proto", "https")
+				if meta.sameOrigin {
+					pr.Out.Header.Set("Origin", "https://"+meta.publicHost)
+				}
 			}
-		}
+			if meta.authenticated {
+				if meta.clientIP != "" {
+					pr.Out.Header.Set("X-Forwarded-For", meta.clientIP)
+				}
+				if meta.cfRay != "" {
+					pr.Out.Header.Set("CF-Ray", meta.cfRay)
+				}
+			}
+		},
 	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secret := secrets.load(false)
+		directLocal := isDirectLocalRequest(r)
+		authenticated := false
+		if secret != "" && !directLocal {
+			presented := strings.TrimSpace(r.Header.Get("X-Turbostart-Origin-Secret"))
+			if len(presented) == 0 || subtle.ConstantTimeCompare([]byte(presented), []byte(secret)) != 1 {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			authenticated = true
+		}
+
+		meta := trustedMeta{
+			authenticated: authenticated,
+			publicHost:    validTenantHost(r.Header.Get("X-Turbostart-Host"), baseDomain),
+			sameOrigin:    r.Header.Get("X-Turbostart-Origin-Same") == "1",
+			clientIP:      validClientIP(r.Header.Get("X-Turbostart-Client-IP")),
+			cfRay:         validCFRay(r.Header.Get("X-Turbostart-CF-Ray")),
+		}
+		ctx := context.WithValue(r.Context(), trustedMetaKey{}, meta)
+		proxy.ServeHTTP(w, r.WithContext(ctx))
+	})
 
 	srv := &http.Server{
 		Addr:              listenAddr,
-		Handler:           proxy,
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -369,6 +551,14 @@ func main() {
 	srvErr := make(chan error, 1)
 	go func() {
 		srvErr <- srv.Serve(ln)
+	}()
+
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	go func() {
+		for range hupCh {
+			_ = secrets.load(true)
+		}
 	}()
 
 	sigCh := make(chan os.Signal, 2)

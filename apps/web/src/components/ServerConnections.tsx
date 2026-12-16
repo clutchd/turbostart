@@ -173,7 +173,13 @@ function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOri
       .filter(Boolean)
       .join(" · ");
     if (meta) fields.push(["Device", meta]);
-    if (entry.ipAddress) fields.push(["Reported IP", entry.ipAddress + " (may belong to a proxy)"]);
+    if (entry.ipAddress) {
+      const loopback = entry.ipAddress === "::1" || entry.ipAddress.startsWith("127.");
+      fields.push([
+        "Reported IP",
+        loopback ? `${entry.ipAddress} (recorded via proxy; re-pair to update)` : entry.ipAddress,
+      ]);
+    }
   }
   if ("approvedAt" in entry) fields.push(["Approved", when(entry.approvedAt)]);
   if ("createdAt" in entry) {
