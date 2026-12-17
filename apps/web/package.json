@@ -14,7 +14,7 @@
   "dependencies": {
     "@turbostart/core": "workspace:*",
     "fflate": "0.8.4",
-    "lucide-react": "1.61.0",
+    "lucide-react": "1.91.0",
     "posthog-js": "1.447.3",
     "react": "catalog:",
     "react-dom": "catalog:",
