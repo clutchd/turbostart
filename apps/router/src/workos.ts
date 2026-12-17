@@ -1,4 +1,6 @@
+import { members, organizations } from "@turbostart/core/schema";
 import type { WorkOS } from "@workos-inc/node/worker";
+import { and, asc, eq, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -91,15 +93,22 @@ async function authenticate(
     const decoded = Schema.decodeUnknownOption(PendingOrgSelection)(error.rawData);
     if (Option.isNone(decoded) || normalizeEmail(decoded.value.user.email) !== email) throw error;
     const pending = decoded.value;
-    const { results } = await deps.db
-      .prepare(`SELECT o.workos_org_id FROM organizations o
-      JOIN members m ON m.org_id=o.id WHERE lower(m.email)=? AND m.workos_user_id=? ORDER BY o.created_at,o.id`)
-      .bind(email, pending.user.id)
-      .all<{ workos_org_id: string }>();
+    const results = await deps.db
+      .select({ workos_org_id: organizations.workosOrgId })
+      .from(organizations)
+      .innerJoin(members, eq(members.orgId, organizations.id))
+      .where(
+        and(
+          eq(sql<string>`LOWER(${members.email})`, email),
+          eq(members.workosUserId, pending.user.id),
+        ),
+      )
+      .orderBy(asc(organizations.createdAt), asc(organizations.id))
+      .all();
     const org = results.find((row) =>
       pending.organizations.some((o) => o.id === row.workos_org_id),
     );
-    if (!org) throw error;
+    if (!org?.workos_org_id) throw error;
     const result = await client.userManagement.authenticateWithOrganizationSelection({
       organizationId: org.workos_org_id,
       pendingAuthenticationToken: pending.pending_authentication_token,

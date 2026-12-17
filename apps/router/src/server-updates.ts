@@ -1,10 +1,19 @@
-import type { D1Database } from "@cloudflare/workers-types";
 import {
   DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
   compareServerVersion,
   T3_RELEASE,
   type TenantRouteRecord,
 } from "@turbostart/core";
+import {
+  fleetRollouts,
+  fleetTargets,
+  healthEvents,
+  instances,
+  onboardingSessions,
+  organizations,
+  serverUpdateLocks,
+} from "@turbostart/core/schema";
+import { and, eq, exists, inArray, lt, ne, notExists, sql } from "drizzle-orm";
 import * as Schema from "effect/Schema";
 import { sha256Hex } from "./auth.ts";
 import {
@@ -16,6 +25,7 @@ import {
   T3_UPSTREAM_PORT,
   T3_SERVICE_COMMAND_GO,
 } from "./blueprint.ts";
+import { excluded, type Database } from "./database.ts";
 import type { ActiveSpritesClient } from "./onboarding.ts";
 import { readSmallResponse } from "./response-text.ts";
 import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
@@ -234,7 +244,7 @@ export async function managedServerVersion(response: Response, preserveBody = fa
 // A paired client reads this public descriptor when it reconnects. Reuse that
 // response instead of polling (and waking) every server from the dashboard.
 export async function observeServerVersion(
-  db: D1Database,
+  db: Database,
   route: Pick<TenantRouteRecord, "handle" | "spriteName" | "orgSlug">,
   response: Response,
 ) {
@@ -245,14 +255,32 @@ export async function observeServerVersion(
   const { handle, spriteName, orgSlug } = route;
   await db.batch([
     db
-      .prepare(`UPDATE instances SET t3_version=?,updated_at=?
-      WHERE handle=? AND sprite_name=? AND status IN ('running','sleeping')
-      AND org_id=(SELECT id FROM organizations WHERE slug=?) AND t3_version IS NOT ?`)
-      .bind(record, now, handle, spriteName, orgSlug, record),
+      .update(instances)
+      .set({ t3Version: record, updatedAt: now })
+      .where(
+        and(
+          eq(instances.handle, handle),
+          eq(instances.spriteName, spriteName),
+          inArray(instances.status, ["running", "sleeping"]),
+          eq(
+            instances.orgId,
+            sql`(${db.select({ id: organizations.id }).from(organizations).where(eq(organizations.slug, orgSlug))})`,
+          ),
+          sql`${instances.t3Version} is not ${record}`,
+        ),
+      ),
     db
-      .prepare(`UPDATE onboarding_sessions SET t3_version=?,updated_at=?
-      WHERE handle=? AND sprite_name=? AND org_slug=? AND status='ready' AND t3_version IS NOT ?`)
-      .bind(record, now, handle, spriteName, orgSlug, record),
+      .update(onboardingSessions)
+      .set({ t3Version: record, updatedAt: now })
+      .where(
+        and(
+          eq(onboardingSessions.handle, handle),
+          eq(onboardingSessions.spriteName, spriteName),
+          eq(onboardingSessions.orgSlug, orgSlug),
+          eq(onboardingSessions.status, "ready"),
+          sql`${onboardingSessions.t3Version} is not ${record}`,
+        ),
+      ),
   ]);
 }
 
@@ -351,7 +379,7 @@ export async function applyUpdate(
 
 // Resolve names through the caller's tenant check, then lock the actual VM across all update paths.
 export async function updateInstance(
-  db: D1Database,
+  db: Database,
   sprites: Host,
   instance: { id: string; org_id: string; sprite_name: string },
   release: Release,
@@ -361,19 +389,43 @@ export async function updateInstance(
   const name = instance.sprite_name;
   const token = crypto.randomUUID();
   const claim = await db
-    .prepare(`INSERT INTO server_update_locks(sprite,token,expires)
-    VALUES (?,?,unixepoch()+1200) ON CONFLICT(sprite) DO UPDATE SET
-    token=excluded.token,expires=excluded.expires WHERE server_update_locks.expires<unixepoch()`)
-    .bind(name, token)
+    .insert(serverUpdateLocks)
+    .values({ sprite: name, token, expires: sql<number>`UNIXEPOCH() + 1200` })
+    .onConflictDoUpdate({
+      target: serverUpdateLocks.sprite,
+      set: {
+        token: excluded(serverUpdateLocks.token),
+        expires: excluded(serverUpdateLocks.expires),
+      },
+      setWhere: lt(serverUpdateLocks.expires, sql`UNIXEPOCH()`),
+    })
     .run();
   if (!claim.meta.changes) return { status: "busy", reason: "Another update is in progress." };
   try {
     const eligible = await db
-      .prepare(`SELECT id FROM instances WHERE id=? AND org_id=? AND sprite_name=?
-      AND status IN ('running','sleeping') AND NOT EXISTS
-      (SELECT 1 FROM onboarding_sessions WHERE sprite_name=? AND status='deleting')`)
-      .bind(instance.id, instance.org_id, name, name)
-      .first();
+      .select({ id: instances.id })
+      .from(instances)
+      .where(
+        and(
+          eq(instances.id, instance.id),
+          eq(instances.orgId, instance.org_id),
+          eq(instances.spriteName, name),
+          inArray(instances.status, ["running", "sleeping"]),
+          notExists(
+            db
+              .select({ one: sql`1` })
+              .from(onboardingSessions)
+              .where(
+                and(
+                  eq(onboardingSessions.spriteName, name),
+                  eq(onboardingSessions.status, "deleting"),
+                ),
+              ),
+          ),
+        ),
+      )
+      .limit(1)
+      .get();
     if (!eligible) return { status: "failed", reason: "Server assignment changed." };
     const result = await applyUpdate(
       sprites,
@@ -382,21 +434,39 @@ export async function updateInstance(
       async (checkpoint) => {
         if (rollout) {
           const saved = await db
-            .prepare(`UPDATE fleet_targets SET checkpoint=coalesce(checkpoint,?) WHERE rollout=? AND instance=? AND state='working'
-          AND EXISTS (SELECT 1 FROM fleet_rollouts WHERE id=? AND state='running')`)
-            .bind(checkpoint, rollout, instance.id, rollout)
+            .update(fleetTargets)
+            .set({ checkpoint: sql`COALESCE(${fleetTargets.checkpoint}, ${checkpoint})` })
+            .where(
+              and(
+                eq(fleetTargets.rollout, rollout),
+                eq(fleetTargets.instance, instance.id),
+                eq(fleetTargets.state, "working"),
+                exists(
+                  db
+                    .select({ one: sql`1` })
+                    .from(fleetRollouts)
+                    .where(and(eq(fleetRollouts.id, rollout), eq(fleetRollouts.state, "running"))),
+                ),
+              ),
+            )
             .run();
           if (!saved.meta.changes) throw new Error("Rollout stopped");
         }
         await db
-          .prepare(`INSERT INTO health_events(id,instance_handle,event_type,detail,created_at)
-        SELECT ?,handle,'checkpoint',?,? FROM instances WHERE id=? AND sprite_name=?`)
-          .bind(
-            crypto.randomUUID(),
-            release.id + " " + checkpoint,
-            new Date().toISOString(),
-            instance.id,
-            name,
+          .insert(healthEvents)
+          .select(
+            db
+              .select({
+                id: sql`${crypto.randomUUID()}`.as("id"),
+                instanceHandle: instances.handle,
+                eventType: sql`'checkpoint'`.as("event_type"),
+                statusCode: sql`null`.as("status_code"),
+                latencyMs: sql`null`.as("latency_ms"),
+                detail: sql`${release.id + " " + checkpoint}`.as("detail"),
+                createdAt: sql`${new Date().toISOString()}`.as("created_at"),
+              })
+              .from(instances)
+              .where(and(eq(instances.id, instance.id), eq(instances.spriteName, name))),
           )
           .run();
       },
@@ -406,15 +476,22 @@ export async function updateInstance(
       const now = new Date().toISOString();
       const [updated] = await db.batch([
         db
-          .prepare(
-            "UPDATE instances SET t3_version=?,updated_at=? WHERE id=? AND org_id=? AND sprite_name=? AND status!='deleted'",
-          )
-          .bind(result.version, now, instance.id, instance.org_id, name),
+          .update(instances)
+          .set({ t3Version: result.version, updatedAt: now })
+          .where(
+            and(
+              eq(instances.id, instance.id),
+              eq(instances.orgId, instance.org_id),
+              eq(instances.spriteName, name),
+              ne(instances.status, "deleted"),
+            ),
+          ),
         db
-          .prepare(
-            "UPDATE onboarding_sessions SET t3_version=?,updated_at=? WHERE sprite_name=? AND status='ready'",
-          )
-          .bind(result.version, now, name),
+          .update(onboardingSessions)
+          .set({ t3Version: result.version, updatedAt: now })
+          .where(
+            and(eq(onboardingSessions.spriteName, name), eq(onboardingSessions.status, "ready")),
+          ),
       ]);
       if (!updated?.meta.changes)
         return { status: "failed", reason: "Server changed during verification." };
@@ -422,8 +499,8 @@ export async function updateInstance(
     return result;
   } finally {
     await db
-      .prepare("DELETE FROM server_update_locks WHERE sprite=? AND token=?")
-      .bind(name, token)
+      .delete(serverUpdateLocks)
+      .where(and(eq(serverUpdateLocks.sprite, name), eq(serverUpdateLocks.token, token)))
       .run();
   }
 }

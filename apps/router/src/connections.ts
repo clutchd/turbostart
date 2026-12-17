@@ -1,14 +1,17 @@
-import type { D1Database } from "@cloudflare/workers-types";
 import {
   ConnectionTarget,
   ConnectionSnapshot,
   type ServerConnections,
   type ConnectionOrigin,
 } from "@turbostart/core";
+import { accounts, connectionOrigins as originTable } from "@turbostart/core/schema";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
+import type { Database } from "./database.ts";
 import type { ActiveSpritesClient } from "./onboarding.ts";
 import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
+import { pairingLookup } from "./t3-metadata.ts";
 
 export const ConnectionsRequest = Schema.Struct({
   serverId: Schema.String,
@@ -89,9 +92,9 @@ function originatingGrants(sessions) {
     db = typeof Bun === "undefined"
       ? new (require("node:sqlite").DatabaseSync)(file, {readOnly:true})
       : new (require("bun:sqlite").Database)(file, {readonly:true});
-    const query = db.prepare("SELECT id, consumed_at FROM auth_pairing_links WHERE label=? LIMIT 2");
+    const query = db.prepare(${JSON.stringify(pairingLookup)});
     for (const s of tagged) {
-      const matches = query.all(s.client.label);
+      const matches = query.all(s.client.label, 2);
       if (matches.length !== 1 || !matches[0].consumed_at) continue;
       const delay = Date.parse(s.issuedAt ?? s.createdAt) - Date.parse(matches[0].consumed_at);
       if (delay >= 0 && delay <= 5000) grants.set(s.sessionId, hash(matches[0].id));
@@ -134,7 +137,7 @@ if command -v bun >/dev/null; then exec bun -e "$@"; else exec node -e "$@"; fi`
 const decode = Schema.decodeUnknownSync(ConnectionSnapshot);
 
 export async function connectionOrigins(
-  db: D1Database,
+  db: Database,
   instance: { id: string; org_id: string },
   snapshot: ServerConnections,
   viewer: { id: string; canSeeAll: boolean },
@@ -149,20 +152,27 @@ export async function connectionOrigins(
   const ids = [...links.keys(), ...sessions];
   const origins: Record<string, ConnectionOrigin> = {};
   if (!ids.length) return origins;
-  const { results } = await db
-    .prepare(
-      `SELECT c.fingerprint,c.source,c.role,a.email,a.id
-     FROM connection_origins c JOIN accounts a ON a.id=c.account_id
-     WHERE c.instance_id=? AND c.org_id=? AND c.fingerprint IN (SELECT value FROM json_each(?))`,
+  const results = await db
+    .select({
+      fingerprint: originTable.fingerprint,
+      source: originTable.source,
+      role: originTable.role,
+      email: accounts.email,
+      id: accounts.id,
+    })
+    .from(originTable)
+    .innerJoin(accounts, eq(accounts.id, originTable.accountId))
+    .where(
+      and(
+        eq(originTable.instanceId, instance.id),
+        eq(originTable.orgId, instance.org_id),
+        inArray(
+          originTable.fingerprint,
+          db.select({ value: sql<string>`value` }).from(sql`json_each(${JSON.stringify(ids)})`),
+        ),
+      ),
     )
-    .bind(instance.id, instance.org_id, JSON.stringify(ids))
-    .all<{
-      fingerprint: string;
-      source: ConnectionOrigin["source"];
-      role: ConnectionOrigin["role"];
-      email: string;
-      id: string;
-    }>();
+    .all();
   for (const row of results) {
     const id = row.source === "link" ? links.get(row.fingerprint) : row.fingerprint;
     if (!id || (row.source === "confirmed" && !sessions.has(id))) continue;

@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import type * as cf from "@cloudflare/workers-types";
 import { validateHandle } from "@turbostart/core";
+import { accountSessions } from "@turbostart/core/schema";
+import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { Schema } from "effect";
 import {
   buildSessionCookie,
@@ -114,16 +116,18 @@ const SpriteUrlSettingsBody = Schema.Struct({
 });
 
 // Pre-migration sessions stay usable until their original expiry.
-async function legacyCookie(db: cf.D1Database, email: string, stage = "test") {
+async function legacyCookie(db: DrizzleD1Database, email: string, stage = "test") {
   const account = await ensureAccountForEmail(db, email);
   await ensureDefaultTeam(db, email);
   const token = crypto.randomUUID();
-  await db
-    .prepare(
-      "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES(?,?,?,'2099-01-01','now','now')",
-    )
-    .bind(crypto.randomUUID(), account.id, await sha256Hex(token))
-    .run();
+  await db.insert(accountSessions).values({
+    id: crypto.randomUUID(),
+    accountId: account.id,
+    tokenHash: await sha256Hex(token),
+    expiresAt: "2099-01-01",
+    createdAt: "now",
+    lastSeenAt: "now",
+  });
   return sessionCookieName(stage, false) + "=" + token;
 }
 

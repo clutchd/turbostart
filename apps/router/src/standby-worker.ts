@@ -1,5 +1,6 @@
 import type * as CF from "@cloudflare/workers-types";
 import type { TenantRouteRecord } from "@turbostart/core";
+import { drizzle } from "drizzle-orm/d1";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -206,7 +207,7 @@ export class MachineRelay {
     peer.first = undefined;
     this.ctx.waitUntil(
       recordAuditEvent(
-        this.env.HEALTH,
+        drizzle(this.env.HEALTH),
         "clutchd",
         "wake",
         answered ? 200 : 503,

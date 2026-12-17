@@ -3,6 +3,18 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
+import { databaseFields } from "@turbostart/core/fields";
+import {
+  healthEvents,
+  instances,
+  launchRequests,
+  onboardingSessions,
+  signupCounts,
+  subscriptionCheckouts,
+  warmSprites,
+} from "@turbostart/core/schema";
+import { and, count, desc, eq, gte, like, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/sqlite-proxy";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -25,31 +37,18 @@ const KvListResponse = Schema.Struct({
   result: Schema.optional(Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String }))),
 });
 
+const D1Rows = Schema.mutable(Schema.Array(Schema.mutable(Schema.Array(Schema.Json))));
 const D1QueryPayload = Schema.Struct({
   success: Schema.Boolean,
   result: Schema.optional(
     Schema.Array(
       Schema.Struct({
-        results: Schema.optional(Schema.Array(Schema.JsonObject)),
+        success: Schema.Boolean,
+        results: Schema.optional(Schema.Struct({ rows: D1Rows })),
       }),
     ),
   ),
-  errors: Schema.optional(Schema.Array(Schema.Struct({ message: Schema.optional(Schema.String) }))),
 });
-
-const WarmSpriteRow = Schema.Struct({
-  sprite_name: Schema.String,
-  package: Schema.String,
-  sprite_url: Schema.String,
-  t3_version: Schema.String,
-  baseline_checkpoint_id: Schema.String,
-  status: Schema.String,
-  claimed_by_handle: Schema.NullOr(Schema.String),
-  created_at: Schema.String,
-});
-
-const SpriteNameRow = Schema.Struct({ sprite_name: Schema.String });
-const NullableSpriteNameRow = Schema.Struct({ sprite_name: Schema.NullOr(Schema.String) });
 
 const HardenOriginBody = Schema.StructWithRest(
   Schema.Struct({
@@ -118,42 +117,26 @@ async function resolveKvNamespaceId(env: CfEnv): Promise<string> {
   return found.id;
 }
 
-export async function queryD1(
-  env: CfEnv,
-  sql: string,
-  params?: ReadonlyArray<string | number | null>,
-): Promise<ReadonlyArray<Schema.JsonObject>>;
-export async function queryD1<A>(
-  env: CfEnv,
-  sql: string,
-  params: ReadonlyArray<string | number | null>,
-  rowSchema: Schema.Decoder<A>,
-): Promise<ReadonlyArray<A>>;
-export async function queryD1<A>(
-  env: CfEnv,
-  sql: string,
-  params: ReadonlyArray<string | number | null> = [],
-  rowSchema?: Schema.Decoder<A>,
-): Promise<ReadonlyArray<A> | ReadonlyArray<Schema.JsonObject>> {
-  const dbId = await resolveD1DatabaseId(env);
-  const res = await fetch(`${CF_API}/accounts/${env.accountId}/d1/database/${dbId}/query`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${env.apiToken}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ sql, params }),
+// CLI commands run outside Workers. D1's raw endpoint preserves column order
+// for Drizzle, including repeated column names in joins.
+export async function remoteDatabase(env: CfEnv) {
+  const id = await resolveD1DatabaseId(env);
+  const endpoint = `${CF_API}/accounts/${env.accountId}/d1/database/${id}/raw`;
+  return drizzle(async (sql, params, method) => {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.apiToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ sql, params }),
+    });
+    if (!response.ok) throw new Error(`D1 query failed (${response.status})`);
+    const payload = Schema.decodeUnknownSync(D1QueryPayload)(await response.json());
+    const statement = payload.result?.[0];
+    if (!payload.success || !statement?.success) throw new Error("D1 query failed");
+    const rows = statement.results?.rows ?? [];
+    if (!statement.results?.rows && method !== "run") throw new Error("D1 did not return rows");
+    // Drizzle expects a single array for get and undefined when no row matched.
+    return { rows: method === "get" ? rows[0]! : rows };
   });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`D1 query failed (${res.status}): ${text.slice(0, 240)}`);
-  }
-  const payload = Schema.decodeUnknownSync(D1QueryPayload)(await res.json());
-  if (!payload.success) {
-    throw new Error(payload.errors?.[0]?.message ?? "D1 query failed");
-  }
-  const rows = payload.result?.[0]?.results ?? [];
-  return rowSchema ? Schema.decodeUnknownSync(Schema.Array(rowSchema))(rows) : rows;
 }
 
 async function deleteKvKey(env: CfEnv, key: string): Promise<void> {
@@ -170,40 +153,57 @@ async function deleteKvKey(env: CfEnv, key: string): Promise<void> {
 export async function signupFunnel(stage = "prod") {
   const env = resolveCfEnv(stage);
   const since = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
-  const [report] = await queryD1(
-    env,
-    `SELECT
-    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'visit') homeLoads,
-    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'demo') demoClicks,
-    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'signup') signupOpens,
-    (SELECT coalesce(sum(total),0) FROM signup_counts WHERE day >= ?1 AND event = 'verify') emailCodesRequested,
-    (SELECT count(*) FROM launch_requests WHERE created_at >= ?1) launchRequests,
-    count(*) checkouts, count(paid_at) paid, count(ready_at) ready,
-    count(connected_at) connected, count(expired_at) expired,
-    round(100.0 * count(paid_at) / nullif(count(*),0), 1) checkoutToPaidPercent,
-    round(100.0 * count(connected_at) / nullif(count(paid_at),0), 1) paidToConnectedPercent
-    FROM subscription_checkouts WHERE created_at >= ?1`,
-    [since],
-  );
-  const signIns = await queryD1(
-    env,
-    `SELECT substr(event, instr(substr(event, 6), ':') + 6) AS method,
-      sum(CASE WHEN event LIKE 'auth:started:%' THEN total ELSE 0 END) AS started,
-      sum(CASE WHEN event LIKE 'auth:completed:%' THEN total ELSE 0 END) AS completed
-     FROM signup_counts WHERE day >= ?1 AND event LIKE 'auth:%' GROUP BY method ORDER BY started DESC`,
-    [since],
-  );
+  const db = await remoteDatabase(env);
+  const eventTotal = (event: string) =>
+    sql<number>`(${db
+      .select({ total: sql`coalesce(sum(${signupCounts.total}),0)` })
+      .from(signupCounts)
+      .where(and(gte(signupCounts.day, since), eq(signupCounts.event, event)))})`;
+  const paid = count(subscriptionCheckouts.paidAt);
+  const connected = count(subscriptionCheckouts.connectedAt);
+  const method = sql<string>`substr(${signupCounts.event},instr(substr(${signupCounts.event},6),':')+6)`;
+  const signInTotal = (action: "started" | "completed") =>
+    sql<number>`sum(case when ${signupCounts.event} like ${"auth:" + action + ":%"} then ${signupCounts.total} else 0 end)`;
+  const started = signInTotal("started");
+  const [report, signIns] = await Promise.all([
+    db
+      .select({
+        homeLoads: eventTotal("visit"),
+        demoClicks: eventTotal("demo"),
+        signupOpens: eventTotal("signup"),
+        emailCodesRequested: eventTotal("verify"),
+        launchRequests: db.$count(launchRequests, gte(launchRequests.createdAt, since)),
+        checkouts: count(),
+        paid,
+        ready: count(subscriptionCheckouts.readyAt),
+        connected,
+        expired: count(subscriptionCheckouts.expiredAt),
+        checkoutToPaidPercent: sql<number | null>`round(100.0 * ${paid} / nullif(count(*),0),1)`,
+        paidToConnectedPercent: sql<
+          number | null
+        >`round(100.0 * ${connected} / nullif(${paid},0),1)`,
+      })
+      .from(subscriptionCheckouts)
+      .where(gte(subscriptionCheckouts.createdAt, since))
+      .get(),
+    db
+      .select({ method, started, completed: signInTotal("completed") })
+      .from(signupCounts)
+      .where(and(gte(signupCounts.day, since), like(signupCounts.event, "auth:%")))
+      .groupBy(method)
+      .orderBy(desc(started)),
+  ]);
   return { stage, sinceUtc: since, ...report, signIns };
 }
 
 export async function getPoolStatus(stage = "prod") {
   const env = resolveCfEnv(stage);
-  const rows = await queryD1(
-    env,
-    "SELECT * FROM warm_sprites ORDER BY created_at DESC LIMIT 50",
-    [],
-    WarmSpriteRow,
-  );
+  const db = await remoteDatabase(env);
+  const rows = await db
+    .select(databaseFields(warmSprites))
+    .from(warmSprites)
+    .orderBy(desc(warmSprites.createdAt))
+    .limit(50);
 
   return {
     stage,
@@ -231,6 +231,7 @@ export async function warmPoolSprites(input: {
   const setupScript = await readFile(resolve(BLUEPRINT_DIR, "setup.sh"), "utf8");
   const agentsMd = await readFile(resolve(BLUEPRINT_DIR, "skills-template/AGENTS.md"), "utf8");
 
+  const db = await remoteDatabase(env);
   const warmOne = async () => {
     const startedAt = Date.now();
     const spriteName = randomPoolName();
@@ -309,13 +310,15 @@ export async function warmPoolSprites(input: {
     );
 
     const now = new Date().toISOString();
-    await queryD1(
-      env,
-      `INSERT INTO warm_sprites
-        (sprite_name, package, sprite_url, t3_version, baseline_checkpoint_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, 'ready', ?)`,
-      [result.sprite.name, pkg, result.sprite.url, result.t3Version, result.checkpointId, now],
-    );
+    await db.insert(warmSprites).values({
+      spriteName: result.sprite.name,
+      package: pkg,
+      spriteUrl: result.sprite.url,
+      t3Version: result.t3Version,
+      baselineCheckpointId: result.checkpointId,
+      status: "ready",
+      createdAt: now,
+    });
 
     return {
       spriteName: result.sprite.name,
@@ -405,42 +408,40 @@ export async function deprovisionHandle(input: {
   const env = resolveCfEnv(input.stage);
   const handle = input.handle.trim().toLowerCase();
 
-  const [instanceRows, sessionRows, warmRows] = await Promise.all([
-    queryD1(env, "SELECT sprite_name FROM instances WHERE handle = ?", [handle], SpriteNameRow),
-    queryD1(
-      env,
-      "SELECT sprite_name FROM onboarding_sessions WHERE handle = ?",
-      [handle],
-      NullableSpriteNameRow,
+  const db = await remoteDatabase(env);
+  const records = await db
+    .select({ name: sql<string | null>`${instances.spriteName}` })
+    .from(instances)
+    .where(eq(instances.handle, handle))
+    .unionAll(
+      db
+        .select({ name: onboardingSessions.spriteName })
+        .from(onboardingSessions)
+        .where(eq(onboardingSessions.handle, handle)),
+    )
+    .unionAll(
+      db
+        .select({ name: warmSprites.spriteName })
+        .from(warmSprites)
+        .where(eq(warmSprites.claimedByHandle, handle)),
+    );
+  const spriteNames = [
+    ...new Set(
+      [spriteNameForHandle(handle), ...records.map((row) => row.name)].filter(
+        (name): name is string => !!name,
+      ),
     ),
-    queryD1(
-      env,
-      "SELECT sprite_name FROM warm_sprites WHERE claimed_by_handle = ?",
-      [handle],
-      SpriteNameRow,
-    ),
-  ]);
-
-  const spriteNames = Array.from(
-    new Set(
-      [
-        spriteNameForHandle(handle),
-        ...instanceRows.map((r) => r.sprite_name),
-        ...sessionRows.map((r) => r.sprite_name).filter((s): s is string => Boolean(s)),
-        ...warmRows.map((r) => r.sprite_name),
-      ].filter(Boolean),
-    ),
-  );
+  ];
 
   for (const spriteName of spriteNames) {
     await deleteSpriteAnyBackend(spriteName);
   }
 
   await deleteKvKey(env, routeKeyForHandle(handle));
-  await queryD1(env, "DELETE FROM instances WHERE handle = ?", [handle]);
-  await queryD1(env, "DELETE FROM onboarding_sessions WHERE handle = ?", [handle]);
-  await queryD1(env, "DELETE FROM warm_sprites WHERE claimed_by_handle = ?", [handle]);
-  await queryD1(env, "DELETE FROM health_events WHERE instance_handle = ?", [handle]);
+  await db.delete(instances).where(eq(instances.handle, handle));
+  await db.delete(onboardingSessions).where(eq(onboardingSessions.handle, handle));
+  await db.delete(warmSprites).where(eq(warmSprites.claimedByHandle, handle));
+  await db.delete(healthEvents).where(eq(healthEvents.instanceHandle, handle));
 
   return {
     ok: true,

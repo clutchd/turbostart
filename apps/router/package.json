@@ -18,6 +18,7 @@
     "@turbostart/core": "workspace:*",
     "@workos-inc/node": "12.5.0",
     "alchemy": "catalog:",
+    "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "jose": "6.3.1",
     "react": "catalog:",

@@ -1,13 +1,20 @@
+import { databaseFields, type DatabaseRow } from "@turbostart/core/fields";
+import {
+  instances,
+  organizations,
+  workspaceCredentials as credentialTable,
+} from "@turbostart/core/schema";
+import { and, asc, eq, exists, ne, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { AuthenticatedAccount } from "./auth.ts";
 import { REMOTE_RUN_T3_PATH, T3_SERVICE_NAME, shellQuote } from "./blueprint.ts";
+import { excluded } from "./database.ts";
 import type { OnboardingDeps } from "./onboarding.ts";
 import { privateServerClient } from "./private-server.ts";
 import { isPublicDemoHandle } from "./routing.ts";
 import type { TeamRow } from "./team-access.ts";
 
-type Stored = { version: number; sealed: string };
 type Keys = Record<string, string>;
 const KeysSchema = Schema.Record(Schema.String, Schema.String);
 const VersionEnvelope = Schema.Struct({ version: Schema.Number });
@@ -15,13 +22,10 @@ const RetryAction = Schema.Struct({ action: Schema.Literal("retry") });
 const NamedAction = Schema.Struct({ name: Schema.String });
 const RemoveAction = Schema.Struct({ action: Schema.Literal("remove") });
 const SaveAction = Schema.Struct({ action: Schema.Literal("save"), value: Schema.String });
-type Server = {
-  id: string;
-  handle: string;
-  sprite_name: string;
-  provider: string;
-  credentials_version: number;
-};
+type Server = Pick<
+  DatabaseRow<typeof instances>,
+  "id" | "handle" | "sprite_name" | "provider" | "credentials_version"
+>;
 const encode = new TextEncoder();
 const allowedName = /^[A-Z][A-Z0-9_]{0,47}_API_KEY$/;
 const validValue = /^[!-~]{1,4096}$/;
@@ -56,9 +60,11 @@ async function seal(deps: OnboardingDeps, org: string, version: number, values: 
 
 async function load(deps: OnboardingDeps, org: string) {
   const row = await deps.db
-    .prepare("SELECT version,sealed FROM workspace_credentials WHERE org_id=?")
-    .bind(org)
-    .first<Stored>();
+    .select({ version: credentialTable.version, sealed: credentialTable.sealed })
+    .from(credentialTable)
+    .where(eq(credentialTable.orgId, org))
+    .limit(1)
+    .get();
   if (!row) {
     const values: Keys = {};
     return { version: 0, values };
@@ -131,9 +137,22 @@ async function apply(
     if (result.exitCode !== 0) return false;
     await sprites.restartService(name, T3_SERVICE_NAME);
     const saved = await deps.db
-      .prepare(`UPDATE instances SET credentials_version=? WHERE id=? AND org_id=? AND sprite_name=? AND status!='deleted'
-   AND EXISTS (SELECT 1 FROM workspace_credentials WHERE org_id=? AND version=?)`)
-      .bind(version, server.id, org, name, org, version)
+      .update(instances)
+      .set({ credentialsVersion: version })
+      .where(
+        and(
+          eq(instances.id, server.id),
+          eq(instances.orgId, org),
+          eq(instances.spriteName, name),
+          ne(instances.status, "deleted"),
+          exists(
+            deps.db
+              .select({ one: sql`1` })
+              .from(credentialTable)
+              .where(and(eq(credentialTable.orgId, org), eq(credentialTable.version, version))),
+          ),
+        ),
+      )
       .run();
     return !!saved.meta.changes;
   } catch {
@@ -150,22 +169,37 @@ export async function syncPrivateServer(
 ) {
   if (!deps.credentialsKey || isPublicDemoHandle(handle)) return false;
   const server = await deps.db
-    .prepare(`SELECT i.*,o.slug,o.id AS workspace_id FROM instances i JOIN organizations o ON i.org_id=o.id
- JOIN workspace_credentials c ON c.org_id=o.id WHERE i.handle=? AND i.sprite_name=? AND i.status!='deleted'`)
-    .bind(handle, name)
-    .first<Server & { workspace_id: string; slug: string }>();
+    .select({
+      ...databaseFields(instances),
+      slug: organizations.slug,
+      workspace_id: organizations.id,
+    })
+    .from(instances)
+    .innerJoin(organizations, eq(instances.orgId, organizations.id))
+    .innerJoin(credentialTable, eq(credentialTable.orgId, organizations.id))
+    .where(
+      and(
+        eq(instances.handle, handle),
+        eq(instances.spriteName, name),
+        ne(instances.status, "deleted"),
+      ),
+    )
+    .limit(1)
+    .get();
   if (!server) return false;
   if (restored)
     await deps.db
-      .prepare("UPDATE instances SET credentials_version=0 WHERE id=?")
-      .bind(server.id)
+      .update(instances)
+      .set({ credentialsVersion: 0 })
+      .where(eq(instances.id, server.id))
       .run();
   const { values, version } = await load(deps, server.workspace_id);
   if (!version || (!restored && server.credentials_version === version)) return false;
   if (!restored && !Object.keys(values).length) {
     await deps.db
-      .prepare("UPDATE instances SET credentials_version=? WHERE id=? AND credentials_version=0")
-      .bind(version, server.id)
+      .update(instances)
+      .set({ credentialsVersion: version })
+      .where(and(eq(instances.id, server.id), eq(instances.credentialsVersion, 0)))
       .run();
     return false;
   }
@@ -225,9 +259,16 @@ export async function workspaceCredentials(
           return { status: 400, body: { error: "Store up to ten keys, totaling 32 KB." } };
         const sealed = await seal(deps, org, version + 1, values);
         const saved = await deps.db
-          .prepare(`INSERT INTO workspace_credentials(org_id,version,sealed) VALUES(?,?,?)
-    ON CONFLICT(org_id) DO UPDATE SET version=excluded.version,sealed=excluded.sealed WHERE workspace_credentials.version=?`)
-          .bind(org, version + 1, sealed, version)
+          .insert(credentialTable)
+          .values({ orgId: org, version: version + 1, sealed })
+          .onConflictDoUpdate({
+            target: credentialTable.orgId,
+            set: {
+              version: excluded(credentialTable.version),
+              sealed: excluded(credentialTable.sealed),
+            },
+            setWhere: eq(credentialTable.version, version),
+          })
           .run();
         if (!saved.meta.changes) return stale;
         version++;
@@ -235,12 +276,18 @@ export async function workspaceCredentials(
     } else if (request.method !== "GET")
       return { status: 405, body: { error: "Unsupported operation." } };
     const rows = await deps.db
-      .prepare(
-        "SELECT id,handle,sprite_name,provider,credentials_version FROM instances WHERE org_id=? AND status!='deleted' ORDER BY handle",
-      )
-      .bind(org)
-      .all<Server>();
-    const servers = rows.results.filter((row) => !isPublicDemoHandle(row.handle));
+      .select({
+        id: instances.id,
+        handle: instances.handle,
+        sprite_name: instances.spriteName,
+        provider: instances.provider,
+        credentials_version: instances.credentialsVersion,
+      })
+      .from(instances)
+      .where(and(eq(instances.orgId, org), ne(instances.status, "deleted")))
+      .orderBy(asc(instances.handle))
+      .all();
+    const servers = rows.filter((row) => !isPublicDemoHandle(row.handle));
     const pending = servers.filter((server) => server.credentials_version !== version);
     if (request.method === "POST" && version) {
       for (let i = 0; i < pending.length; i += 3) {

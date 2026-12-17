@@ -3,7 +3,10 @@
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { and, between, eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 import * as Predicate from "effect/Predicate";
+import { tasks } from "../src/t3-metadata.ts";
 import { T3_BUSY_SQL } from "../src/work-status.ts";
 
 const root = process.env.HOME!;
@@ -31,18 +34,26 @@ function allowed(headers: Headers) {
   );
 }
 function busy() {
-  const db = new Database(dbPath, { readonly: true });
+  const connection = new Database(dbPath, { readonly: true });
   try {
+    const db = drizzle(connection);
+    // The same fixed work check ships in the pinned Python fleet helpers.
     return (
-      !!db.query(T3_BUSY_SQL).get() ||
+      !!db.get(sql.raw(T3_BUSY_SQL)) ||
       !!db
-        .query(
-          `SELECT 1 FROM scheduled_tasks WHERE enabled=1 AND unixepoch(next_run_at) BETWEEN unixepoch()-600 AND unixepoch()+105 LIMIT 1`,
+        .select({ enabled: tasks.enabled })
+        .from(tasks)
+        .where(
+          and(
+            eq(tasks.enabled, 1),
+            between(sql`unixepoch(${tasks.nextRunAt})`, sql`unixepoch()-600`, sql`unixepoch()+105`),
+          ),
         )
+        .limit(1)
         .get()
     );
   } finally {
-    db.close();
+    connection.close();
   }
 }
 function dispose(session: Session) {

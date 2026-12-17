@@ -1,5 +1,7 @@
-import type { D1Database } from "@cloudflare/workers-types";
 import type { OperatorActivity, OperatorRequestOutcome, TenantRouteRecord } from "@turbostart/core";
+import { healthEvents, instances, operatorActivity } from "@turbostart/core/schema";
+import { and, getTableColumns, desc, eq, gte, lt, ne, sql } from "drizzle-orm";
+import type { Database } from "./database.ts";
 import { summarizeUserAgent } from "./edge-activity.ts";
 import { T3_UPLOAD_PATH } from "./routing.ts";
 
@@ -18,7 +20,7 @@ function requestStep(request: Request, path: string): OperatorRequestOutcome["st
 }
 
 export async function recordOperatorActivity(
-  db: D1Database,
+  db: Database,
   route: TenantRouteRecord,
   request: Request,
   source: OperatorRequestOutcome["source"],
@@ -36,60 +38,83 @@ export async function recordOperatorActivity(
   const operation = step === "upload" || step === "upload_check" ? "upload" : "connect";
   const client = summarizeUserAgent(request.headers.get("user-agent")) ?? "Unknown client";
   await db
-    .prepare(
-      `INSERT INTO operator_activity
-       (instance_id, client, operation, step, source, success, status_code, latency_ms, observed_at)
-     SELECT id, ?, ?, ?, ?, ?, ?, ?, ? FROM instances
-     WHERE handle = ? AND sprite_name = ? AND status != 'deleted'`,
-    )
-    .bind(
-      client,
-      operation,
-      step,
-      source,
-      Number(success),
-      status,
-      Math.max(0, now - started),
-      now,
-      route.handle,
-      route.spriteName,
+    .insert(operatorActivity)
+    .select(
+      db
+        .select({
+          id: sql`null`.as("id"),
+          instanceId: instances.id,
+          client: sql`${client}`.as("client"),
+          operation: sql`${operation}`.as("operation"),
+          step: sql`${step}`.as("step"),
+          source: sql`${source}`.as("source"),
+          success: sql`${Number(success)}`.as("success"),
+          statusCode: sql`${status}`.as("status_code"),
+          latencyMs: sql`${Math.max(0, now - started)}`.as("latency_ms"),
+          observedAt: sql`${now}`.as("observed_at"),
+        })
+        .from(instances)
+        .where(
+          and(
+            eq(instances.handle, route.handle),
+            eq(instances.spriteName, route.spriteName),
+            ne(instances.status, "deleted"),
+          ),
+        ),
     )
     .run();
 }
 
 export async function listOperatorActivity(
-  db: D1Database,
+  db: Database,
   now = Date.now(),
 ): Promise<OperatorActivity> {
   // Return the latest success and failure separately for each server, client type and operation.
-  const { results } = await db
-    .prepare(
-      `SELECT instance_id AS instanceId, client, operation, step, source, status_code AS statusCode,
-            latency_ms AS latencyMs, observed_at AS observedAt, success, total AS count
-     FROM (
-       SELECT *, COUNT(*) OVER client_outcome AS total,
-              ROW_NUMBER() OVER (client_outcome ORDER BY observed_at DESC, id DESC) AS position
-       FROM operator_activity WHERE observed_at >= ?
-       WINDOW client_outcome AS (PARTITION BY instance_id, client, operation, success)
-     ) WHERE position = 1 ORDER BY observed_at DESC`,
-    )
-    .bind(now - day)
-    .all<Omit<OperatorRequestOutcome, "success"> & { success: number }>();
+  const partition = sql`partition by ${operatorActivity.instanceId}, ${operatorActivity.client}, ${operatorActivity.operation}, ${operatorActivity.success}`;
+  const ranked = db
+    .select({
+      ...getTableColumns(operatorActivity),
+      total: sql<number>`count(*) over (${partition})`.as("total"),
+      position:
+        sql<number>`row_number() over (${partition} order by ${operatorActivity.observedAt} desc, ${operatorActivity.id} desc)`.as(
+          "position",
+        ),
+    })
+    .from(operatorActivity)
+    .where(gte(operatorActivity.observedAt, now - day))
+    .as("ranked");
+  const results = await db
+    .select({
+      instanceId: ranked.instanceId,
+      client: ranked.client,
+      operation: ranked.operation,
+      step: ranked.step,
+      source: ranked.source,
+      statusCode: ranked.statusCode,
+      latencyMs: ranked.latencyMs,
+      observedAt: ranked.observedAt,
+      success: ranked.success,
+      count: ranked.total,
+    })
+    .from(ranked)
+    .where(eq(ranked.position, 1))
+    .orderBy(desc(ranked.observedAt))
+    .all();
   return {
     checkedAt: now,
     outcomes: results.map((row) => ({ ...row, success: row.success === 1 })),
   };
 }
 
-export function pruneOperatorActivity(db: D1Database, now = Date.now()) {
+export function pruneOperatorActivity(db: Database, now = Date.now()) {
   return db
-    .prepare("DELETE FROM operator_activity WHERE observed_at < ?")
-    .bind(now - day)
+    .delete(operatorActivity)
+    .where(lt(operatorActivity.observedAt, now - day))
     .run();
 }
 
 export async function recordAuditEvent(
-  db: D1Database,
+  db: Database,
   handle: string,
   eventType: "update" | "wake" | "restart" | "health_check",
   statusCode: number,
@@ -98,19 +123,16 @@ export async function recordAuditEvent(
 ): Promise<void> {
   try {
     await db
-      .prepare(
-        `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        handle,
+      .insert(healthEvents)
+      .values({
+        id: crypto.randomUUID(),
+        instanceHandle: handle,
         eventType,
         statusCode,
-        Math.max(0, Math.round(latencyMs)),
-        detail.slice(0, 240),
-        new Date().toISOString(),
-      )
+        latencyMs: Math.max(0, Math.round(latencyMs)),
+        detail: detail.slice(0, 240),
+        createdAt: new Date().toISOString(),
+      })
       .run();
   } catch {
     // Non-fatal operational audit insert.

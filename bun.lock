@@ -11,6 +11,7 @@
         "@turbostart/core": "workspace:*",
         "@turbostart/router": "workspace:*",
         "alchemy": "catalog:",
+        "drizzle-orm": "catalog:",
         "effect": "catalog:",
       },
       "devDependencies": {
@@ -36,6 +37,7 @@
         "@turbostart/core": "workspace:*",
         "@workos-inc/node": "12.5.0",
         "alchemy": "catalog:",
+        "drizzle-orm": "catalog:",
         "effect": "catalog:",
         "jose": "6.3.1",
         "react": "catalog:",
@@ -120,6 +122,7 @@
       "dependencies": {
         "@distilled.cloud/fly-io": "catalog:",
         "@turbostart/core": "workspace:*",
+        "drizzle-orm": "catalog:",
         "effect": "catalog:",
         "qrcode": "catalog:",
       },

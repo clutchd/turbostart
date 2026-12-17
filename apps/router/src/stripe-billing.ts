@@ -1,5 +1,7 @@
-import type * as cf from "@cloudflare/workers-types";
+import { billingLocks, organizations } from "@turbostart/core/schema";
+import { and, eq, lte, sql } from "drizzle-orm";
 import * as Schema from "effect/Schema";
+import { excluded, type Database } from "./database.ts";
 
 const StripeSubscription = Schema.Struct({
   status: Schema.optionalKey(Schema.String),
@@ -19,29 +21,43 @@ const StripeSubscription = Schema.Struct({
 // A D1 batch cannot span Stripe requests. Claim the workspace and recheck the
 // subscription snapshot in the same statement, then release before provisioning.
 export async function acquireBillingLock(
-  db: cf.D1Database,
+  db: Database,
   team: {
     readonly id: string;
     readonly stripe_subscription_id: string | null;
-    readonly subscription_status: string;
+    readonly subscription_status: typeof organizations.$inferSelect.subscriptionStatus;
   },
 ) {
   const token = crypto.randomUUID();
   const claimed = await db
-    .prepare(
-      `INSERT INTO billing_locks (org_id, token, expires_at)
-     SELECT id, ?, unixepoch() + 120 FROM organizations
-     WHERE id = ? AND stripe_subscription_id IS ? AND subscription_status = ?
-     ON CONFLICT(org_id) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at
-     WHERE billing_locks.expires_at <= unixepoch()`,
+    .insert(billingLocks)
+    .select(
+      db
+        .select({
+          orgId: organizations.id,
+          token: sql`${token}`.as("token"),
+          expiresAt: sql`unixepoch() + 120`.as("expires_at"),
+        })
+        .from(organizations)
+        .where(
+          and(
+            eq(organizations.id, team.id),
+            sql`${organizations.stripeSubscriptionId} is ${team.stripe_subscription_id}`,
+            eq(organizations.subscriptionStatus, team.subscription_status),
+          ),
+        ),
     )
-    .bind(token, team.id, team.stripe_subscription_id, team.subscription_status)
+    .onConflictDoUpdate({
+      target: billingLocks.orgId,
+      set: { token: excluded(billingLocks.token), expiresAt: excluded(billingLocks.expiresAt) },
+      setWhere: lte(billingLocks.expiresAt, sql`unixepoch()`),
+    })
     .run();
   if (!claimed.meta.changes) return null;
   return () =>
     db
-      .prepare("DELETE FROM billing_locks WHERE org_id = ? AND token = ?")
-      .bind(team.id, token)
+      .delete(billingLocks)
+      .where(and(eq(billingLocks.orgId, team.id), eq(billingLocks.token, token)))
       .run();
 }
 

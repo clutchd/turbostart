@@ -7,8 +7,15 @@ import {
   readSpriteInventory,
   readSpriteUsage,
 } from "@turbostart/core";
+import {
+  goldenCheckpoints,
+  instances,
+  onboardingSessions,
+  organizations,
+} from "@turbostart/core/schema";
+import { and, eq, isNotNull, ne, sql } from "drizzle-orm";
 import * as Schema from "effect/Schema";
-import { queryD1, resolveCfEnv } from "./ops.ts";
+import { remoteDatabase, resolveCfEnv } from "./ops.ts";
 
 const Registration = Schema.Struct({
   name: Schema.String,
@@ -25,24 +32,45 @@ const Registration = Schema.Struct({
 });
 interface Registration extends Schema.Schema.Type<typeof Registration> {}
 
-async function registrations(stage: string) {
-  return queryD1(
-    resolveCfEnv(stage),
-    `
-    SELECT i.sprite_name name, i.machine_tier tier,
-      CASE WHEN s.promo_code IS NOT NULL THEN 'nonbillable'
-           WHEN o.subscription_status IN ('active','trialing') AND o.stripe_subscription_id IS NOT NULL THEN 'paid'
-           ELSE 'unpaid' END kind
-    FROM instances i JOIN organizations o ON i.org_id = o.id
-    LEFT JOIN onboarding_sessions s ON i.handle = s.handle
-    WHERE i.provider = 'fly-sprite-v2' AND i.status != 'deleted'
-    UNION ALL
-    SELECT sprite_name, machine_tier, CASE WHEN status IN ('failed','deleting') THEN status ELSE 'setup' END
-    FROM onboarding_sessions WHERE status != 'ready' AND sprite_name IS NOT NULL
-    UNION ALL SELECT sprite_name, NULL, 'template' FROM golden_checkpoints`,
-    [],
-    Registration,
-  );
+export async function registrations(stage: string): Promise<Registration[]> {
+  const db = await remoteDatabase(resolveCfEnv(stage));
+  return db
+    .select({
+      name: instances.spriteName,
+      tier: sql<MachineTier | null>`${instances.machineTier}`,
+      kind: sql<
+        Registration["kind"]
+      >`case when ${onboardingSessions.promoCode} is not null then 'nonbillable'
+         when ${organizations.subscriptionStatus} in ('active','trialing') and ${organizations.stripeSubscriptionId} is not null then 'paid'
+         else 'unpaid' end`,
+    })
+    .from(instances)
+    .innerJoin(organizations, eq(instances.orgId, organizations.id))
+    .leftJoin(onboardingSessions, eq(instances.handle, onboardingSessions.handle))
+    .where(and(eq(instances.provider, "fly-sprite-v2"), ne(instances.status, "deleted")))
+    .unionAll(
+      db
+        .select({
+          name: sql<string>`${onboardingSessions.spriteName}`,
+          tier: onboardingSessions.machineTier,
+          kind: sql<
+            Registration["kind"]
+          >`case when ${onboardingSessions.status} in ('failed','deleting') then ${onboardingSessions.status} else 'setup' end`,
+        })
+        .from(onboardingSessions)
+        .where(
+          and(ne(onboardingSessions.status, "ready"), isNotNull(onboardingSessions.spriteName)),
+        ),
+    )
+    .unionAll(
+      db
+        .select({
+          name: goldenCheckpoints.spriteName,
+          tier: sql<MachineTier | null>`null`,
+          kind: sql<Registration["kind"]>`'template'`,
+        })
+        .from(goldenCheckpoints),
+    );
 }
 
 const hour = 3600_000;

@@ -1,4 +1,3 @@
-import type * as cf from "@cloudflare/workers-types";
 import {
   LOGIN_POLICIES,
   LOGIN_SCOPES,
@@ -14,6 +13,32 @@ import {
   teamSlugError,
   validateHandle,
 } from "@turbostart/core";
+import { type DatabaseRow, databaseFields } from "@turbostart/core/fields";
+import {
+  connectionOrigins as originTable,
+  healthEvents,
+  instances as instanceTable,
+  members as memberTable,
+  onboardingSessions,
+  organizations,
+} from "@turbostart/core/schema";
+import {
+  and,
+  asc,
+  count as rowCount,
+  desc,
+  eq,
+  exists,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  notExists,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -52,13 +77,9 @@ import {
   revokeAllConnections,
 } from "./connections.ts";
 import { workspaceCredentials, syncPrivateServer } from "./credentials.ts";
+import { runBatch, operationError, type Database } from "./database.ts";
 import { clearEdgeConnectionEvents, listRecentEdgeConnections } from "./edge-activity.ts";
-import {
-  type OnboardingDeps,
-  type OnboardingSessionRow,
-  getActiveSpritesClient,
-  runFullProvisioning,
-} from "./onboarding.ts";
+import { type OnboardingDeps, getActiveSpritesClient, runFullProvisioning } from "./onboarding.ts";
 import { handleOperatorRequest } from "./operator-api.ts";
 import { privateServerClient } from "./private-server.ts";
 import { serverUpdate, updateInstance } from "./server-updates.ts";
@@ -69,14 +90,7 @@ import {
   syncTeamStripeQuantity,
   type StripeProrationResult,
 } from "./stripe-billing.ts";
-import {
-  accessFor,
-  agentKeys,
-  agentRouteAllowed,
-  hasTeamMember,
-  teamsFor,
-  type TeamRow,
-} from "./team-access.ts";
+import { accessFor, agentKeys, agentRouteAllowed, hasTeamMember, teamsFor } from "./team-access.ts";
 import { identityClient } from "./workos-sync.ts";
 import {
   requestEmailCode,
@@ -107,23 +121,22 @@ function getEmailTransport(deps: DashboardDeps): EmailTransport {
 }
 
 async function recordEmailTelemetry(
-  db: cf.D1Database,
+  db: Database,
   handle: string,
   ok: boolean,
   detail: string,
 ): Promise<void> {
   await db
-    .prepare(
-      `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
-       VALUES (?, ?, 'provision', ?, 0, ?, ?)`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      handle,
-      ok ? 200 : 502,
-      detail.slice(0, 240),
-      new Date().toISOString(),
-    )
+    .insert(healthEvents)
+    .values({
+      id: crypto.randomUUID(),
+      instanceHandle: handle,
+      eventType: "provision",
+      statusCode: ok ? 200 : 502,
+      latencyMs: 0,
+      detail: detail.slice(0, 240),
+      createdAt: new Date().toISOString(),
+    })
     .run()
     .catch(() => undefined);
 }
@@ -284,33 +297,7 @@ async function parseJson<A>(
   }
 }
 
-interface MemberDbRow {
-  readonly provision_override: number | null;
-  readonly workos_user_id: string | null;
-  readonly id: string;
-  readonly org_id: string;
-  readonly email: string;
-  readonly role: "owner" | "admin" | "member";
-  readonly created_at: string;
-}
-
-interface InstanceDbRow {
-  readonly id: string;
-  readonly org_id: string;
-  readonly owner_email: string;
-  readonly handle: string;
-  readonly display_name: string;
-  readonly provider: string;
-  readonly machine_tier: MachineTier;
-  readonly sprite_name: string;
-  readonly sprite_url: string;
-  readonly public_url: string;
-  readonly status: string;
-  readonly last_checkpoint_id: string | null;
-  readonly t3_version: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
+type InstanceDbRow = DatabaseRow<typeof instanceTable>;
 
 function billingBusy(request: Request, deps: DashboardDeps) {
   return jsonWithCors(
@@ -323,17 +310,20 @@ function billingBusy(request: Request, deps: DashboardDeps) {
   );
 }
 
-async function billableServers(
-  db: cf.D1Database,
-  slug: string,
-  excludingHandle: string | null = null,
-) {
-  const { results } = await db
-    .prepare(
-      "SELECT machine_tier, COUNT(*) AS total FROM onboarding_sessions WHERE org_slug = ? AND promo_code IS NULL AND status NOT IN ('awaiting_payment', 'deleting') AND handle IS NOT ? GROUP BY machine_tier",
+async function billableServers(db: Database, slug: string, excludingHandle: string | null = null) {
+  const results = await db
+    .select({ machine_tier: onboardingSessions.machineTier, total: rowCount() })
+    .from(onboardingSessions)
+    .where(
+      and(
+        eq(onboardingSessions.orgSlug, slug),
+        isNull(onboardingSessions.promoCode),
+        notInArray(onboardingSessions.status, ["awaiting_payment", "deleting"]),
+        sql`${onboardingSessions.handle} is not ${excludingHandle}`,
+      ),
     )
-    .bind(slug, excludingHandle)
-    .all<{ machine_tier: MachineTier; total: number }>();
+    .groupBy(onboardingSessions.machineTier)
+    .all();
   const counts: Record<MachineTier, number> = { starter: 0, standard: 0, pro: 0 };
   let total = 0;
   let monthlyUsd = 0;
@@ -350,19 +340,36 @@ function serverSpecs(tier: MachineTier) {
   return { cpus: maxCpus, ramGb: maxRamGb };
 }
 
-async function availableTeamSlug(db: cf.D1Database, base: string) {
-  const taken = await db.prepare("SELECT id FROM organizations WHERE slug = ?").bind(base).first();
+async function availableTeamSlug(db: Database, base: string) {
+  const taken = await db
+    .select({ id: organizations.id })
+    .from(organizations)
+    .where(eq(organizations.slug, base))
+    .limit(1)
+    .get();
   return taken ? `${base.slice(0, 24)}${crypto.randomUUID().slice(0, 8)}` : base;
 }
 
-export async function ensureDefaultTeam(db: cf.D1Database, email: string): Promise<void> {
+export async function ensureDefaultTeam(db: Database, email: string): Promise<void> {
   const normalized = normalizeEmail(email);
   const existing = await db
-    .prepare(
-      "SELECT o.id FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=? WHERE lower(o.owner_email)=? OR m.id IS NOT NULL LIMIT 1",
+    .select({ id: organizations.id })
+    .from(organizations)
+    .leftJoin(
+      memberTable,
+      and(
+        eq(memberTable.orgId, organizations.id),
+        eq(sql<string>`LOWER(${memberTable.email})`, normalized),
+      ),
     )
-    .bind(normalized, normalized)
-    .first();
+    .where(
+      or(
+        eq(sql<string>`LOWER(${organizations.ownerEmail})`, normalized),
+        isNotNull(memberTable.id),
+      ),
+    )
+    .limit(1)
+    .get();
   if (existing) return;
 
   const localPart = slugFromLabel(email.split("@")[0] ?? "");
@@ -374,94 +381,144 @@ export async function ensureDefaultTeam(db: cf.D1Database, email: string): Promi
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   await db
-    .prepare(
-      `INSERT INTO organizations
-        (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
-       VALUES (?, ?, ?, 'personal', ?, 'inactive', NULL, 'starter', ?, ?)`,
-    )
-    .bind(id, slug, "Personal", normalizeEmail(email), now, now)
+    .insert(organizations)
+    .values({
+      id,
+      slug,
+      name: "Personal",
+      kind: "personal",
+      ownerEmail: normalizeEmail(email),
+      subscriptionStatus: "inactive",
+      maxInstances: null,
+      defaultMachineTier: "starter",
+      createdAt: now,
+      updatedAt: now,
+    })
     .run();
 
   await db
-    .prepare(
-      `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
-       VALUES (?, ?, ?, 'owner', ?)`,
-    )
-    .bind(crypto.randomUUID(), id, normalizeEmail(email), now)
+    .insert(memberTable)
+    .values({
+      id: crypto.randomUUID(),
+      orgId: id,
+      email: normalizeEmail(email),
+      role: "owner",
+      createdAt: now,
+    })
+    .onConflictDoNothing()
     .run();
 }
 
 async function canAccessInstance(
-  db: cf.D1Database,
+  db: Database,
   email: string,
   handle: string,
 ): Promise<InstanceDbRow | null> {
   const normalized = normalizeEmail(email);
   const row = await db
-    .prepare(
-      `SELECT i.*
-       FROM instances i
-       JOIN organizations o ON o.id = i.org_id
-       LEFT JOIN members m ON m.org_id = o.id
-       WHERE i.handle = ? AND i.status != 'deleted'
-         AND (lower(i.owner_email) = ? OR lower(o.owner_email) = ? OR lower(m.email) = ?)
-       LIMIT 1`,
+    .select(databaseFields(instanceTable))
+    .from(instanceTable)
+    .innerJoin(organizations, eq(organizations.id, instanceTable.orgId))
+    .leftJoin(memberTable, eq(memberTable.orgId, organizations.id))
+    .where(
+      and(
+        eq(instanceTable.handle, handle),
+        ne(instanceTable.status, "deleted"),
+        or(
+          eq(sql<string>`LOWER(${instanceTable.ownerEmail})`, normalized),
+          eq(sql<string>`LOWER(${organizations.ownerEmail})`, normalized),
+          eq(sql<string>`LOWER(${memberTable.email})`, normalized),
+        ),
+      ),
     )
-    .bind(handle, normalized, normalized, normalized)
-    .first<InstanceDbRow>();
+    .limit(1)
+    .get();
   return row ?? null;
 }
 
-async function canDeleteInstance(
-  db: cf.D1Database,
-  email: string,
-  handle: string,
-  allowRetry = false,
-): Promise<{ readonly instance: InstanceDbRow; readonly team: TeamRow } | null> {
+async function canDeleteInstance(db: Database, email: string, handle: string, allowRetry = false) {
   const normalized = normalizeEmail(email);
   const instance = await db
-    .prepare(
-      `SELECT i.*
-       FROM instances i
-       JOIN organizations o ON o.id = i.org_id
-       LEFT JOIN members m ON m.org_id = o.id AND lower(m.email) = ?
-       WHERE i.handle = ? AND (i.status != 'deleted' OR (? = 1 AND EXISTS (
-          SELECT 1 FROM onboarding_sessions WHERE handle = i.handle AND status = 'deleting'
-       )))
-         AND (lower(i.owner_email) = ? OR lower(o.owner_email) = ? OR m.role IN ('owner', 'admin'))
-       LIMIT 1`,
+    .select(databaseFields(instanceTable))
+    .from(instanceTable)
+    .innerJoin(organizations, eq(organizations.id, instanceTable.orgId))
+    .leftJoin(
+      memberTable,
+      and(
+        eq(memberTable.orgId, organizations.id),
+        eq(sql<string>`LOWER(${memberTable.email})`, normalized),
+      ),
     )
-    .bind(normalized, handle, allowRetry ? 1 : 0, normalized, normalized)
-    .first<InstanceDbRow>();
+    .where(
+      and(
+        eq(instanceTable.handle, handle),
+        or(
+          ne(instanceTable.status, "deleted"),
+          and(
+            sql`${allowRetry ? 1 : 0} = 1`,
+            exists(
+              db
+                .select({ one: sql`1` })
+                .from(onboardingSessions)
+                .where(
+                  and(
+                    eq(onboardingSessions.handle, instanceTable.handle),
+                    eq(onboardingSessions.status, "deleting"),
+                  ),
+                ),
+            ),
+          ),
+        ),
+        or(
+          eq(sql<string>`LOWER(${instanceTable.ownerEmail})`, normalized),
+          eq(sql<string>`LOWER(${organizations.ownerEmail})`, normalized),
+          inArray(memberTable.role, ["owner", "admin"]),
+        ),
+      ),
+    )
+    .limit(1)
+    .get();
   if (!instance) return null;
 
   const team = await db
-    .prepare(
-      `SELECT id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, members_can_provision, created_at
-       FROM organizations WHERE id = ?`,
-    )
-    .bind(instance.org_id)
-    .first<TeamRow>();
+    .select({
+      id: organizations.id,
+      slug: organizations.slug,
+      name: organizations.name,
+      kind: organizations.kind,
+      owner_email: organizations.ownerEmail,
+      stripe_customer_id: organizations.stripeCustomerId,
+      stripe_subscription_id: organizations.stripeSubscriptionId,
+      subscription_status: organizations.subscriptionStatus,
+      members_can_provision: organizations.membersCanProvision,
+      created_at: organizations.createdAt,
+    })
+    .from(organizations)
+    .where(eq(organizations.id, instance.org_id))
+    .limit(1)
+    .get();
   if (!team) return null;
 
   return { instance, team };
 }
 
-async function transferServer(
-  db: cf.D1Database,
-  instance: InstanceDbRow,
-  email: string,
-  now: string,
-) {
+async function transferServer(db: Database, instance: InstanceDbRow, email: string, now: string) {
   await db.batch([
     db
-      .prepare("UPDATE instances SET owner_email=?,updated_at=? WHERE id=?")
-      .bind(email, now, instance.id),
+      .update(instanceTable)
+      .set({ ownerEmail: email, updatedAt: now })
+      .where(eq(instanceTable.id, instance.id)),
     db
-      .prepare(
-        "UPDATE onboarding_sessions SET owner_email=?, access_token=?, pair_url=NULL, mobile_app_link=NULL, pair_expires_at=NULL, updated_at=? WHERE handle=?",
-      )
-      .bind(email, randomHex(32), now, instance.handle),
+      .update(onboardingSessions)
+      .set({
+        ownerEmail: email,
+        accessToken: randomHex(32),
+        pairUrl: null,
+        mobileAppLink: null,
+        pairExpiresAt: null,
+        updatedAt: now,
+      })
+      .where(eq(onboardingSessions.handle, instance.handle)),
   ]);
 }
 
@@ -648,30 +705,36 @@ export async function handleDashboardRequest(
           };
         const [instances, pendingForTeam, memberRows] = await Promise.all([
           deps.db
-            .prepare(
-              "SELECT * FROM instances WHERE org_id = ? AND status != 'deleted' ORDER BY created_at DESC",
-            )
-            .bind(team.id)
-            .all<InstanceDbRow>(),
+            .select(databaseFields(instanceTable))
+            .from(instanceTable)
+            .where(and(eq(instanceTable.orgId, team.id), ne(instanceTable.status, "deleted")))
+            .orderBy(desc(instanceTable.createdAt))
+            .all(),
           deps.db
-            .prepare(
-              `SELECT * FROM onboarding_sessions
-               WHERE org_slug = ? AND status NOT IN ('ready', 'awaiting_payment')
-               ORDER BY created_at DESC LIMIT 20`,
+            .select(databaseFields(onboardingSessions))
+            .from(onboardingSessions)
+            .where(
+              and(
+                eq(onboardingSessions.orgSlug, team.slug),
+                notInArray(onboardingSessions.status, ["ready", "awaiting_payment"]),
+              ),
             )
-            .bind(team.slug)
-            .all<OnboardingSessionRow>(),
+            .orderBy(desc(onboardingSessions.createdAt))
+            .limit(20)
+            .all(),
           deps.db
-            .prepare("SELECT * FROM members WHERE org_id = ? ORDER BY created_at ASC")
-            .bind(team.id)
-            .all<MemberDbRow>(),
+            .select(databaseFields(memberTable))
+            .from(memberTable)
+            .where(eq(memberTable.orgId, team.id))
+            .orderBy(asc(memberTable.createdAt))
+            .all(),
         ]);
 
         const visible = (row: { owner_email: string }) =>
           access.canSeeAll || normalizeEmail(row.owner_email) === account.email;
-        const instList = instances.results.filter(visible);
+        const instList = instances.filter(visible);
         const instanceHandles = new Set(instList.map((i) => i.handle));
-        const teamPending = (pendingForTeam.results ?? []).filter(
+        const teamPending = pendingForTeam.filter(
           (s) => visible(s) && !instanceHandles.has(s.handle),
         );
 
@@ -682,10 +745,9 @@ export async function handleDashboardRequest(
         }
 
         const normalizedOwner = normalizeEmail(team.owner_email);
-        const rawMembers = memberRows.results ?? [];
         const seenEmails = new Set<string>();
         const members = [
-          ...(rawMembers.some((m) => normalizeEmail(m.email) === normalizedOwner)
+          ...(memberRows.some((m) => normalizeEmail(m.email) === normalizedOwner)
             ? []
             : [
                 {
@@ -698,7 +760,7 @@ export async function handleDashboardRequest(
                   createdAt: team.created_at,
                 },
               ]),
-          ...rawMembers
+          ...memberRows
             .filter((m) => {
               const key = normalizeEmail(m.email);
               if (seenEmails.has(key)) return false;
@@ -831,20 +893,32 @@ export async function handleDashboardRequest(
     const now = new Date().toISOString();
     const membersCanProvision = parsed.data.membersCanProvision !== false;
     await deps.db
-      .prepare(
-        `INSERT INTO organizations
-          (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, members_can_provision, created_at, updated_at)
-         VALUES (?, ?, ?, 'business', ?, 'inactive', NULL, 'starter', ?, ?, ?)`,
-      )
-      .bind(id, finalSlug, name, account.email, membersCanProvision ? 1 : 0, now, now)
+      .insert(organizations)
+      .values({
+        id,
+        slug: finalSlug,
+        name,
+        kind: "business",
+        ownerEmail: account.email,
+        subscriptionStatus: "inactive",
+        maxInstances: null,
+        defaultMachineTier: "starter",
+        membersCanProvision: membersCanProvision ? 1 : 0,
+        createdAt: now,
+        updatedAt: now,
+      })
       .run();
 
     await deps.db
-      .prepare(
-        `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
-         VALUES (?, ?, ?, 'owner', ?)`,
-      )
-      .bind(crypto.randomUUID(), id, account.email, now)
+      .insert(memberTable)
+      .values({
+        id: crypto.randomUUID(),
+        orgId: id,
+        email: account.email,
+        role: "owner",
+        createdAt: now,
+      })
+      .onConflictDoNothing()
       .run();
 
     return jsonWithCors(
@@ -908,9 +982,11 @@ export async function handleDashboardRequest(
     if (!unlock) return billingBusy(request, deps);
     try {
       const activeServers = await deps.db
-        .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
-        .bind(team.id)
-        .first<{ readonly total: number }>();
+        .select({ total: rowCount() })
+        .from(instanceTable)
+        .where(and(eq(instanceTable.orgId, team.id), ne(instanceTable.status, "deleted")))
+        .limit(1)
+        .get();
       if ((activeServers?.total ?? 0) > 0) {
         const count = activeServers?.total ?? 0;
         return jsonWithCors(
@@ -924,11 +1000,23 @@ export async function handleDashboardRequest(
       }
 
       const pending = await deps.db
-        .prepare(
-          "SELECT id FROM onboarding_sessions WHERE org_slug = ? AND status IN ('awaiting_payment','creating_sprite','bootstrapping','starting_t3','failed','deleting')",
+        .select({ id: onboardingSessions.id })
+        .from(onboardingSessions)
+        .where(
+          and(
+            eq(onboardingSessions.orgSlug, team.slug),
+            inArray(onboardingSessions.status, [
+              "awaiting_payment",
+              "creating_sprite",
+              "bootstrapping",
+              "starting_t3",
+              "failed",
+              "deleting",
+            ]),
+          ),
         )
-        .bind(team.slug)
-        .first();
+        .limit(1)
+        .get();
       if (pending)
         return jsonWithCors(
           request,
@@ -961,11 +1049,11 @@ export async function handleDashboardRequest(
       }
 
       await deps.db
-        .prepare("DELETE FROM onboarding_sessions WHERE org_slug = ?")
-        .bind(team.slug)
+        .delete(onboardingSessions)
+        .where(eq(onboardingSessions.orgSlug, team.slug))
         .run();
-      await deps.db.prepare("DELETE FROM members WHERE org_id = ?").bind(team.id).run();
-      await deps.db.prepare("DELETE FROM organizations WHERE id = ?").bind(team.id).run();
+      await deps.db.delete(memberTable).where(eq(memberTable.orgId, team.id)).run();
+      await deps.db.delete(organizations).where(eq(organizations.id, team.id)).run();
 
       return jsonWithCors(request, deps.baseDomain, {
         ok: true,
@@ -1020,24 +1108,21 @@ export async function handleDashboardRequest(
         409,
       );
     }
-    const flag = (value: boolean | undefined) => (value == null ? null : Number(value));
+    const flag = (value: boolean | undefined) => (value == null ? undefined : Number(value));
     await deps.db
-      .prepare(`UPDATE organizations SET name=coalesce(?,name),
-      members_can_provision=coalesce(?,members_can_provision), members_see_all=coalesce(?,members_see_all),
-      members_can_delete=coalesce(?,members_can_delete),admins_can_invite=coalesce(?,admins_can_invite),
-      login_policy=coalesce(?,login_policy),login_scope=coalesce(?,login_scope),login_hours=coalesce(?,login_hours),updated_at=? WHERE id=?`)
-      .bind(
-        patch.name === undefined ? null : nextName,
-        flag(patch.membersCanProvision),
-        flag(patch.membersSeeAll),
-        flag(patch.membersCanDelete),
-        flag(patch.adminsCanInvite),
-        patch.loginPolicy ?? null,
-        patch.loginScope ?? null,
-        patch.loginHours ?? null,
-        new Date().toISOString(),
-        team.id,
-      )
+      .update(organizations)
+      .set({
+        name: patch.name === undefined ? undefined : nextName,
+        membersCanProvision: flag(patch.membersCanProvision),
+        membersSeeAll: flag(patch.membersSeeAll),
+        membersCanDelete: flag(patch.membersCanDelete),
+        adminsCanInvite: flag(patch.adminsCanInvite),
+        loginPolicy: patch.loginPolicy,
+        loginScope: patch.loginScope,
+        loginHours: patch.loginHours,
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(organizations.id, team.id))
       .run();
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
@@ -1086,8 +1171,9 @@ export async function handleDashboardRequest(
     await ensureAccountForEmail(deps.db, email);
     const memberId = crypto.randomUUID();
     const added = await deps.db
-      .prepare("INSERT OR IGNORE INTO members (id,org_id,email,role,created_at) VALUES (?,?,?,?,?)")
-      .bind(memberId, team.id, email, nextRole, now)
+      .insert(memberTable)
+      .values({ id: memberId, orgId: team.id, email, role: nextRole, createdAt: now })
+      .onConflictDoNothing()
       .run();
     if (!added.meta.changes)
       return jsonWithCors(
@@ -1122,7 +1208,7 @@ export async function handleDashboardRequest(
         emailed = true;
         messageId = delivered.messageId;
       } catch (err) {
-        emailError = err instanceof Error ? err.message : "Could not send invite email.";
+        emailError = operationError(err, "Could not send invite email.");
       }
     }
 
@@ -1163,9 +1249,11 @@ export async function handleDashboardRequest(
     }
 
     const target = await deps.db
-      .prepare("SELECT * FROM members WHERE id = ? AND org_id = ? LIMIT 1")
-      .bind(memberId, team.id)
-      .first<MemberDbRow>();
+      .select(databaseFields(memberTable))
+      .from(memberTable)
+      .where(and(eq(memberTable.id, memberId), eq(memberTable.orgId, team.id)))
+      .limit(1)
+      .get();
     if (!target) {
       return jsonWithCors(request, deps.baseDomain, { error: "Member not found." }, 404);
     }
@@ -1188,10 +1276,32 @@ export async function handleDashboardRequest(
       return forbidden("Only the owner can change roles and individual permissions.");
     if (request.method === "DELETE") {
       const assigned = await deps.db
-        .prepare(`SELECT 1 FROM instances WHERE org_id=? AND lower(owner_email)=? AND status!='deleted'
-          UNION ALL SELECT 1 FROM onboarding_sessions WHERE org_slug=? AND lower(owner_email)=? AND status!='ready' LIMIT 1`)
-        .bind(team.id, normalizeEmail(target.email), team.slug, normalizeEmail(target.email))
-        .first();
+        .select({ one: sql`1` })
+        .from(instanceTable)
+        .where(
+          and(
+            eq(instanceTable.orgId, team.id),
+            eq(sql<string>`LOWER(${instanceTable.ownerEmail})`, normalizeEmail(target.email)),
+            ne(instanceTable.status, "deleted"),
+          ),
+        )
+        .unionAll(
+          deps.db
+            .select({ one: sql`1` })
+            .from(onboardingSessions)
+            .where(
+              and(
+                eq(onboardingSessions.orgSlug, team.slug),
+                eq(
+                  sql<string>`LOWER(${onboardingSessions.ownerEmail})`,
+                  normalizeEmail(target.email),
+                ),
+                ne(onboardingSessions.status, "ready"),
+              ),
+            ),
+        )
+        .limit(1)
+        .get();
       if (assigned)
         return jsonWithCors(
           request,
@@ -1202,7 +1312,7 @@ export async function handleDashboardRequest(
           },
           409,
         );
-      await deps.db.prepare("DELETE FROM members WHERE id = ?").bind(target.id).run();
+      await deps.db.delete(memberTable).where(eq(memberTable.id, target.id)).run();
       return jsonWithCors(request, deps.baseDomain, {
         ok: true,
         deleted: true,
@@ -1221,8 +1331,9 @@ export async function handleDashboardRequest(
           ? target.provision_override
           : Number(override);
     await deps.db
-      .prepare("UPDATE members SET role=?,provision_override=? WHERE id=? AND org_id=?")
-      .bind(role, nextValue, target.id, team.id)
+      .update(memberTable)
+      .set({ role, provisionOverride: nextValue })
+      .where(and(eq(memberTable.id, target.id), eq(memberTable.orgId, team.id)))
       .run();
     return jsonWithCors(request, deps.baseDomain, {
       ok: true,
@@ -1314,14 +1425,18 @@ export async function handleDashboardRequest(
 
       const [existingInstance, existingRoute, reservation] = await Promise.all([
         deps.db
-          .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
-          .bind(check.handle)
-          .first(),
+          .select({ handle: instanceTable.handle })
+          .from(instanceTable)
+          .where(and(eq(instanceTable.handle, check.handle), ne(instanceTable.status, "deleted")))
+          .limit(1)
+          .get(),
         deps.kv.get(routeKeyForHandle(check.handle)),
         deps.db
-          .prepare("SELECT org_slug, status FROM onboarding_sessions WHERE handle = ?")
-          .bind(check.handle)
-          .first<{ org_slug: string; status: string }>(),
+          .select({ org_slug: onboardingSessions.orgSlug, status: onboardingSessions.status })
+          .from(onboardingSessions)
+          .where(eq(onboardingSessions.handle, check.handle))
+          .limit(1)
+          .get(),
       ]);
       const canResume =
         !team.stripe_subscription_id &&
@@ -1422,26 +1537,22 @@ export async function handleDashboardRequest(
     if (!unlock) return billingBusy(request, deps);
     try {
       try {
-        await deps.db.batch(
+        await runBatch(
+          deps.db,
           reservations.map((item) =>
-            deps.db
-              .prepare(
-                `INSERT INTO onboarding_sessions
-            (id, access_token, handle, display_name, owner_email, org_slug, plan, machine_tier, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
-              )
-              .bind(
-                item.id,
-                item.accessToken,
-                item.handle,
-                item.displayName,
-                item.ownerEmail,
-                team.slug,
-                team.kind,
-                tier,
-                now,
-                now,
-              ),
+            deps.db.insert(onboardingSessions).values({
+              id: item.id,
+              accessToken: item.accessToken,
+              handle: item.handle,
+              displayName: item.displayName,
+              ownerEmail: item.ownerEmail,
+              orgSlug: team.slug,
+              plan: team.kind,
+              machineTier: tier,
+              status: "awaiting_payment",
+              createdAt: now,
+              updatedAt: now,
+            }),
           ),
         );
       } catch {
@@ -1455,13 +1566,17 @@ export async function handleDashboardRequest(
         );
       }
       const release = () =>
-        deps.db.batch(
+        runBatch(
+          deps.db,
           reservations.map(({ id }) =>
             deps.db
-              .prepare(
-                "DELETE FROM onboarding_sessions WHERE id = ? AND status = 'awaiting_payment'",
-              )
-              .bind(id),
+              .delete(onboardingSessions)
+              .where(
+                and(
+                  eq(onboardingSessions.id, id),
+                  eq(onboardingSessions.status, "awaiting_payment"),
+                ),
+              ),
           ),
         );
       try {
@@ -1487,13 +1602,15 @@ export async function handleDashboardRequest(
           502,
         );
       }
-      await deps.db.batch(
+      await runBatch(
+        deps.db,
         reservations.map(({ id }) =>
           deps.db
-            .prepare(
-              "UPDATE onboarding_sessions SET status = 'creating_sprite' WHERE id = ? AND status = 'awaiting_payment'",
-            )
-            .bind(id),
+            .update(onboardingSessions)
+            .set({ status: "creating_sprite" })
+            .where(
+              and(eq(onboardingSessions.id, id), eq(onboardingSessions.status, "awaiting_payment")),
+            ),
         ),
       );
     } finally {
@@ -1519,11 +1636,15 @@ export async function handleDashboardRequest(
       if (item.ownerEmail !== account.email) {
         await ensureAccountForEmail(deps.db, item.ownerEmail);
         await deps.db
-          .prepare(
-            `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
-             VALUES (?, ?, ?, 'member', ?)`,
-          )
-          .bind(crypto.randomUUID(), team.id, item.ownerEmail, now)
+          .insert(memberTable)
+          .values({
+            id: crypto.randomUUID(),
+            orgId: team.id,
+            email: item.ownerEmail,
+            role: "member",
+            createdAt: now,
+          })
+          .onConflictDoNothing()
           .run();
       }
 
@@ -1556,7 +1677,7 @@ export async function handleDashboardRequest(
 
     const transport = getEmailTransport(deps);
     const emailReady = isEmailTransportConfigured(transport);
-    const runBatch = Promise.all(
+    const provisioning = Promise.all(
       createdSessions.map(async (sess) => {
         const finished = await runFullProvisioning(sess.id, deps);
         if (sess.shouldInvite && emailReady && finished.status === "ready") {
@@ -1578,7 +1699,7 @@ export async function handleDashboardRequest(
               `Invite email sent to ${sess.ownerEmail}${delivered.messageId ? ` (${delivered.messageId})` : ""}`,
             );
           } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
+            const detail = operationError(err);
             await recordEmailTelemetry(
               deps.db,
               sess.handle,
@@ -1591,9 +1712,9 @@ export async function handleDashboardRequest(
     );
 
     if (deps.scheduleBackground) {
-      deps.scheduleBackground(runBatch);
+      deps.scheduleBackground(provisioning);
     } else {
-      await runBatch;
+      await provisioning;
     }
 
     const teammateShares = createdSessions.filter((s) => s.shareText);
@@ -1632,12 +1753,29 @@ export async function handleDashboardRequest(
     const access = accessToServer(instance.org_id, instance.owner_email);
     if (!access) return forbidden();
     const billing = await deps.db
-      .prepare(`SELECT stripe_subscription_id, subscription_status FROM organizations
-        WHERE id = ? AND NOT EXISTS (
-          SELECT 1 FROM onboarding_sessions WHERE handle = ? AND promo_code IS NOT NULL
-        )`)
-      .bind(instance.org_id, instance.handle)
-      .first<TeamRow>();
+      .select({
+        stripe_subscription_id: organizations.stripeSubscriptionId,
+        subscription_status: organizations.subscriptionStatus,
+      })
+      .from(organizations)
+      .where(
+        and(
+          eq(organizations.id, instance.org_id),
+          notExists(
+            deps.db
+              .select({ one: sql`1` })
+              .from(onboardingSessions)
+              .where(
+                and(
+                  eq(onboardingSessions.handle, instance.handle),
+                  isNotNull(onboardingSessions.promoCode),
+                ),
+              ),
+          ),
+        ),
+      )
+      .limit(1)
+      .get();
     if (
       billing?.stripe_subscription_id &&
       !["active", "trialing"].includes(billing.subscription_status)
@@ -1686,15 +1824,21 @@ export async function handleDashboardRequest(
         );
         if (connections && shouldExpireSetup) {
           const rotated = await deps.db
-            .prepare(`UPDATE onboarding_sessions
-            SET access_token=?, pair_url=NULL, mobile_app_link=NULL, pair_expires_at=NULL, updated_at=?
-            WHERE handle=? AND org_slug=? AND sprite_name=? AND status='ready'`)
-            .bind(
-              randomHex(32),
-              new Date().toISOString(),
-              handle,
-              access.team.slug,
-              instance.sprite_name,
+            .update(onboardingSessions)
+            .set({
+              accessToken: randomHex(32),
+              pairUrl: null,
+              mobileAppLink: null,
+              pairExpiresAt: null,
+              updatedAt: new Date().toISOString(),
+            })
+            .where(
+              and(
+                eq(onboardingSessions.handle, handle),
+                eq(onboardingSessions.orgSlug, access.team.slug),
+                eq(onboardingSessions.spriteName, instance.sprite_name),
+                eq(onboardingSessions.status, "ready"),
+              ),
             )
             .run();
           return jsonWithCors(request, deps.baseDomain, {
@@ -1752,18 +1896,16 @@ export async function handleDashboardRequest(
         }
         const data = decoded.value;
         await deps.db
-          .prepare(
-            `INSERT INTO connection_origins (instance_id,org_id,fingerprint,source,account_id,role,recorded_by)
-           VALUES (?,?,?,'link',?,?,?)`,
-          )
-          .bind(
-            instance.id,
-            instance.org_id,
-            await sha256Hex(data.id),
-            account.id,
-            access.role,
-            account.id,
-          )
+          .insert(originTable)
+          .values({
+            instanceId: instance.id,
+            orgId: instance.org_id,
+            fingerprint: await sha256Hex(data.id),
+            source: "link",
+            accountId: account.id,
+            role: access.role,
+            recordedBy: account.id,
+          })
           .run();
         const pairUrl = data.pairUrl ?? buildDirectPairUrl(instance.public_url, data.credential);
         return jsonWithCors(request, deps.baseDomain, {
@@ -1866,8 +2008,9 @@ export async function handleDashboardRequest(
           await sprites.restartService(instance.sprite_name, T3_SERVICE_NAME);
         }
         await deps.db
-          .prepare("UPDATE instances SET status = 'running', updated_at = ? WHERE id = ?")
-          .bind(new Date().toISOString(), instance.id)
+          .update(instanceTable)
+          .set({ status: "running", updatedAt: new Date().toISOString() })
+          .where(eq(instanceTable.id, instance.id))
           .run();
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
@@ -1889,8 +2032,9 @@ export async function handleDashboardRequest(
         }
         await sprites.suspendSprite(instance.sprite_name);
         await deps.db
-          .prepare("UPDATE instances SET status = 'sleeping', updated_at = ? WHERE id = ?")
-          .bind(new Date().toISOString(), instance.id)
+          .update(instanceTable)
+          .set({ status: "sleeping", updatedAt: new Date().toISOString() })
+          .where(eq(instanceTable.id, instance.id))
           .run();
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
@@ -1916,11 +2060,15 @@ export async function handleDashboardRequest(
         if (rawRecipient && recipientEmail !== account.email) {
           await ensureAccountForEmail(deps.db, recipientEmail);
           await deps.db
-            .prepare(
-              `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
-               VALUES (?, ?, ?, 'member', ?)`,
-            )
-            .bind(crypto.randomUUID(), instance.org_id, recipientEmail, nowIso)
+            .insert(memberTable)
+            .values({
+              id: crypto.randomUUID(),
+              orgId: instance.org_id,
+              email: recipientEmail,
+              role: "member",
+              createdAt: nowIso,
+            })
+            .onConflictDoNothing()
             .run();
         }
 
@@ -1944,9 +2092,11 @@ export async function handleDashboardRequest(
         }
 
         const teamRow = await deps.db
-          .prepare("SELECT name FROM organizations WHERE id = ?")
-          .bind(instance.org_id)
-          .first<{ readonly name: string }>();
+          .select({ name: organizations.name })
+          .from(organizations)
+          .where(eq(organizations.id, instance.org_id))
+          .limit(1)
+          .get();
         const teamName = teamRow?.name ?? "turbostart";
         const connectUrl = buildServerConnectUrl({
           appHost,
@@ -1985,7 +2135,7 @@ export async function handleDashboardRequest(
               `Invite email sent to ${recipientEmail}${messageId ? ` (${messageId})` : ""}`,
             );
           } catch (err) {
-            emailError = err instanceof Error ? err.message : "Could not send invite email.";
+            emailError = operationError(err, "Could not send invite email.");
             await recordEmailTelemetry(
               deps.db,
               instance.handle,
@@ -2040,7 +2190,7 @@ export async function handleDashboardRequest(
       return jsonWithCors(
         request,
         deps.baseDomain,
-        { error: error instanceof Error ? error.message : "Action failed." },
+        { error: operationError(error, "Action failed.") },
         500,
       );
     }
@@ -2074,10 +2224,15 @@ export async function handleDashboardRequest(
       return forbidden("Only existing members can be assigned.");
     await ensureAccountForEmail(deps.db, nextOwner);
     await deps.db
-      .prepare(
-        "INSERT OR IGNORE INTO members (id, org_id, email, role, created_at) VALUES (?, ?, ?, 'member', ?)",
-      )
-      .bind(crypto.randomUUID(), target.team.id, nextOwner, now)
+      .insert(memberTable)
+      .values({
+        id: crypto.randomUUID(),
+        orgId: target.team.id,
+        email: nextOwner,
+        role: "member",
+        createdAt: now,
+      })
+      .onConflictDoNothing()
       .run();
     await transferServer(deps.db, target.instance, nextOwner, now);
     let accessRevoked: boolean | undefined;
@@ -2110,17 +2265,38 @@ export async function handleDashboardRequest(
     const team =
       target?.team ??
       (await deps.db
-        .prepare(
-          `SELECT o.* FROM organizations o
-       JOIN onboarding_sessions s ON s.org_slug = o.slug
-       LEFT JOIN members m ON m.org_id = o.id AND lower(m.email) = ?
-       WHERE s.handle = ? AND s.status IN ('failed','deleting')
-         AND (lower(o.owner_email) = ? OR m.role IN ('owner', 'admin')
-              OR (m.id IS NOT NULL AND lower(s.owner_email) = ?))
-         AND NOT EXISTS (SELECT 1 FROM instances WHERE handle = s.handle)`,
+        .select(databaseFields(organizations))
+        .from(organizations)
+        .innerJoin(onboardingSessions, eq(onboardingSessions.orgSlug, organizations.slug))
+        .leftJoin(
+          memberTable,
+          and(
+            eq(memberTable.orgId, organizations.id),
+            eq(sql<string>`LOWER(${memberTable.email})`, account.email),
+          ),
         )
-        .bind(account.email, handle, account.email, account.email)
-        .first<TeamRow>());
+        .where(
+          and(
+            eq(onboardingSessions.handle, handle),
+            inArray(onboardingSessions.status, ["failed", "deleting"]),
+            or(
+              eq(sql<string>`LOWER(${organizations.ownerEmail})`, account.email),
+              inArray(memberTable.role, ["owner", "admin"]),
+              and(
+                isNotNull(memberTable.id),
+                eq(sql<string>`LOWER(${onboardingSessions.ownerEmail})`, account.email),
+              ),
+            ),
+            notExists(
+              deps.db
+                .select({ one: sql`1` })
+                .from(instanceTable)
+                .where(eq(instanceTable.handle, onboardingSessions.handle)),
+            ),
+          ),
+        )
+        .limit(1)
+        .get());
     if (!team) {
       return jsonWithCors(
         request,
@@ -2138,14 +2314,20 @@ export async function handleDashboardRequest(
     try {
       const instance = target?.instance;
       const setup = await deps.db
-        .prepare("SELECT * FROM onboarding_sessions WHERE org_slug = ? AND handle = ?")
-        .bind(team.slug, handle)
-        .first<OnboardingSessionRow>();
+        .select(databaseFields(onboardingSessions))
+        .from(onboardingSessions)
+        .where(
+          and(eq(onboardingSessions.orgSlug, team.slug), eq(onboardingSessions.handle, handle)),
+        )
+        .limit(1)
+        .get();
       if (instance) {
         const current = await deps.db
-          .prepare("SELECT id FROM instances WHERE id = ? AND handle = ?")
-          .bind(instance.id, handle)
-          .first();
+          .select({ id: instanceTable.id })
+          .from(instanceTable)
+          .where(and(eq(instanceTable.id, instance.id), eq(instanceTable.handle, handle)))
+          .limit(1)
+          .get();
         if (!current) return billingBusy(request, deps);
       } else if (setup?.status !== "failed" && setup?.status !== "deleting") {
         return billingBusy(request, deps);
@@ -2210,21 +2392,25 @@ export async function handleDashboardRequest(
       // Once billing has changed, stop access and keep the address reserved until
       // the provider confirms removal. Retries must not touch a new subscription.
       const now = new Date().toISOString();
-      const changes: cf.D1PreparedStatement[] = [];
+      const changes: BatchItem<"sqlite">[] = [];
       if (setup && setup.status !== "deleting") {
         changes.push(
           deps.db
-            .prepare(
-              `UPDATE onboarding_sessions SET status = 'deleting', access_token = ?, owner_email = ?,
-             pair_url = NULL, mobile_app_link = NULL, pair_expires_at = NULL, updated_at = ?
-             WHERE id = ?`,
-            )
-            .bind(crypto.randomUUID(), instance?.owner_email ?? setup.owner_email, now, setup.id),
+            .update(onboardingSessions)
+            .set({
+              status: "deleting",
+              accessToken: crypto.randomUUID(),
+              ownerEmail: instance?.owner_email ?? setup.owner_email,
+              pairUrl: null,
+              mobileAppLink: null,
+              pairExpiresAt: null,
+              updatedAt: now,
+            })
+            .where(eq(onboardingSessions.id, setup.id)),
           deps.db
-            .prepare(
-              "UPDATE instances SET status = 'deleted', updated_at = ? WHERE org_id = ? AND handle = ?",
-            )
-            .bind(now, team.id, handle),
+            .update(instanceTable)
+            .set({ status: "deleted", updatedAt: now })
+            .where(and(eq(instanceTable.orgId, team.id), eq(instanceTable.handle, handle))),
         );
       }
       if (
@@ -2233,13 +2419,17 @@ export async function handleDashboardRequest(
       ) {
         changes.push(
           deps.db
-            .prepare(
-              "UPDATE organizations SET subscription_status = 'canceled', stripe_subscription_id = NULL, updated_at = ? WHERE id = ? AND stripe_subscription_id = ?",
-            )
-            .bind(now, team.id, team.stripe_subscription_id),
+            .update(organizations)
+            .set({ subscriptionStatus: "canceled", stripeSubscriptionId: null, updatedAt: now })
+            .where(
+              and(
+                eq(organizations.id, team.id),
+                eq(organizations.stripeSubscriptionId, sql`${team.stripe_subscription_id}`),
+              ),
+            ),
         );
       }
-      if (changes.length > 0) await deps.db.batch(changes);
+      await runBatch(deps.db, changes);
       await deps.kv.delete(routeKeyForHandle(handle));
 
       if (spriteName) {
@@ -2264,23 +2454,30 @@ export async function handleDashboardRequest(
 
       await deps.db.batch([
         deps.db
-          .prepare("DELETE FROM instances WHERE org_id = ? AND handle = ?")
-          .bind(team.id, handle),
+          .delete(instanceTable)
+          .where(and(eq(instanceTable.orgId, team.id), eq(instanceTable.handle, handle))),
         deps.db
-          .prepare("DELETE FROM onboarding_sessions WHERE org_slug = ? AND handle = ?")
-          .bind(team.slug, handle),
-        deps.db
-          .prepare(
-            `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
-           VALUES (?, ?, 'teardown', 200, 0, ?, ?)`,
-          )
-          .bind(crypto.randomUUID(), handle, `Spun down by ${account.email}`, now),
+          .delete(onboardingSessions)
+          .where(
+            and(eq(onboardingSessions.orgSlug, team.slug), eq(onboardingSessions.handle, handle)),
+          ),
+        deps.db.insert(healthEvents).values({
+          id: crypto.randomUUID(),
+          instanceHandle: handle,
+          eventType: "teardown",
+          statusCode: 200,
+          latencyMs: 0,
+          detail: `Spun down by ${account.email}`,
+          createdAt: now,
+        }),
       ]);
       await clearEdgeConnectionEvents(deps.db, handle);
       const remaining = await deps.db
-        .prepare("SELECT COUNT(*) AS total FROM instances WHERE org_id = ? AND status != 'deleted'")
-        .bind(team.id)
-        .first<{ total: number }>();
+        .select({ total: rowCount() })
+        .from(instanceTable)
+        .where(and(eq(instanceTable.orgId, team.id), ne(instanceTable.status, "deleted")))
+        .limit(1)
+        .get();
 
       return jsonWithCors(request, deps.baseDomain, {
         ok: true,

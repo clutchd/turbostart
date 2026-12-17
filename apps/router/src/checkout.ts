@@ -1,25 +1,23 @@
-import type * as cf from "@cloudflare/workers-types";
 import {
   MACHINE_TIERS,
   MACHINE_TIER_SPECS,
   type MachineTier,
   type OrganizationKind,
   isSubscriptionEntitled,
-  type SubscriptionStatus,
 } from "@turbostart/core";
+import { databaseFields, type DatabaseRow } from "@turbostart/core/fields";
+import { onboardingSessions, organizations, subscriptionCheckouts } from "@turbostart/core/schema";
+import { DrizzleQueryError, and, eq, exists, isNotNull, isNull, sql } from "drizzle-orm";
 import * as Schema from "effect/Schema";
 import { isEmailTransportConfigured, randomHex, resolveAppHost } from "./auth.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
-import { type OnboardingSessionRow, runFullProvisioning } from "./onboarding.ts";
+import type { Database } from "./database.ts";
+import { runFullProvisioning } from "./onboarding.ts";
 
-interface CheckoutTeam {
-  readonly id: string;
-  readonly kind: string;
-  readonly slug: string;
-  readonly owner_email: string;
-  readonly stripe_customer_id: string | null;
-  readonly stripe_subscription_id: string | null;
-}
+type CheckoutTeam = Pick<
+  DatabaseRow<typeof organizations>,
+  "id" | "kind" | "slug" | "owner_email" | "stripe_customer_id" | "stripe_subscription_id"
+>;
 
 interface ServerOrder {
   readonly handle: string;
@@ -100,18 +98,26 @@ async function stripeSession(
   return data;
 }
 
-export async function releaseExpiredCheckout(db: cf.D1Database, sessionId: string) {
+export async function releaseExpiredCheckout(db: Database, sessionId: string) {
   await db.batch([
     db
-      .prepare(
-        "UPDATE subscription_checkouts SET expired_at = ? WHERE stripe_session_id = ? AND paid_at IS NULL AND expired_at IS NULL",
-      )
-      .bind(new Date().toISOString(), sessionId),
+      .update(subscriptionCheckouts)
+      .set({ expiredAt: new Date().toISOString() })
+      .where(
+        and(
+          eq(subscriptionCheckouts.stripeSessionId, sessionId),
+          isNull(subscriptionCheckouts.paidAt),
+          isNull(subscriptionCheckouts.expiredAt),
+        ),
+      ),
     db
-      .prepare(
-        "DELETE FROM onboarding_sessions WHERE stripe_session_id = ? AND status = 'awaiting_payment'",
-      )
-      .bind(sessionId),
+      .delete(onboardingSessions)
+      .where(
+        and(
+          eq(onboardingSessions.stripeSessionId, sessionId),
+          eq(onboardingSessions.status, "awaiting_payment"),
+        ),
+      ),
   ]);
 }
 
@@ -144,11 +150,17 @@ export async function startCheckout(
   }
   const db = deps.db;
   const open = await db
-    .prepare(
-      "SELECT stripe_session_id FROM subscription_checkouts WHERE org_id = ? AND paid_at IS NULL AND expired_at IS NULL",
+    .select({ stripe_session_id: subscriptionCheckouts.stripeSessionId })
+    .from(subscriptionCheckouts)
+    .where(
+      and(
+        eq(subscriptionCheckouts.orgId, team.id),
+        isNull(subscriptionCheckouts.paidAt),
+        isNull(subscriptionCheckouts.expiredAt),
+      ),
     )
-    .bind(team.id)
-    .first<{ stripe_session_id: string }>();
+    .limit(1)
+    .get();
   const dashboard = `https://${resolveAppHost(deps.baseDomain, deps.stage)}/dashboard`;
   const conflict = {
     status: 409,
@@ -168,17 +180,16 @@ export async function startCheckout(
       if (current.status === "complete") return conflict;
       if (current.status === "open") {
         const pending = await db
-          .prepare("SELECT * FROM onboarding_sessions WHERE stripe_session_id = ?")
-          .bind(open.stripe_session_id)
-          .all<OnboardingSessionRow>();
+          .select(databaseFields(onboardingSessions))
+          .from(onboardingSessions)
+          .where(eq(onboardingSessions.stripeSessionId, open.stripe_session_id))
+          .all();
         if (
           current.url &&
-          pending.results.length === items.length &&
-          pending.results.every((s) => s.machine_tier === tier) &&
+          pending.length === items.length &&
+          pending.every((s) => s.machine_tier === tier) &&
           items.every((item) =>
-            pending.results.some(
-              (s) => s.handle === item.handle && s.owner_email === item.ownerEmail,
-            ),
+            pending.some((s) => s.handle === item.handle && s.owner_email === item.ownerEmail),
           )
         ) {
           return {
@@ -187,7 +198,7 @@ export async function startCheckout(
               mode: "checkout",
               checkoutUrl: current.url,
               count: items.length,
-              onboardingId: pending.results[0]?.id,
+              onboardingId: pending[0]?.id,
             },
           };
         }
@@ -221,28 +232,32 @@ export async function startCheckout(
     );
     try {
       await db.batch([
-        db
-          .prepare(`INSERT INTO subscription_checkouts (id, org_id, stripe_session_id, created_at)
-          VALUES (?, (SELECT id FROM organizations WHERE id = ? AND stripe_subscription_id IS NULL), ?, ?)`)
-          .bind(id, team.id, checkout.id, now),
+        db.insert(subscriptionCheckouts).values({
+          id,
+          orgId: sql`(${db
+            .select({ id: organizations.id })
+            .from(organizations)
+            .where(
+              and(eq(organizations.id, team.id), isNull(organizations.stripeSubscriptionId)),
+            )})`,
+          stripeSessionId: checkout.id,
+          createdAt: now,
+        }),
         ...items.map((item, index) =>
-          db
-            .prepare(`INSERT INTO onboarding_sessions
-          (id, access_token, handle, display_name, owner_email, org_slug, plan, machine_tier, stripe_session_id, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`)
-            .bind(
-              index === 0 ? id : crypto.randomUUID(),
-              randomHex(24),
-              item.handle,
-              item.displayName,
-              item.ownerEmail,
-              team.slug,
-              team.kind,
-              tier,
-              checkout.id,
-              now,
-              now,
-            ),
+          db.insert(onboardingSessions).values({
+            id: index === 0 ? id : crypto.randomUUID(),
+            accessToken: randomHex(24),
+            handle: item.handle,
+            displayName: item.displayName,
+            ownerEmail: item.ownerEmail,
+            orgSlug: team.slug,
+            plan: team.kind,
+            machineTier: tier,
+            stripeSessionId: checkout.id,
+            status: "awaiting_payment",
+            createdAt: now,
+            updatedAt: now,
+          }),
         ),
       ]);
     } catch (error) {
@@ -252,7 +267,8 @@ export async function startCheckout(
         "/" + encodeURIComponent(checkout.id) + "/expire",
         new URLSearchParams(),
       ).catch(() => undefined);
-      if (error instanceof Error && error.message.includes("constraint")) return conflict;
+      const cause = error instanceof DrizzleQueryError ? error.cause : error;
+      if (cause instanceof Error && /constraint/i.test(cause.message)) return conflict;
       return unavailable;
     }
     return {
@@ -271,27 +287,38 @@ export async function fulfillCheckout(
 ) {
   const { db, stripeApiKey } = deps;
   const order = await db
-    .prepare(`SELECT c.id AS checkout_id, c.paid_at, o.id, o.kind, o.slug, o.owner_email, o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
-    FROM subscription_checkouts c JOIN organizations o ON o.id = c.org_id
-    WHERE c.stripe_session_id = ? AND c.expired_at IS NULL`)
-    .bind(sessionId)
-    .first<
-      CheckoutTeam & {
-        checkout_id: string;
-        paid_at: string | null;
-        subscription_status: SubscriptionStatus;
-      }
-    >();
+    .select({
+      checkout_id: subscriptionCheckouts.id,
+      paid_at: subscriptionCheckouts.paidAt,
+      id: organizations.id,
+      kind: organizations.kind,
+      slug: organizations.slug,
+      owner_email: organizations.ownerEmail,
+      stripe_customer_id: organizations.stripeCustomerId,
+      stripe_subscription_id: organizations.stripeSubscriptionId,
+      subscription_status: organizations.subscriptionStatus,
+    })
+    .from(subscriptionCheckouts)
+    .innerJoin(organizations, eq(organizations.id, subscriptionCheckouts.orgId))
+    .where(
+      and(
+        eq(subscriptionCheckouts.stripeSessionId, sessionId),
+        isNull(subscriptionCheckouts.expiredAt),
+      ),
+    )
+    .limit(1)
+    .get();
   if (!order) return null;
   if (
     caller &&
     (order.owner_email !== caller.email || !caller.teams.some((team) => team.id === order.id))
   )
     return null;
-  const { results: sessions } = await db
-    .prepare("SELECT * FROM onboarding_sessions WHERE stripe_session_id = ?")
-    .bind(sessionId)
-    .all<OnboardingSessionRow>();
+  const sessions = await db
+    .select(databaseFields(onboardingSessions))
+    .from(onboardingSessions)
+    .where(eq(onboardingSessions.stripeSessionId, sessionId))
+    .all();
   const tier = sessions[0]?.machine_tier;
   if (!tier || sessions.some((s) => s.org_slug !== order.slug || s.machine_tier !== tier))
     return null;
@@ -322,27 +349,74 @@ export async function fulfillCheckout(
     // Only one delivery (the redirect or a webhook) can transition each pending row.
     const [, , ...claimed] = await db.batch([
       db
-        .prepare(`UPDATE organizations SET stripe_customer_id = ?, stripe_subscription_id = ?, subscription_status = ?, default_machine_tier = ?, updated_at = ?
-        WHERE id = ? AND stripe_subscription_id IS NULL AND EXISTS
-          (SELECT 1 FROM subscription_checkouts WHERE id = ? AND paid_at IS NULL AND expired_at IS NULL)`)
-        .bind(
-          raw.customer,
-          raw.subscription.id,
-          raw.subscription.status,
-          tier,
-          now,
-          order.id,
-          order.checkout_id,
+        .update(organizations)
+        .set({
+          stripeCustomerId: raw.customer,
+          stripeSubscriptionId: raw.subscription.id,
+          subscriptionStatus: raw.subscription.status,
+          defaultMachineTier: tier,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(organizations.id, order.id),
+            isNull(organizations.stripeSubscriptionId),
+            exists(
+              db
+                .select({ one: sql`1` })
+                .from(subscriptionCheckouts)
+                .where(
+                  and(
+                    eq(subscriptionCheckouts.id, order.checkout_id),
+                    isNull(subscriptionCheckouts.paidAt),
+                    isNull(subscriptionCheckouts.expiredAt),
+                  ),
+                ),
+            ),
+          ),
         ),
       db
-        .prepare(`UPDATE subscription_checkouts SET paid_at = ? WHERE id = ? AND paid_at IS NULL AND expired_at IS NULL
-        AND EXISTS (SELECT 1 FROM organizations WHERE id = ? AND stripe_subscription_id = ?)`)
-        .bind(now, order.checkout_id, order.id, raw.subscription.id),
+        .update(subscriptionCheckouts)
+        .set({ paidAt: now })
+        .where(
+          and(
+            eq(subscriptionCheckouts.id, order.checkout_id),
+            isNull(subscriptionCheckouts.paidAt),
+            isNull(subscriptionCheckouts.expiredAt),
+            exists(
+              db
+                .select({ one: sql`1` })
+                .from(organizations)
+                .where(
+                  and(
+                    eq(organizations.id, order.id),
+                    eq(organizations.stripeSubscriptionId, raw.subscription.id),
+                  ),
+                ),
+            ),
+          ),
+        ),
       ...sessions.map((s) =>
         db
-          .prepare(`UPDATE onboarding_sessions SET status = 'creating_sprite', updated_at = ?
-        WHERE id = ? AND status = 'awaiting_payment' AND EXISTS (SELECT 1 FROM subscription_checkouts WHERE id = ? AND paid_at IS NOT NULL)`)
-          .bind(now, s.id, order.checkout_id),
+          .update(onboardingSessions)
+          .set({ status: "creating_sprite", updatedAt: now })
+          .where(
+            and(
+              eq(onboardingSessions.id, s.id),
+              eq(onboardingSessions.status, "awaiting_payment"),
+              exists(
+                db
+                  .select({ one: sql`1` })
+                  .from(subscriptionCheckouts)
+                  .where(
+                    and(
+                      eq(subscriptionCheckouts.id, order.checkout_id),
+                      isNotNull(subscriptionCheckouts.paidAt),
+                    ),
+                  ),
+              ),
+            ),
+          ),
       ),
     ]);
     const assigned = sessions.filter((_, i) => claimed[i]?.meta.changes);

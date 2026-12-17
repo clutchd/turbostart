@@ -1,6 +1,9 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { TenantRouteRecord, routeKeyForHandle } from "@turbostart/core";
+import { healthEvents, onboardingSessions, subscriptionCheckouts } from "@turbostart/core/schema";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/d1";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
@@ -171,7 +174,7 @@ export const layer = Router.make(
     yield* Cloudflare.Workers.cron("* * * * *", () =>
       Effect.gen(function* () {
         if (Option.isNone(sprites2ApiTokenConfig)) return;
-        const db = yield* controlDb.raw;
+        const db = drizzle(yield* controlDb.raw);
         const kv = yield* routesKv.raw;
         const sprites = new Sprites2Client(Redacted.value(sprites2ApiTokenConfig.value));
         const runtime = yield* RuntimeContext;
@@ -193,7 +196,7 @@ export const layer = Router.make(
 
     yield* Cloudflare.Workers.cron("*/2 * * * *", () =>
       Effect.gen(function* () {
-        const db = yield* controlDb.raw;
+        const db = drizzle(yield* controlDb.raw);
         const kv = yield* routesKv.raw;
         const config = yield* workosConfig;
         const token = Option.isSome(sprites2ApiTokenConfig)
@@ -224,7 +227,7 @@ export const layer = Router.make(
         const request = yield* Cloudflare.Workers.Request;
         const execCtx = yield* Cloudflare.Workers.WorkerExecutionContext;
         const kv = yield* routesKv.raw;
-        const db = yield* controlDb.raw;
+        const db = drizzle(yield* controlDb.raw);
         const rawMailSender = yield* mailClient.raw;
         const cfEmailEnabled =
           emailSendingFlag === "1" || emailSendingFlag.toLowerCase() === "true";
@@ -474,16 +477,16 @@ export const layer = Router.make(
             const latencyMs = Date.now() - startedAt;
             execCtx.raw.waitUntil(
               db
-                .prepare(
-                  "INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at) VALUES (?, ?, 'proxy_error', 502, ?, ?, ?)",
-                )
-                .bind(
-                  crypto.randomUUID(),
-                  route.handle,
+                .insert(healthEvents)
+                .values({
+                  id: crypto.randomUUID(),
+                  instanceHandle: route.handle,
+                  eventType: "proxy_error",
+                  statusCode: 502,
                   latencyMs,
                   detail,
-                  new Date().toISOString(),
-                )
+                  createdAt: new Date().toISOString(),
+                })
                 .run()
                 .catch(() => undefined),
             );
@@ -542,16 +545,37 @@ export const layer = Router.make(
           execCtx.raw.waitUntil(
             Promise.all([
               db
-                .prepare(`UPDATE subscription_checkouts SET connected_at = ?
-                WHERE connected_at IS NULL AND paid_at IS NOT NULL AND stripe_session_id =
-                  (SELECT stripe_session_id FROM onboarding_sessions WHERE handle = ? AND status = 'ready')`)
-                .bind(new Date().toISOString(), route.handle)
+                .update(subscriptionCheckouts)
+                .set({ connectedAt: new Date().toISOString() })
+                .where(
+                  and(
+                    isNull(subscriptionCheckouts.connectedAt),
+                    isNotNull(subscriptionCheckouts.paidAt),
+                    eq(
+                      subscriptionCheckouts.stripeSessionId,
+                      sql`(${db
+                        .select({ stripe_session_id: onboardingSessions.stripeSessionId })
+                        .from(onboardingSessions)
+                        .where(
+                          and(
+                            eq(onboardingSessions.handle, route.handle),
+                            eq(onboardingSessions.status, "ready"),
+                          ),
+                        )})`,
+                    ),
+                  ),
+                )
                 .run(),
               db
-                .prepare(`UPDATE onboarding_sessions
-                SET pair_url = NULL, mobile_app_link = NULL, pair_expires_at = NULL
-                WHERE handle = ? AND status = 'ready' AND pair_url IS NOT NULL`)
-                .bind(route.handle)
+                .update(onboardingSessions)
+                .set({ pairUrl: null, mobileAppLink: null, pairExpiresAt: null })
+                .where(
+                  and(
+                    eq(onboardingSessions.handle, route.handle),
+                    eq(onboardingSessions.status, "ready"),
+                    isNotNull(onboardingSessions.pairUrl),
+                  ),
+                )
                 .run(),
             ]).catch(() => undefined),
           );

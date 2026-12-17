@@ -52,7 +52,7 @@ async function setup(active = false) {
     owner_email: owner.email,
     stripe_subscription_id: active ? "sub" : null,
     subscription_status: active ? "active" : "inactive",
-  };
+  } as const;
   const deps = {
     db,
     kv: testKv().kv,

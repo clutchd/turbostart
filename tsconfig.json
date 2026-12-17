@@ -2,7 +2,8 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "jsx": "react-jsx",
-    "types": ["bun"]
+    "lib": ["ES2023", "WebWorker"],
+    "types": ["bun", "@cloudflare/workers-types"]
   },
   "include": ["alchemy.run.ts", "scripts/*.ts", "apps/web/portable/*.ts"]
 }

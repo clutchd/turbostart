@@ -1,6 +1,17 @@
 import type * as cf from "@cloudflare/workers-types";
+import type { DatabaseRow } from "@turbostart/core/fields";
+import {
+  accountSessions,
+  accounts,
+  agentKeys,
+  members,
+  organizations,
+  signupCounts,
+} from "@turbostart/core/schema";
+import { and, eq, exists, gt, isNull, lt, or, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { Database } from "./database.ts";
 import { serverReadyEmail, teamInviteEmail } from "./emails.tsx";
 
 const CloudflareSendResult = Schema.Struct({ messageId: Schema.String });
@@ -27,11 +38,7 @@ export function resolveAppHost(baseDomain: string, stage?: string): string {
   return baseDomain;
 }
 
-interface AccountRow {
-  readonly id: string;
-  readonly email: string;
-  readonly can_use_reserved_handles: number;
-}
+type AccountRow = Pick<DatabaseRow<typeof accounts>, "id" | "email" | "can_use_reserved_handles">;
 
 export interface AuthenticatedAccount {
   readonly id: string;
@@ -87,13 +94,16 @@ export function browserAccount(
 }
 
 export async function countSignupEvent(
-  db: cf.D1Database,
+  db: Database,
   event: "visit" | "signup" | "verify" | "demo" | `auth:${"started" | "completed"}:Email`,
 ) {
   await db
-    .prepare(`INSERT INTO signup_counts (day,event,total) VALUES(date('now'),?,1)
-      ON CONFLICT(day,event) DO UPDATE SET total=total+1`)
-    .bind(event)
+    .insert(signupCounts)
+    .values({ day: sql<string>`DATE('now')`, event, total: 1 })
+    .onConflictDoUpdate({
+      target: [signupCounts.day, signupCounts.event],
+      set: { total: sql<number>`${signupCounts.total} + 1` },
+    })
     .run();
 }
 
@@ -180,32 +190,34 @@ export function withSessionCookies(
   return response;
 }
 
-export async function ensureAccountForEmail(
-  db: cf.D1Database,
-  rawEmail: string,
-): Promise<AccountRow> {
+export async function ensureAccountForEmail(db: Database, rawEmail: string): Promise<AccountRow> {
   const email = normalizeEmail(rawEmail);
   const find = db
-    .prepare("SELECT id, email, can_use_reserved_handles FROM accounts WHERE email = ?")
-    .bind(email);
-  const existing = await find.first<AccountRow>();
+    .select({
+      id: accounts.id,
+      email: accounts.email,
+      can_use_reserved_handles: accounts.canUseReservedHandles,
+    })
+    .from(accounts)
+    .where(eq(accounts.email, email))
+    .limit(1);
+  const existing = await find.get();
   if (existing) return existing;
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   await db
-    .prepare(
-      "INSERT OR IGNORE INTO accounts (id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
-    )
-    .bind(id, email, now, now)
+    .insert(accounts)
+    .values({ id, email, createdAt: now, updatedAt: now })
+    .onConflictDoNothing()
     .run();
-  const created = await find.first<AccountRow>();
+  const created = await find.get();
   if (!created) throw new Error("Failed to create account");
   return created;
 }
 
 export async function createAccountSession(
-  db: cf.D1Database,
+  db: Database,
   account: AccountRow,
   workos: { sessionId: string; userId: string; expiresAt: Date },
 ) {
@@ -218,21 +230,18 @@ export async function createAccountSession(
   ).toISOString();
 
   await db
-    .prepare(
-      `INSERT INTO account_sessions (id, account_id, token_hash, expires_at, created_at, last_seen_at, workos_session_id, workos_user_id, workos_method)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      account.id,
+    .insert(accountSessions)
+    .values({
+      id: crypto.randomUUID(),
+      accountId: account.id,
       tokenHash,
-      expiresIso,
-      nowIso,
-      nowIso,
-      workos.sessionId,
-      workos.userId,
-      "MagicAuth",
-    )
+      expiresAt: expiresIso,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+      workosSessionId: workos.sessionId,
+      workosUserId: workos.userId,
+      workosMethod: "MagicAuth",
+    })
     .run();
 
   return {
@@ -246,7 +255,7 @@ export async function createAccountSession(
 
 export async function resolveAuthenticatedAccount(
   request: Request,
-  db: cf.D1Database,
+  db: Database,
   stage?: string,
 ): Promise<AuthenticatedAccount | null> {
   const cookieToken = readSessionCookie(request, stage)?.value;
@@ -255,17 +264,44 @@ export async function resolveAuthenticatedAccount(
   // An explicit agent credential must never inherit a browser cookie's privileges.
   if (bearerToken?.startsWith("ts_agent_")) {
     const key = await db
-      .prepare(`SELECT k.id,k.org_id,k.scopes,k.account_id,a.email FROM agent_keys k
-      JOIN accounts a ON a.id=k.account_id JOIN organizations o ON o.id=k.org_id AND lower(o.owner_email)=a.email
-      WHERE k.token_hash=? AND k.revoked_at IS NULL AND k.expires_at>unixepoch()`)
-      .bind(await sha256Hex(bearerToken))
-      .first<{ id: string; org_id: string; account_id: string; email: string; scopes: string }>();
+      .select({
+        id: agentKeys.id,
+        org_id: agentKeys.orgId,
+        scopes: agentKeys.scopes,
+        account_id: agentKeys.accountId,
+        email: accounts.email,
+      })
+      .from(agentKeys)
+      .innerJoin(accounts, eq(accounts.id, agentKeys.accountId))
+      .innerJoin(
+        organizations,
+        and(
+          eq(organizations.id, agentKeys.orgId),
+          eq(sql<string>`LOWER(${organizations.ownerEmail})`, accounts.email),
+        ),
+      )
+      .where(
+        and(
+          eq(agentKeys.tokenHash, await sha256Hex(bearerToken)),
+          isNull(agentKeys.revokedAt),
+          gt(agentKeys.expiresAt, sql`UNIXEPOCH()`),
+        ),
+      )
+      .limit(1)
+      .get();
     if (!key) return null;
     await db
-      .prepare(
-        "UPDATE agent_keys SET last_used_at=unixepoch() WHERE id=? AND (last_used_at IS NULL OR last_used_at < unixepoch()-300)",
+      .update(agentKeys)
+      .set({ lastUsedAt: sql`UNIXEPOCH()` })
+      .where(
+        and(
+          eq(agentKeys.id, key.id),
+          or(
+            isNull(agentKeys.lastUsedAt),
+            lt(agentKeys.lastUsedAt, sql<number>`UNIXEPOCH() - 300`),
+          ),
+        ),
       )
-      .bind(key.id)
       .run();
     return {
       id: key.account_id,
@@ -281,29 +317,57 @@ export async function resolveAuthenticatedAccount(
   const nowIso = new Date().toISOString();
 
   const row = await db
-    .prepare(
-      `SELECT s.id AS session_id, s.expires_at, s.workos_org_id,
-              coalesce(s.workos_user_id,a.workos_user_id) AS workos_user_id,
-              s.workos_method,s.workos_session_id, a.id, a.email, a.can_use_reserved_handles
-       FROM account_sessions s
-       JOIN accounts a ON a.id = s.account_id
-       WHERE s.token_hash = ? AND (s.workos_session_id IS NULL OR a.workos_user_id=s.workos_user_id) AND (s.workos_org_id IS NULL OR EXISTS (
-         SELECT 1 FROM organizations o JOIN members m ON m.org_id=o.id AND lower(m.email)=a.email
-         WHERE o.workos_org_id=s.workos_org_id AND s.workos_user_id=m.workos_user_id
-           AND unixepoch(s.created_at)+o.login_hours*3600>unixepoch()
-       ))`,
+    .select({
+      session_id: accountSessions.id,
+      expires_at: accountSessions.expiresAt,
+      workos_org_id: accountSessions.workosOrgId,
+      workos_user_id: sql<
+        string | null
+      >`COALESCE(${accountSessions.workosUserId}, ${accounts.workosUserId})`,
+      workos_method: accountSessions.workosMethod,
+      workos_session_id: accountSessions.workosSessionId,
+      id: accounts.id,
+      email: accounts.email,
+      can_use_reserved_handles: accounts.canUseReservedHandles,
+    })
+    .from(accountSessions)
+    .innerJoin(accounts, eq(accounts.id, accountSessions.accountId))
+    .where(
+      and(
+        eq(accountSessions.tokenHash, tokenHash),
+        or(
+          isNull(accountSessions.workosSessionId),
+          eq(accounts.workosUserId, accountSessions.workosUserId),
+        ),
+        or(
+          isNull(accountSessions.workosOrgId),
+          exists(
+            db
+              .select({ one: sql`1` })
+              .from(organizations)
+              .innerJoin(
+                members,
+                and(
+                  eq(members.orgId, organizations.id),
+                  eq(sql<string>`LOWER(${members.email})`, accounts.email),
+                ),
+              )
+              .where(
+                and(
+                  eq(organizations.workosOrgId, accountSessions.workosOrgId),
+                  eq(accountSessions.workosUserId, members.workosUserId),
+                  gt(
+                    sql<number>`UNIXEPOCH(${accountSessions.createdAt}) + ${organizations.loginHours} * 3600`,
+                    sql`UNIXEPOCH()`,
+                  ),
+                ),
+              ),
+          ),
+        ),
+      ),
     )
-    .bind(tokenHash)
-    .first<
-      AccountRow & {
-        readonly session_id: string;
-        readonly workos_org_id: string | null;
-        readonly workos_user_id: string | null;
-        readonly workos_method: string | null;
-        readonly workos_session_id: string | null;
-        readonly expires_at: string;
-      }
-    >();
+    .limit(1)
+    .get();
 
   if (!row || row.expires_at <= nowIso) {
     return null;
@@ -322,13 +386,14 @@ export async function resolveAuthenticatedAccount(
   };
 }
 
-export async function revokeAccountSession(request: Request, db: cf.D1Database, stage?: string) {
+export async function revokeAccountSession(request: Request, db: Database, stage?: string) {
   const rawToken = readSessionCookie(request, stage)?.value;
   if (!rawToken) return;
   const row = await db
-    .prepare("DELETE FROM account_sessions WHERE token_hash = ? RETURNING workos_session_id")
-    .bind(await sha256Hex(rawToken))
-    .first<{ workos_session_id: string | null }>();
+    .delete(accountSessions)
+    .where(eq(accountSessions.tokenHash, await sha256Hex(rawToken)))
+    .returning({ workos_session_id: accountSessions.workosSessionId })
+    .get();
   return row?.workos_session_id;
 }
 

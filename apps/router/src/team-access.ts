@@ -1,9 +1,12 @@
-import type { D1Database } from "@cloudflare/workers-types";
 import { AGENT_SCOPES, teamPermissions, type TeamPolicy, type TeamRole } from "@turbostart/core";
+import { databaseFields } from "@turbostart/core/fields";
+import { agentKeys as keyTable, members, organizations } from "@turbostart/core/schema";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { normalizeEmail, randomHex, sha256Hex, type AuthenticatedAccount } from "./auth.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
+import type { Database } from "./database.ts";
 
 const CreateAgentKeyPayload = Schema.Struct({
   name: Schema.String,
@@ -11,30 +14,7 @@ const CreateAgentKeyPayload = Schema.Struct({
   scopes: Schema.Array(Schema.Literals(AGENT_SCOPES)),
 });
 
-export interface TeamRow {
-  id: string;
-  slug: string;
-  name: string;
-  kind: string;
-  owner_email: string;
-  stripe_customer_id: string | null;
-  stripe_subscription_id: string | null;
-  subscription_status: string;
-  members_can_provision: number;
-  members_see_all: number;
-  members_can_delete: number;
-  admins_can_invite: number;
-  workos_org_id: string | null;
-  workos_verified_at: string | null;
-  sso_verified_at: string | null;
-  login_policy: TeamPolicy["loginPolicy"];
-  login_scope: TeamPolicy["loginScope"];
-  login_hours: TeamPolicy["loginHours"];
-  created_at: string;
-  linked_user_id?: string | null;
-  caller_role: TeamRole | null;
-  provision_override: number | null;
-}
+export type TeamRow = Awaited<ReturnType<typeof teamsFor>>[number];
 
 export function policyFor(team: TeamRow): TeamPolicy {
   return {
@@ -69,22 +49,36 @@ export function accessFor(team: TeamRow, account: AuthenticatedAccount) {
   return { ...policy, ...perms, role, locked };
 }
 
-export async function teamsFor(db: D1Database, account: AuthenticatedAccount) {
-  const { results } = await db
-    .prepare(`SELECT o.*,m.role AS caller_role,m.workos_user_id AS linked_user_id,m.provision_override FROM organizations o
- LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?
- WHERE (lower(o.owner_email)=? OR m.id IS NOT NULL)
- AND (? IS NULL OR o.id=?) AND (? IS NULL OR o.workos_org_id=?)
- ORDER BY o.created_at ASC`)
-    .bind(
-      account.email,
-      account.email,
-      account.agent?.teamId ?? null,
-      account.agent?.teamId ?? null,
-      account.workosOrgId ?? null,
-      account.workosOrgId ?? null,
+export async function teamsFor(db: Database, account: AuthenticatedAccount) {
+  const results = await db
+    .select({
+      ...databaseFields(organizations),
+      caller_role: members.role,
+      linked_user_id: members.workosUserId,
+      provision_override: members.provisionOverride,
+    })
+    .from(organizations)
+    .leftJoin(
+      members,
+      and(
+        eq(members.orgId, organizations.id),
+        eq(sql<string>`LOWER(${members.email})`, account.email),
+      ),
     )
-    .all<TeamRow>();
+    .where(
+      and(
+        or(
+          eq(sql<string>`LOWER(${organizations.ownerEmail})`, account.email),
+          isNotNull(members.id),
+        ),
+        account.agent ? eq(organizations.id, account.agent.teamId) : undefined,
+        account.workosOrgId != null
+          ? eq(organizations.workosOrgId, account.workosOrgId)
+          : undefined,
+      ),
+    )
+    .orderBy(organizations.createdAt)
+    .all();
   const active = account.activeOrgIds;
   if (!active) return results;
   return results.filter((team) =>
@@ -94,12 +88,14 @@ export async function teamsFor(db: D1Database, account: AuthenticatedAccount) {
   );
 }
 
-export async function hasTeamMember(db: D1Database, team: TeamRow, email: string) {
+export async function hasTeamMember(db: Database, team: TeamRow, email: string) {
   if (normalizeEmail(team.owner_email) === email) return true;
   return !!(await db
-    .prepare("SELECT id FROM members WHERE org_id=? AND lower(email)=?")
-    .bind(team.id, email)
-    .first());
+    .select({ id: members.id })
+    .from(members)
+    .where(and(eq(members.orgId, team.id), eq(sql<string>`LOWER(${members.email})`, email)))
+    .limit(1)
+    .get());
 }
 
 export async function authorizeSetup(
@@ -110,9 +106,11 @@ export async function authorizeSetup(
   const account = await resolve();
   if (!account || account.agent) return false;
   const team = await deps.db
-    .prepare("SELECT id FROM organizations WHERE slug = ?")
-    .bind(session.org_slug)
-    .first<{ id: string }>();
+    .select({ id: organizations.id })
+    .from(organizations)
+    .where(eq(organizations.slug, session.org_slug))
+    .limit(1)
+    .get();
   if (!team) return normalizeEmail(session.owner_email) === account.email;
   const current = (await teamsFor(deps.db, account)).find((t) => t.id === team.id);
   if (!current) return false;
@@ -125,7 +123,7 @@ export async function authorizeSetup(
 
 export async function agentKeys(
   request: Request,
-  db: D1Database,
+  db: Database,
   team: TeamRow,
   account: AuthenticatedAccount,
   keyId?: string,
@@ -133,20 +131,26 @@ export async function agentKeys(
   if (account.agent || account.email !== normalizeEmail(team.owner_email))
     return { status: 403, body: { error: "Only the workspace owner can manage agent keys." } };
   if (request.method === "GET" && !keyId) {
-    const { results } = await db
-      .prepare(
-        "SELECT id,name,suffix,scopes,created_at,expires_at,last_used_at FROM agent_keys WHERE org_id=? AND revoked_at IS NULL AND expires_at>unixepoch() ORDER BY created_at DESC",
+    const results = await db
+      .select({
+        id: keyTable.id,
+        name: keyTable.name,
+        suffix: keyTable.suffix,
+        scopes: keyTable.scopes,
+        created_at: keyTable.createdAt,
+        expires_at: keyTable.expiresAt,
+        last_used_at: keyTable.lastUsedAt,
+      })
+      .from(keyTable)
+      .where(
+        and(
+          eq(keyTable.orgId, team.id),
+          isNull(keyTable.revokedAt),
+          gt(keyTable.expiresAt, sql`UNIXEPOCH()`),
+        ),
       )
-      .bind(team.id)
-      .all<{
-        id: string;
-        name: string;
-        suffix: string;
-        scopes: string;
-        created_at: number;
-        expires_at: number;
-        last_used_at: number | null;
-      }>();
+      .orderBy(desc(keyTable.createdAt))
+      .all();
     return {
       status: 200,
       body: {
@@ -163,8 +167,9 @@ export async function agentKeys(
   }
   if (request.method === "DELETE" && keyId) {
     await db
-      .prepare("UPDATE agent_keys SET revoked_at=unixepoch() WHERE id=? AND org_id=?")
-      .bind(keyId, team.id)
+      .update(keyTable)
+      .set({ revokedAt: sql`UNIXEPOCH()` })
+      .where(and(eq(keyTable.id, keyId), eq(keyTable.orgId, team.id)))
       .run();
     return { status: 200, body: { ok: true } };
   }
@@ -182,19 +187,18 @@ export async function agentKeys(
   const token = "ts_agent_" + randomHex(32);
   const id = crypto.randomUUID();
   await db
-    .prepare(
-      "INSERT INTO agent_keys (id,org_id,account_id,name,token_hash,suffix,scopes,created_at,expires_at) VALUES(?,?,?,?,?,?,?,unixepoch(),unixepoch()+?)",
-    )
-    .bind(
+    .insert(keyTable)
+    .values({
       id,
-      team.id,
-      account.id,
+      orgId: team.id,
+      accountId: account.id,
       name,
-      await sha256Hex(token),
-      token.slice(-6),
-      JSON.stringify([...new Set(["read", ...scopes])]),
-      days * 86400,
-    )
+      tokenHash: await sha256Hex(token),
+      suffix: token.slice(-6),
+      scopes: JSON.stringify([...new Set(["read", ...scopes])]),
+      createdAt: sql`UNIXEPOCH()`,
+      expiresAt: sql<number>`UNIXEPOCH() + ${days * 86400}`,
+    })
     .run();
   return { status: 201, body: { id, token } };
 }

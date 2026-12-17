@@ -1,4 +1,15 @@
-import { MACHINE_TIER_SPECS, MachineTier, validateHandle } from "@turbostart/core";
+import { type AgentScope, MACHINE_TIER_SPECS, MachineTier, validateHandle } from "@turbostart/core";
+import {
+  accounts,
+  agentApprovals,
+  agentKeys,
+  members,
+  onboardingSessions,
+  organizations,
+  subscriptionCheckouts,
+} from "@turbostart/core/schema";
+import { and, eq, exists, gt, isNull, lt, ne, notExists, or, sql } from "drizzle-orm";
+import type { AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -9,7 +20,8 @@ import {
 } from "./auth.ts";
 import { checkoutEnabled, priceFor } from "./checkout.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
-import { teamsFor } from "./team-access.ts";
+import type { Database } from "./database.ts";
+import { teamsFor, type TeamRow } from "./team-access.ts";
 
 const reviewSeconds = 10 * 60;
 const maxPending = 20;
@@ -32,24 +44,11 @@ const OwnerOrderResponse = Schema.Union([
 ]);
 
 type Order = typeof Order.Type;
-type Team = {
-  readonly id: string;
-  readonly slug: string;
-  readonly kind: string;
-  readonly owner_email: string;
-  readonly stripe_subscription_id: string | null;
-  readonly subscription_status: string;
-};
-interface Approval extends Team {
-  readonly approval_id: string;
-  readonly key_id: string;
-  readonly key_name: string;
-  readonly status: "pending" | "processing" | "checkout" | "provisioning" | "rejected" | "failed";
-  readonly request_json: string;
-  readonly expires_at: number;
-  readonly expired_at: string | null;
-  readonly paid_at: string | null;
-}
+type Team = Pick<
+  TeamRow,
+  "id" | "slug" | "kind" | "owner_email" | "stripe_subscription_id" | "subscription_status"
+>;
+type Approval = NonNullable<Awaited<ReturnType<typeof lookup>>>;
 type Result = { status: number; body: unknown };
 const missing = { status: 404, body: { error: "Approval not found or access has been revoked." } };
 const conflict = {
@@ -59,18 +58,58 @@ const conflict = {
   },
 };
 
+function hasScope(
+  db: Database,
+  scopes: AnySQLiteColumn<{ data: string; name: "scopes" }>,
+  scope: AgentScope,
+) {
+  return exists(
+    db
+      .select({ one: sql`1` })
+      .from(sql`json_each(${scopes})`)
+      .where(eq(sql<string>`value`, scope)),
+  );
+}
+
 // Repeat the grant and ownership checks in the atomic claim. Revoking a key invalidates
 // outstanding links even if the owner still has a review page open.
-const grant = `FROM agent_keys k
- JOIN accounts a ON a.id=k.account_id
- JOIN organizations o ON o.id=k.org_id AND lower(o.owner_email)=a.email`;
-const authorized = `a.id=? AND a.email=? AND (? IS NULL OR o.workos_org_id=?)
- AND k.revoked_at IS NULL AND k.expires_at > unixepoch()
- AND EXISTS (SELECT 1 FROM json_each(k.scopes) WHERE value='provision')`;
-
-function identity(account: AuthenticatedAccount) {
-  const org = account.workosOrgId ?? null;
-  return [account.id, account.email, org, org];
+function authorizedKeys(deps: DashboardDeps, account: AuthenticatedAccount) {
+  return deps.db
+    .select({
+      id: agentKeys.id,
+      orgId: agentKeys.orgId,
+      name: agentKeys.name,
+      scopes: agentKeys.scopes,
+      expiresAt: agentKeys.expiresAt,
+      slug: organizations.slug,
+      kind: organizations.kind,
+      owner: organizations.ownerEmail,
+      email: accounts.email,
+      subscription: organizations.stripeSubscriptionId,
+      status: organizations.subscriptionStatus,
+    })
+    .from(agentKeys)
+    .innerJoin(accounts, eq(accounts.id, agentKeys.accountId))
+    .innerJoin(
+      organizations,
+      and(
+        eq(organizations.id, agentKeys.orgId),
+        eq(sql<string>`lower(${organizations.ownerEmail})`, accounts.email),
+      ),
+    )
+    .where(
+      and(
+        eq(accounts.id, account.id),
+        eq(accounts.email, account.email),
+        account.workosOrgId != null
+          ? eq(organizations.workosOrgId, account.workosOrgId)
+          : undefined,
+        isNull(agentKeys.revokedAt),
+        gt(agentKeys.expiresAt, sql`unixepoch()`),
+        hasScope(deps.db, agentKeys.scopes, "provision"),
+      ),
+    )
+    .as("authorized_keys");
 }
 
 function describe(deps: DashboardDeps, approval: Approval, order: Order, interactive: boolean) {
@@ -102,14 +141,39 @@ function describe(deps: DashboardDeps, approval: Approval, order: Order, interac
 }
 
 async function lookup(deps: DashboardDeps, account: AuthenticatedAccount, id: string) {
+  const keys = authorizedKeys(deps, account);
   const approval = await deps.db
-    .prepare(`SELECT o.id, o.slug, o.kind, o.owner_email, o.stripe_subscription_id, o.subscription_status,
-    p.id AS approval_id, p.status, p.request_json, p.expires_at, k.id AS key_id, k.name AS key_name, c.paid_at, c.expired_at
-    ${grant} JOIN agent_approvals p ON p.key_id=k.id AND p.org_id=o.id
-    LEFT JOIN subscription_checkouts c ON c.id=p.checkout_id AND c.org_id=o.id
-    WHERE ${authorized} AND p.id=?`)
-    .bind(...identity(account), id)
-    .first<Approval>();
+    .select({
+      id: keys.orgId,
+      slug: keys.slug,
+      kind: keys.kind,
+      owner_email: keys.owner,
+      stripe_subscription_id: keys.subscription,
+      subscription_status: keys.status,
+      approval_id: agentApprovals.id,
+      status: agentApprovals.status,
+      request_json: agentApprovals.requestJson,
+      expires_at: agentApprovals.expiresAt,
+      key_id: keys.id,
+      key_name: keys.name,
+      paid_at: subscriptionCheckouts.paidAt,
+      expired_at: subscriptionCheckouts.expiredAt,
+    })
+    .from(keys)
+    .innerJoin(
+      agentApprovals,
+      and(eq(agentApprovals.keyId, keys.id), eq(agentApprovals.orgId, keys.orgId)),
+    )
+    .leftJoin(
+      subscriptionCheckouts,
+      and(
+        eq(subscriptionCheckouts.id, agentApprovals.checkoutId),
+        eq(subscriptionCheckouts.orgId, keys.orgId),
+      ),
+    )
+    .where(eq(agentApprovals.id, id))
+    .limit(1)
+    .get();
   if (!approval) return null;
   if (
     account.activeOrgIds &&
@@ -183,34 +247,61 @@ export async function createAgentApproval(
   const json = JSON.stringify(order);
   const id = crypto.randomUUID();
   // Retain recent decisions for status checks, bound pending requests, and reuse exact retries.
+  const keys = authorizedKeys(deps, account);
+  const active = and(
+    eq(agentApprovals.keyId, keys.id),
+    eq(agentApprovals.status, "pending"),
+    gt(agentApprovals.expiresAt, sql`unixepoch()`),
+  );
   await deps.db.batch([
-    deps.db.prepare("DELETE FROM agent_approvals WHERE expires_at < unixepoch() - 604800"),
     deps.db
-      .prepare(`INSERT INTO agent_approvals (id,org_id,key_id,request_json,status,created_at,expires_at)
-      SELECT ?,o.id,k.id,?,'pending',unixepoch(),min(k.expires_at,unixepoch()+?)
-      ${grant} WHERE ${authorized} AND k.id=? AND o.id=? AND o.slug=? AND o.stripe_subscription_id IS ? AND o.subscription_status=?
-      AND NOT EXISTS (SELECT 1 FROM agent_approvals WHERE key_id=k.id AND request_json=? AND status='pending' AND expires_at>unixepoch())
-      AND (SELECT count(*) FROM agent_approvals WHERE key_id=k.id AND status='pending' AND expires_at>unixepoch()) < ?`)
-      .bind(
-        id,
-        json,
-        reviewSeconds,
-        ...identity(account),
-        agent.id,
-        team.id,
-        team.slug,
-        order.subscriptionId,
-        order.subscriptionStatus,
-        json,
-        maxPending,
-      ),
+      .delete(agentApprovals)
+      .where(lt(agentApprovals.expiresAt, sql<number>`UNIXEPOCH() - 604800`)),
+    deps.db.insert(agentApprovals).select(
+      deps.db
+        .select({
+          id: sql`${id}`.as("id"),
+          orgId: keys.orgId,
+          keyId: keys.id,
+          requestJson: sql`${json}`.as("request_json"),
+          checkoutId: sql`null`.as("checkout_id"),
+          status: sql`'pending'`.as("status"),
+          createdAt: sql`unixepoch()`.as("created_at"),
+          expiresAt: sql`min(${keys.expiresAt},unixepoch()+${reviewSeconds})`.as("expires_at"),
+        })
+        .from(keys)
+        .where(
+          and(
+            eq(keys.id, agent.id),
+            eq(keys.orgId, team.id),
+            eq(keys.slug, team.slug),
+            sql`${keys.subscription} is ${order.subscriptionId}`,
+            eq(keys.status, team.subscription_status),
+            notExists(
+              deps.db
+                .select({ id: agentApprovals.id })
+                .from(agentApprovals)
+                .where(and(active, eq(agentApprovals.requestJson, json))),
+            ),
+            lt(deps.db.$count(agentApprovals, active), maxPending),
+          ),
+        ),
+    ),
   ]);
   const pending = await deps.db
-    .prepare(
-      `SELECT id FROM agent_approvals WHERE key_id=? AND org_id=? AND request_json=? AND status='pending' AND expires_at>unixepoch()`,
+    .select({ id: agentApprovals.id })
+    .from(agentApprovals)
+    .where(
+      and(
+        eq(agentApprovals.keyId, agent.id),
+        eq(agentApprovals.orgId, team.id),
+        eq(agentApprovals.requestJson, json),
+        eq(agentApprovals.status, "pending"),
+        gt(agentApprovals.expiresAt, sql`UNIXEPOCH()`),
+      ),
     )
-    .bind(agent.id, team.id, json)
-    .first<{ id: string }>();
+    .limit(1)
+    .get();
   if (!pending)
     return {
       status: 409,
@@ -268,26 +359,59 @@ export async function handleAgentApproval(
 
   // Recheck assignees before switching to owner permissions. A removed teammate
   // must not be silently reinvited by a key that cannot invite members.
+  const keys = authorizedKeys(deps, account);
   const claimed = await deps.db
-    .prepare(`UPDATE agent_approvals SET status=?
-    WHERE id=? AND status='pending' AND expires_at>unixepoch() AND EXISTS (
-      SELECT 1 ${grant} WHERE ${authorized} AND k.id=agent_approvals.key_id AND o.id=agent_approvals.org_id
-      AND o.slug=? AND o.stripe_subscription_id IS ? AND o.subscription_status=?
-      AND (?='reject' OR EXISTS (SELECT 1 FROM json_each(k.scopes) WHERE value='members')
-        OR NOT EXISTS (
-          SELECT 1 FROM json_each(agent_approvals.request_json,'$.servers') item
-          WHERE json_extract(item.value,'$.ownerEmail')<>a.email
-            AND NOT EXISTS (SELECT 1 FROM members m WHERE m.org_id=o.id
-              AND lower(m.email)=json_extract(item.value,'$.ownerEmail'))
-        )))`)
-    .bind(
-      decision === "approve" ? "processing" : "rejected",
-      approval.approval_id,
-      ...identity(account),
-      approval.slug,
-      approval.stripe_subscription_id,
-      approval.subscription_status,
-      decision,
+    .update(agentApprovals)
+    .set({ status: decision === "approve" ? "processing" : "rejected" })
+    .where(
+      and(
+        eq(agentApprovals.id, approval.approval_id),
+        eq(agentApprovals.status, "pending"),
+        gt(agentApprovals.expiresAt, sql`unixepoch()`),
+        exists(
+          deps.db
+            .select({ id: keys.id })
+            .from(keys)
+            .where(
+              and(
+                eq(keys.id, agentApprovals.keyId),
+                eq(keys.orgId, agentApprovals.orgId),
+                eq(keys.slug, approval.slug),
+                sql`${keys.subscription} is ${approval.stripe_subscription_id}`,
+                eq(keys.status, approval.subscription_status),
+                decision === "reject"
+                  ? undefined
+                  : or(
+                      hasScope(deps.db, keys.scopes, "members"),
+                      notExists(
+                        deps.db
+                          .select({ one: sql`1` })
+                          .from(sql`json_each(${agentApprovals.requestJson},'$.servers') item`)
+                          .where(
+                            and(
+                              ne(sql<string>`json_extract(item.value,'$.ownerEmail')`, keys.email),
+                              notExists(
+                                deps.db
+                                  .select({ id: members.id })
+                                  .from(members)
+                                  .where(
+                                    and(
+                                      eq(members.orgId, keys.orgId),
+                                      eq(
+                                        sql<string>`lower(${members.email})`,
+                                        sql`json_extract(item.value,'$.ownerEmail')`,
+                                      ),
+                                    ),
+                                  ),
+                              ),
+                            ),
+                          ),
+                      ),
+                    ),
+              ),
+            ),
+        ),
+      ),
     )
     .run();
   if (!claimed.meta.changes) return conflict;
@@ -339,14 +463,29 @@ export async function handleAgentApproval(
   } finally {
     // A resumed multi-server checkout can return any of its onboarding rows.
     await deps.db
-      .prepare(
-        `UPDATE agent_approvals SET status=?, checkout_id=coalesce((
-          SELECT c.id FROM subscription_checkouts c JOIN onboarding_sessions s
-          ON c.stripe_session_id=s.stripe_session_id
-          WHERE s.id=? AND c.org_id=agent_approvals.org_id
-        ), ?) WHERE id=? AND status='processing'`,
+      .update(agentApprovals)
+      .set({
+        status,
+        checkoutId:
+          checkoutId === null
+            ? null
+            : sql`coalesce((${deps.db
+                .select({ id: subscriptionCheckouts.id })
+                .from(subscriptionCheckouts)
+                .innerJoin(
+                  onboardingSessions,
+                  eq(subscriptionCheckouts.stripeSessionId, onboardingSessions.stripeSessionId),
+                )
+                .where(
+                  and(
+                    eq(onboardingSessions.id, checkoutId),
+                    eq(subscriptionCheckouts.orgId, agentApprovals.orgId),
+                  ),
+                )}), ${checkoutId})`,
+      })
+      .where(
+        and(eq(agentApprovals.id, approval.approval_id), eq(agentApprovals.status, "processing")),
       )
-      .bind(status, checkoutId, checkoutId, approval.approval_id)
       .run();
   }
   return {

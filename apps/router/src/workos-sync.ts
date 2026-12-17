@@ -1,6 +1,8 @@
-import type { D1Database } from "@cloudflare/workers-types";
+import { accounts, members, organizations, workosSync } from "@turbostart/core/schema";
 import { WorkOS, type User } from "@workos-inc/node/worker";
+import { and, asc, eq, inArray, isNull, lte, notExists, or, sql } from "drizzle-orm";
 import { ensureAccountForEmail, normalizeEmail } from "./auth.ts";
+import type { Database } from "./database.ts";
 
 export interface WorkOSConfig {
   clientId: string;
@@ -20,7 +22,7 @@ export function identityClient(config: WorkOSConfig) {
 }
 
 interface SyncContext {
-  db: D1Database;
+  db: Database;
   client: WorkOS;
   stage: string;
 }
@@ -28,9 +30,11 @@ interface SyncContext {
 export async function linkAccount(ctx: SyncContext, accountId: string, verified?: User) {
   const { db, client, stage } = ctx;
   const account = await db
-    .prepare("SELECT email,workos_user_id FROM accounts WHERE id=?")
-    .bind(accountId)
-    .first<{ email: string; workos_user_id: string | null }>();
+    .select({ email: accounts.email, workos_user_id: accounts.workosUserId })
+    .from(accounts)
+    .where(eq(accounts.id, accountId))
+    .limit(1)
+    .get();
   if (!account) return null;
   const email = normalizeEmail(account.email);
   const externalId = `turbostart:${stage}:account:${accountId}`;
@@ -52,11 +56,17 @@ export async function linkAccount(ctx: SyncContext, accountId: string, verified?
   if (!user.externalId) await users.updateUser({ userId: user.id, externalId });
   if (!account.workos_user_id) {
     const pin = await db
-      .prepare(
-        "UPDATE accounts SET workos_user_id=? WHERE id=? AND lower(email)=? AND (workos_user_id IS NULL OR workos_user_id=?) RETURNING id",
+      .update(accounts)
+      .set({ workosUserId: user.id })
+      .where(
+        and(
+          eq(accounts.id, accountId),
+          eq(sql<string>`LOWER(${accounts.email})`, email),
+          or(isNull(accounts.workosUserId), eq(accounts.workosUserId, user.id)),
+        ),
       )
-      .bind(user.id, accountId, email, user.id)
-      .first();
+      .returning({ id: accounts.id })
+      .get();
     if (!pin) throw new Error("Account changed during sync");
   }
   return user.id;
@@ -65,9 +75,15 @@ export async function linkAccount(ctx: SyncContext, accountId: string, verified?
 async function linkOrganization(ctx: SyncContext, id: string) {
   const { db, client, stage } = ctx;
   const org = await db
-    .prepare("SELECT name,owner_email,workos_org_id FROM organizations WHERE id=?")
-    .bind(id)
-    .first<{ name: string; owner_email: string; workos_org_id: string | null }>();
+    .select({
+      name: organizations.name,
+      owner_email: organizations.ownerEmail,
+      workos_org_id: organizations.workosOrgId,
+    })
+    .from(organizations)
+    .where(eq(organizations.id, id))
+    .limit(1)
+    .get();
   if (!org) return;
   const externalId = `turbostart:${stage}:${id}`;
   const api = client.organizations;
@@ -100,36 +116,74 @@ async function linkOrganization(ctx: SyncContext, id: string) {
 
   // Keep the owner's workspace available until WorkOS can authorize them.
   await db
-    .prepare(`INSERT OR IGNORE INTO members (id,org_id,email,role,created_at)
-    SELECT ?,id,lower(owner_email),'owner',? FROM organizations WHERE id=?
-    AND NOT EXISTS(SELECT 1 FROM members WHERE org_id=? AND lower(email)=lower(?))`)
-    .bind(crypto.randomUUID(), new Date().toISOString(), id, id, org.owner_email)
+    .insert(members)
+    .select(
+      db
+        .select({
+          id: sql`${crypto.randomUUID()}`.as("id"),
+          orgId: organizations.id,
+          email: sql`lower(${organizations.ownerEmail})`.as("email"),
+          provisionOverride: sql`null`.as("provision_override"),
+          workosUserId: sql`null`.as("workos_user_id"),
+          role: sql`'owner'`.as("role"),
+          createdAt: sql`${new Date().toISOString()}`.as("created_at"),
+        })
+        .from(organizations)
+        .where(
+          and(
+            eq(organizations.id, id),
+            notExists(
+              db
+                .select({ id: members.id })
+                .from(members)
+                .where(
+                  and(
+                    eq(members.orgId, id),
+                    eq(sql`lower(${members.email})`, sql`lower(${org.owner_email})`),
+                  ),
+                ),
+            ),
+          ),
+        ),
+    )
+    .onConflictDoNothing()
     .run();
   const owner = await db
-    .prepare("SELECT id FROM members WHERE org_id=? AND lower(email)=lower(?)")
-    .bind(id, org.owner_email)
-    .first<{ id: string }>();
+    .select({ id: members.id })
+    .from(members)
+    .where(
+      and(
+        eq(members.orgId, id),
+        eq(sql<string>`LOWER(${members.email})`, sql<string>`LOWER(${org.owner_email})`),
+      ),
+    )
+    .limit(1)
+    .get();
   if (!owner) throw new Error("Workspace owner missing");
   await linkMember(ctx, owner.id, remote.id);
   await db
-    .prepare("UPDATE organizations SET workos_org_id=? WHERE id=? AND workos_org_id IS NULL")
-    .bind(remote.id, id)
+    .update(organizations)
+    .set({ workosOrgId: remote.id })
+    .where(and(eq(organizations.id, id), isNull(organizations.workosOrgId)))
     .run();
 }
 
 async function linkMember(ctx: SyncContext, id: string, pendingOrgId?: string) {
   const { db, client } = ctx;
   const member = await db
-    .prepare(`SELECT m.email,m.workos_user_id,o.workos_org_id,a.id AS account_id,a.workos_user_id AS account_user_id
-    FROM members m JOIN organizations o ON m.org_id=o.id LEFT JOIN accounts a ON a.email=lower(m.email) WHERE m.id=?`)
-    .bind(id)
-    .first<{
-      email: string;
-      workos_user_id: string | null;
-      workos_org_id: string | null;
-      account_id: string | null;
-      account_user_id: string | null;
-    }>();
+    .select({
+      email: members.email,
+      workos_user_id: members.workosUserId,
+      workos_org_id: organizations.workosOrgId,
+      account_id: accounts.id,
+      account_user_id: accounts.workosUserId,
+    })
+    .from(members)
+    .innerJoin(organizations, eq(members.orgId, organizations.id))
+    .leftJoin(accounts, eq(accounts.email, sql<string>`LOWER(${members.email})`))
+    .where(eq(members.id, id))
+    .limit(1)
+    .get();
   if (!member) return;
   const organizationId = member.workos_org_id ?? pendingOrgId;
   if (!organizationId) throw new Error("Workspace not linked yet");
@@ -152,10 +206,17 @@ async function linkMember(ctx: SyncContext, id: string, pendingOrgId?: string) {
   if (membership.userId !== userId || membership.organizationId !== organizationId)
     throw new Error("Unexpected membership");
   const found = await db
-    .prepare(`UPDATE members SET workos_user_id=? WHERE id=? AND email=?
-    AND (workos_user_id IS NULL OR workos_user_id=?) RETURNING id`)
-    .bind(userId, id, member.email, userId)
-    .first();
+    .update(members)
+    .set({ workosUserId: userId })
+    .where(
+      and(
+        eq(members.id, id),
+        eq(members.email, member.email),
+        or(isNull(members.workosUserId), eq(members.workosUserId, userId)),
+      ),
+    )
+    .returning({ id: members.id })
+    .get();
   if (!found) await removeMembership(ctx, organizationId, userId);
 }
 
@@ -165,10 +226,13 @@ async function removeMembership(
   userId: string,
 ) {
   const present = await db
-    .prepare(`SELECT 1 FROM members m JOIN organizations o ON o.id=m.org_id
-    JOIN accounts a ON a.email=lower(m.email) WHERE o.workos_org_id=? AND a.workos_user_id=?`)
-    .bind(organizationId, userId)
-    .first();
+    .select({ one: sql`1` })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.id, members.orgId))
+    .innerJoin(accounts, eq(accounts.email, sql<string>`LOWER(${members.email})`))
+    .where(and(eq(organizations.workosOrgId, organizationId), eq(accounts.workosUserId, userId)))
+    .limit(1)
+    .get();
   if (present) return;
   const api = client.userManagement;
   const { data } = await api.listOrganizationMemberships({
@@ -182,23 +246,35 @@ async function removeMembership(
   if (active) await api.deactivateOrganizationMembership(active.id);
 }
 
-interface Job {
-  id: number;
-  action: "org" | "user" | "member" | "remove";
-  record_id: string;
-  remote_org: string | null;
-}
-
 export async function syncWorkOS(ctx: SyncContext) {
   const { db } = ctx;
   // Lease a small batch. A terminated Worker leaves its jobs available for retry.
   const batch = await db
-    .prepare(`UPDATE workos_sync SET next_attempt=unixepoch()+180, attempts=attempts+1
-    WHERE id IN (SELECT id FROM workos_sync WHERE next_attempt<=unixepoch() ORDER BY id LIMIT 10)
-    RETURNING id,action,record_id,remote_org`)
-    .all<Job>();
+    .update(workosSync)
+    .set({
+      nextAttempt: sql<number>`UNIXEPOCH() + 180`,
+      attempts: sql<number>`${workosSync.attempts} + 1`,
+    })
+    .where(
+      inArray(
+        workosSync.id,
+        db
+          .select({ id: workosSync.id })
+          .from(workosSync)
+          .where(lte(workosSync.nextAttempt, sql`UNIXEPOCH()`))
+          .orderBy(asc(workosSync.id))
+          .limit(10),
+      ),
+    )
+    .returning({
+      id: workosSync.id,
+      action: workosSync.action,
+      record_id: workosSync.recordId,
+      remote_org: workosSync.remoteOrg,
+    })
+    .all();
   let failed = 0;
-  for (const job of batch.results.sort((a, b) => a.id - b.id)) {
+  for (const job of batch.sort((a, b) => a.id - b.id)) {
     try {
       switch (job.action) {
         case "user":
@@ -214,17 +290,18 @@ export async function syncWorkOS(ctx: SyncContext) {
           if (job.remote_org) await removeMembership(ctx, job.remote_org, job.record_id);
           break;
       }
-      await db.prepare("DELETE FROM workos_sync WHERE id=?").bind(job.id).run();
+      await db.delete(workosSync).where(eq(workosSync.id, job.id)).run();
     } catch (err) {
       failed++;
       console.warn("WorkOS sync deferred", job.action, err instanceof Error ? err.name : "unknown");
       await db
-        .prepare(
-          "UPDATE workos_sync SET next_attempt=unixepoch()+min(3600,30*(1 << min(attempts,7))) WHERE id=?",
-        )
-        .bind(job.id)
+        .update(workosSync)
+        .set({
+          nextAttempt: sql<number>`UNIXEPOCH() + MIN(3600, 30 * (1 << MIN(${workosSync.attempts}, 7)))`,
+        })
+        .where(eq(workosSync.id, job.id))
         .run();
     }
   }
-  return { processed: batch.results.length, failed };
+  return { processed: batch.length, failed };
 }

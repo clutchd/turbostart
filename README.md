@@ -13,6 +13,12 @@ bun run dev
 
 Deploy through Alchemy (`bun run deploy -- --stage canary` or tag a verified canary commit `v*.*.*` for prod). CLI entrypoints: `bun run turbostart`, `bun run turboctl`, `bun run mcp`, `bun run fleet`.
 
+## Database changes
+
+Workers use Drizzle’s D1 driver. Provisioning and fleet commands use the same tables through Drizzle’s SQLite proxy and the D1 HTTP API.
+
+Keep the [control schema](packages/core/src/schema.ts) in sync with [its migrations](migrations). The assistant has a [separate schema](apps/router/src/assistant/schema.ts) and [migrations](apps/router/assistant-migrations). Alchemy applies the SQL migrations, including the WorkOS triggers. Run `bun run check` to compare both schemas with fresh databases built from those migrations.
+
 ## Scheduled sleep on Sprites 2
 
 T3 owns the schedule and runs each task. A local service checks for agent runs, workflows, pending pull request checks, scheduled work and sustained CPU activity. It renews a short Fly lease while work is active. Once the lease expires and the last connection closes, the idle timeout is 60 seconds. Direct WebSockets keep the machine awake. The dedicated Canary server can also keep a hidden client connected at Cloudflare during sleep.
