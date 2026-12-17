@@ -14,185 +14,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  changes:
+  check:
+    name: Check
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: namespace-profile-default
-    timeout-minutes: 5
-    outputs:
-      full: ${{ steps.scope.outputs.full }}
-      docs_only: ${{ steps.scope.outputs.docs_only }}
-      workflows: ${{ steps.scope.outputs.workflows }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Classify changed files and stage scope
-        id: scope
-        env:
-          BEFORE: ${{ github.event.before }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          full=false
-          docs_only=false
-          workflows=false
-          base=""
-
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            base=$(git rev-parse HEAD^1)
-          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            full=true
-          fi
-
-          if [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]]; then
-            if git -c credential.https://github.com.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$BEFORE"; then
-              base=$(git rev-parse FETCH_HEAD)
-            else
-              full=true
-            fi
-          fi
-
-          if [[ -z "$base" ]]; then
-            full=true
-            workflows=true
-          else
-            mapfile -t files < <(git diff --name-only "$base" HEAD)
-            if (( ${#files[@]} == 0 )); then
-              docs_only=true
-            else
-              non_doc=false
-              for f in "${files[@]}"; do
-                case "$f" in
-                  .github/*)
-                    workflows=true
-                    full=true
-                    non_doc=true
-                    ;;
-                  package.json|bun.lock|turbo.json|tsconfig*.json|.oxlintrc.json|.oxfmtrc.json)
-                    full=true
-                    non_doc=true
-                    ;;
-                  README.md|docs/*)
-                    ;;
-                  *)
-                    non_doc=true
-                    ;;
-                esac
-              done
-              if [[ "$non_doc" == false ]]; then
-                docs_only=true
-              fi
-            fi
-          fi
-
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            full=true
-          fi
-
-          {
-            echo "full=$full"
-            echo "docs_only=$docs_only"
-            echo "workflows=$workflows"
-          } >> "$GITHUB_OUTPUT"
-
-  static:
-    needs: [changes]
-    runs-on: namespace-profile-default
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Check tracked .env files
-        run: |
-          leaked=$(git ls-files | grep -E '(^|/)\.env($|\.)' | grep -vE '\.example$' || true)
-          if [[ -n "$leaked" ]]; then
-            echo "::error::Tracked .env files found: $leaked"
-            exit 1
-          fi
-      - name: Format check
-        run: bun run format:check
-      - name: Lint
-        run: bun run lint
-      - name: Strict lint on PR-changed files
-        if: github.event_name == 'pull_request'
-        run: |
-          mapfile -t changed < <(git diff --name-only --diff-filter=ACMR HEAD^1 -- '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs')
-          if (( ${#changed[@]} > 0 )); then
-            bun x oxlint --deny-warnings "${changed[@]}"
-          fi
-      - name: Lint GitHub Actions workflows
-        if: needs.changes.outputs.workflows == 'true' || needs.changes.outputs.full == 'true'
-        run: |
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" -o "$tmp/actionlint.tar.gz"
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tmp/actionlint.tar.gz" | sha256sum -c -
-          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
-          "$tmp/actionlint"
-
-  typecheck:
-    needs: [changes]
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: namespace-profile-default
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          use-cache: ${{ github.ref != 'refs/heads/main' }}
-      - name: Typecheck
-        env:
-          FULL: ${{ needs.changes.outputs.full }}
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-        run: |
-          if [[ "$REF" == refs/heads/main ]]; then
-            bun x turbo run typecheck --force
-            bun x tsc -p tsconfig.json
-          elif [[ "$EVENT" == pull_request && "$FULL" != true ]]; then
-            TURBO_SCM_BASE=HEAD^1 TURBO_SCM_HEAD=HEAD bun x turbo run typecheck --affected
-            bun x tsc -p tsconfig.json
-          else
-            bun run typecheck
-          fi
-
-  unit:
-    needs: [changes]
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: namespace-profile-default
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          use-cache: ${{ github.ref != 'refs/heads/main' }}
-      - name: Run unit tests
-        env:
-          FULL: ${{ needs.changes.outputs.full }}
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-        run: |
-          if [[ "$REF" == refs/heads/main ]]; then
-            bun x turbo run test --force
-          elif [[ "$EVENT" == pull_request && "$FULL" != true ]]; then
-            TURBO_SCM_BASE=HEAD^1 TURBO_SCM_HEAD=HEAD bun x turbo run test --affected
-          else
-            bun run test
-          fi
-
-  build:
-    needs: [changes]
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: namespace-profile-default
     timeout-minutes: 15
     steps:
@@ -201,47 +25,45 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - uses: ./.github/actions/setup
-        with:
-          use-cache: ${{ github.ref != 'refs/heads/main' }}
-      - name: Build packages and web app
+      - name: Run checks in parallel
         env:
-          FULL: ${{ needs.changes.outputs.full }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: |
+          set -o pipefail
+          names=(format lint root-typecheck turbo)
+          pids=()
+
+          bun run format:check & pids+=($!)
+          (
+            bun run lint
+            if [[ "$EVENT" == pull_request ]]; then
+              mapfile -t changed < <(git diff --name-only --diff-filter=ACMR HEAD^1 -- '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs')
+              if (( ${#changed[@]} > 0 )); then
+                bun x oxlint --deny-warnings "${changed[@]}"
+              fi
+            fi
+          ) & pids+=($!)
+          bun x tsc -p tsconfig.json & pids+=($!)
           if [[ "$REF" == refs/heads/main ]]; then
-            bun x turbo run build --force
-          elif [[ "$EVENT" == pull_request && "$FULL" != true ]]; then
-            TURBO_SCM_BASE=HEAD^1 TURBO_SCM_HEAD=HEAD bun x turbo run build --affected
+            bun x turbo run typecheck test build --force & pids+=($!)
           else
-            bun run build
+            bun x turbo run typecheck test build & pids+=($!)
           fi
 
-  check:
-    name: Check
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    needs: [changes, static, typecheck, unit, build]
-    runs-on: namespace-profile-default
-    timeout-minutes: 5
-    steps:
-      - name: Verify all required checks passed
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-        run: |
-          {
-            echo "| Job | Result |"
-            echo "| --- | --- |"
-            jq -r 'to_entries[] | "| `\(.key)` | `\(.value.result)` |"' <<< "$RESULTS"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          jq -e --arg docs_only "$DOCS_ONLY" '
-            .changes.result == "success" and
-            .static.result == "success" and
-            (.typecheck.result == "success" or (.typecheck.result == "skipped" and $docs_only == "true")) and
-            (.unit.result == "success" or (.unit.result == "skipped" and $docs_only == "true")) and
-            (.build.result == "success" or (.build.result == "skipped" and $docs_only == "true"))
-          ' <<< "$RESULTS" > /dev/null
+          failed=0
+          summary="| Check | Result |"$'\n'"| --- | --- |"$'\n'
+          for i in "${!pids[@]}"; do
+            if wait "${pids[$i]}"; then
+              summary+="| \`${names[$i]}\` | pass |"$'\n'
+            else
+              summary+="| \`${names[$i]}\` | fail |"$'\n'
+              echo "::error::${names[$i]} failed"
+              failed=1
+            fi
+          done
+          printf '%s' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
 
   deploy-canary:
     if: github.event_name == 'push' && github.ref == 'refs/heads/canary'

@@ -38,8 +38,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-        with:
-          use-cache: ${{ inputs.stage != 'prod' }}
       - name: Run format, lint, typecheck, and tests in parallel
         run: |
           set -o pipefail
@@ -94,8 +92,6 @@ jobs:
           fi
       - if: steps.revision.outputs.skip != 'true'
         uses: ./.github/actions/setup
-        with:
-          use-cache: ${{ inputs.stage != 'prod' }}
       - name: Deploy with Alchemy
         if: steps.revision.outputs.skip != 'true'
         env:
