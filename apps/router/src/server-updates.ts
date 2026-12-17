@@ -1,9 +1,15 @@
 import type { D1Database } from "@cloudflare/workers-types";
-import { compareServerVersion, T3_RELEASE, type TenantRouteRecord } from "@turbostart/core";
+import {
+  DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+  compareServerVersion,
+  T3_RELEASE,
+  type TenantRouteRecord,
+} from "@turbostart/core";
 import * as Schema from "effect/Schema";
 import { sha256Hex } from "./auth.ts";
 import {
   PINNED_PROVIDERS,
+  TURBOSTART_KEEPALIVE_SCRIPT,
   T3_HEALTH_PATH,
   T3_SERVICE_NAME,
   T3_SERVICE_PORT,
@@ -13,6 +19,7 @@ import {
 import type { ActiveSpritesClient } from "./onboarding.ts";
 import { readSmallResponse } from "./response-text.ts";
 import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
+import { T3_BUSY_SQL } from "./work-status.ts";
 
 const environment = `set -euo pipefail
 export HOME=/home/sprite
@@ -96,7 +103,13 @@ GOCACHE="$PWD/$tmp/cache" go build -ldflags="-s -w" -o "$tmp/host-proxy" "$tmp/h
 mv -fT "$tmp/host-proxy.go" host-proxy.go
 mv -fT "$tmp/host-proxy" host-proxy`,
 } as const;
-export const releases = [serverUpdate, providerUpdate, nativeUpdates];
+export const sleepPolicy = {
+  id: "scheduled-sleep-v1",
+  kind: "sleep",
+  script: TURBOSTART_KEEPALIVE_SCRIPT,
+  idleTimeout: DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+} as const;
+export const releases = [serverUpdate, providerUpdate, nativeUpdates, sleepPolicy];
 export type Release = (typeof releases)[number];
 
 const inspect = `import json, os, shutil, sqlite3, subprocess, sys, time, urllib.request
@@ -108,10 +121,7 @@ kind=sys.argv[1]
 expected=sys.argv[2] if len(sys.argv)>2 else None
 def busy():
     db=sqlite3.connect("file:/home/sprite/.t3/userdata/statev2.sqlite?mode=ro",uri=True,timeout=1)
-    return any(db.execute(query).fetchone() is not None for query in [
-        "SELECT 1 FROM projection_thread_sessions WHERE active_turn_id IS NOT NULL OR status IN ('running','starting','busy') LIMIT 1",
-        "SELECT 1 FROM projection_thread_messages WHERE is_streaming=1 LIMIT 1",
-        "SELECT 1 FROM workflow_runs WHERE ended_at IS NULL AND status IN ('running','starting','queued') LIMIT 1"])
+    return db.execute("""${T3_BUSY_SQL}""").fetchone() is not None
 def provider(cli,name):
     path=home/".local/bin"/cli
     if path.is_symlink() and not path.exists(): return "custom"
@@ -193,7 +203,8 @@ export function releaseDigest(release: Release) {
   return sha256Hex(JSON.stringify([release, inspect, launch, waitForExit]));
 }
 
-type Host = Pick<ActiveSpritesClient, "exec" | "restartService" | "createCheckpoint">;
+type Host = Pick<ActiveSpritesClient, "exec" | "restartService" | "createCheckpoint"> &
+  Partial<Pick<import("./sprites2-worker.ts").Sprites2Client, "configureSleep">>;
 export type UpdateResult =
   | { status: "verified"; version: string }
   | { status: "busy" | "failed"; reason: string };
@@ -250,6 +261,7 @@ export async function applyUpdate(
   name: string,
   release: Release,
   recordCheckpoint: (id: string) => Promise<void>,
+  wakeTarget?: { handle: string; domain: string },
 ): Promise<UpdateResult> {
   const probe = async (expected = "") => {
     const result = await sprites.exec({
@@ -280,6 +292,9 @@ export async function applyUpdate(
       if (!before.providers.includes("bundled")) return { status: "verified", version };
     } else if (release.kind === "launcher") {
       if (before.managed) return { status: "verified", version };
+    } else if (release.kind === "sleep") {
+      if (!wakeTarget || !sprites.configureSleep)
+        return { status: "failed", reason: "Missing sleep policy target." };
     } else if (relative >= 0) return { status: "verified", version };
     if (before.busy) return { status: "busy", reason: "An agent is working." };
     step = "checkpoint";
@@ -293,6 +308,11 @@ export async function applyUpdate(
     const fresh = await probe();
     if (fresh.busy) return { status: "busy", reason: "An agent started working." };
     if (JSON.stringify(fresh) !== JSON.stringify(before)) throw new Error(step);
+    if (release.kind === "sleep" && wakeTarget && sprites.configureSleep) {
+      step = "schedule registration";
+      await sprites.configureSleep(name, wakeTarget.handle, wakeTarget.domain, true);
+      return { status: "verified", version };
+    }
     step = "installation";
     if (!staged && !(await install(sprites, name, native?.prepare ?? release.script)))
       throw new Error(step);
@@ -336,6 +356,7 @@ export async function updateInstance(
   instance: { id: string; org_id: string; sprite_name: string },
   release: Release,
   rollout?: string,
+  wakeTarget?: { handle: string; domain: string },
 ): Promise<UpdateResult> {
   const name = instance.sprite_name;
   const token = crypto.randomUUID();
@@ -354,27 +375,33 @@ export async function updateInstance(
       .bind(instance.id, instance.org_id, name, name)
       .first();
     if (!eligible) return { status: "failed", reason: "Server assignment changed." };
-    const result = await applyUpdate(sprites, name, release, async (checkpoint) => {
-      if (rollout) {
-        const saved = await db
-          .prepare(`UPDATE fleet_targets SET checkpoint=coalesce(checkpoint,?) WHERE rollout=? AND instance=? AND state='working'
+    const result = await applyUpdate(
+      sprites,
+      name,
+      release,
+      async (checkpoint) => {
+        if (rollout) {
+          const saved = await db
+            .prepare(`UPDATE fleet_targets SET checkpoint=coalesce(checkpoint,?) WHERE rollout=? AND instance=? AND state='working'
           AND EXISTS (SELECT 1 FROM fleet_rollouts WHERE id=? AND state='running')`)
-          .bind(checkpoint, rollout, instance.id, rollout)
-          .run();
-        if (!saved.meta.changes) throw new Error("Rollout stopped");
-      }
-      await db
-        .prepare(`INSERT INTO health_events(id,instance_handle,event_type,detail,created_at)
+            .bind(checkpoint, rollout, instance.id, rollout)
+            .run();
+          if (!saved.meta.changes) throw new Error("Rollout stopped");
+        }
+        await db
+          .prepare(`INSERT INTO health_events(id,instance_handle,event_type,detail,created_at)
         SELECT ?,handle,'checkpoint',?,? FROM instances WHERE id=? AND sprite_name=?`)
-        .bind(
-          crypto.randomUUID(),
-          release.id + " " + checkpoint,
-          new Date().toISOString(),
-          instance.id,
-          name,
-        )
-        .run();
-    });
+          .bind(
+            crypto.randomUUID(),
+            release.id + " " + checkpoint,
+            new Date().toISOString(),
+            instance.id,
+            name,
+          )
+          .run();
+      },
+      wakeTarget,
+    );
     if (result.status === "verified") {
       const now = new Date().toISOString();
       const [updated] = await db.batch([

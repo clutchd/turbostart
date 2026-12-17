@@ -9,6 +9,7 @@ import {
   providerUpdate,
   releaseDigest,
   serverUpdate,
+  sleepPolicy,
   type Release,
 } from "./server-updates.ts";
 import { testDatabase } from "./test-database.ts";
@@ -47,7 +48,12 @@ async function fixture(count = 3, release: Release = serverUpdate) {
       return { handle, orgSlug: "team", spriteName: "ts-" + handle, status: "active" };
     },
   } as unknown as KVNamespace;
+  const sleepInstalls: string[][] = [];
   const sprites = {
+    configureSleep: async (name: string, handle: string, domain: string, verify: boolean) => {
+      if (!verify || offline.has(name)) throw Error("Registration failed");
+      sleepInstalls.push([name, handle, domain]);
+    },
     listSprites: async () =>
       machines.map((handle) => ({
         name: "ts-" + handle,
@@ -86,7 +92,7 @@ async function fixture(count = 3, release: Release = serverUpdate) {
     },
   };
   const tick = async () => {
-    await runFleetBatch({ db, kv, production: true, sprites });
+    await runFleetBatch({ db, kv, production: true, tenantDomain: "example.test", sprites });
     sqlite.exec("UPDATE fleet_rollouts SET next_batch_at=0");
   };
   const state = () => sqlite.query("SELECT state FROM fleet_rollouts").get();
@@ -95,6 +101,7 @@ async function fixture(count = 3, release: Release = serverUpdate) {
     db,
     managed,
     versions,
+    sleepInstalls,
     installs,
     busy,
     sleeping,
@@ -322,6 +329,26 @@ test("a reconnect updates only the matching server and ready session from the pu
         f.sqlite.query("SELECT t3_version FROM " + table + " WHERE t3_version IS NOT NULL").all(),
       ).toEqual([{ t3_version: "t3 v" + T3_RELEASE }]);
     }
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("the sleep patch waits for work, verifies the target, and never restarts T3", async () => {
+  const f = await fixture(2, sleepPolicy);
+  try {
+    f.busy.add("ts-host100");
+    await f.tick();
+    expect(f.sleepInstalls).toEqual([]);
+    f.busy.clear();
+    f.sqlite.exec("UPDATE fleet_targets SET updated_at=0");
+    await f.tick();
+    expect(f.sleepInstalls).toEqual([["ts-host100", "host100", "example.test"]]);
+    f.offline.add("ts-host101");
+    await f.tick();
+    expect(f.state()).toEqual({ state: "paused" });
+    expect(f.versions.size).toBe(0);
+    expect(f.installs).toEqual([]);
   } finally {
     f.sqlite.close();
   }

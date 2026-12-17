@@ -56,7 +56,7 @@ export const classifyHost = (rawHost: string, baseDomain: string): HostClassific
   return { kind: "tenant", handle: label };
 };
 
-const SESSION_COOKIE_PATTERN = /(?:^|;\s*)t3_session(?:_[a-zA-Z0-9_-]+)?=[^\s;]{16,}/;
+export const SESSION_COOKIE_PATTERN = /(?:^|;\s*)t3_session(?:_[a-zA-Z0-9_-]+)?=[^\s;]{16,}/;
 const AUTH_HEADER_PATTERN = /^(?:Bearer|DPoP)\s+\S{16,}$/i;
 const DPOP_JWT_PATTERN = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
 export const T3_UPLOAD_PATH = /^\/api\/attachments\/upload\/eyJ[\w-]{32,}\.[\w-]{43}$/;

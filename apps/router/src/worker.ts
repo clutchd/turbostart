@@ -34,8 +34,10 @@ import {
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
+import { WAKE_PATH, registerWake, wakeScheduledServers } from "./scheduled-wakes.ts";
 import { managedServerVersion, observeServerVersion } from "./server-updates.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
+import { standbyEligible, isT3Socket, notifyStandby, type StandbyService } from "./standby.ts";
 import { identityClient, syncWorkOS } from "./workos-sync.ts";
 
 const workosConfig = Effect.gen(function* () {
@@ -105,8 +107,16 @@ export const layer = Router.make(
     ),
   ),
   Effect.gen(function* () {
-    const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain, hostedWeb } =
-      yield* StageSettings;
+    const {
+      stage,
+      baseDomain,
+      production,
+      canary,
+      apiDomain,
+      legacyApiDomain,
+      webDomain,
+      hostedWeb,
+    } = yield* StageSettings;
     const tenantDomain = webDomain ?? baseDomain;
     const testEmails = production
       ? undefined
@@ -139,6 +149,29 @@ export const layer = Router.make(
     );
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
 
+    yield* Cloudflare.Workers.cron("* * * * *", () =>
+      Effect.gen(function* () {
+        if (Option.isNone(sprites2ApiTokenConfig)) return;
+        const db = yield* controlDb.raw;
+        const kv = yield* routesKv.raw;
+        const sprites = new Sprites2Client(Redacted.value(sprites2ApiTokenConfig.value));
+        const runtime = yield* RuntimeContext;
+        const standby = canary ? yield* runtime.get<StandbyService>("STANDBY") : undefined;
+        yield* Effect.promise(() =>
+          wakeScheduledServers({
+            db,
+            kv,
+            sprites,
+            production,
+            onWake: async (route) => {
+              if (standby && standbyEligible(route, canary))
+                await notifyStandby(standby, route.handle + "." + tenantDomain);
+            },
+          }),
+        );
+      }),
+    );
+
     yield* Cloudflare.Workers.cron("*/2 * * * *", () =>
       Effect.gen(function* () {
         const db = yield* controlDb.raw;
@@ -151,7 +184,14 @@ export const layer = Router.make(
           Promise.allSettled([
             pruneOperatorActivity(db),
             config && syncWorkOS({ db, stage, client: identityClient(config) }),
-            token && runFleetBatch({ db, kv, production, sprites: new Sprites2Client(token) }),
+            token &&
+              runFleetBatch({
+                db,
+                kv,
+                production,
+                tenantDomain,
+                sprites: new Sprites2Client(token),
+              }),
           ]).then((results) => {
             if (results.some((result) => result.status === "rejected"))
               throw new Error("Scheduled sync or fleet check failed.");
@@ -200,6 +240,21 @@ export const layer = Router.make(
         const target = classifyHost(incomingUrl.host, tenantDomain);
 
         if (target.kind === "control") {
+          if (
+            incomingUrl.pathname === WAKE_PATH &&
+            incomingUrl.hostname === apiDomain &&
+            sprites2ApiToken
+          ) {
+            const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+            const limit = yield* tenantAuthLimiter
+              .limit({ key: "schedule:" + ip })
+              .pipe(Effect.catch(() => Effect.succeed({ success: true })));
+            if (!limit.success) return toEffectResponse(new Response(null, { status: 429 }));
+            const response = yield* Effect.promise(() =>
+              registerWake(request, { db, kv, production }),
+            );
+            return toEffectResponse(response);
+          }
           const runtime = yield* RuntimeContext;
           const workos = yield* workosConfig;
           const stripeKey = readSecret(
@@ -378,8 +433,18 @@ export const layer = Router.make(
               )
             : buildUpstreamRequest(request, route.spriteUrl, upstreamOptions);
 
+        const standby = standbyEligible(route, canary)
+          ? yield* runtime.get<StandbyService>("STANDBY")
+          : undefined;
         const upstreamResponse = yield* Effect.tryPromise({
-          try: () => fetch(upstreamRequest),
+          try: async () => {
+            if (standby && isT3Socket(request)) {
+              const relay = await standby.fetch(upstreamRequest).catch(() => undefined);
+              // Fallback is restricted to the WebSocket handshake. Never retry an RPC.
+              if (relay?.status === 101) return relay;
+            }
+            return fetch(upstreamRequest);
+          },
           catch: (cause) => cause,
         }).pipe(
           Effect.catch((cause) => {
@@ -433,6 +498,14 @@ export const layer = Router.make(
           );
         }
 
+        if (
+          standby &&
+          upstreamResponse.ok &&
+          incomingUrl.pathname.startsWith("/api/") &&
+          incomingUrl.pathname !== T3_HEALTH_PATH
+        ) {
+          execCtx.raw.waitUntil(notifyStandby(standby, incomingUrl.host));
+        }
         observe(proxyFailed ? "proxy" : "upstream", upstreamResponse.status);
         const edgeEvent = classifyEdgeConnectionEvent(
           incomingUrl.pathname,

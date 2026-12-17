@@ -10,6 +10,8 @@ export interface OperatorInstanceView {
   readonly provider: string;
   readonly status: string;
   readonly liveSpriteStatus: string | null;
+  readonly idleSeconds: number | null;
+  readonly scheduledWake: { readonly reportedAt: number; readonly dueAt: number | null } | null;
   readonly t3Version: string | null;
   readonly machineTier: MachineTier;
   readonly baselineCheckpointId: string | null;

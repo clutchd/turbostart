@@ -941,6 +941,8 @@ describe("control API auth & routes", () => {
     const forks: string[] = [];
     const sprite = (name: string) => ({ id: name, name, url: `https://${name}.sprites.app` });
     let configurations = 0;
+    const sleepServices: unknown[] = [];
+    const sleepPolicies: unknown[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       const name = url.pathname.split("/").at(-1)!;
@@ -950,8 +952,17 @@ describe("control API auth & routes", () => {
         forks.push(new_sprite_name);
         return Response.json({ sprite: sprite(new_sprite_name) });
       }
-      if (init?.method === "PUT" && !url.pathname.endsWith("/fs/write") && ++configurations === 1)
-        return new Response(null, { status: 503 });
+      if (init?.method === "PUT" && !url.pathname.endsWith("/fs/write")) {
+        const body: unknown = JSON.parse(String(init.body));
+        if (name === "turbostart-keepalive") sleepServices.push(body);
+        else if (typeof body === "object" && body && "labels" in body) {
+          if (++configurations === 1) return new Response(null, { status: 503 });
+        } else sleepPolicies.push(body);
+      }
+      if (name === "turbostart-keepalive" && init?.method !== "PUT")
+        return Response.json({
+          data: { ...(sleepServices.at(-1) as object), runtime: { running: true, ready: true } },
+        });
       if (name === "exec")
         return Response.json({
           type: "exec",
@@ -968,7 +979,10 @@ describe("control API auth & routes", () => {
       }
       if (!init?.method || init.method === "GET") {
         return forks.includes(name)
-          ? Response.json(sprite(name))
+          ? Response.json({
+              ...sprite(name),
+              config: { auto_idle: "suspend", idle_timeout_ms: 60_000 },
+            })
           : new Response(null, { status: 404 });
       }
       return Response.json({});
@@ -990,6 +1004,23 @@ describe("control API auth & routes", () => {
       expect((await retry(ownerCookie)).status).toBe(409);
       expect(forks).toHaveLength(1);
       expect(configurations).toBe(2);
+      expect(sleepServices).toMatchObject([
+        {
+          process: {
+            argv: [
+              "python3",
+              "-I",
+              "-B",
+              "/home/sprite/.turbostart/scheduled-sleep.py",
+              "devbox",
+              "turbostart.dev",
+            ],
+          },
+        },
+      ]);
+      expect(sleepPolicies).toEqual([
+        { config: { auto_idle: "suspend", idle_timeout_ms: 60_000 } },
+      ]);
       expect(
         sqlite.query("SELECT last_checkpoint_id FROM instances WHERE handle = 'devbox'").get(),
       ).toEqual({
@@ -1000,6 +1031,8 @@ describe("control API auth & routes", () => {
 
       sqlite.exec("UPDATE organizations SET subscription_status = 'canceled'");
       expect((await runFullProvisioning("gift", deps)).status).toBe("ready");
+      expect(sleepServices).toHaveLength(2);
+      expect(sleepPolicies).toHaveLength(2);
       expect(sqlite.query("SELECT subscription_status FROM organizations").get()).toEqual({
         subscription_status: "canceled",
       });

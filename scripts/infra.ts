@@ -1,3 +1,4 @@
+import { SPRITES2_BETA_HEADER } from "@turbostart/core";
 import { spawn } from "bun";
 
 // Preserve the existing state key and stage lock. Router changes require an explicit opt-in.
@@ -18,12 +19,48 @@ if (stage === "canary" || stage === "staging") {
   if (router !== -1 || process.env.WITH_ROUTER === "true") {
     process.env.WITH_ROUTER = "true";
     args.push("--include", "Router");
+    const host = process.env.CANARY_STANDBY_HOST;
+    if (host) {
+      const machine = host.match(
+        /^idle--(ts-canary-clutchd-[a-z0-9]+)--default--[a-z0-9-]+\.sprites\.app$/,
+      )?.[1];
+      const key = process.env.SPRITES2_API_TOKEN;
+      if (!machine || !key)
+        throw Error(
+          "Standby needs the private Canary idle service hostname and Sprites credentials.",
+        );
+      // The relay never receives an organization-wide Fly credential.
+      const response = await fetch("https://api.sprites.dev/v1/tokens/attenuate", {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + key,
+          "Sprites-Api-Beta": SPRITES2_BETA_HEADER,
+        },
+        body: JSON.stringify({ sprites: { [machine]: ["proxy"] }, services: { idle: [3792] } }),
+      });
+      const result: unknown = response.ok ? await response.json() : null;
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !("token" in result) ||
+        typeof result.token !== "string" ||
+        !result.token ||
+        result.token === key
+      )
+        throw Error("Could not restrict the Canary relay credential.");
+      process.env.CANARY_STANDBY_TOKEN = result.token;
+      args.push("--include", "CanaryRelay");
+    }
     for (const handle of (process.env.CANARY_SERVER_HANDLES ?? "").split(",")) {
       if (handle.trim()) args.push("--include", "CanaryServerRoute-" + handle.trim());
     }
   }
 }
 const child = spawn(["alchemy", ...args], {
+  env: { ...process.env },
   stdin: "inherit",
   stdout: "inherit",
   stderr: "inherit",

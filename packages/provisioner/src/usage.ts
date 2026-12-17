@@ -66,12 +66,16 @@ export function auditUsage(
       if (kind === "untracked") flag("no registration in production or canary");
       if (kind === "unpaid" && running) flag("running without a subscription or billing exemption");
       if (kind === "failed" || kind === "deleting") flag("incomplete server cleanup");
-      if (
-        auto_idle !== "suspend" ||
-        !idle_timeout_ms ||
-        idle_timeout_ms > DEFAULT_SPRITE_IDLE_TIMEOUT_MS
-      ) {
-        flag("three-minute idle suspension is missing or misconfigured");
+      if (auto_idle !== "suspend" || !idle_timeout_ms) {
+        flag("idle suspension is disabled or missing");
+      } else if (idle_timeout_ms > DEFAULT_SPRITE_IDLE_TIMEOUT_MS) {
+        flag(
+          "idle suspension set to " +
+            idle_timeout_ms / 1000 +
+            "s, target " +
+            DEFAULT_SPRITE_IDLE_TIMEOUT_MS / 1000 +
+            "s",
+        );
       }
       if (hours >= (kind === "setup" || kind === "template" ? 0.5 : 6)) {
         flag("continuously running for " + hours.toFixed(1) + " hours");
