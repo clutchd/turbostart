@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import { MACHINE_TIER_SPECS, type MachineTier } from "./domain.ts";
 
 export const SPRITES2_BETA_HEADER = "2026-12-01";
-export const DEFAULT_SPRITE_IDLE_TIMEOUT_MS = 180_000;
+export const DEFAULT_SPRITE_IDLE_TIMEOUT_MS = 60_000;
 const GiB = 1024 ** 3;
 
 export function hostingBudget(tier: MachineTier) {
@@ -44,6 +44,7 @@ const usageReport = Schema.Struct({
       reserved_memory_byte_sec: Schema.Number,
       hot_storage_byte_sec: Schema.Number,
       storage_byte_sec: Schema.Number,
+      storage_write_requests: Schema.optional(Schema.Number),
     }),
   ),
 });
@@ -106,6 +107,7 @@ export async function readSpriteUsage(token: string, start: Date, end: Date) {
     totals.costUsd +=
       (bucket.cpu_time_sec / 3600) * 0.0385 +
       memory * 0.021875 +
+      ((bucket.storage_write_requests ?? 0) / 1000) * 0.005 +
       (bucket.hot_storage_byte_sec * 0.000683 + bucket.storage_byte_sec * 0.000027) / (GiB * 3600);
     byName.set(name, totals);
   }

@@ -1,0 +1,69 @@
+import { test, expect } from "bun:test";
+import { standbyEligible, backgroundReport, pendingRequest, rpc, isT3Socket } from "./standby.ts";
+
+test("standby requires the dedicated private Canary server and a T3 v2 handshake", () => {
+  const route = {
+    handle: "clutchd",
+    orgSlug: "test",
+    spriteName: "ts-canary-clutchd-123",
+    spriteUrl: "https://example.invalid",
+    originSecret: "test",
+    updatedAt: "",
+    status: "active" as const,
+  };
+  expect(standbyEligible(route, true)).toBe(true);
+  expect(standbyEligible(route, false)).toBe(false);
+  for (const patch of [
+    { publicDemo: true },
+    { status: "suspended" as const },
+    { spriteName: "ts-clutchd-123" },
+    { handle: "studio" },
+    { originSecret: "" },
+  ]) {
+    expect(standbyEligible({ ...route, ...patch }, true)).toBe(false);
+  }
+  const check = (path: string) =>
+    isT3Socket(
+      new Request("https://example.invalid" + path, { headers: { upgrade: "websocket" } }),
+    );
+  expect(check("/ws?orchestrationProtocol=2&wsTicket=test")).toBe(true);
+  expect(check("/ws?wsTicket=test")).toBe(false);
+  expect(check("/terminal?orchestrationProtocol=2&wsTicket=test")).toBe(false);
+  expect(check("/ws?orchestrationProtocol=2")).toBe(false);
+  const browser = (origin: string, cookie = "t3_session_abc=0123456789abcdef") =>
+    isT3Socket(
+      new Request("https://example.invalid/ws?orchestrationProtocol=2", {
+        headers: { upgrade: "websocket", origin, cookie },
+      }),
+    );
+  expect(browser("https://example.invalid")).toBe(true);
+  expect(browser("https://other.invalid")).toBe(false);
+  expect(browser("https://example.invalid", "CF_Authorization=0123456789abcdef")).toBe(false);
+});
+
+test("only explicit hidden activity reports can be renewed while the machine sleeps", () => {
+  const payload = {
+    visible: false,
+    focused: false,
+    recentlyInteracted: true,
+    clientId: "web",
+    appState: "background",
+  };
+  const input = { _tag: "Request", id: "3", tag: "server.reportClientActivity", payload };
+  expect(backgroundReport(rpc(JSON.stringify(input)))).toBe(true);
+  for (const patch of [
+    { focused: true },
+    { visible: true },
+    { visible: undefined },
+    { appState: "active" },
+    { clientId: "" },
+  ]) {
+    expect(backgroundReport({ ...input, payload: { ...payload, ...patch } })).toBe(false);
+  }
+  expect(backgroundReport(rpc("bad frame"))).toBe(false);
+  expect(backgroundReport(rpc(new ArrayBuffer(1)))).toBe(false);
+  expect(backgroundReport({ ...input, tag: "server.updateSettings" })).toBe(false);
+  expect(pendingRequest({ ...input, tag: "server.updateSettings" })).toBe(true);
+  expect(pendingRequest({ ...input, tag: "orchestration.subscribeShell" })).toBe(false);
+  expect(pendingRequest({ ...input, tag: "subscribeServerConfig" })).toBe(false);
+});

@@ -6,6 +6,11 @@ import {
   SPRITES2_BETA_HEADER,
 } from "@turbostart/core";
 import {
+  KEEPALIVE_SERVICE_NAME,
+  REMOTE_KEEPALIVE_PATH,
+  TURBOSTART_KEEPALIVE_SCRIPT,
+} from "./blueprint.ts";
+import {
   type WorkerCheckpoint,
   type WorkerExecResult,
   type WorkerSpriteInfo,
@@ -36,6 +41,7 @@ export interface Sprites2ListItem {
   readonly status: "running" | "suspended" | "cold";
   readonly maxCpus: number;
   readonly maxRamGb: number;
+  readonly idleSeconds?: number;
 }
 
 export interface SpriteLiveMetrics {
@@ -54,6 +60,7 @@ export interface SpriteLiveMetrics {
 }
 
 interface NdjsonEvent {
+  readonly status?: string;
   readonly type?: string;
   readonly error?: string;
   readonly message?: string;
@@ -183,6 +190,9 @@ export class Sprites2Client {
             : "cold",
       maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
       maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
+      ...(item.config.auto_idle === "suspend" && item.config.idle_timeout_ms
+        ? { idleSeconds: item.config.idle_timeout_ms / 1000 }
+        : {}),
     }));
   }
 
@@ -330,6 +340,81 @@ export class Sprites2Client {
     }
   }
 
+  async #sleepService(name: string) {
+    const response = await this.#request(
+      `/sprites/${encodeURIComponent(name)}/services/${KEEPALIVE_SERVICE_NAME}`,
+    );
+    if (!response.ok) throw Error("Could not inspect sleep service");
+    const { data } = (await response.json()) as {
+      data?: {
+        process?: { argv?: string[] };
+        runtime?: { running?: boolean; ready?: boolean; circuit_open?: boolean };
+      };
+    };
+    return data;
+  }
+
+  async configureSleep(name: string, handle: string, domain: string, verifyRegistration: boolean) {
+    if (!/^[a-z0-9-]+$/.test(handle) || !/^[a-z0-9.-]+$/.test(domain))
+      throw Error("Invalid wake registration");
+    const path = "/home/sprite/.turbostart/scheduled-sleep.py";
+    const args = ["-I", "-B", path, handle, domain];
+    const expected = JSON.stringify(["python3", ...args]);
+    if (verifyRegistration) {
+      const current = JSON.stringify((await this.#sleepService(name))?.process?.argv);
+      if (current !== JSON.stringify(["python3", REMOTE_KEEPALIVE_PATH]) && current !== expected)
+        throw Error("Check custom sleep service before updating");
+    }
+    await this.writeFile({ name, path, content: TURBOSTART_KEEPALIVE_SCRIPT, mode: "0644" });
+    const probe = await this.exec({
+      name,
+      cmd: [
+        "python3",
+        "-I",
+        "-B",
+        path,
+        verifyRegistration ? "--verify" : "--check",
+        handle,
+        domain,
+      ],
+    });
+    if (probe.exitCode !== 0) throw Error("Sleep policy check failed");
+    await this.putService({ name, serviceName: KEEPALIVE_SERVICE_NAME, cmd: "python3", args });
+    await this.restartService(name, KEEPALIVE_SERVICE_NAME);
+    for (let attempt = 0; ; attempt++) {
+      const service = await this.#sleepService(name);
+      const runtime = service?.runtime;
+      if (
+        JSON.stringify(service?.process?.argv) === expected &&
+        runtime?.running &&
+        runtime.ready &&
+        !runtime.circuit_open
+      )
+        break;
+      if (attempt >= 5 || runtime?.circuit_open) throw Error("Sleep service did not start");
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    const response = await this.#request(`/sprites/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        config: { auto_idle: "suspend", idle_timeout_ms: DEFAULT_SPRITE_IDLE_TIMEOUT_MS },
+      }),
+    });
+    if (!response.ok) throw Error("Could not apply idle policy");
+    await response.text();
+    const readback = await this.#request(`/sprites/${encodeURIComponent(name)}`);
+    if (!readback.ok) throw Error("Could not verify idle policy");
+    const { config: current } = (await readback.json()) as {
+      config?: { auto_idle?: string; idle_timeout_ms?: number };
+    };
+    if (
+      current?.auto_idle !== "suspend" ||
+      current.idle_timeout_ms !== DEFAULT_SPRITE_IDLE_TIMEOUT_MS
+    )
+      throw Error("Fly did not apply idle policy");
+  }
+
   async startSprite(name: string): Promise<void> {
     const res = await this.#request(`/sprites/${encodeURIComponent(name)}/start`, {
       method: "POST",
@@ -338,7 +423,14 @@ export class Sprites2Client {
       const text = await res.text().catch(() => "");
       throw new Error(`S2 startSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    await res.text().catch(() => undefined);
+    const events = parseNdjsonEvents(await res.text());
+    const last = events.at(-1);
+    if (
+      events.some((event) => event.type === "error" || event.error) ||
+      (last?.type !== "vm" && last?.type !== "sprite_resumed") ||
+      last.status !== "running"
+    )
+      throw Error("Fly did not confirm a running server");
   }
 
   async suspendSprite(name: string): Promise<void> {

@@ -13,6 +13,29 @@ bun run dev
 
 Deploy through Alchemy (`bun run deploy -- --stage canary` or tag a verified canary commit `v*.*.*` for prod). CLI entrypoints: `bun run turbostart`, `bun run turboctl`, `bun run mcp`, `bun run fleet`.
 
+## Scheduled sleep on Sprites 2
+
+T3 owns the schedule and runs each task. A local service checks for agent runs, workflows, pending pull request checks, scheduled work and sustained CPU activity. It renews a short Fly lease while work is active. Once the lease expires and the last connection closes, the idle timeout is 60 seconds. Direct WebSockets keep the machine awake. The dedicated Canary server can also keep a hidden client connected at Cloudflare during sleep.
+
+The guest signs changes to its next deadline with its own origin secret. The router stores the machine identity, report and due times, and a temporary claim in D1. Task prompts, commands and model credentials stay on the machine. Every minute the router checks for deadlines up to 90 seconds away, verifies the route and ownership, and asks Fly to start the server. A failed start retries for up to nine minutes after the deadline. If a pending deadline cannot be registered, the guest keeps the machine awake and retries. This favors scheduled work over savings during outages.
+
+### Rolling out the policy
+
+1. Apply the D1 migrations and deploy the router with its minute trigger before updating machines. Canary uses `bun run deploy -- --stage canary --with-router`. Machine POSTs to `https://api.canary.turbostart.dev/api/hosting/next-wake` must reach the signature verifier without an interactive redirect. Keep the rest of Canary behind Cloudflare Access. An unsigned POST should return 404.
+2. New private servers receive the policy at provisioning. For existing machines, run `bun run fleet plan --stage canary --release scheduled-sleep-v1 --pilot <handle>`. Review the targets and use `fleet start` with the same options and `--approve <plan hash>`. The rollout waits for sleeping machines unless you explicitly include `--wake` in both commands. Each update checks for work, takes a checkpoint and verifies the signed callback before changing the sleep service. It leaves T3 running.
+3. Inspect the idle timeout and scheduled work in **Dev Tools → Operations**. The last report time changes when the schedule changes or the service starts. **Audit events** records the outcome of the Fly wake request. Verify task execution separately in T3. A production rollout requires a completed Canary rollout with the same release digest and separate approval.
+
+### Canary client standby
+
+Only the private `clutchd` Canary server is eligible. The public demo and production always use the direct path. The router still checks the tenant and credentials. T3 authenticates its own tickets and same-origin browser sessions. No T3 modifications are required.
+
+Each client keeps a separate T3 socket on the machine. After every client reports a hidden, unfocused window for 15 seconds, the relay checks for unfinished requests and T3 work. It then releases the Fly connections. The 60-second Fly idle timer starts once all holds clear. Visible clients, clients without activity reports, direct connections, and active work can all keep the server running. Cloudflare answers heartbeats and redundant hidden activity reports. A foreground report or real request reconnects the sessions. T3 processes all commands. On a lost session, expired buffer, revocation or restart, the client reconnects normally. The relay never retries commands.
+
+1. Build the guest with `bun build apps/router/relay/guest.ts --target=bun --outfile=/tmp/idle-relay.js`. On the dedicated machine with the sleep policy installed, run it as the private Fly HTTP service `idle` on port 3792, using Bun with `HOME=/home/sprite`. Use the default T3 port 3773. Keep the existing `http` service and its origin protection. The guest checks the existing per-machine origin secret in addition to Fly authentication.
+2. Set `CANARY_STANDBY_HOST` to the private service hostname in the deploy environment. `bun run deploy -- --stage canary --with-router` derives a proxy credential restricted to this machine and binds the private relay. Omit the hostname on a router deployment to return new connections to the direct path. Drain existing connections before stopping the guest.
+3. Inspect **Dev Tools → Audit events**. A standby wake measures the time from the first request at the edge to its matching T3 reply. Heartbeat latency, overall client latency, and the time Fly spends resuming memory are separate measurements. A fully suspended server can take seconds to resume.
+4. Cloudflare Access can block the signed schedule callback on Canary. While the callback is unavailable, the keeper holds a machine with pending scheduled work awake. A successful standby test alone does not verify scheduled wake.
+
 ## License
 
 MIT. See [LICENSE](./LICENSE).

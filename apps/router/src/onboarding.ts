@@ -712,6 +712,9 @@ export async function runFullProvisioning(
         writeOriginSecretFile(sprites, forked.name, originSecret),
       ]);
 
+      // Published checkpoints may predate the current sleep policy.
+      await sprites.configureSleep(forked.name, initial.handle, tenantDomain, false);
+
       const readySession = await persistReadyInstance(deps, initial, {
         spriteName: forked.name,
         spriteUrl: forked.url,

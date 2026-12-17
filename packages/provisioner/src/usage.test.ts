@@ -11,7 +11,7 @@ const studio: InventorySprite = {
 const server: InventorySprite = {
   name: "ts-clutchd",
   status: "suspended",
-  config: { auto_idle: "suspend", idle_timeout_ms: 180000, max_cpus: 4, max_ram_gb: 4 },
+  config: { auto_idle: "suspend", idle_timeout_ms: 60_000, max_cpus: 4, max_ram_gb: 4 },
 };
 
 test("ignores the always-on demo, accounts for deleted VMs and flags runaway compute", () => {
@@ -60,6 +60,7 @@ test("uses organization GETs only, follows pagination and fails closed on missin
             sprite_ref: "team/ts-studio",
             cpu_time_sec: 3600,
             reserved_memory_byte_sec: 0,
+            storage_write_requests: 2000,
             hot_storage_byte_sec: 0,
             storage_byte_sec: 0,
           },
@@ -78,7 +79,7 @@ test("uses organization GETs only, follows pagination and fails closed on missin
     expect(await readSpriteInventory("fixture")).toEqual([studio, server]);
     expect(requests).toEqual(["GET /v1/sprites", "GET /v1/sprites?page_token=page%2F2"]);
     const usage = await readSpriteUsage("fixture", new Date(now.getTime() - 3600_000), now);
-    expect(usage.byName.get(studio.name)?.costUsd).toBeCloseTo(0.0385, 5);
+    expect(usage.byName.get(studio.name)?.costUsd).toBeCloseTo(0.0485, 5);
     expect(usage.partial).toBe(true);
     await expect(readSpriteInventory("fixture")).rejects.toThrow("Incomplete Sprites inventory");
   } finally {

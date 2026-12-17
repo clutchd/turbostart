@@ -396,9 +396,16 @@ describe("platform operator dev tools API", () => {
               id: "s1",
               name: "ts-clutchd",
               status: "running",
+              config: { auto_idle: "suspend", idle_timeout_ms: 180000 },
               url: "https://ts-clutchd.sprites.app",
             },
-            { id: "s2", name: "ts-acmebox", status: "cold", url: "https://ts-acmebox.sprites.app" },
+            {
+              id: "s2",
+              name: "ts-acmebox",
+              status: "suspended",
+              config: { auto_idle: "suspend", idle_timeout_ms: 60_000 },
+              url: "https://ts-acmebox.sprites.app",
+            },
           ],
         });
       }
@@ -452,6 +459,9 @@ describe("platform operator dev tools API", () => {
       });
 
       // GET /api/operator/overview lists instances across ALL workspaces without leaking originSecret
+      sqlite.exec(
+        "UPDATE instances SET status='running' WHERE id='inst-cust'; INSERT INTO scheduled_wakes(instance_id,sprite_name,reported_at,due_at) VALUES ('inst-cust','ts-acmebox',1893456000,1893459600)",
+      );
       const overviewRes = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/operator/overview", {
           headers: { cookie: "__Host-turbostart_session=op-workos-cookie" },
@@ -478,7 +488,14 @@ describe("platform operator dev tools API", () => {
         workspaces: 2,
       });
       const acme = overview.instances.find((i) => i.handle === "acmebox");
-      expect(acme).toMatchObject({ orgSlug: "acme", originHardened: false, status: "sleeping" });
+      expect(acme).toMatchObject({
+        orgSlug: "acme",
+        originHardened: false,
+        status: "sleeping",
+        idleSeconds: 60,
+        liveSpriteStatus: "suspended",
+        scheduledWake: { reportedAt: 1893456000, dueAt: 1893459600 },
+      });
 
       // Cross-site Origin on mutating operator call -> 403
       const badOriginRes = await handleControlRequest(

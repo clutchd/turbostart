@@ -15,10 +15,10 @@ import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./blueprint.ts
 import { checkConnections, connectionOrigins, ConnectionsRequest } from "./connections.ts";
 import { type DashboardDeps, corsHeadersForRequest } from "./dashboard-api.ts";
 import { getActiveSpritesClient } from "./onboarding.ts";
-import { listOperatorActivity } from "./operator-activity.ts";
+import { listOperatorActivity, recordAuditEvent } from "./operator-activity.ts";
 import { hardenSpriteOrigin } from "./origin-hardening.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
-import { Sprites2Client } from "./sprites2-worker.ts";
+import { Sprites2Client, type Sprites2ListItem } from "./sprites2-worker.ts";
 import { verifiedAccount } from "./workos.ts";
 
 interface OperatorInstanceRow {
@@ -29,6 +29,8 @@ interface OperatorInstanceRow {
   readonly public_url: string;
   readonly status: string;
   readonly t3_version: string | null;
+  readonly reported_at: number | null;
+  readonly due_at: number | null;
   readonly last_checkpoint_id: string | null;
   readonly owner_email: string | null;
   readonly provider: string | null;
@@ -75,35 +77,6 @@ function parseOriginAllowed(request: Request, deps: DashboardDeps): boolean {
     deps.stage !== "production" &&
     /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
   );
-}
-
-async function recordAuditEvent(
-  db: cf.D1Database,
-  handle: string,
-  eventType: "update" | "wake" | "restart" | "health_check",
-  statusCode: number,
-  latencyMs: number,
-  detail: string,
-): Promise<void> {
-  try {
-    await db
-      .prepare(
-        `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        handle,
-        eventType,
-        statusCode,
-        Math.max(0, Math.round(latencyMs)),
-        detail.slice(0, 240),
-        new Date().toISOString(),
-      )
-      .run();
-  } catch {
-    // Non-fatal operational audit insert.
-  }
 }
 
 async function listRecentEdgeActivitySafe(
@@ -239,11 +212,12 @@ export async function handleOperatorRequest(
         .prepare(
           `SELECT i.id, i.org_id, i.handle, i.sprite_name, i.public_url, i.status, i.t3_version,
                   i.last_checkpoint_id, i.owner_email, i.provider, i.machine_tier,
-                  i.created_at, i.updated_at,
+                  i.created_at, i.updated_at, w.reported_at, w.due_at,
                   o.slug AS org_slug, o.name AS org_name, o.kind AS org_kind,
                   o.owner_email AS org_owner_email, o.subscription_status, o.members_see_all
            FROM instances i
            JOIN organizations o ON o.id = i.org_id
+           LEFT JOIN scheduled_wakes w ON w.instance_id=i.id AND w.sprite_name=i.sprite_name
            WHERE i.status != 'deleted'
            ORDER BY i.created_at DESC
            LIMIT 500`,
@@ -253,9 +227,9 @@ export async function handleOperatorRequest(
       deps.sprites2ApiToken
         ? new Sprites2Client(deps.sprites2ApiToken)
             .listSprites()
-            .then((list) => new Map(list.map((vm) => [vm.name, vm.status])))
-            .catch(() => new Map<string, string>())
-        : Promise.resolve(new Map<string, string>()),
+            .then((list) => new Map(list.map((vm) => [vm.name, vm])))
+            .catch(() => new Map<string, Sprites2ListItem>())
+        : Promise.resolve(new Map<string, Sprites2ListItem>()),
     ]);
 
     const rows = instanceRows.results ?? [];
@@ -269,11 +243,12 @@ export async function handleOperatorRequest(
     const instances: OperatorInstanceView[] = rows.map((row, index) => {
       workspaceIds.add(row.org_id);
       const route = routes[index] ?? null;
-      const liveStatus = liveInventory.get(row.sprite_name) ?? null;
+      const live = liveInventory.get(row.sprite_name);
+      const liveStatus = live?.status ?? null;
       const effectiveStatus =
         liveStatus === "running"
           ? "running"
-          : liveStatus === "cold" || liveStatus === "warm" || liveStatus === "sleeping"
+          : liveStatus === "cold" || liveStatus === "suspended"
             ? "sleeping"
             : row.status;
       return {
@@ -284,6 +259,8 @@ export async function handleOperatorRequest(
         provider: row.provider ?? "fly-sprite-v2",
         status: effectiveStatus,
         liveSpriteStatus: liveStatus,
+        idleSeconds: live?.idleSeconds ?? null,
+        scheduledWake: row.reported_at ? { reportedAt: row.reported_at, dueAt: row.due_at } : null,
         t3Version: row.t3_version,
         machineTier: normalizeTier(row.machine_tier),
         baselineCheckpointId: row.last_checkpoint_id,

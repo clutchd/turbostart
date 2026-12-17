@@ -20,8 +20,12 @@ interface Target {
 interface Fleet {
   db: D1Database;
   kv: Pick<KVNamespace, "get">;
-  sprites: Pick<Sprites2Client, "listSprites" | "exec" | "restartService" | "createCheckpoint">;
+  sprites: Pick<
+    Sprites2Client,
+    "listSprites" | "exec" | "restartService" | "createCheckpoint" | "configureSleep"
+  >;
   production: boolean;
+  tenantDomain: string;
 }
 
 async function checkTarget({ db, kv, production }: Fleet, target: Target) {
@@ -132,6 +136,7 @@ export async function runFleetBatch(fleet: Fleet) {
           { id: instance, org_id: org, sprite_name: sprite },
           release,
           run.id,
+          { handle: target.handle, domain: fleet.tenantDomain },
         );
       }
     } catch {

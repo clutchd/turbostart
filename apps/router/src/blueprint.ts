@@ -1,4 +1,5 @@
 import { T3_RELEASE as GOLDEN_T3_VERSION } from "@turbostart/core";
+import { T3_BUSY_SQL } from "./work-status.ts";
 
 /**
  * Embedded official T3 Code Sprite bootstrap scripts so the Cloudflare Worker
@@ -52,151 +53,155 @@ else:
     raise SystemExit("Timed out waiting for updatable T3 Code, Codex and Claude installs")
 `;
 
-/**
- * Lightweight active-agent keepalive daemon for Fly.io Sprites 2.
- * Holds a rolling 90s `sprite-env keep-awake` lease while T3 Code has an active
- * turn/stream/workflow or a non-idle agent/build process is burning CPU, and
- * releases the lease immediately on idle so auto-suspend kicks in cleanly.
- */
-export const TURBOSTART_KEEPALIVE_SCRIPT = `#!/usr/bin/env python3
+// Only a fork with an assigned handle reports a deadline. The image itself never registers.
+export const TURBOSTART_KEEPALIVE_SCRIPT = String.raw`#!/usr/bin/env python3
+import hashlib
+import hmac
+import http.client
 import os
-import signal
+from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 
-SPRITE_ENV = "/.sprite/bin/sprite-env"
+SPRITE_ENV = shutil.which("sprite-env") or "/.sprite/bin/sprite-env"
 T3_DB_PATH = "/home/sprite/.t3/userdata/statev2.sqlite"
+ORIGIN_KEY = Path("/home/sprite/.turbostart/origin-secret")
 POLL_SECONDS = 15
-HOLD_DURATION = "90s"
+TICKS = os.sysconf("SC_CLK_TCK")
 IGNORE_COMMS = frozenset({
-    "systemd",
-    "systemd-journal",
-    "systemd-logind",
-    "dbus-daemon",
-    "t3-resource-mon",
-    "keepalive.py",
-    "host-proxy",
+    "systemd", "systemd-journal", "systemd-logind", "dbus-daemon",
+    "t3-resource-mon", "keepalive.py", "host-proxy",
 })
 
 
-def t3_has_active_work() -> bool:
-    if not os.path.exists(T3_DB_PATH):
-        return False
-    conn = None
+def work_state(db, now):
+    busy = bool(db.execute("""${T3_BUSY_SQL}""").fetchone())
+    task = db.execute("""
+        SELECT MIN(CAST(strftime('%s', next_run_at) AS INTEGER)) FROM scheduled_tasks
+        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
+        AND CAST(strftime('%s', next_run_at) AS INTEGER) >= ? - 600
+    """, (now,)).fetchone()[0]
+    hook = db.execute("""
+        SELECT MIN(due_at) FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at >= ?
+    """, ((now - 600) * 1000,)).fetchone()[0]
+    deadlines = []
+    if task is not None:
+        deadlines.append(task)
+    if hook is not None:
+        deadlines.append(hook // 1000)
+    due = min(deadlines, default=None)
+    return busy, due
+
+
+def read_work():
+    db = sqlite3.connect(f"file:{T3_DB_PATH}?mode=ro", uri=True, timeout=1)
     try:
-        conn = sqlite3.connect(f"file:{T3_DB_PATH}?mode=ro", uri=True, timeout=0.5)
-        cur = conn.cursor()
-        checks = (
-            "SELECT 1 FROM projection_thread_sessions WHERE active_turn_id IS NOT NULL OR status IN ('running', 'starting', 'busy') LIMIT 1",
-            "SELECT 1 FROM projection_thread_messages WHERE is_streaming = 1 LIMIT 1",
-            "SELECT 1 FROM workflow_runs WHERE ended_at IS NULL AND status IN ('running', 'starting', 'queued') LIMIT 1",
-        )
-        for sql in checks:
-            try:
-                if cur.execute(sql).fetchone() is not None:
-                    return True
-            except sqlite3.OperationalError:
-                continue
-        return False
-    except Exception:
-        return False
+        db.execute("BEGIN")
+        return work_state(db, int(time.time()))
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        db.close()
 
 
-def sample_user_process_ticks() -> dict[int, tuple[str, int]]:
-    out: dict[int, tuple[str, int]] = {}
-    my_pid = os.getpid()
+def publish(handle, domain, deadline, now):
+    message = f"{handle} {now} {deadline or 0}"
+    signature = hmac.new(ORIGIN_KEY.read_bytes().strip(), b"wake-v1 " + message.encode(), hashlib.sha256)
+    conn = http.client.HTTPSConnection("api." + domain, timeout=5)
     try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return out
-    for name in entries:
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid == my_pid or pid <= 2:
+        conn.request("POST", "/api/hosting/next-wake", headers={
+            "X-Turbostart-Wake": message + " " + signature.hexdigest()
+        })
+        return conn.getresponse().status == 204
+    finally:
+        conn.close()
+
+
+def process_ticks():
+    out = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
         try:
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
-                raw = f.read()
-            lparen = raw.find("(")
-            rparen = raw.rfind(")")
-            if lparen < 0 or rparen < 0:
+            if entry.stat().st_uid != os.getuid():
                 continue
-            comm = raw[lparen + 1 : rparen]
-            fields = raw[rparen + 2 :].split()
-            if len(fields) < 13:
+            raw = Path(entry.path, "stat").read_text(errors="ignore")
+            comm = raw[raw.find("(") + 1:raw.rfind(")")]
+            if comm in IGNORE_COMMS:
                 continue
-            ticks = int(fields[11]) + int(fields[12])
-            out[pid] = (comm, ticks)
-        except (OSError, ValueError):
+            fields = raw[raw.rfind(")") + 2:].split()
+            out[(entry.name, fields[19])] = int(fields[11]) + int(fields[12])
+        except (OSError, IndexError, ValueError):
             continue
     return out
 
 
-def has_active_cpu_work(
-    prev: dict[int, tuple[str, int]], curr: dict[int, tuple[str, int]]
-) -> bool:
-    for pid, (comm, ticks) in curr.items():
-        if comm in IGNORE_COMMS:
-            continue
-        prev_entry = prev.get(pid)
-        delta = ticks - prev_entry[1] if prev_entry is not None else ticks
-        if delta >= 15:
-            return True
-    return False
+def keep_awake():
+    subprocess.run([SPRITE_ENV, "keep-awake", "--for", "45s"], timeout=5,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
-def call_sprite_env(*args: str) -> None:
-    if not os.path.exists(SPRITE_ENV):
-        return
-    try:
-        subprocess.run(
-            [SPRITE_ENV, *args],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-        )
-    except Exception:
-        pass
-
-
-def main() -> None:
-    holding = False
-
-    def handle_stop(_signum: int, _frame: object) -> None:
-        if holding:
-            call_sprite_env("keep-awake", "--release")
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, handle_stop)
-    signal.signal(signal.SIGINT, handle_stop)
-
-    prev_ticks = sample_user_process_ticks()
+def main():
+    target = sys.argv[1:]
+    unknown = object()
+    published = unknown
+    retry_at = 0
+    backoff = POLL_SECONDS
+    attempted = unknown
+    previous = process_ticks()
+    last_warning = 0
     while True:
+        now = int(time.time())
+        due = unknown
+        try:
+            busy, due = read_work()
+            current = process_ticks()
+            # Require sustained CPU consumption, not a short-lived process starting up.
+            building = any(key in previous and ticks - previous[key] >= TICKS * POLL_SECONDS * 0.05
+                           for key, ticks in current.items())
+            previous = current
+            if busy or building or (due and -600 <= due - now <= 105):
+                keep_awake()
+            if target and due != published:
+                if due != attempted:
+                    backoff = POLL_SECONDS
+                    retry_at = 0
+                if now >= retry_at:
+                    # A lost acknowledgement could have committed a newer deadline.
+                    published = unknown
+                    attempted = due
+                    retry_at = now + backoff
+                    backoff = min(backoff * 2, 300)
+                    if publish(*target, due, now):
+                        published = due
+                    else:
+                        raise OSError("Schedule not acknowledged")
+                if published is unknown and due is not None:
+                    keep_awake()
+        except (sqlite3.Error, ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError):
+            if now - last_warning >= 300:
+                print("Turbostart could not verify agent activity or register the next wake", file=sys.stderr)
+                last_warning = now
+            # Protect in-flight work and a real, unacknowledged task during an outage.
+            # Failed cancellations and empty schedules don't require a running machine.
+            if os.path.exists(T3_DB_PATH) and due is not None:
+                try:
+                    keep_awake()
+                except (OSError, subprocess.SubprocessError):
+                    pass
         time.sleep(POLL_SECONDS)
-        curr_ticks = sample_user_process_ticks()
-        active = t3_has_active_work() or has_active_cpu_work(prev_ticks, curr_ticks)
-        prev_ticks = curr_ticks
-
-        if active:
-            call_sprite_env("keep-awake", "--for", HOLD_DURATION)
-            holding = True
-        elif holding:
-            call_sprite_env("keep-awake", "--release")
-            holding = False
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv)>1 and sys.argv[1] in ("--verify","--check"):
+        if not ORIGIN_KEY.read_bytes().strip() or not os.access(SPRITE_ENV, os.X_OK):
+            raise SystemExit(1)
+        _, deadline = read_work()
+        if sys.argv[1] == "--verify" and not publish(*sys.argv[2:], deadline, int(time.time())):
+            raise SystemExit(1)
+    else:
+        main()
 `;
 
 export const DEFAULT_AGENTS_MD = `# Workspace Agent Guide

@@ -137,6 +137,27 @@ export default Alchemy.Stack(
     const adminToken = yield* RouterAdminSecret;
     const router = yield* RouterWorker.Router;
 
+    const relayToken = yield* Config.option(Config.Redacted("CANARY_STANDBY_TOKEN"));
+    if (canary && !dev && Option.isSome(relayToken)) {
+      const relay = yield* Cloudflare.Worker("CanaryRelay", {
+        name: "turbostart-standby-canary",
+        main: "./apps/router/src/standby-worker.ts",
+        compatibility: { date: "2026-05-22", flags: ["nodejs_compat"] },
+        workersDev: false,
+        env: {
+          MACHINES: Cloudflare.DurableObject("MachineRelay"),
+          ROUTES: routesKv,
+          HEALTH: controlDb,
+          RELAY_TOKEN: relayToken.value,
+          RELAY_HOST: yield* Config.String("CANARY_STANDBY_HOST"),
+          TENANT_HOST: "clutchd." + webDomain,
+        },
+      });
+      yield* router.bind("StandbyService", {
+        bindings: [{ type: "service", name: "STANDBY", service: relay.workerName }],
+      });
+    }
+
     const prefix = production ? "WORKOS_PROD" : "WORKOS_CANARY";
     const workosKey = yield* Config.Redacted(prefix + "_API_KEY").pipe(
       Config.orElse(() =>

@@ -245,6 +245,32 @@ function ServerInspectorDrawer({
                 {instance.baselineCheckpointId ?? "none"}
               </dd>
             </div>
+            {!instance.publicDemo && instance.provider === "fly-sprite-v2" && (
+              <>
+                <div>
+                  <dt className="tui-label">Idle timeout</dt>
+                  <dd className="mt-1 text-[var(--ink-secondary)]">
+                    {instance.idleSeconds ? instance.idleSeconds + " seconds" : "Unconfirmed"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="tui-label">Scheduled work</dt>
+                  <dd className="mt-1 text-[var(--ink-secondary)]">
+                    {instance.scheduledWake?.dueAt
+                      ? "Due " + formatTimestamp(instance.scheduledWake.dueAt)
+                      : instance.scheduledWake
+                        ? "No wake queued"
+                        : "No report"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="tui-label">Last schedule report</dt>
+                  <dd className="mt-1 text-[var(--ink-secondary)]">
+                    {formatTimestamp(instance.scheduledWake?.reportedAt)}
+                  </dd>
+                </div>
+              </>
+            )}
           </dl>
 
           <div className="flex flex-wrap items-center gap-2">

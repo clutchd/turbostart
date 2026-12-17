@@ -87,3 +87,32 @@ export function pruneOperatorActivity(db: D1Database, now = Date.now()) {
     .bind(now - day)
     .run();
 }
+
+export async function recordAuditEvent(
+  db: D1Database,
+  handle: string,
+  eventType: "update" | "wake" | "restart" | "health_check",
+  statusCode: number,
+  latencyMs: number,
+  detail: string,
+): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        handle,
+        eventType,
+        statusCode,
+        Math.max(0, Math.round(latencyMs)),
+        detail.slice(0, 240),
+        new Date().toISOString(),
+      )
+      .run();
+  } catch {
+    // Non-fatal operational audit insert.
+  }
+}
