@@ -10,6 +10,7 @@ import {
   type Report,
 } from "@turbostart/core";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { isPostHogIngestPath, proxyPostHog, type FetchUpstream } from "../posthog-proxy.ts";
 
 interface Env {
   ASSETS: Fetcher;
@@ -182,22 +183,31 @@ export async function assistantApi(request: Request, env: Env, account: string) 
   return result.meta.changes ? reply({ revision }) : conflict();
 }
 
+export async function handleAssistantRequest(
+  request: Request,
+  env: Env,
+  upstream: FetchUpstream = fetch,
+) {
+  const url = new URL(request.url);
+  if (isPostHogIngestPath(url.pathname)) return proxyPostHog(request, url, upstream);
+  if (!url.pathname.startsWith("/assistant-api/"))
+    return env.ASSETS.fetch(request.url, {
+      method: request.method,
+      headers: Object.fromEntries(request.headers),
+    });
+  if (url.origin !== env.ASSISTANT_ORIGIN) return reply({ error: "Use Canary." }, 403);
+  const account = await identity(request, env);
+  if (!account) return reply({ error: "Sign in to Canary again." }, 401);
+  try {
+    return await assistantApi(request, env, account);
+  } catch {
+    return reply({ error: "This service is unavailable. Try again in a moment." }, 503);
+  }
+}
+
 export default {
-  async fetch(request: Request, env: Env) {
-    const url = new URL(request.url);
-    if (!url.pathname.startsWith("/assistant-api/"))
-      return env.ASSETS.fetch(request.url, {
-        method: request.method,
-        headers: Object.fromEntries(request.headers),
-      });
-    if (url.origin !== env.ASSISTANT_ORIGIN) return reply({ error: "Use Canary." }, 403);
-    const account = await identity(request, env);
-    if (!account) return reply({ error: "Sign in to Canary again." }, 401);
-    try {
-      return await assistantApi(request, env, account);
-    } catch {
-      return reply({ error: "This service is unavailable. Try again in a moment." }, 503);
-    }
+  fetch(request: Request, env: Env) {
+    return handleAssistantRequest(request, env);
   },
   async scheduled(controller: ScheduledController, env: Env) {
     await dailyChecks(env.CHECKS, controller.scheduledTime);

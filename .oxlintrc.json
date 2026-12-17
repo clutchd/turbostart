@@ -2,6 +2,29 @@
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "rules": {
     "typescript/no-explicit-any": "error",
-    "oxc/no-accumulating-spread": "error"
-  }
+    "oxc/no-accumulating-spread": "error",
+    "no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "posthog-js",
+            "message": "Import typed analytics helpers from apps/web/src/lib/telemetry.ts instead of posthog-js directly."
+          },
+          {
+            "name": "posthog-js/react",
+            "message": "Import typed analytics helpers from apps/web/src/lib/telemetry.ts instead of posthog-js/react directly."
+          }
+        ]
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["apps/web/src/lib/telemetry.ts", "**/*.test.ts", "**/*.test.tsx"],
+      "rules": {
+        "no-restricted-imports": "off"
+      }
+    }
+  ]
 }

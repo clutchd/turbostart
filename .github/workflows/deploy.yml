@@ -8,14 +8,21 @@ on:
         type: string
         default: canary
         required: false
+  push:
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
       stage:
-        description: Deploy canary from canary or production from main
+        description: Deploy main to canary, or promote the verified canary commit to production
         type: choice
         options: [canary, prod]
         default: canary
         required: true
+      ref:
+        description: Optional commit SHA or tag for production (blank promotes live canary revision)
+        type: string
+        required: false
       with_router:
         description: Include the canary router Worker (canary stage only)
         type: boolean
@@ -23,19 +30,72 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  check:
+  resolve:
     if: >-
       github.repository == 'clutchd/turbostart' &&
-      github.event_name == 'workflow_dispatch' &&
-      ((github.ref == 'refs/heads/canary' && inputs.stage == 'canary') ||
-       (github.ref == 'refs/heads/main' && inputs.stage == 'prod'))
+      (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.stage == 'prod')
+        && vars.PAUSE_PROD != 'true'
+       || (github.ref == 'refs/heads/main' && (inputs.stage || 'canary') == 'canary'))
+    runs-on: namespace-profile-default
+    timeout-minutes: 5
+    outputs:
+      stage: ${{ steps.resolve.outputs.stage }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Resolve target stage and verified commit
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          INPUT_STAGE: ${{ inputs.stage }}
+          INPUT_REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          stage=canary
+          if [[ ("$EVENT" == push && "$REF_NAME" == refs/tags/v*) || "$INPUT_STAGE" == prod ]]; then
+            stage=prod
+          fi
+
+          if [[ "$stage" == canary ]]; then
+            sha="$GITHUB_SHA"
+          elif [[ "$EVENT" == push && "$REF_NAME" == refs/tags/v* ]]; then
+            sha="$GITHUB_SHA"
+          elif [[ -n "${INPUT_REF:-}" ]]; then
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$INPUT_REF" --jq .sha)
+          else
+            # Canary is behind Cloudflare Access, so resolve the latest green canary deploy on main.
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '[.workflow_runs[] | select(.conclusion == "success") | .head_sha][0] // empty')
+          fi
+
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a 40-character commit SHA, got: $sha"
+            exit 1
+          fi
+
+          if [[ "$stage" == prod ]]; then
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${sha}...main" --jq .status)
+            if [[ "$status" != identical && "$status" != ahead ]]; then
+              echo "::error::Refusing to deploy $sha to prod: commit is not contained in main ($status)."
+              exit 1
+            fi
+          fi
+
+          echo "stage=$stage" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Resolved $stage deploy commit: $sha" >> "$GITHUB_STEP_SUMMARY"
+
+  check:
+    needs: [resolve]
+    if: needs.resolve.outputs.stage == 'prod' || github.event_name == 'workflow_dispatch'
     runs-on: namespace-profile-default
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: Run format, lint, typecheck, and tests in parallel
@@ -57,39 +117,41 @@ jobs:
           exit "$failed"
 
   deploy:
-    needs: [check]
+    needs: [resolve, check]
     if: >-
       !cancelled() &&
-      github.repository == 'clutchd/turbostart' &&
-      (needs.check.result == 'success' || needs.check.result == 'skipped') &&
-      ((github.ref == 'refs/heads/canary' && (inputs.stage || 'canary') == 'canary') ||
-       (github.ref == 'refs/heads/main' && inputs.stage == 'prod'))
+      needs.resolve.result == 'success' &&
+      (needs.check.result == 'success' || needs.check.result == 'skipped')
     concurrency:
-      group: deploy-turbostart-${{ inputs.stage == 'prod' && 'prod' || 'canary' }}
+      group: deploy-turbostart-${{ needs.resolve.outputs.stage }}
       cancel-in-progress: false
     runs-on: namespace-profile-default
     timeout-minutes: 25
-    environment: ${{ inputs.stage == 'prod' && 'Production' || 'canary' }}
+    environment: ${{ needs.resolve.outputs.stage == 'prod' && 'Production' || 'canary' }}
     env:
-      STAGE: ${{ inputs.stage == 'prod' && 'prod' || 'canary' }}
+      STAGE: ${{ needs.resolve.outputs.stage }}
+      DEPLOY_SHA: ${{ needs.resolve.outputs.sha }}
       WITH_ROUTER: ${{ github.event_name != 'workflow_dispatch' || inputs.with_router != false }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
       - name: Skip superseded revisions
         id: revision
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git -c credential.https://github.com.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$GITHUB_REF"
-          latest=$(git rev-parse FETCH_HEAD)
-          if [[ "$GITHUB_EVENT_NAME" == push && "$latest" != "$GITHUB_SHA" ]]; then
-            echo "Skipping superseded $STAGE deploy ($GITHUB_SHA). Current tip is $latest."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+          if [[ "$STAGE" == canary && "$GITHUB_EVENT_NAME" == push ]]; then
+            git -c credential.https://github.com.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin main
+            latest=$(git rev-parse FETCH_HEAD)
+            if [[ "$latest" != "$DEPLOY_SHA" ]]; then
+              echo "Skipping superseded $STAGE deploy ($DEPLOY_SHA). Current tip is $latest."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
       - if: steps.revision.outputs.skip != 'true'
         uses: ./.github/actions/setup
       - name: Deploy with Alchemy
@@ -116,6 +178,7 @@ jobs:
           CANARY_ACCESS_AUD: ${{ vars.CANARY_ACCESS_AUD }}
           CANARY_ACCESS_ISSUER: ${{ vars.CANARY_ACCESS_ISSUER }}
           CANARY_GOOGLE_CLIENT_ID: ${{ vars.CANARY_GOOGLE_CLIENT_ID }}
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
         run: |
           required=(CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN SPRITES2_API_TOKEN)
           if [[ "$STAGE" == prod ]]; then

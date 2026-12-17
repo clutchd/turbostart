@@ -4,7 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [canary, main]
+    branches: [main]
 
 permissions:
   contents: read
@@ -65,9 +65,12 @@ jobs:
           exit "$failed"
 
   deploy:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/canary' || github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [check]
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/deploy.yml
     with:
-      stage: ${{ github.ref == 'refs/heads/main' && 'prod' || 'canary' }}
+      stage: canary
     secrets: inherit

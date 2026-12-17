@@ -11,6 +11,7 @@ import {
   type OperatorOverviewPayload,
   type ServerConnections,
 } from "@turbostart/core";
+import { captureEvent } from "./lib/telemetry.ts";
 
 export const STATUS_URL = "https://status.turbostart.dev/";
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
@@ -237,6 +238,7 @@ const counted = new Set<string>();
 export function countSignupStep(event: "visit" | "signup" | "verify" | "demo") {
   if (counted.has(event)) return;
   counted.add(event);
+  captureEvent("signup_step", { step: event });
   void fetch(`${getApiBaseUrl()}/api/public/signup-count`, {
     method: "POST",
     body: JSON.stringify({ event }),
