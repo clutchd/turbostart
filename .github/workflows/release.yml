@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  schedule:
+    - cron: "8,38 * * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional tag override (e.g. v2026.12.13)
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve:
+    name: Resolve release
+    if: github.repository == 'clutchd/turbostart' && vars.PAUSE_PROD != 'true'
+    runs-on: namespace-profile-default
+    timeout-minutes: 5
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Resolve verified canary commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          prev=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null || echo '{}')
+          prev_tag=$(jq -r '.tag_name // empty' <<< "$prev")
+          prev_at=$(jq -r '.published_at // empty' <<< "$prev")
+
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ -n "$prev_at" ]; then
+            age=$(( $(date -u +%s) - $(date -u -d "$prev_at" +%s) ))
+            if [ "$age" -lt 21600 ]; then
+              echo "Last release $prev_tag was ${age}s ago (< 6h); skipping."
+              exit 0
+            fi
+          fi
+
+          sha=""
+          for run_id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=10" --jq '.workflow_runs[].id'); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name == "Canary / Deploy" and .conclusion == "success") | .id' | grep -q .; then
+              sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.head_sha')
+              break
+            fi
+          done
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          main_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${sha}...main" --jq .status)
+          [[ "$main_status" = "identical" || "$main_status" = "ahead" ]]
+
+          if [ -n "$prev_tag" ]; then
+            rel_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${prev_tag}...${sha}" --jq .status)
+            if [ "$rel_status" != "ahead" ]; then
+              echo "Canary ($sha) has no new commits ahead of $prev_tag ($rel_status); skipping."
+              exit 0
+            fi
+          fi
+
+          if [ -n "$VERSION" ]; then
+            [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>&1; then
+              echo "::error::Tag $VERSION already exists."
+              exit 1
+            fi
+            tag="$VERSION"
+          else
+            prefix="v$(date -u +%Y.%-m)."
+            tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name')
+            last=$(printf '%s\n' "$tags" | grep "^${prefix}" | sed "s/^${prefix}//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)
+            tag="${prefix}$(( ${last:-0} + 1 ))"
+          fi
+
+          {
+            echo "deploy=true"
+            echo "sha=$sha"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag ($sha)" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Production
+    needs: resolve
+    if: needs.resolve.outputs.deploy == 'true'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      stage: prod
+      sha: ${{ needs.resolve.outputs.sha }}
+    secrets: inherit
+
+  publish:
+    name: Publish release
+    needs: [resolve, deploy]
+    if: needs.resolve.outputs.deploy == 'true'
+    runs-on: namespace-profile-default
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes
