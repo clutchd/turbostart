@@ -30,12 +30,19 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -o pipefail
-          names=(format lint root-typecheck turbo)
+          names=(env-guard format lint root-typecheck turbo)
           pids=()
 
-          bun run format:check & pids+=($!)
           (
-            bun run lint
+            leaked=$(git ls-files | grep -E '(^|/)\.env($|\.)' | grep -vE '\.example$' || true)
+            if [[ -n "$leaked" ]]; then
+              echo "::error::Tracked .env files found: $leaked"
+              exit 1
+            fi
+          ) & pids+=($!)
+          bun x oxfmt --check . & pids+=($!)
+          (
+            bun x oxlint .
             if [[ "$EVENT" == pull_request ]]; then
               mapfile -t changed < <(git diff --name-only --diff-filter=ACMR HEAD^1 -- '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs')
               if (( ${#changed[@]} > 0 )); then

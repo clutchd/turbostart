@@ -87,43 +87,10 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Resolved $stage deploy commit: $sha" >> "$GITHUB_STEP_SUMMARY"
 
-  check:
-    needs: [resolve]
-    if: needs.resolve.outputs.stage == 'prod' || github.event_name == 'workflow_dispatch'
-    runs-on: namespace-profile-default
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Run format, lint, typecheck, and tests in parallel
-        run: |
-          set -o pipefail
-          names=(format lint root-typecheck turbo)
-          pids=()
-          bun run format:check & pids+=($!)
-          bun run lint & pids+=($!)
-          bun x tsc -p tsconfig.json & pids+=($!)
-          bun x turbo run typecheck test & pids+=($!)
-          failed=0
-          for i in "${!pids[@]}"; do
-            if ! wait "${pids[$i]}"; then
-              echo "::error::${names[$i]} check failed"
-              failed=1
-            fi
-          done
-          exit "$failed"
-
   deploy:
-    needs: [resolve, check]
-    if: >-
-      !cancelled() &&
-      needs.resolve.result == 'success' &&
-      (needs.check.result == 'success' || needs.check.result == 'skipped')
+    needs: [resolve]
     concurrency:
-      group: deploy-turbostart-${{ needs.resolve.outputs.stage }}
+      group: deploy-${{ needs.resolve.outputs.stage }}
       cancel-in-progress: false
     runs-on: namespace-profile-default
     timeout-minutes: 25
@@ -137,7 +104,7 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
-      - name: Skip superseded revisions
+      - name: Skip superseded canary deploys
         id: revision
         env:
           GH_TOKEN: ${{ github.token }}
@@ -154,6 +121,24 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
       - if: steps.revision.outputs.skip != 'true'
         uses: ./.github/actions/setup
+      - name: Verify before release or manual deploy
+        if: steps.revision.outputs.skip != 'true' && (env.STAGE == 'prod' || github.event_name == 'workflow_dispatch')
+        run: |
+          set -o pipefail
+          names=(format lint root-typecheck turbo)
+          pids=()
+          bun x oxfmt --check . & pids+=($!)
+          bun x oxlint . & pids+=($!)
+          bun x tsc -p tsconfig.json & pids+=($!)
+          bun x turbo run typecheck test & pids+=($!)
+          failed=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::${names[$i]} check failed"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Deploy with Alchemy
         if: steps.revision.outputs.skip != 'true'
         env:
@@ -197,7 +182,7 @@ jobs:
             args+=(--with-router)
           fi
           PATH="$PWD/node_modules/.bin:$PATH" bun scripts/infra.ts "${args[@]}"
-      - name: Verify deployed health and Access protection
+      - name: Verify deployed health and routing
         if: steps.revision.outputs.skip != 'true'
         env:
           DOMAIN: ${{ vars.TURBOSTART_DOMAIN || 'turbostart.dev' }}
