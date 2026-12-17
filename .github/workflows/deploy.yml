@@ -8,10 +8,6 @@ on:
         default: canary
       sha:
         type: string
-  push:
-    tags:
-      - "v*.*.*"
-      - "!v*-canary.*"
   workflow_dispatch:
     inputs:
       with_router:
@@ -25,22 +21,19 @@ permissions:
 jobs:
   deploy:
     name: Deploy
-    if: >-
-      github.repository == 'clutchd/turbostart' &&
-      (github.ref == 'refs/heads/main' ||
-       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-canary') && !github.event.deleted))
+    if: github.repository == 'clutchd/turbostart' && github.ref == 'refs/heads/main'
     concurrency: deploy
     runs-on: namespace-profile-default
     timeout-minutes: 30
-    environment: ${{ (github.ref_type == 'tag' || inputs.stage == 'prod') && 'Production' || 'canary' }}
+    environment: ${{ inputs.stage == 'prod' && 'Production' || 'canary' }}
     env:
-      STAGE: ${{ (github.ref_type == 'tag' || inputs.stage == 'prod') && 'prod' || 'canary' }}
+      STAGE: ${{ inputs.stage == 'prod' && 'prod' || 'canary' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.sha }}
-          fetch-depth: ${{ (github.ref_type == 'tag' || inputs.stage == 'prod') && 0 || 1 }}
+          fetch-depth: ${{ inputs.stage == 'prod' && 0 || 1 }}
           persist-credentials: false
       - name: Check release ancestry
         if: env.STAGE == 'prod'
