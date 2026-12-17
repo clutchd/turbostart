@@ -1010,6 +1010,35 @@ describe("control API auth & routes", () => {
     }
   });
 
+  test("tearing down one handle keeps the organization and its other servers", async () => {
+    const { sqlite, d1 } = billingDatabase();
+    const { kv } = makeFakeKv();
+    try {
+      sqlite.exec(`
+        PRAGMA foreign_keys = ON;
+        INSERT INTO organizations (id, slug, name, kind, owner_email, created_at, updated_at)
+        VALUES ('org', 'acme', 'Acme', 'business', 'owner@example.com', 'now', 'now');
+        INSERT INTO instances (id, org_id, owner_email, handle, display_name, sprite_name,
+                               sprite_url, public_url, created_at, updated_at)
+        VALUES ('1', 'org', 'owner@example.com', 'acme', 'First', 'ts-acme', '', '', 'now', 'now'),
+               ('2', 'org', 'owner@example.com', 'other', 'Second', 'ts-other', '', '', 'now', 'now');
+      `);
+
+      const response = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/instances/acme/teardown", {
+          method: "DELETE",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        { kv, db: d1, adminToken: "admin-secret", stage: "test", baseDomain: "turbostart.dev" },
+      );
+      expect(response.status).toBe(200);
+      expect(sqlite.query("SELECT handle FROM instances").all()).toEqual([{ handle: "other" }]);
+      expect(sqlite.query("SELECT slug FROM organizations").get()).toEqual({ slug: "acme" });
+    } finally {
+      sqlite.close();
+    }
+  });
+
   test("teammate assignment, server spin-down deletion, and Prometheus admin metrics", async () => {
     const { sqlite, d1 } = billingDatabase();
 

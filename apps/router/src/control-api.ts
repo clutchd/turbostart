@@ -949,7 +949,6 @@ export const handleControlRequest = async (
     await deps.kv.delete(routeKeyForHandle(handle));
     await deps.db.prepare("DELETE FROM instances WHERE handle = ?").bind(handle).run();
     await deps.db.prepare("DELETE FROM onboarding_sessions WHERE handle = ?").bind(handle).run();
-    await deps.db.prepare("DELETE FROM organizations WHERE slug = ?").bind(handle).run();
     await deps.db.prepare("DELETE FROM warm_sprites WHERE sprite_name = ?").bind(spriteName).run();
 
     return json({ tornDown: true, handle, spriteName });
