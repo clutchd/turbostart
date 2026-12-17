@@ -46,6 +46,26 @@ export default Alchemy.Stack(
       attachCustomDomains,
       attachLiveDomains,
     } = yield* StageSettings;
+    if (!dev && (production || canary)) {
+      const required = production
+        ? ["STRIPE_API_KEY", "WORKOS_PROD_CLIENT_ID", "WORKOS_PROD_API_KEY"]
+        : [
+            "CANARY_ACCESS_AUD",
+            "CANARY_ACCESS_ISSUER",
+            "WORKOS_CANARY_CLIENT_ID",
+            "WORKOS_CANARY_API_KEY",
+          ];
+      for (const name of [
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "SPRITES2_API_TOKEN",
+        ...required,
+      ]) {
+        const value = yield* Config.Redacted(name);
+        if (!Redacted.value(value).trim())
+          throw new Error(`Missing ${stage} configuration for ${name}.`);
+      }
+    }
     if (hostedWeb !== "off") yield* Effect.promise(prepareHostedWeb);
     const routesKv = yield* TenantRoutes;
     const controlDb = yield* ControlPlaneDb;
