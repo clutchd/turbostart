@@ -20,13 +20,14 @@ permissions:
 jobs:
   resolve:
     name: Resolve release
-    if: github.repository == 'clutchd/turbostart' && vars.PAUSE_PROD != 'true'
+    if: github.repository == 'clutchd/turbostart'
     runs-on: namespace-profile-default
     timeout-minutes: 5
     outputs:
       deploy: ${{ steps.plan.outputs.deploy }}
       sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
     steps:
       - name: Resolve verified canary commit
         id: plan
@@ -84,6 +85,7 @@ jobs:
             echo "deploy=true"
             echo "sha=$sha"
             echo "tag=$tag"
+            echo "prev_tag=$prev_tag"
           } >> "$GITHUB_OUTPUT"
           echo "Releasing $tag ($sha)" >> "$GITHUB_STEP_SUMMARY"
 
@@ -110,5 +112,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.tag }}
+          PREV_TAG: ${{ needs.resolve.outputs.prev_tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
-        run: gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes
+        run: |
+          args=(release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes)
+          [ -n "$PREV_TAG" ] && args+=(--notes-start-tag "$PREV_TAG")
+          gh "${args[@]}"

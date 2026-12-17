@@ -37,3 +37,27 @@ jobs:
     if: github.event_name == 'push'
     uses: ./.github/workflows/deploy.yml
     secrets: inherit
+
+  publish-canary:
+    name: Publish canary release
+    needs: deploy
+    if: github.event_name == 'push'
+    concurrency: publish-canary
+    runs-on: namespace-profile-default
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create canary prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          prefix="v$(date -u +%Y.%-m)."
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name')
+          last_prod=$(printf '%s\n' "$tags" | grep "^${prefix}" | sed "s/^${prefix}//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)
+          next_prod="${prefix}$(( ${last_prod:-0} + 1 ))"
+          last_canary=$(printf '%s\n' "$tags" | grep "^${next_prod}-canary\." | sed "s/^${next_prod}-canary\.//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)
+          tag="${next_prod}-canary.$(( ${last_canary:-0} + 1 ))"
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --prerelease --target "$SHA" --title "$tag" --generate-notes
