@@ -21,7 +21,7 @@ jobs:
   resolve:
     name: Resolve release
     if: github.repository == 'clutchd/turbostart'
-    runs-on: namespace-profile-default
+    runs-on: namespace-profile-clutchd
     timeout-minutes: 5
     outputs:
       deploy: ${{ steps.plan.outputs.deploy }}
@@ -48,6 +48,8 @@ jobs:
             fi
           fi
 
+          # Canary health is gated by Cloudflare Access (enforced in alchemy.run.ts),
+          # and prod deploy verifies this SHA against Alchemy's staging VerifyDeployment state.
           sha=""
           for run_id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=10" --jq '.workflow_runs[].id'); do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name == "Canary / Deploy" and .conclusion == "success") | .id' | grep -q .; then
@@ -103,7 +105,7 @@ jobs:
     name: Publish release
     needs: [resolve, deploy]
     if: needs.resolve.outputs.deploy == 'true'
-    runs-on: namespace-profile-default
+    runs-on: namespace-profile-clutchd
     timeout-minutes: 5
     permissions:
       contents: write
@@ -114,6 +116,10 @@ jobs:
           persist-credentials: false
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Namespace cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          cache: bun
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
       - name: Create GitHub release

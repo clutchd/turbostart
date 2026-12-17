@@ -65,6 +65,7 @@ export interface ControlPlaneDeps {
   readonly resendApiKey?: string;
   readonly flyOrg?: string;
   readonly stage: string;
+  readonly revision?: string;
   readonly baseDomain: string;
   readonly scheduleBackground?: (task: Promise<unknown>) => void;
 }
@@ -370,6 +371,7 @@ export const handleControlRequest = async (
         ok: true,
         service: "turbostart-router",
         stage: deps.stage,
+        revision: deps.revision ?? "local",
         domain: deps.baseDomain,
         checkoutEnabled: checkoutEnabled(billingDeps),
         spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
