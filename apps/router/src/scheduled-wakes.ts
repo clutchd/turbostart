@@ -1,5 +1,13 @@
-import type { D1Database, KVNamespace } from "@cloudflare/workers-types";
+import type { KVNamespace } from "@cloudflare/workers-types";
 import { routeKeyForHandle, type TenantRouteRecord } from "@turbostart/core";
+import {
+  instances,
+  onboardingSessions,
+  organizations,
+  scheduledWakes,
+} from "@turbostart/core/schema";
+import { and, asc, between, eq, exists, inArray, lt, lte, notExists, sql } from "drizzle-orm";
+import { excluded, type Database } from "./database.ts";
 import { recordAuditEvent } from "./operator-activity.ts";
 import { isPublicDemoHandle } from "./routing.ts";
 import type { Sprites2Client } from "./sprites2-worker.ts";
@@ -9,7 +17,7 @@ const grace = 9 * 60;
 const lead = 90;
 
 interface WakeContext {
-  db: D1Database;
+  db: Database;
   kv: Pick<KVNamespace, "get">;
   production: boolean;
 }
@@ -65,25 +73,40 @@ export async function registerWake(
   )
     return deny();
   const saved = await context.db
-    .prepare(`INSERT INTO scheduled_wakes(instance_id,sprite_name,reported_at,due_at)
-    SELECT i.id,i.sprite_name,?,? FROM instances i JOIN organizations o ON o.id=i.org_id
-    WHERE i.handle=? AND i.sprite_name=? AND o.slug=? AND i.provider='fly-sprite-v2'
-    AND i.status IN ('running','sleeping')
-    ON CONFLICT(instance_id) DO UPDATE SET reported_at=excluded.reported_at,
-      sprite_name=excluded.sprite_name, due_at=excluded.due_at, claimed_until=NULL
-    WHERE scheduled_wakes.reported_at < excluded.reported_at`)
-    .bind(Number(at), Number(due) || null, handle, route.spriteName, route.orgSlug)
+    .insert(scheduledWakes)
+    .select(
+      context.db
+        .select({
+          instanceId: instances.id,
+          spriteName: instances.spriteName,
+          reportedAt: sql`${Number(at)}`.as("reported_at"),
+          dueAt: sql`${Number(due) || null}`.as("due_at"),
+          claimedUntil: sql`null`.as("claimed_until"),
+        })
+        .from(instances)
+        .innerJoin(organizations, eq(organizations.id, instances.orgId))
+        .where(
+          and(
+            eq(instances.handle, handle),
+            eq(instances.spriteName, route.spriteName),
+            eq(organizations.slug, route.orgSlug),
+            eq(instances.provider, "fly-sprite-v2"),
+            inArray(instances.status, ["running", "sleeping"]),
+          ),
+        ),
+    )
+    .onConflictDoUpdate({
+      target: scheduledWakes.instanceId,
+      set: {
+        reportedAt: excluded(scheduledWakes.reportedAt),
+        spriteName: excluded(scheduledWakes.spriteName),
+        dueAt: excluded(scheduledWakes.dueAt),
+        claimedUntil: null,
+      },
+      setWhere: lt(scheduledWakes.reportedAt, excluded(scheduledWakes.reportedAt)),
+    })
     .run();
   return new Response(null, { status: saved.meta.changes ? 204 : 409 });
-}
-
-interface Wake {
-  id: string;
-  handle: string;
-  org: string;
-  sprite: string;
-  reported: number;
-  due: number;
 }
 
 // A delayed tick may wake T3 within its own grace period. T3 alone runs the task,
@@ -96,30 +119,78 @@ export async function wakeScheduledServers(
   now = Math.floor(Date.now() / 1000),
 ) {
   const { db, sprites } = context;
-  const { results } = await db
-    .prepare(`SELECT i.id, i.handle, o.slug AS org, w.sprite_name AS sprite,
-        w.reported_at AS reported, w.due_at AS due FROM scheduled_wakes w
-      JOIN instances i ON i.id=w.instance_id AND i.sprite_name=w.sprite_name
-      JOIN organizations o ON o.id=i.org_id
-      WHERE w.due_at BETWEEN ? AND ? AND IFNULL(w.claimed_until,0)<=?
-        AND i.status IN ('running','sleeping') AND i.provider='fly-sprite-v2'
-        AND NOT EXISTS(SELECT 1 FROM onboarding_sessions s WHERE s.sprite_name=w.sprite_name AND s.status='deleting')
-      ORDER BY w.due_at LIMIT 100`)
-    .bind(now - grace, now + lead, now)
-    .all<Wake>();
+  const pending = await db
+    .select({
+      id: instances.id,
+      handle: instances.handle,
+      org: organizations.slug,
+      sprite: scheduledWakes.spriteName,
+      reported: scheduledWakes.reportedAt,
+      due: scheduledWakes.dueAt,
+    })
+    .from(scheduledWakes)
+    .innerJoin(
+      instances,
+      and(
+        eq(instances.id, scheduledWakes.instanceId),
+        eq(instances.spriteName, scheduledWakes.spriteName),
+      ),
+    )
+    .innerJoin(organizations, eq(organizations.id, instances.orgId))
+    .where(
+      and(
+        between(scheduledWakes.dueAt, now - grace, now + lead),
+        lte(sql`COALESCE(${scheduledWakes.claimedUntil}, 0)`, now),
+        inArray(instances.status, ["running", "sleeping"]),
+        eq(instances.provider, "fly-sprite-v2"),
+        notExists(
+          db
+            .select({ one: sql`1` })
+            .from(onboardingSessions)
+            .where(
+              and(
+                eq(onboardingSessions.spriteName, scheduledWakes.spriteName),
+                eq(onboardingSessions.status, "deleting"),
+              ),
+            ),
+        ),
+      ),
+    )
+    .orderBy(asc(scheduledWakes.dueAt))
+    .limit(100)
+    .all();
   let failed = false;
-  const pending = [...results];
   async function run() {
     for (let row = pending.shift(); row; row = pending.shift()) {
       const { id, handle, org, sprite, reported, due } = row;
+      if (due === null) continue;
       try {
         const route = await privateRoute(context, handle);
         if (route?.orgSlug !== org || route.spriteName !== sprite) continue;
         const claim = await db
-          .prepare(`UPDATE scheduled_wakes SET claimed_until=?
-          WHERE instance_id=? AND reported_at=? AND due_at=? AND sprite_name=? AND IFNULL(claimed_until,0)<=?
-          AND EXISTS(SELECT 1 FROM instances WHERE id=? AND sprite_name=? AND status IN ('running','sleeping'))`)
-          .bind(now + 55, id, reported, due, sprite, now, id, sprite)
+          .update(scheduledWakes)
+          .set({ claimedUntil: now + 55 })
+          .where(
+            and(
+              eq(scheduledWakes.instanceId, id),
+              eq(scheduledWakes.reportedAt, reported),
+              eq(scheduledWakes.dueAt, due),
+              eq(scheduledWakes.spriteName, sprite),
+              lte(sql`COALESCE(${scheduledWakes.claimedUntil}, 0)`, now),
+              exists(
+                db
+                  .select({ one: sql`1` })
+                  .from(instances)
+                  .where(
+                    and(
+                      eq(instances.id, id),
+                      eq(instances.spriteName, sprite),
+                      inArray(instances.status, ["running", "sleeping"]),
+                    ),
+                  ),
+              ),
+            ),
+          )
           .run();
         if (!claim.meta.changes) continue;
         const started = Date.now();
@@ -147,10 +218,15 @@ export async function wakeScheduledServers(
           "Confirmed server running for scheduled work.",
         );
         await db
-          .prepare(
-            "UPDATE scheduled_wakes SET due_at=NULL WHERE instance_id=? AND reported_at=? AND due_at=?",
+          .update(scheduledWakes)
+          .set({ dueAt: null })
+          .where(
+            and(
+              eq(scheduledWakes.instanceId, id),
+              eq(scheduledWakes.reportedAt, reported),
+              eq(scheduledWakes.dueAt, due),
+            ),
           )
-          .bind(id, reported, due)
           .run();
       } catch {
         failed = true;

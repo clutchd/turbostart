@@ -1,16 +1,12 @@
-import type { D1Database, KVNamespace } from "@cloudflare/workers-types";
+import type { KVNamespace } from "@cloudflare/workers-types";
 import { routeKeyForHandle, type TenantRouteRecord } from "@turbostart/core";
+import { fleetRollouts, fleetTargets, instances, organizations } from "@turbostart/core/schema";
+import { and, asc, eq, exists, inArray, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
+import type { Database } from "./database.ts";
 import { isPublicDemoHandle } from "./routing.ts";
 import { releaseDigest, releases, updateInstance, type UpdateResult } from "./server-updates.ts";
 import type { Sprites2Client } from "./sprites2-worker.ts";
 
-interface Rollout {
-  id: string;
-  release: string;
-  digest: string;
-  pilot: string;
-  wake: number;
-}
 interface Target {
   instance: string;
   org: string;
@@ -18,7 +14,7 @@ interface Target {
   sprite: string;
 }
 interface Fleet {
-  db: D1Database;
+  db: Database;
   kv: Pick<KVNamespace, "get">;
   sprites: Pick<
     Sprites2Client,
@@ -41,11 +37,21 @@ async function checkTarget({ db, kv, production }: Fleet, target: Target) {
   const [route, row] = await Promise.all([
     kv.get<TenantRouteRecord>(routeKeyForHandle(handle), "json"),
     db
-      .prepare(`SELECT o.slug FROM instances i JOIN organizations o ON o.id=i.org_id
-        WHERE i.id=? AND i.org_id=? AND i.handle=? AND i.sprite_name=?
-        AND i.status IN ('running','sleeping') AND i.provider='fly-sprite-v2'`)
-      .bind(instance, org, handle, sprite)
-      .first<{ slug: string }>(),
+      .select({ slug: organizations.slug })
+      .from(instances)
+      .innerJoin(organizations, eq(organizations.id, instances.orgId))
+      .where(
+        and(
+          eq(instances.id, instance),
+          eq(instances.orgId, org),
+          eq(instances.handle, handle),
+          eq(instances.spriteName, sprite),
+          inArray(instances.status, ["running", "sleeping"]),
+          eq(instances.provider, "fly-sprite-v2"),
+        ),
+      )
+      .limit(1)
+      .get(),
   ]);
   return (
     !!row &&
@@ -57,11 +63,11 @@ async function checkTarget({ db, kv, production }: Fleet, target: Target) {
   );
 }
 
-async function pause(db: D1Database, id: string, reason: string) {
+async function pause(db: Database, id: string, reason: string) {
   await db
-    .prepare(`UPDATE fleet_rollouts SET state='paused',reason=?,updated_at=unixepoch()
-    WHERE id=? AND state='running'`)
-    .bind(reason, id)
+    .update(fleetRollouts)
+    .set({ state: "paused", reason, updatedAt: sql`UNIXEPOCH()` })
+    .where(and(eq(fleetRollouts.id, id), eq(fleetRollouts.state, "running")))
     .run();
 }
 
@@ -71,9 +77,19 @@ export async function runFleetBatch(fleet: Fleet) {
   const { db, sprites } = fleet;
   const started = Date.now();
   const run = await db
-    .prepare(`UPDATE fleet_rollouts SET next_batch_at=unixepoch()+90
-    WHERE state='running' AND next_batch_at<=unixepoch() RETURNING id,release,digest,pilot,wake`)
-    .first<Rollout>();
+    .update(fleetRollouts)
+    .set({ nextBatchAt: sql<number>`UNIXEPOCH() + 90` })
+    .where(
+      and(eq(fleetRollouts.state, "running"), lte(fleetRollouts.nextBatchAt, sql`UNIXEPOCH()`)),
+    )
+    .returning({
+      id: fleetRollouts.id,
+      release: fleetRollouts.release,
+      digest: fleetRollouts.digest,
+      pilot: fleetRollouts.pilot,
+      wake: fleetRollouts.wake,
+    })
+    .get();
   if (!run) return;
   const release = releases.find((r) => r.id === run.release);
   if (!release || (await releaseDigest(release)) !== run.digest) {
@@ -81,43 +97,96 @@ export async function runFleetBatch(fleet: Fleet) {
     return;
   }
   const stale = await db
-    .prepare(`UPDATE fleet_targets SET state='failed',reason='Interrupted. Check the server before retrying.'
-    WHERE rollout=? AND state='working' AND updated_at<unixepoch()-1200`)
-    .bind(run.id)
+    .update(fleetTargets)
+    .set({ state: "failed", reason: "Interrupted. Check the server before retrying." })
+    .where(
+      and(
+        eq(fleetTargets.rollout, run.id),
+        eq(fleetTargets.state, "working"),
+        lt(fleetTargets.updatedAt, sql<number>`UNIXEPOCH() - 1200`),
+      ),
+    )
     .run();
   if (
     stale.meta.changes ||
     (await db
-      .prepare("SELECT 1 FROM fleet_targets WHERE rollout=? AND state='failed'")
-      .bind(run.id)
-      .first())
+      .select({ one: sql`1` })
+      .from(fleetTargets)
+      .where(and(eq(fleetTargets.rollout, run.id), eq(fleetTargets.state, "failed")))
+      .limit(1)
+      .get())
   ) {
     await pause(db, run.id, "Review the failed server before resuming.");
     return;
   }
   const pilot = await db
-    .prepare("SELECT state FROM fleet_targets WHERE rollout=? AND handle=?")
-    .bind(run.id, run.pilot)
-    .first<{ state: string }>();
+    .select({ state: fleetTargets.state })
+    .from(fleetTargets)
+    .where(and(eq(fleetTargets.rollout, run.id), eq(fleetTargets.handle, run.pilot)))
+    .limit(1)
+    .get();
   if (!pilot) return pause(db, run.id, "Missing pilot server.");
   const targets = await db
-    .prepare(`SELECT instance,org,handle,sprite FROM fleet_targets WHERE rollout=?
-      AND (state='queued' OR (state IN ('busy','sleeping') AND updated_at<=unixepoch()-90))
-      AND (?=1 OR handle=?) ORDER BY updated_at,handle LIMIT 5`)
-    .bind(run.id, pilot.state === "verified" ? 1 : 0, run.pilot)
-    .all<Target>();
-  const inventory = targets.results.length
+    .select({
+      instance: fleetTargets.instance,
+      org: fleetTargets.org,
+      handle: fleetTargets.handle,
+      sprite: fleetTargets.sprite,
+    })
+    .from(fleetTargets)
+    .where(
+      and(
+        eq(fleetTargets.rollout, run.id),
+        or(
+          eq(fleetTargets.state, "queued"),
+          and(
+            inArray(fleetTargets.state, ["busy", "sleeping"]),
+            lte(fleetTargets.updatedAt, sql<number>`UNIXEPOCH() - 90`),
+          ),
+        ),
+        or(sql`${pilot.state === "verified" ? 1 : 0} = 1`, eq(fleetTargets.handle, run.pilot)),
+      ),
+    )
+    .orderBy(asc(fleetTargets.updatedAt), asc(fleetTargets.handle))
+    .limit(5)
+    .all();
+  const inventory = targets.length
     ? new Map((await sprites.listSprites()).map((vm) => [vm.name, vm.status]))
     : new Map<string, string>();
-  for (const target of targets.results) {
+  for (const target of targets) {
     if (Date.now() - started > 120_000) break;
     const { instance, sprite, org } = target;
     const claimed = await db
-      .prepare(`UPDATE fleet_targets SET state='working',updated_at=unixepoch(),attempts=attempts+1
-      WHERE rollout=?1 AND instance=?2 AND state IN ('queued','sleeping','busy')
-        AND EXISTS (SELECT 1 FROM fleet_rollouts WHERE id=?1 AND state='running')
-        AND NOT EXISTS (SELECT 1 FROM fleet_targets WHERE rollout=?1 AND state IN ('working','failed'))`)
-      .bind(run.id, instance)
+      .update(fleetTargets)
+      .set({
+        state: "working",
+        updatedAt: sql`UNIXEPOCH()`,
+        attempts: sql<number>`${fleetTargets.attempts} + 1`,
+      })
+      .where(
+        and(
+          eq(fleetTargets.rollout, run.id),
+          eq(fleetTargets.instance, instance),
+          inArray(fleetTargets.state, ["queued", "sleeping", "busy"]),
+          exists(
+            db
+              .select({ one: sql`1` })
+              .from(fleetRollouts)
+              .where(and(eq(fleetRollouts.id, run.id), eq(fleetRollouts.state, "running"))),
+          ),
+          notExists(
+            db
+              .select({ one: sql`1` })
+              .from(fleetTargets)
+              .where(
+                and(
+                  eq(fleetTargets.rollout, run.id),
+                  inArray(fleetTargets.state, ["working", "failed"]),
+                ),
+              ),
+          ),
+        ),
+      )
       .run();
     if (!claimed.meta.changes) return;
     let outcome: UpdateResult | { status: "sleeping"; reason: string };
@@ -143,21 +212,37 @@ export async function runFleetBatch(fleet: Fleet) {
       outcome = { status: "failed", reason: "Server check failed." };
     }
     await db
-      .prepare(`UPDATE fleet_targets SET state=?,reason=?,version=?,updated_at=unixepoch()
-      WHERE rollout=? AND instance=? AND state='working'`)
-      .bind(
-        outcome.status,
-        outcome.status === "verified" ? null : outcome.reason,
-        outcome.status === "verified" ? outcome.version : null,
-        run.id,
-        instance,
+      .update(fleetTargets)
+      .set({
+        state: outcome.status,
+        reason: outcome.status === "verified" ? null : outcome.reason,
+        version: outcome.status === "verified" ? outcome.version : null,
+        updatedAt: sql`UNIXEPOCH()`,
+      })
+      .where(
+        and(
+          eq(fleetTargets.rollout, run.id),
+          eq(fleetTargets.instance, instance),
+          eq(fleetTargets.state, "working"),
+        ),
       )
       .run();
     if (outcome.status === "failed") return pause(db, run.id, outcome.reason);
   }
   await db
-    .prepare(`UPDATE fleet_rollouts SET state='complete',updated_at=unixepoch()
-    WHERE id=?1 AND state='running' AND NOT EXISTS (SELECT 1 FROM fleet_targets WHERE rollout=?1 AND state!='verified')`)
-    .bind(run.id)
+    .update(fleetRollouts)
+    .set({ state: "complete", updatedAt: sql`UNIXEPOCH()` })
+    .where(
+      and(
+        eq(fleetRollouts.id, run.id),
+        eq(fleetRollouts.state, "running"),
+        notExists(
+          db
+            .select({ one: sql`1` })
+            .from(fleetTargets)
+            .where(and(eq(fleetTargets.rollout, run.id), ne(fleetTargets.state, "verified"))),
+        ),
+      ),
+    )
     .run();
 }

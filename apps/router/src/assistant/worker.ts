@@ -9,11 +9,15 @@ import {
   suggestions,
   type Report,
 } from "@turbostart/core";
+import { and, eq, lt, ne, or, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/d1";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { excluded } from "../database.ts";
 import { isPostHogIngestPath, proxyPostHog, type FetchUpstream } from "../posthog-proxy.ts";
+import { assistantLimits, assistants } from "./schema.ts";
 
 interface Env {
   ASSETS: Fetcher;
@@ -23,12 +27,6 @@ interface Env {
   ACCESS_AUD: string;
   ASSISTANT_ORIGIN: string;
   GOOGLE_CLIENT_ID?: string;
-}
-interface Row {
-  account: string;
-  settings: string;
-  revision: string;
-  report: string | null;
 }
 const PromptPayload = Schema.Struct({ note: Schema.String });
 const GraniteModelPayload = Schema.Struct({ model: Schema.Literal("granite") });
@@ -58,21 +56,33 @@ async function identity(request: Request, env: Env) {
   return verified?.payload.sub;
 }
 
-export async function dailyChecks(db: D1Database, now: number) {
+export async function dailyChecks(binding: D1Database, now: number) {
+  const db = drizzle(binding);
   const rows = await db
-    .prepare("SELECT account,revision,settings,report FROM assistants")
-    .all<Row>();
-  for (const row of rows.results) {
+    .select({
+      account: assistants.account,
+      revision: assistants.revision,
+      settings: assistants.settings,
+      report: assistants.report,
+    })
+    .from(assistants)
+    .all();
+  for (const row of rows) {
     const state = readAssistant(JSON.parse(row.settings));
     if (!state?.daily) continue;
     const previous: Report | null = row.report ? JSON.parse(row.report) : null;
     const report = review(state, now, previous);
     if (report && report !== previous) {
       await db
-        .prepare(
-          "UPDATE assistants SET report=?,checked_day=? WHERE account=? AND revision=? AND checked_day IS NOT ?",
+        .update(assistants)
+        .set({ report: JSON.stringify(report), checkedDay: report.date })
+        .where(
+          and(
+            eq(assistants.account, row.account),
+            eq(assistants.revision, row.revision),
+            sql`${assistants.checkedDay} is not ${report.date}`,
+          ),
         )
-        .bind(JSON.stringify(report), report.date, row.account, row.revision, report.date)
         .run();
     }
   }
@@ -80,14 +90,20 @@ export async function dailyChecks(db: D1Database, now: number) {
 
 export async function assistantApi(request: Request, env: Env, account: string) {
   const url = new URL(request.url);
-  const db = env.CHECKS;
+  const db = drizzle(env.CHECKS);
   const conflict = () =>
     reply({ error: "Your list changed on another device. Reload to see the latest version." }, 409);
   if (url.pathname === "/assistant-api/state" && request.method === "GET") {
     const row = await db
-      .prepare("SELECT settings,revision,report FROM assistants WHERE account=?")
-      .bind(account)
-      .first<Row>();
+      .select({
+        settings: assistants.settings,
+        revision: assistants.revision,
+        report: assistants.report,
+      })
+      .from(assistants)
+      .where(eq(assistants.account, account))
+      .limit(1)
+      .get();
     return reply({
       kind: "canary",
       googleClient: env.GOOGLE_CLIENT_ID || undefined,
@@ -132,11 +148,21 @@ export async function assistantApi(request: Request, env: Env, account: string) 
       return reply({ error: "Try a shorter note." }, 400);
     const day = new Date().toISOString().slice(0, 10);
     const quota = await db
-      .prepare(`INSERT INTO assistant_limits VALUES (?,?,1)
-      ON CONFLICT(account) DO UPDATE SET requests=CASE WHEN day=excluded.day THEN requests+1 ELSE 1 END, day=excluded.day
-      WHERE day<>excluded.day OR requests<30 RETURNING requests`)
-      .bind(account, day)
-      .first();
+      .insert(assistantLimits)
+      .values({ account, day, requests: 1 })
+      .onConflictDoUpdate({
+        target: assistantLimits.account,
+        set: {
+          requests: sql`CASE WHEN ${assistantLimits.day} = ${excluded(assistantLimits.day)} THEN ${assistantLimits.requests} + 1 ELSE 1 END`,
+          day: excluded(assistantLimits.day),
+        },
+        setWhere: or(
+          ne(assistantLimits.day, excluded(assistantLimits.day)),
+          lt(assistantLimits.requests, 30),
+        ),
+      })
+      .returning({ requests: assistantLimits.requests })
+      .get();
     if (!quota)
       return reply(
         { error: "Today's AI limit is reached. Add items directly or try again tomorrow." },
@@ -162,9 +188,10 @@ export async function assistantApi(request: Request, env: Env, account: string) 
   if (Option.isNone(previousOption)) return conflict();
   const previous = previousOption.value;
   if (request.method === "DELETE") {
+    if (previous === null) return conflict();
     const deleted = await db
-      .prepare("DELETE FROM assistants WHERE account=? AND revision=?")
-      .bind(account, previous)
+      .delete(assistants)
+      .where(and(eq(assistants.account, account), eq(assistants.revision, previous)))
       .run();
     return deleted.meta.changes ? reply({ revision: null }) : conflict();
   }
@@ -176,12 +203,14 @@ export async function assistantApi(request: Request, env: Env, account: string) 
   const result =
     previous === null
       ? await db
-          .prepare("INSERT OR IGNORE INTO assistants(account,settings,revision) VALUES(?,?,?)")
-          .bind(account, settings, revision)
+          .insert(assistants)
+          .values({ account, settings, revision })
+          .onConflictDoNothing()
           .run()
       : await db
-          .prepare("UPDATE assistants SET settings=?, revision=? WHERE account=? AND revision=?")
-          .bind(settings, revision, account, previous)
+          .update(assistants)
+          .set({ settings, revision })
+          .where(and(eq(assistants.account, account), eq(assistants.revision, previous)))
           .run();
   return result.meta.changes ? reply({ revision }) : conflict();
 }

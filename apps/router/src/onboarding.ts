@@ -1,8 +1,6 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
   MACHINE_TIER_SPECS,
-  type MachineTier,
-  type SubscriptionStatus,
   T3_ADD_ENVIRONMENT_URL,
   buildDirectPairUrl,
   type TenantRouteRecord,
@@ -10,6 +8,17 @@ import {
   routeKeyForHandle,
   spriteNameForHandle,
 } from "@turbostart/core";
+import { type DatabaseRow, databaseFields } from "@turbostart/core/fields";
+import {
+  billingLocks,
+  goldenCheckpoints,
+  instances,
+  members,
+  onboardingSessions,
+  organizations,
+  subscriptionCheckouts,
+} from "@turbostart/core/schema";
+import { and, eq, gt, isNull, ne, notExists, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -43,6 +52,7 @@ import {
   shellQuote,
 } from "./blueprint.ts";
 import { syncPrivateServer } from "./credentials.ts";
+import { excluded, operationError, type Database } from "./database.ts";
 import { writeOriginSecretFile } from "./origin-hardening.ts";
 import { privateServerClient } from "./private-server.ts";
 import { serverUpdate, updateInstance } from "./server-updates.ts";
@@ -55,43 +65,13 @@ import {
 } from "./sprites2-worker.ts";
 import { claimWarmSprite, replenishWarmPoolIfNeeded } from "./warm-pool.ts";
 
-export type OnboardingStatus =
-  | "awaiting_payment"
-  | "creating_sprite"
-  | "bootstrapping"
-  | "starting_t3"
-  | "deleting"
-  | "ready"
-  | "failed";
-
-export interface OnboardingSessionRow {
-  readonly id: string;
-  readonly access_token: string;
-  readonly handle: string;
-  readonly display_name: string;
-  readonly owner_email: string;
-  readonly org_slug: string;
-  readonly plan: string;
-  readonly machine_tier: MachineTier;
-  readonly promo_code: string | null;
-  readonly stripe_session_id: string | null;
-  readonly status: OnboardingStatus;
-  readonly sprite_name: string | null;
-  readonly sprite_url: string | null;
-  readonly baseline_checkpoint_id: string | null;
-  readonly t3_version: string | null;
-  readonly pair_url: string | null;
-  readonly mobile_app_link: string | null;
-  readonly pair_expires_at: string | null;
-  readonly error_detail: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
+export type OnboardingSessionRow = DatabaseRow<typeof onboardingSessions>;
+export type OnboardingStatus = OnboardingSessionRow["status"];
 
 export interface OnboardingDeps {
   readonly credentialsKey?: string;
   readonly kv: cf.KVNamespace;
-  readonly db: cf.D1Database;
+  readonly db: Database;
   readonly baseDomain: string;
   readonly flyApiToken?: string;
   readonly sprites2ApiToken?: string;
@@ -167,22 +147,22 @@ export function getActiveSpritesClient(deps: OnboardingDeps): ActiveSpritesClien
   return new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg);
 }
 
-function publishedGoldenCheckpoint(db: cf.D1Database, pkg: string) {
+function publishedGoldenCheckpoint(db: Database, pkg: string) {
   return db
-    .prepare(
-      "SELECT sprite_name AS spriteName, checkpoint_id AS checkpointId, version FROM golden_checkpoints WHERE package = ?",
-    )
-    .bind(pkg)
-    .first<{
-      readonly spriteName: string;
-      readonly checkpointId: string;
-      readonly version: string;
-    }>();
+    .select({
+      spriteName: goldenCheckpoints.spriteName,
+      checkpointId: goldenCheckpoints.checkpointId,
+      version: goldenCheckpoints.version,
+    })
+    .from(goldenCheckpoints)
+    .where(eq(goldenCheckpoints.package, pkg))
+    .limit(1)
+    .get();
 }
 
 // The admin image build publishes a new version only after its health checks pass.
 export async function ensureGoldenSprites2Checkpoint(
-  db: cf.D1Database,
+  db: Database,
   sprites2: Sprites2Client,
   pkg = "t3code",
 ) {
@@ -207,11 +187,17 @@ export async function ensureGoldenSprites2Checkpoint(
   );
   if (existing?.version === version) {
     const match = await db
-      .prepare(
-        "SELECT 1 FROM golden_checkpoints WHERE package=? AND checkpoint_id=? AND build_hash=?",
+      .select({ one: sql`1` })
+      .from(goldenCheckpoints)
+      .where(
+        and(
+          eq(goldenCheckpoints.package, pkg),
+          eq(goldenCheckpoints.checkpointId, existing.checkpointId),
+          eq(goldenCheckpoints.buildHash, buildHash),
+        ),
       )
-      .bind(pkg, existing.checkpointId, buildHash)
-      .first();
+      .limit(1)
+      .get();
     if (match) return existing;
   }
 
@@ -313,42 +299,47 @@ export async function ensureGoldenSprites2Checkpoint(
   const now = new Date().toISOString();
 
   await db
-    .prepare(
-      `INSERT INTO golden_checkpoints (package, sprite_name, checkpoint_id, version, updated_at, build_hash)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(package) DO UPDATE SET
-        sprite_name = excluded.sprite_name,
-        checkpoint_id = excluded.checkpoint_id,
-        build_hash = excluded.build_hash,
-        version = excluded.version,
-        updated_at = excluded.updated_at`,
-    )
-    .bind(pkg, sprite.name, checkpoint.id, version, now, buildHash)
+    .insert(goldenCheckpoints)
+    .values({
+      package: pkg,
+      spriteName: sprite.name,
+      checkpointId: checkpoint.id,
+      version,
+      updatedAt: now,
+      buildHash,
+    })
+    .onConflictDoUpdate({
+      target: goldenCheckpoints.package,
+      set: {
+        spriteName: excluded(goldenCheckpoints.spriteName),
+        checkpointId: excluded(goldenCheckpoints.checkpointId),
+        buildHash: excluded(goldenCheckpoints.buildHash),
+        version: excluded(goldenCheckpoints.version),
+        updatedAt: excluded(goldenCheckpoints.updatedAt),
+      },
+    })
     .run();
 
   return { spriteName: sprite.name, checkpointId: checkpoint.id, version };
 }
 
-async function reloadSession(db: cf.D1Database, id: string): Promise<OnboardingSessionRow> {
+async function reloadSession(db: Database, id: string): Promise<OnboardingSessionRow> {
   const row = await db
-    .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
-    .bind(id)
-    .first<OnboardingSessionRow>();
+    .select(databaseFields(onboardingSessions))
+    .from(onboardingSessions)
+    .where(eq(onboardingSessions.id, id))
+    .limit(1)
+    .get();
   if (!row) throw new Error("Onboarding session disappeared");
   return row;
 }
 
-async function markFailed(
-  db: cf.D1Database,
-  id: string,
-  detail: string,
-): Promise<OnboardingSessionRow> {
+async function markFailed(db: Database, id: string, detail: string): Promise<OnboardingSessionRow> {
   const now = new Date().toISOString();
   await db
-    .prepare(
-      "UPDATE onboarding_sessions SET status = 'failed', error_detail = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(detail.slice(0, 1000), now, id)
+    .update(onboardingSessions)
+    .set({ status: "failed", errorDetail: detail.slice(0, 1000), updatedAt: now })
+    .where(eq(onboardingSessions.id, id))
     .run();
   return reloadSession(db, id);
 }
@@ -457,93 +448,95 @@ async function persistReadyInstance(
 ): Promise<OnboardingSessionRow> {
   const now = new Date().toISOString();
   await deps.db
-    .prepare(
-      `INSERT INTO organizations
-        (id, slug, name, kind, owner_email, subscription_status, max_instances, default_machine_tier, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'active', ?, 'starter', ?, ?)
-       ON CONFLICT(slug) DO UPDATE SET
-        subscription_status = CASE
-          WHEN organizations.stripe_subscription_id IS NULL AND organizations.subscription_status = 'inactive' THEN 'active'
-          ELSE organizations.subscription_status END,
-        updated_at = excluded.updated_at`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      initial.org_slug,
-      initial.display_name,
-      initial.plan === "business" ? "business" : "personal",
-      initial.owner_email,
-      // Every account/team can spin up additional isolated servers without a plan upgrade.
-      null,
-      now,
-      now,
-    )
+    .insert(organizations)
+    .values({
+      id: crypto.randomUUID(),
+      slug: initial.org_slug,
+      name: initial.display_name,
+      kind: initial.plan === "business" ? "business" : "personal",
+      ownerEmail: initial.owner_email,
+      subscriptionStatus: "active",
+      maxInstances: null,
+      defaultMachineTier: "starter",
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: organizations.slug,
+      set: {
+        subscriptionStatus: sql`CASE WHEN ${organizations.stripeSubscriptionId} IS NULL AND ${organizations.subscriptionStatus} = 'inactive' THEN 'active' ELSE ${organizations.subscriptionStatus} END`,
+        updatedAt: excluded(organizations.updatedAt),
+      },
+    })
     .run();
 
   const orgRow = await deps.db
-    .prepare(
-      `SELECT id, name, owner_email, subscription_status,
-              (SELECT COUNT(*) FROM onboarding_sessions WHERE stripe_session_id = ?) AS checkout_size
-       FROM organizations WHERE slug = ?`,
-    )
-    .bind(initial.stripe_session_id, initial.org_slug)
-    .first<{
-      id: string;
-      name: string;
-      owner_email: string;
-      subscription_status: SubscriptionStatus;
-      checkout_size: number;
-    }>();
+    .select({
+      id: organizations.id,
+      name: organizations.name,
+      owner_email: organizations.ownerEmail,
+      subscription_status: organizations.subscriptionStatus,
+      checkout_size:
+        initial.stripe_session_id === null
+          ? sql<number>`0`
+          : deps.db.$count(
+              onboardingSessions,
+              eq(onboardingSessions.stripeSessionId, initial.stripe_session_id),
+            ),
+    })
+    .from(organizations)
+    .where(eq(organizations.slug, initial.org_slug))
+    .limit(1)
+    .get();
 
   if (!orgRow || (!initial.promo_code && !isSubscriptionEntitled(orgRow.subscription_status))) {
     throw new Error("Check your subscription in the dashboard before resuming setup.");
   }
   await deps.db
-    .prepare(
-      `INSERT OR IGNORE INTO members (id, org_id, email, role, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      orgRow.id,
-      initial.owner_email.trim().toLowerCase(),
-      orgRow.owner_email === initial.owner_email ? "owner" : "member",
-      now,
-    )
+    .insert(members)
+    .values({
+      id: crypto.randomUUID(),
+      orgId: orgRow.id,
+      email: initial.owner_email.trim().toLowerCase(),
+      role: orgRow.owner_email === initial.owner_email ? "owner" : "member",
+      createdAt: now,
+    })
+    .onConflictDoNothing()
     .run();
 
   await deps.db
-    .prepare(
-      `INSERT INTO instances
-          (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
-         ON CONFLICT(handle) DO UPDATE SET
-          credentials_version=CASE WHEN instances.sprite_name=excluded.sprite_name THEN instances.credentials_version ELSE 0 END,
-          provider = excluded.provider,
-          machine_tier = excluded.machine_tier,
-          sprite_name = excluded.sprite_name,
-          sprite_url = excluded.sprite_url,
-          status = 'running',
-          last_checkpoint_id = excluded.last_checkpoint_id,
-          t3_version = excluded.t3_version,
-          updated_at = excluded.updated_at`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      orgRow.id,
-      initial.owner_email,
-      initial.handle,
-      initial.display_name,
-      ready.provider ?? "fly-sprite",
-      initial.machine_tier,
-      ready.spriteName,
-      ready.spriteUrl,
-      ready.publicUrl,
-      ready.checkpointId,
-      ready.t3Version,
-      now,
-      now,
-    )
+    .insert(instances)
+    .values({
+      id: crypto.randomUUID(),
+      orgId: orgRow.id,
+      ownerEmail: initial.owner_email,
+      handle: initial.handle,
+      displayName: initial.display_name,
+      provider: ready.provider ?? "fly-sprite",
+      machineTier: initial.machine_tier,
+      spriteName: ready.spriteName,
+      spriteUrl: ready.spriteUrl,
+      publicUrl: ready.publicUrl,
+      status: "running",
+      lastCheckpointId: ready.checkpointId,
+      t3Version: ready.t3Version,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: instances.handle,
+      set: {
+        credentialsVersion: sql`CASE WHEN ${instances.spriteName} = ${excluded(instances.spriteName)} THEN ${instances.credentialsVersion} ELSE 0 END`,
+        provider: excluded(instances.provider),
+        machineTier: excluded(instances.machineTier),
+        spriteName: excluded(instances.spriteName),
+        spriteUrl: excluded(instances.spriteUrl),
+        status: "running",
+        lastCheckpointId: excluded(instances.lastCheckpointId),
+        t3Version: excluded(instances.t3Version),
+        updatedAt: excluded(instances.updatedAt),
+      },
+    })
     .run();
 
   const baseRoute: TenantRouteRecord = {
@@ -560,39 +553,32 @@ async function persistReadyInstance(
   await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
 
   const transition = await deps.db
-    .prepare(
-      `UPDATE onboarding_sessions
-       SET status = 'ready',
-           sprite_name = ?,
-           sprite_url = ?,
-           baseline_checkpoint_id = ?,
-           t3_version = ?,
-           pair_url = ?,
-           mobile_app_link = ?,
-           pair_expires_at = ?,
-           error_detail = NULL,
-           updated_at = ?
-       WHERE id = ? AND status != 'ready'`,
-    )
-    .bind(
-      ready.spriteName,
-      ready.spriteUrl,
-      ready.checkpointId,
-      ready.t3Version,
-      ready.pairing.pairUrl,
-      ready.pairing.mobileAppLink,
-      ready.pairing.expiresAt,
-      now,
-      initial.id,
-    )
+    .update(onboardingSessions)
+    .set({
+      status: "ready",
+      spriteName: ready.spriteName,
+      spriteUrl: ready.spriteUrl,
+      baselineCheckpointId: ready.checkpointId,
+      t3Version: ready.t3Version,
+      pairUrl: ready.pairing.pairUrl,
+      mobileAppLink: ready.pairing.mobileAppLink,
+      pairExpiresAt: ready.pairing.expiresAt,
+      errorDetail: null,
+      updatedAt: now,
+    })
+    .where(and(eq(onboardingSessions.id, initial.id), ne(onboardingSessions.status, "ready")))
     .run();
 
   if (initial.stripe_session_id && transition.meta.changes) {
     await deps.db
-      .prepare(
-        "UPDATE subscription_checkouts SET ready_at = ? WHERE stripe_session_id = ? AND ready_at IS NULL",
+      .update(subscriptionCheckouts)
+      .set({ readyAt: now })
+      .where(
+        and(
+          eq(subscriptionCheckouts.stripeSessionId, initial.stripe_session_id),
+          isNull(subscriptionCheckouts.readyAt),
+        ),
       )
-      .bind(now, initial.stripe_session_id)
       .run();
 
     // The first successful setup may be a retry after the original webhook returned.
@@ -671,17 +657,17 @@ export async function runFullProvisioning(
 
       // Persist the fork before configuration so cleanup can remove a partially set up VM.
       await deps.db
-        .prepare(
-          "UPDATE onboarding_sessions SET status = 'starting_t3', sprite_name = ?, sprite_url = ?, t3_version = ?, baseline_checkpoint_id = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
-        )
-        .bind(
-          forked.name,
-          forked.url,
-          golden.version,
-          golden.checkpointId,
-          new Date().toISOString(),
-          sessionId,
-        )
+        .update(onboardingSessions)
+        .set({
+          status: "starting_t3",
+          spriteName: forked.name,
+          spriteUrl: forked.url,
+          t3Version: golden.version,
+          baselineCheckpointId: golden.checkpointId,
+          errorDetail: null,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(onboardingSessions.id, sessionId))
         .run();
 
       // The fork inherits the golden image's limits until its first boot.
@@ -737,14 +723,14 @@ export async function runFullProvisioning(
         const now = new Date().toISOString();
         await Promise.all([
           deps.db
-            .prepare("UPDATE instances SET last_checkpoint_id = ?, updated_at = ? WHERE handle = ?")
-            .bind(baseline.id, now, initial.handle)
+            .update(instances)
+            .set({ lastCheckpointId: baseline.id, updatedAt: now })
+            .where(eq(instances.handle, initial.handle))
             .run(),
           deps.db
-            .prepare(
-              "UPDATE onboarding_sessions SET baseline_checkpoint_id = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(baseline.id, now, initial.id)
+            .update(onboardingSessions)
+            .set({ baselineCheckpointId: baseline.id, updatedAt: now })
+            .where(eq(onboardingSessions.id, initial.id))
             .run(),
         ]);
       }
@@ -759,17 +745,17 @@ export async function runFullProvisioning(
       const warm = await claimWarmSprite(deps.db, initial.handle, "t3code");
       if (warm) {
         await deps.db
-          .prepare(
-            "UPDATE onboarding_sessions SET status = 'starting_t3', sprite_name = ?, sprite_url = ?, t3_version = ?, baseline_checkpoint_id = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
-          )
-          .bind(
-            warm.sprite_name,
-            warm.sprite_url,
-            warm.t3_version,
-            warm.baseline_checkpoint_id,
-            new Date().toISOString(),
-            sessionId,
-          )
+          .update(onboardingSessions)
+          .set({
+            status: "starting_t3",
+            spriteName: warm.sprite_name,
+            spriteUrl: warm.sprite_url,
+            t3Version: warm.t3_version,
+            baselineCheckpointId: warm.baseline_checkpoint_id,
+            errorDetail: null,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(onboardingSessions.id, sessionId))
           .run();
 
         const originSecret = randomHex(32);
@@ -864,10 +850,15 @@ export async function runFullProvisioning(
     ]);
 
     await deps.db
-      .prepare(
-        "UPDATE onboarding_sessions SET status = 'bootstrapping', sprite_name = ?, sprite_url = ?, error_detail = NULL, updated_at = ? WHERE id = ?",
-      )
-      .bind(sprite.name, sprite.url, new Date().toISOString(), sessionId)
+      .update(onboardingSessions)
+      .set({
+        status: "bootstrapping",
+        spriteName: sprite.name,
+        spriteUrl: sprite.url,
+        errorDetail: null,
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(onboardingSessions.id, sessionId))
       .run();
 
     const bootstrapRes = await sprites.exec({
@@ -888,10 +879,9 @@ export async function runFullProvisioning(
     const t3Version = doneText?.trim() || "t3";
 
     await deps.db
-      .prepare(
-        "UPDATE onboarding_sessions SET status = 'starting_t3', t3_version = ?, updated_at = ? WHERE id = ?",
-      )
-      .bind(t3Version, new Date().toISOString(), sessionId)
+      .update(onboardingSessions)
+      .set({ status: "starting_t3", t3Version, updatedAt: new Date().toISOString() })
+      .where(eq(onboardingSessions.id, sessionId))
       .run();
 
     await sprites.putService({
@@ -944,7 +934,7 @@ export async function runFullProvisioning(
     await syncPrivateServer(deps, initial.handle, sprite.name).catch(() => undefined);
     return readySession;
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    const detail = operationError(error);
     return markFailed(deps.db, sessionId, detail);
   }
 }
@@ -974,14 +964,26 @@ export async function runOnboardingAction(
     if (session.status !== "failed") throw new Error("Only failed setups can be retried.");
     const now = new Date().toISOString();
     const claim = await deps.db
-      .prepare(
-        `UPDATE onboarding_sessions SET status = 'creating_sprite', error_detail = NULL, updated_at = ?
-         WHERE id = ? AND status = 'failed' AND NOT EXISTS (
-           SELECT 1 FROM billing_locks l JOIN organizations o ON o.id = l.org_id
-           WHERE o.slug = onboarding_sessions.org_slug AND l.expires_at > unixepoch()
-         )`,
+      .update(onboardingSessions)
+      .set({ status: "creating_sprite", errorDetail: null, updatedAt: now })
+      .where(
+        and(
+          eq(onboardingSessions.id, session.id),
+          eq(onboardingSessions.status, "failed"),
+          notExists(
+            deps.db
+              .select({ one: sql`1` })
+              .from(billingLocks)
+              .innerJoin(organizations, eq(organizations.id, billingLocks.orgId))
+              .where(
+                and(
+                  eq(organizations.slug, onboardingSessions.orgSlug),
+                  gt(billingLocks.expiresAt, sql`UNIXEPOCH()`),
+                ),
+              ),
+          ),
+        ),
       )
-      .bind(now, session.id)
       .run();
     if (!claim.meta.changes)
       throw new SetupBusyError("Setup or billing is already updating. Try again shortly.");
@@ -1010,10 +1012,14 @@ export async function runOnboardingAction(
     const pairing = await mintPairingOnSprite(sprites, spriteName, publicUrl);
     const now = new Date().toISOString();
     await deps.db
-      .prepare(
-        "UPDATE onboarding_sessions SET pair_url = ?, mobile_app_link = ?, pair_expires_at = ?, updated_at = ? WHERE id = ?",
-      )
-      .bind(pairing.pairUrl, pairing.mobileAppLink, pairing.expiresAt, now, session.id)
+      .update(onboardingSessions)
+      .set({
+        pairUrl: pairing.pairUrl,
+        mobileAppLink: pairing.mobileAppLink,
+        pairExpiresAt: pairing.expiresAt,
+        updatedAt: now,
+      })
+      .where(eq(onboardingSessions.id, session.id))
       .run();
     return {
       ok: true,
@@ -1057,16 +1063,25 @@ export async function runOnboardingAction(
 
   if (action === "update") {
     const instance = await deps.db
-      .prepare(`SELECT i.id,i.org_id,i.handle,i.sprite_name,i.provider FROM instances i
-      JOIN organizations o ON o.id=i.org_id WHERE i.handle=? AND i.sprite_name=? AND o.slug=? AND i.status!='deleted'`)
-      .bind(session.handle, spriteName, session.org_slug)
-      .first<{
-        id: string;
-        org_id: string;
-        handle: string;
-        sprite_name: string;
-        provider: string;
-      }>();
+      .select({
+        id: instances.id,
+        org_id: instances.orgId,
+        handle: instances.handle,
+        sprite_name: instances.spriteName,
+        provider: instances.provider,
+      })
+      .from(instances)
+      .innerJoin(organizations, eq(organizations.id, instances.orgId))
+      .where(
+        and(
+          eq(instances.handle, session.handle),
+          eq(instances.spriteName, spriteName),
+          eq(organizations.slug, session.org_slug),
+          ne(instances.status, "deleted"),
+        ),
+      )
+      .limit(1)
+      .get();
     if (!instance) throw new Error("Server changed. Reload your dashboard.");
     const client = await privateServerClient(deps, session.org_slug, instance);
     if (!client) throw new Error("Couldn’t verify this server’s workspace.");

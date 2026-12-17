@@ -17,6 +17,29 @@ import {
   validateHandle,
   validateManagedHandle,
 } from "@turbostart/core";
+import { databaseFields } from "@turbostart/core/fields";
+import {
+  healthEvents,
+  instances,
+  launchRequests,
+  onboardingSessions,
+  organizations,
+  warmSprites,
+} from "@turbostart/core/schema";
+import {
+  DrizzleQueryError,
+  and,
+  count,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { countSignupEvent, normalizeEmail, resolveAppHost } from "./auth.ts";
@@ -32,8 +55,8 @@ import {
   corsHeadersForRequest,
   handleDashboardRequest,
 } from "./dashboard-api.ts";
+import { excluded, operationError, type Database } from "./database.ts";
 import {
-  type OnboardingSessionRow,
   SetupBusyError,
   ensureGoldenSprites2Checkpoint,
   runFullProvisioning,
@@ -51,7 +74,7 @@ export interface ControlPlaneDeps {
   readonly credentialsKey?: string;
   readonly workos?: DashboardDeps["workos"];
   readonly kv: cf.KVNamespace;
-  readonly db: cf.D1Database;
+  readonly db: Database;
   readonly adminToken: string;
   readonly stripeWebhookSecret?: string;
   readonly stripeApiKey?: string;
@@ -127,40 +150,6 @@ const PublicActionPayload = Schema.Struct({
   token: Schema.String,
   action: Schema.Literals(["health", "restart", "update", "rollback", "pair", "retry"]),
 });
-
-interface OrgRow {
-  readonly id: string;
-  readonly slug: string;
-  readonly name: string;
-  readonly kind: string;
-  readonly owner_email: string;
-  readonly stripe_customer_id: string | null;
-  readonly stripe_subscription_id: string | null;
-  readonly subscription_status: SubscriptionStatus;
-  readonly max_instances: number | null;
-  readonly default_machine_tier: string;
-  readonly default_skills_repo: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-interface InstanceRow {
-  readonly id: string;
-  readonly org_id: string;
-  readonly owner_email: string;
-  readonly handle: string;
-  readonly display_name: string;
-  readonly provider: string;
-  readonly machine_tier: string;
-  readonly sprite_name: string;
-  readonly sprite_url: string;
-  readonly public_url: string;
-  readonly status: string;
-  readonly last_checkpoint_id: string | null;
-  readonly t3_version: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
 
 const json = <Data>(data: Data, status = 200, cors = false): Response => {
   const headers = new Headers({
@@ -333,14 +322,34 @@ const syncOrgRouteStatus = async (
 ): Promise<void> => {
   const entitled = isSubscriptionEntitled(status);
   const rows = await deps.db
-    .prepare(
-      `SELECT i.handle, i.sprite_name, i.sprite_url, i.provider FROM instances i
-       WHERE i.org_id = ? AND i.status != 'deleted'
-         AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.handle = i.handle
-                         AND (s.promo_code IS NOT NULL OR s.status = 'deleting'))`,
+    .select({
+      handle: instances.handle,
+      sprite_name: instances.spriteName,
+      sprite_url: instances.spriteUrl,
+      provider: instances.provider,
+    })
+    .from(instances)
+    .where(
+      and(
+        eq(instances.orgId, orgId),
+        ne(instances.status, "deleted"),
+        notExists(
+          deps.db
+            .select({ one: sql`1` })
+            .from(onboardingSessions)
+            .where(
+              and(
+                eq(onboardingSessions.handle, instances.handle),
+                or(
+                  isNotNull(onboardingSessions.promoCode),
+                  eq(onboardingSessions.status, "deleting"),
+                ),
+              ),
+            ),
+        ),
+      ),
     )
-    .bind(orgId)
-    .all<{ handle: string; sprite_name: string; sprite_url: string; provider: string }>();
+    .all();
 
   const now = new Date().toISOString();
   const routeStatus = entitled ? "active" : "suspended";
@@ -348,7 +357,7 @@ const syncOrgRouteStatus = async (
   const s1 = deps.flyApiToken
     ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart")
     : undefined;
-  for (const row of rows.results ?? []) {
+  for (const row of rows) {
     const existing = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(row.handle), "json");
     let record: TenantRouteRecord = {
       handle: row.handle,
@@ -376,10 +385,23 @@ const syncOrgRouteStatus = async (
   }
 };
 
-export const handleControlRequest = async (
-  request: Request,
-  deps: ControlPlaneDeps,
-): Promise<Response> => {
+export async function handleControlRequest(request: Request, deps: ControlPlaneDeps) {
+  try {
+    return await dispatch(request, deps);
+  } catch (error) {
+    if (!(error instanceof DrizzleQueryError)) throw error;
+    return new Response(JSON.stringify({ error: operationError(error) }), {
+      status: 503,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        ...corsHeadersForRequest(request, deps.baseDomain),
+      },
+    });
+  }
+}
+
+const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Response> => {
   const url = new URL(request.url);
   const { pathname } = url;
   const method = request.method.toUpperCase();
@@ -479,8 +501,9 @@ export const handleControlRequest = async (
     if (checkoutEnabled(billingDeps))
       return json({ error: "Subscriptions are open. Refresh to start checkout." }, 409, true);
     await deps.db
-      .prepare("INSERT OR IGNORE INTO launch_requests (email,created_at) VALUES (?,?)")
-      .bind(email, new Date().toISOString())
+      .insert(launchRequests)
+      .values({ email, createdAt: new Date().toISOString() })
+      .onConflictDoNothing()
       .run();
     return json({ ok: true }, 200, true);
   }
@@ -496,15 +519,19 @@ export const handleControlRequest = async (
 
     const existingRoute = await deps.kv.get(routeKeyForHandle(check.handle));
     const existingInstance = await deps.db
-      .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
-      .bind(check.handle)
-      .first<{ handle: string }>();
+      .select({ handle: instances.handle })
+      .from(instances)
+      .where(and(eq(instances.handle, check.handle), ne(instances.status, "deleted")))
+      .limit(1)
+      .get();
 
     const reservation = await deps.db
-      .prepare(`SELECT s.status, o.owner_email FROM onboarding_sessions s
-        LEFT JOIN organizations o ON o.slug = s.org_slug WHERE s.handle = ?`)
-      .bind(check.handle)
-      .first<{ status: string; owner_email: string | null }>();
+      .select({ status: onboardingSessions.status, owner_email: organizations.ownerEmail })
+      .from(onboardingSessions)
+      .leftJoin(organizations, eq(organizations.slug, onboardingSessions.orgSlug))
+      .where(eq(onboardingSessions.handle, check.handle))
+      .limit(1)
+      .get();
     const canResume =
       reservation?.status === "awaiting_payment" && reservation.owner_email === account?.email;
     if (existingRoute || existingInstance || (reservation && !canResume)) {
@@ -550,9 +577,11 @@ export const handleControlRequest = async (
 
     const existingRoute = await deps.kv.get(routeKeyForHandle(handleCheck.handle));
     const existingInstance = await deps.db
-      .prepare("SELECT handle FROM instances WHERE handle = ? AND status != 'deleted'")
-      .bind(handleCheck.handle)
-      .first<{ handle: string }>();
+      .select({ handle: instances.handle })
+      .from(instances)
+      .where(and(eq(instances.handle, handleCheck.handle), ne(instances.status, "deleted")))
+      .limit(1)
+      .get();
     if (existingRoute || existingInstance) {
       return json({ error: `${handleCheck.handle}.${appHost} is already taken.` }, 409, true);
     }
@@ -579,9 +608,11 @@ export const handleControlRequest = async (
     const token = url.searchParams.get("token") ?? "";
 
     let session = await deps.db
-      .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
-      .bind(id)
-      .first<OnboardingSessionRow>();
+      .select(databaseFields(onboardingSessions))
+      .from(onboardingSessions)
+      .where(eq(onboardingSessions.id, id))
+      .limit(1)
+      .get();
     if (
       !session ||
       session.status === "deleting" ||
@@ -611,8 +642,14 @@ export const handleControlRequest = async (
     const staleMs = Date.now() - Date.parse(session.updated_at);
     if (inProgress && staleMs > 35_000) {
       const touch = await deps.db
-        .prepare("UPDATE onboarding_sessions SET updated_at = ? WHERE id = ? AND updated_at = ?")
-        .bind(new Date().toISOString(), session.id, session.updated_at)
+        .update(onboardingSessions)
+        .set({ updatedAt: new Date().toISOString() })
+        .where(
+          and(
+            eq(onboardingSessions.id, session.id),
+            eq(onboardingSessions.updatedAt, session.updated_at),
+          ),
+        )
         .run();
       if ((touch.meta?.changes ?? 0) > 0) {
         shouldKickoff = true;
@@ -639,9 +676,11 @@ export const handleControlRequest = async (
     if (!parsed.ok) return json({ error: "Invalid action request." }, 400, true);
 
     const session = await deps.db
-      .prepare("SELECT * FROM onboarding_sessions WHERE id = ?")
-      .bind(id)
-      .first<OnboardingSessionRow>();
+      .select(databaseFields(onboardingSessions))
+      .from(onboardingSessions)
+      .where(eq(onboardingSessions.id, id))
+      .limit(1)
+      .get();
     if (!session || !constantTimeEqual(session.access_token, parsed.value.token)) {
       return json({ error: "Onboarding session not found." }, 404, true);
     }
@@ -659,11 +698,14 @@ export const handleControlRequest = async (
       return json({ error: "This action is unavailable during setup." }, 409, true);
     }
     const org = await deps.db
-      .prepare(
-        "SELECT subscription_status, stripe_subscription_id FROM organizations WHERE slug = ?",
-      )
-      .bind(session.org_slug)
-      .first<OrgRow>();
+      .select({
+        subscription_status: organizations.subscriptionStatus,
+        stripe_subscription_id: organizations.stripeSubscriptionId,
+      })
+      .from(organizations)
+      .where(eq(organizations.slug, session.org_slug))
+      .limit(1)
+      .get();
     if (
       !session.promo_code &&
       org?.stripe_subscription_id &&
@@ -690,7 +732,7 @@ export const handleControlRequest = async (
       );
     } catch (error) {
       return json(
-        { ok: false, error: error instanceof Error ? error.message : String(error) },
+        { ok: false, error: operationError(error) },
         error instanceof SetupBusyError ? 409 : 500,
         true,
       );
@@ -750,11 +792,16 @@ export const handleControlRequest = async (
         : (obj.parent?.subscription_details?.subscription ?? obj.subscription);
       const org = subId
         ? await deps.db
-            .prepare(
-              "SELECT * FROM organizations WHERE stripe_subscription_id = ? AND stripe_customer_id = ?",
+            .select(databaseFields(organizations))
+            .from(organizations)
+            .where(
+              and(
+                eq(organizations.stripeSubscriptionId, subId),
+                eq(organizations.stripeCustomerId, obj.customer),
+              ),
             )
-            .bind(subId, obj.customer)
-            .first<OrgRow>()
+            .limit(1)
+            .get()
         : null;
       if (org && subId) {
         // Stripe can deliver older invoice and subscription events after newer ones.
@@ -775,12 +822,15 @@ export const handleControlRequest = async (
         // A canceled subscription cannot resume. Ignore any earlier lookup that
         // finishes after deletion, but allow Stripe to retry a failed KV write.
         const updated = await deps.db
-          .prepare(
-            `UPDATE organizations SET subscription_status = ?, updated_at = ?
-             WHERE id = ? AND stripe_subscription_id = ?
-               AND (subscription_status != 'canceled' OR ? = 'canceled')`,
+          .update(organizations)
+          .set({ subscriptionStatus: status, updatedAt: new Date().toISOString() })
+          .where(
+            and(
+              eq(organizations.id, org.id),
+              eq(organizations.stripeSubscriptionId, subId),
+              or(ne(organizations.subscriptionStatus, "canceled"), sql`${status} = 'canceled'`),
+            ),
           )
-          .bind(status, new Date().toISOString(), org.id, subId, status)
           .run();
         if (updated.meta.changes) await syncOrgRouteStatus(deps, org.id, org.slug, status);
       }
@@ -804,10 +854,16 @@ export const handleControlRequest = async (
 
     const token = deps.sprites2ApiToken;
     const [teamCountRow, servers, fly] = await Promise.all([
-      deps.db.prepare("SELECT COUNT(*) AS total FROM organizations").first<{ total: number }>(),
+      deps.db.select({ total: count() }).from(organizations).limit(1).get(),
       deps.db
-        .prepare("SELECT status, provider, sprite_name FROM instances WHERE status != 'deleted'")
-        .all<{ status: string; provider: string; sprite_name: string }>(),
+        .select({
+          status: instances.status,
+          provider: instances.provider,
+          sprite_name: instances.spriteName,
+        })
+        .from(instances)
+        .where(ne(instances.status, "deleted"))
+        .all(),
       token
         ? Promise.all([
             readSpriteInventory(token),
@@ -820,7 +876,7 @@ export const handleControlRequest = async (
     const [inventory, spriteUsage] = fly ?? [[], []];
     const live = new Map(inventory.map((vm) => [vm.name, vm.status]));
     const groups = new Map<string, number>();
-    for (const server of servers.results) {
+    for (const server of servers) {
       // D1 retains the last requested state even after Fly automatically suspends a VM.
       const status =
         fly && server.provider === "fly-sprite-v2"
@@ -849,11 +905,20 @@ export const handleControlRequest = async (
     }
 
     const sizes = await deps.db
-      .prepare(
-        "SELECT i.sprite_name, i.machine_tier FROM instances i JOIN onboarding_sessions s ON s.handle = i.handle JOIN organizations o ON i.org_id = o.id WHERE i.status != 'deleted' AND s.promo_code IS NULL AND o.stripe_subscription_id IS NOT NULL AND o.subscription_status IN ('active','trialing')",
+      .select({ sprite_name: instances.spriteName, machine_tier: instances.machineTier })
+      .from(instances)
+      .innerJoin(onboardingSessions, eq(onboardingSessions.handle, instances.handle))
+      .innerJoin(organizations, eq(instances.orgId, organizations.id))
+      .where(
+        and(
+          ne(instances.status, "deleted"),
+          isNull(onboardingSessions.promoCode),
+          isNotNull(organizations.stripeSubscriptionId),
+          inArray(organizations.subscriptionStatus, ["active", "trialing"]),
+        ),
       )
-      .all<{ sprite_name: string; machine_tier: MachineTier }>();
-    const tiers = new Map(sizes.results.map((row) => [row.sprite_name, row.machine_tier]));
+      .all();
+    const tiers = new Map(sizes.map((row) => [row.sprite_name, row.machine_tier]));
     lines.push(
       "# HELP turbostart_sprite_cpu_seconds_mtd Month-to-date CPU seconds per Fly Sprite 2.",
       "# TYPE turbostart_sprite_cpu_seconds_mtd gauge",
@@ -913,9 +978,12 @@ export const handleControlRequest = async (
   // --- Admin warm pool management ---
   if (pathname === "/api/pool" && method === "GET") {
     const rows = await deps.db
-      .prepare("SELECT * FROM warm_sprites ORDER BY created_at DESC LIMIT 50")
-      .all<WarmSpriteRow>();
-    const spritesList = rows.results ?? [];
+      .select(databaseFields(warmSprites))
+      .from(warmSprites)
+      .orderBy(desc(warmSprites.createdAt))
+      .limit(50)
+      .all();
+    const spritesList = rows;
     const readyCount = spritesList.filter((s) => s.status === "ready").length;
     return json({ readyCount, targetSize: TARGET_WARM_POOL_SIZE, sprites: spritesList });
   }
@@ -951,15 +1019,18 @@ export const handleControlRequest = async (
   if (adminTeardownMatch && method === "DELETE") {
     const handle = adminTeardownMatch[1]!;
     const instance = await deps.db
-      .prepare("SELECT sprite_name FROM instances WHERE handle = ?")
-      .bind(handle)
-      .first<{ sprite_name: string }>();
+      .select({ sprite_name: instances.spriteName })
+      .from(instances)
+      .where(eq(instances.handle, handle))
+      .limit(1)
+      .get();
     const session = await deps.db
-      .prepare(
-        "SELECT sprite_name FROM onboarding_sessions WHERE handle = ? ORDER BY created_at DESC LIMIT 1",
-      )
-      .bind(handle)
-      .first<{ sprite_name: string | null }>();
+      .select({ sprite_name: onboardingSessions.spriteName })
+      .from(onboardingSessions)
+      .where(eq(onboardingSessions.handle, handle))
+      .orderBy(desc(onboardingSessions.createdAt))
+      .limit(1)
+      .get();
 
     const spriteName = instance?.sprite_name ?? session?.sprite_name ?? spriteNameForHandle(handle);
 
@@ -972,9 +1043,9 @@ export const handleControlRequest = async (
       await sprites.deleteSprite(spriteName).catch(() => undefined);
     }
     await deps.kv.delete(routeKeyForHandle(handle));
-    await deps.db.prepare("DELETE FROM instances WHERE handle = ?").bind(handle).run();
-    await deps.db.prepare("DELETE FROM onboarding_sessions WHERE handle = ?").bind(handle).run();
-    await deps.db.prepare("DELETE FROM warm_sprites WHERE sprite_name = ?").bind(spriteName).run();
+    await deps.db.delete(instances).where(eq(instances.handle, handle)).run();
+    await deps.db.delete(onboardingSessions).where(eq(onboardingSessions.handle, handle)).run();
+    await deps.db.delete(warmSprites).where(eq(warmSprites.spriteName, spriteName)).run();
 
     return json({ tornDown: true, handle, spriteName });
   }
@@ -982,9 +1053,12 @@ export const handleControlRequest = async (
   // --- Organizations ---
   if (pathname === "/api/orgs" && method === "GET") {
     const rows = await deps.db
-      .prepare("SELECT * FROM organizations ORDER BY created_at DESC LIMIT 200")
-      .all<OrgRow>();
-    return json({ organizations: rows.results ?? [] });
+      .select(databaseFields(organizations))
+      .from(organizations)
+      .orderBy(desc(organizations.createdAt))
+      .limit(200)
+      .all();
+    return json({ organizations: rows });
   }
 
   if (pathname === "/api/orgs" && method === "POST") {
@@ -1006,39 +1080,41 @@ export const handleControlRequest = async (
     const id = crypto.randomUUID();
 
     await deps.db
-      .prepare(
-        `INSERT INTO organizations
-          (id, slug, name, kind, owner_email, stripe_customer_id, subscription_status, max_instances, default_machine_tier, default_skills_repo, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(slug) DO UPDATE SET
-          name = excluded.name,
-          kind = excluded.kind,
-          subscription_status = excluded.subscription_status,
-          max_instances = excluded.max_instances,
-          default_machine_tier = excluded.default_machine_tier,
-          default_skills_repo = excluded.default_skills_repo,
-          updated_at = excluded.updated_at`,
-      )
-      .bind(
+      .insert(organizations)
+      .values({
         id,
         slug,
-        parsed.value.name,
+        name: parsed.value.name,
         kind,
-        parsed.value.ownerEmail,
-        parsed.value.stripeCustomerId ?? null,
-        parsed.value.subscriptionStatus ?? "inactive",
+        ownerEmail: parsed.value.ownerEmail,
+        stripeCustomerId: parsed.value.stripeCustomerId ?? null,
+        subscriptionStatus: parsed.value.subscriptionStatus ?? "inactive",
         maxInstances,
-        parsed.value.defaultMachineTier ?? "starter",
-        parsed.value.defaultSkillsRepo ?? null,
-        now,
-        now,
-      )
+        defaultMachineTier: parsed.value.defaultMachineTier ?? "starter",
+        defaultSkillsRepo: parsed.value.defaultSkillsRepo ?? null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: organizations.slug,
+        set: {
+          name: excluded(organizations.name),
+          kind: excluded(organizations.kind),
+          subscriptionStatus: excluded(organizations.subscriptionStatus),
+          maxInstances: excluded(organizations.maxInstances),
+          defaultMachineTier: excluded(organizations.defaultMachineTier),
+          defaultSkillsRepo: excluded(organizations.defaultSkillsRepo),
+          updatedAt: excluded(organizations.updatedAt),
+        },
+      })
       .run();
 
     const org = await deps.db
-      .prepare("SELECT * FROM organizations WHERE slug = ?")
-      .bind(slug)
-      .first<OrgRow>();
+      .select(databaseFields(organizations))
+      .from(organizations)
+      .where(eq(organizations.slug, slug))
+      .limit(1)
+      .get();
 
     return json({ organization: org }, 201);
   }
@@ -1050,9 +1126,11 @@ export const handleControlRequest = async (
     if (!parsed.ok) return parsed.response;
 
     const existing = await deps.db
-      .prepare("SELECT * FROM organizations WHERE slug = ?")
-      .bind(slug)
-      .first<OrgRow>();
+      .select(databaseFields(organizations))
+      .from(organizations)
+      .where(eq(organizations.slug, slug))
+      .limit(1)
+      .get();
     if (!existing) return json({ error: "Organization not found" }, 404);
 
     const nextStatus = parsed.value.subscriptionStatus ?? existing.subscription_status;
@@ -1074,13 +1152,17 @@ export const handleControlRequest = async (
     const now = new Date().toISOString();
 
     await deps.db
-      .prepare(
-        `UPDATE organizations
-         SET subscription_status = ?, max_instances = ?, default_machine_tier = ?,
-             default_skills_repo = ?, stripe_customer_id = ?, stripe_subscription_id = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .bind(nextStatus, nextMax, nextTier, nextSkills, nextCustomer, nextSub, now, existing.id)
+      .update(organizations)
+      .set({
+        subscriptionStatus: nextStatus,
+        maxInstances: nextMax,
+        defaultMachineTier: nextTier,
+        defaultSkillsRepo: nextSkills,
+        stripeCustomerId: nextCustomer,
+        stripeSubscriptionId: nextSub,
+        updatedAt: now,
+      })
+      .where(eq(organizations.id, existing.id))
       .run();
 
     if (nextStatus !== existing.subscription_status) {
@@ -1088,9 +1170,11 @@ export const handleControlRequest = async (
     }
 
     const updated = await deps.db
-      .prepare("SELECT * FROM organizations WHERE id = ?")
-      .bind(existing.id)
-      .first<OrgRow>();
+      .select(databaseFields(organizations))
+      .from(organizations)
+      .where(eq(organizations.id, existing.id))
+      .limit(1)
+      .get();
     return json({ organization: updated });
   }
 
@@ -1099,18 +1183,20 @@ export const handleControlRequest = async (
   if (orgInstancesMatch && method === "GET") {
     const slug = orgInstancesMatch[1]!;
     const org = await deps.db
-      .prepare("SELECT id FROM organizations WHERE slug = ?")
-      .bind(slug)
-      .first<{ id: string }>();
+      .select({ id: organizations.id })
+      .from(organizations)
+      .where(eq(organizations.slug, slug))
+      .limit(1)
+      .get();
     if (!org) return json({ error: "Organization not found" }, 404);
 
     const rows = await deps.db
-      .prepare(
-        "SELECT * FROM instances WHERE org_id = ? AND status != 'deleted' ORDER BY created_at DESC",
-      )
-      .bind(org.id)
-      .all<InstanceRow>();
-    return json({ instances: rows.results ?? [] });
+      .select(databaseFields(instances))
+      .from(instances)
+      .where(and(eq(instances.orgId, org.id), ne(instances.status, "deleted")))
+      .orderBy(desc(instances.createdAt))
+      .all();
+    return json({ instances: rows });
   }
 
   if (orgInstancesMatch && method === "POST") {
@@ -1124,17 +1210,25 @@ export const handleControlRequest = async (
     }
 
     const org = await deps.db
-      .prepare("SELECT * FROM organizations WHERE slug = ?")
-      .bind(slug)
-      .first<OrgRow>();
+      .select(databaseFields(organizations))
+      .from(organizations)
+      .where(eq(organizations.slug, slug))
+      .limit(1)
+      .get();
     if (!org) return json({ error: "Organization not found" }, 404);
 
     const countRow = await deps.db
-      .prepare(
-        "SELECT COUNT(*) as total FROM instances WHERE org_id = ? AND status != 'deleted' AND handle != ?",
+      .select({ total: count() })
+      .from(instances)
+      .where(
+        and(
+          eq(instances.orgId, org.id),
+          ne(instances.status, "deleted"),
+          ne(instances.handle, handleCheck.handle),
+        ),
       )
-      .bind(org.id, handleCheck.handle)
-      .first<{ total: number }>();
+      .limit(1)
+      .get();
 
     const check = canOrgProvisionAnotherInstance(
       { subscriptionStatus: org.subscription_status, maxInstances: org.max_instances },
@@ -1150,36 +1244,38 @@ export const handleControlRequest = async (
     const publicUrl = `https://${handleCheck.handle}.${appHost}`;
 
     await deps.db
-      .prepare(
-        `INSERT INTO instances
-          (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, last_checkpoint_id, t3_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'fly-sprite', ?, ?, ?, ?, 'running', ?, ?, ?, ?)
-         ON CONFLICT(handle) DO UPDATE SET
-          credentials_version=CASE WHEN instances.sprite_name=excluded.sprite_name THEN instances.credentials_version ELSE 0 END,
-          display_name = excluded.display_name,
-          machine_tier = excluded.machine_tier,
-          sprite_name = excluded.sprite_name,
-          sprite_url = excluded.sprite_url,
-          status = 'running',
-          last_checkpoint_id = COALESCE(excluded.last_checkpoint_id, instances.last_checkpoint_id),
-          t3_version = COALESCE(excluded.t3_version, instances.t3_version),
-          updated_at = excluded.updated_at`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        org.id,
-        parsed.value.ownerEmail,
-        handleCheck.handle,
-        parsed.value.displayName,
-        parsed.value.machineTier ?? org.default_machine_tier,
+      .insert(instances)
+      .values({
+        id: crypto.randomUUID(),
+        orgId: org.id,
+        ownerEmail: parsed.value.ownerEmail,
+        handle: handleCheck.handle,
+        displayName: parsed.value.displayName,
+        provider: "fly-sprite",
+        machineTier: parsed.value.machineTier ?? org.default_machine_tier,
         spriteName,
-        parsed.value.spriteUrl,
+        spriteUrl: parsed.value.spriteUrl,
         publicUrl,
-        parsed.value.lastCheckpointId ?? null,
-        parsed.value.t3Version ?? null,
-        now,
-        now,
-      )
+        status: "running",
+        lastCheckpointId: parsed.value.lastCheckpointId ?? null,
+        t3Version: parsed.value.t3Version ?? null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: instances.handle,
+        set: {
+          credentialsVersion: sql`CASE WHEN ${instances.spriteName} = ${excluded(instances.spriteName)} THEN ${instances.credentialsVersion} ELSE 0 END`,
+          displayName: excluded(instances.displayName),
+          machineTier: excluded(instances.machineTier),
+          spriteName: excluded(instances.spriteName),
+          spriteUrl: excluded(instances.spriteUrl),
+          status: "running",
+          lastCheckpointId: sql`COALESCE(${excluded(instances.lastCheckpointId)}, ${instances.lastCheckpointId})`,
+          t3Version: sql`COALESCE(${excluded(instances.t3Version)}, ${instances.t3Version})`,
+          updatedAt: excluded(instances.updatedAt),
+        },
+      })
       .run();
 
     const routeRecord: TenantRouteRecord = {
@@ -1194,9 +1290,11 @@ export const handleControlRequest = async (
     await syncPrivateServer(billingDeps, handleCheck.handle, spriteName).catch(() => undefined);
 
     const instance = await deps.db
-      .prepare("SELECT * FROM instances WHERE handle = ?")
-      .bind(handleCheck.handle)
-      .first<InstanceRow>();
+      .select(databaseFields(instances))
+      .from(instances)
+      .where(eq(instances.handle, handleCheck.handle))
+      .limit(1)
+      .get();
 
     return json({ instance, route: routeRecord }, 201);
   }
@@ -1206,19 +1304,21 @@ export const handleControlRequest = async (
   );
   if (orgInstanceDeleteMatch && method === "DELETE") {
     const [, slug, handle] = orgInstanceDeleteMatch;
+    if (!slug || !handle) return json({ error: "Invalid server address" }, 400);
     const org = await deps.db
-      .prepare("SELECT id FROM organizations WHERE slug = ?")
-      .bind(slug!)
-      .first<{ id: string }>();
+      .select({ id: organizations.id })
+      .from(organizations)
+      .where(eq(organizations.slug, slug))
+      .limit(1)
+      .get();
     if (!org) return json({ error: "Organization not found" }, 404);
 
     await deps.db
-      .prepare(
-        "UPDATE instances SET status = 'deleted', updated_at = ? WHERE org_id = ? AND handle = ?",
-      )
-      .bind(new Date().toISOString(), org.id, handle!)
+      .update(instances)
+      .set({ status: "deleted", updatedAt: new Date().toISOString() })
+      .where(and(eq(instances.orgId, org.id), eq(instances.handle, handle)))
       .run();
-    await deps.kv.delete(routeKeyForHandle(handle!));
+    await deps.kv.delete(routeKeyForHandle(handle));
     return json({ deleted: true, handle });
   }
 
@@ -1309,31 +1409,29 @@ export const handleControlRequest = async (
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
       await deps.db
-        .prepare(
-          `INSERT INTO health_events (id, instance_handle, event_type, status_code, latency_ms, detail, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
+        .insert(healthEvents)
+        .values({
           id,
-          handle,
-          parsed.value.eventType,
-          parsed.value.statusCode ?? null,
-          parsed.value.latencyMs ?? null,
-          parsed.value.detail ?? null,
-          now,
-        )
+          instanceHandle: handle,
+          eventType: parsed.value.eventType,
+          statusCode: parsed.value.statusCode ?? null,
+          latencyMs: parsed.value.latencyMs ?? null,
+          detail: parsed.value.detail ?? null,
+          createdAt: now,
+        })
         .run();
       return json({ id, handle, createdAt: now }, 201);
     }
 
     if (method === "GET") {
       const rows = await deps.db
-        .prepare(
-          "SELECT * FROM health_events WHERE instance_handle = ? ORDER BY created_at DESC LIMIT 50",
-        )
-        .bind(handle)
+        .select(databaseFields(healthEvents))
+        .from(healthEvents)
+        .where(eq(healthEvents.instanceHandle, handle))
+        .orderBy(desc(healthEvents.createdAt))
+        .limit(50)
         .all();
-      return json({ events: rows.results ?? [] });
+      return json({ events: rows });
     }
   }
 

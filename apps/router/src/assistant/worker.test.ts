@@ -1,15 +1,8 @@
-import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import type {
-  Ai,
-  AiModels,
-  D1Database,
-  D1PreparedStatement,
-  D1Result,
-} from "@cloudflare/workers-types";
+import type { Ai, AiModels } from "@cloudflare/workers-types";
 import { initialAssistant } from "@turbostart/core";
 import { Schema } from "effect";
+import { testDatabase } from "../test-database.ts";
 import worker, { assistantApi, dailyChecks } from "./worker.ts";
 
 type AssistantEnv = Parameters<typeof assistantApi>[1];
@@ -22,43 +15,9 @@ const RevisionResponse = Schema.Struct({
   revision: Schema.String,
 });
 
-function d1Result<T>(results: T[], changes: number): D1Result<T> {
-  return {
-    success: true,
-    results,
-    meta: {
-      duration: 0,
-      size_after: 0,
-      rows_read: results.length,
-      rows_written: changes,
-      last_row_id: 0,
-      changed_db: changes > 0,
-      changes,
-    },
-  };
-}
-
 const origin = "https://canary.example.test";
 function harness() {
-  const sqlite = new Database(":memory:");
-  sqlite.exec(
-    readFileSync(new URL("../../assistant-migrations/0001_checks.sql", import.meta.url), "utf8"),
-  );
-  const dbStub: Pick<D1Database, "prepare"> = {
-    prepare(sql: string) {
-      const bind = (...args: SQLQueryBindings[]): D1PreparedStatement => {
-        const statement = {
-          first: async <T>() => sqlite.query<T, SQLQueryBindings[]>(sql).get(...args),
-          all: async <T>() => d1Result(sqlite.query<T, SQLQueryBindings[]>(sql).all(...args), 0),
-          run: async <T>() => d1Result<T>([], sqlite.query(sql).run(...args).changes),
-          bind,
-        };
-        // SAFETY: assistant worker tests only invoke bind/first/all/run on D1PreparedStatement.
-        return statement as D1PreparedStatement;
-      };
-      return bind();
-    },
-  };
+  const { binding } = testDatabase("assistant");
   type TextModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
   const aiStub = {
     async run(
@@ -69,8 +28,7 @@ function harness() {
     },
   };
   const envStub: Partial<AssistantEnv> = {
-    // SAFETY: assistant worker tests only invoke prepare on the CHECKS D1Database binding.
-    CHECKS: dbStub as D1Database,
+    CHECKS: binding,
     ASSISTANT_ORIGIN: origin,
     // SAFETY: assistant worker tests only invoke run on the AI binding.
     AI: aiStub as Ai,

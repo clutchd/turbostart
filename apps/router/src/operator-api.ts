@@ -1,4 +1,3 @@
-import type * as cf from "@cloudflare/workers-types";
 import {
   type MachineTier,
   type OperatorEdgeActivityItem,
@@ -9,42 +8,30 @@ import {
   type TenantRouteRecord,
   routeKeyForHandle,
 } from "@turbostart/core";
+import {
+  connectionEvents,
+  fleetRollouts,
+  fleetTargets,
+  healthEvents,
+  instances as instanceTable,
+  onboardingSessions,
+  organizations,
+  scheduledWakes,
+} from "@turbostart/core/schema";
+import { and, count, desc, eq, ne, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { isPlatformOperator, randomHex, resolveAppHost } from "./auth.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./blueprint.ts";
 import { checkConnections, connectionOrigins, ConnectionsRequest } from "./connections.ts";
 import { type DashboardDeps, corsHeadersForRequest } from "./dashboard-api.ts";
+import { operationError, type Database } from "./database.ts";
 import { getActiveSpritesClient } from "./onboarding.ts";
 import { listOperatorActivity, recordAuditEvent } from "./operator-activity.ts";
 import { hardenSpriteOrigin } from "./origin-hardening.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, type Sprites2ListItem } from "./sprites2-worker.ts";
 import { verifiedAccount } from "./workos.ts";
-
-interface OperatorInstanceRow {
-  readonly id: string;
-  readonly org_id: string;
-  readonly handle: string;
-  readonly sprite_name: string;
-  readonly public_url: string;
-  readonly status: string;
-  readonly t3_version: string | null;
-  readonly reported_at: number | null;
-  readonly due_at: number | null;
-  readonly last_checkpoint_id: string | null;
-  readonly owner_email: string | null;
-  readonly provider: string | null;
-  readonly machine_tier: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-  readonly org_slug: string;
-  readonly org_name: string;
-  readonly org_kind: string;
-  readonly org_owner_email: string;
-  readonly subscription_status: string | null;
-  readonly members_see_all: number;
-}
 
 const OperatorActionPayload = Schema.Struct({
   serverId: Schema.String,
@@ -90,31 +77,28 @@ function parseOriginAllowed(request: Request, deps: DashboardDeps): boolean {
 }
 
 async function listRecentEdgeActivitySafe(
-  db: cf.D1Database,
+  db: Database,
   handle: string,
   limit = 20,
 ): Promise<OperatorEdgeActivityItem[]> {
   try {
-    const { results } = await db
-      .prepare(
-        `SELECT id, event_type, client_ip, country, city, asn, as_organization, client_summary, created_at
-         FROM connection_events
-         WHERE instance_handle = ?
-         ORDER BY created_at DESC
-         LIMIT ?`,
-      )
-      .bind(handle, limit)
-      .all<{
-        id: string;
-        event_type: "ws_connect" | "browser_pair" | "token_exchange";
-        client_ip: string | null;
-        country: string | null;
-        city: string | null;
-        asn: number | null;
-        as_organization: string | null;
-        client_summary: string | null;
-        created_at: string;
-      }>();
+    const results = await db
+      .select({
+        id: connectionEvents.id,
+        event_type: connectionEvents.eventType,
+        client_ip: connectionEvents.clientIp,
+        country: connectionEvents.country,
+        city: connectionEvents.city,
+        asn: connectionEvents.asn,
+        as_organization: connectionEvents.asOrganization,
+        client_summary: connectionEvents.clientSummary,
+        created_at: connectionEvents.createdAt,
+      })
+      .from(connectionEvents)
+      .where(eq(connectionEvents.instanceHandle, handle))
+      .orderBy(desc(connectionEvents.createdAt))
+      .limit(limit)
+      .all();
     return (results ?? []).map((row) => ({
       id: row.id,
       eventType: row.event_type,
@@ -131,32 +115,27 @@ async function listRecentEdgeActivitySafe(
   }
 }
 
-async function listRecentRolloutsSafe(db: cf.D1Database): Promise<OperatorFleetRolloutView[]> {
+async function listRecentRolloutsSafe(db: Database): Promise<OperatorFleetRolloutView[]> {
   try {
-    const { results } = await db
-      .prepare(
-        `SELECT r.id, r.release, r.pilot, r.state, r.wake, r.reason, r.updated_at,
-                COUNT(t.instance) AS total,
-                SUM(CASE WHEN t.state = 'verified' THEN 1 ELSE 0 END) AS verified,
-                SUM(CASE WHEN t.state = 'failed' THEN 1 ELSE 0 END) AS failed
-         FROM fleet_rollouts r
-         LEFT JOIN fleet_targets t ON t.rollout = r.id
-         GROUP BY r.id
-         ORDER BY r.updated_at DESC
-         LIMIT 10`,
-      )
-      .all<{
-        id: string;
-        release: string;
-        pilot: string;
-        state: string;
-        wake: number;
-        reason: string | null;
-        updated_at: number;
-        total: number;
-        verified: number | null;
-        failed: number | null;
-      }>();
+    const results = await db
+      .select({
+        id: fleetRollouts.id,
+        release: fleetRollouts.release,
+        pilot: fleetRollouts.pilot,
+        state: fleetRollouts.state,
+        wake: fleetRollouts.wake,
+        reason: fleetRollouts.reason,
+        updated_at: fleetRollouts.updatedAt,
+        total: count(fleetTargets.instance),
+        verified: sql<number>`SUM(CASE WHEN ${fleetTargets.state} = 'verified' THEN 1 ELSE 0 END)`,
+        failed: sql<number>`SUM(CASE WHEN ${fleetTargets.state} = 'failed' THEN 1 ELSE 0 END)`,
+      })
+      .from(fleetRollouts)
+      .leftJoin(fleetTargets, eq(fleetTargets.rollout, fleetRollouts.id))
+      .groupBy(fleetRollouts.id)
+      .orderBy(desc(fleetRollouts.updatedAt))
+      .limit(10)
+      .all();
     return (results ?? []).map((row) => ({
       id: row.id,
       release: row.release,
@@ -217,22 +196,44 @@ export async function handleOperatorRequest(
 
   // --- GET /api/operator/overview ---
   if (pathname === "/api/operator/overview" && method === "GET") {
-    const [instanceRows, rollouts, liveInventory] = await Promise.all([
+    const [rows, rollouts, liveInventory] = await Promise.all([
       deps.db
-        .prepare(
-          `SELECT i.id, i.org_id, i.handle, i.sprite_name, i.public_url, i.status, i.t3_version,
-                  i.last_checkpoint_id, i.owner_email, i.provider, i.machine_tier,
-                  i.created_at, i.updated_at, w.reported_at, w.due_at,
-                  o.slug AS org_slug, o.name AS org_name, o.kind AS org_kind,
-                  o.owner_email AS org_owner_email, o.subscription_status, o.members_see_all
-           FROM instances i
-           JOIN organizations o ON o.id = i.org_id
-           LEFT JOIN scheduled_wakes w ON w.instance_id=i.id AND w.sprite_name=i.sprite_name
-           WHERE i.status != 'deleted'
-           ORDER BY i.created_at DESC
-           LIMIT 500`,
+        .select({
+          id: instanceTable.id,
+          org_id: instanceTable.orgId,
+          handle: instanceTable.handle,
+          sprite_name: instanceTable.spriteName,
+          public_url: instanceTable.publicUrl,
+          status: instanceTable.status,
+          t3_version: instanceTable.t3Version,
+          last_checkpoint_id: instanceTable.lastCheckpointId,
+          owner_email: instanceTable.ownerEmail,
+          provider: instanceTable.provider,
+          machine_tier: instanceTable.machineTier,
+          created_at: instanceTable.createdAt,
+          updated_at: instanceTable.updatedAt,
+          reported_at: scheduledWakes.reportedAt,
+          due_at: scheduledWakes.dueAt,
+          org_slug: organizations.slug,
+          org_name: organizations.name,
+          org_kind: organizations.kind,
+          org_owner_email: organizations.ownerEmail,
+          subscription_status: organizations.subscriptionStatus,
+          members_see_all: organizations.membersSeeAll,
+        })
+        .from(instanceTable)
+        .innerJoin(organizations, eq(organizations.id, instanceTable.orgId))
+        .leftJoin(
+          scheduledWakes,
+          and(
+            eq(scheduledWakes.instanceId, instanceTable.id),
+            eq(scheduledWakes.spriteName, instanceTable.spriteName),
+          ),
         )
-        .all<OperatorInstanceRow>(),
+        .where(ne(instanceTable.status, "deleted"))
+        .orderBy(desc(instanceTable.createdAt))
+        .limit(500)
+        .all(),
       listRecentRolloutsSafe(deps.db),
       deps.sprites2ApiToken
         ? new Sprites2Client(deps.sprites2ApiToken)
@@ -242,7 +243,6 @@ export async function handleOperatorRequest(
         : Promise.resolve(new Map<string, Sprites2ListItem>()),
     ]);
 
-    const rows = instanceRows.results ?? [];
     const routes = await Promise.all(
       rows.map((row) =>
         deps.kv.get<TenantRouteRecord>(routeKeyForHandle(row.handle), "json").catch(() => null),
@@ -318,11 +318,12 @@ export async function handleOperatorRequest(
     const handle = hardenMatch[1]!;
     const startedAt = Date.now();
     const instance = await deps.db
-      .prepare(
-        "SELECT id, sprite_name FROM instances WHERE handle = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1",
-      )
-      .bind(handle)
-      .first<{ id: string; sprite_name: string }>();
+      .select({ id: instanceTable.id, sprite_name: instanceTable.spriteName })
+      .from(instanceTable)
+      .where(and(eq(instanceTable.handle, handle), ne(instanceTable.status, "deleted")))
+      .orderBy(desc(instanceTable.createdAt))
+      .limit(1)
+      .get();
     if (instance?.sprite_name.startsWith("ts-golden-")) {
       return jsonWithCors(request, deps.baseDomain, { error: "Cannot target golden images." }, 403);
     }
@@ -371,22 +372,20 @@ export async function handleOperatorRequest(
     const input = decoded.value;
 
     const instance = await deps.db
-      .prepare(
-        `SELECT i.id, i.org_id, i.handle, i.sprite_name, i.provider, o.slug AS org_slug
-         FROM instances i
-         JOIN organizations o ON o.id = i.org_id
-         WHERE i.handle = ? AND i.status != 'deleted'
-         ORDER BY i.created_at DESC LIMIT 1`,
-      )
-      .bind(handle)
-      .first<{
-        id: string;
-        org_id: string;
-        handle: string;
-        sprite_name: string;
-        provider: string | null;
-        org_slug: string;
-      }>();
+      .select({
+        id: instanceTable.id,
+        org_id: instanceTable.orgId,
+        handle: instanceTable.handle,
+        sprite_name: instanceTable.spriteName,
+        provider: instanceTable.provider,
+        org_slug: organizations.slug,
+      })
+      .from(instanceTable)
+      .innerJoin(organizations, eq(organizations.id, instanceTable.orgId))
+      .where(and(eq(instanceTable.handle, handle), ne(instanceTable.status, "deleted")))
+      .orderBy(desc(instanceTable.createdAt))
+      .limit(1)
+      .get();
     if (!instance)
       return jsonWithCors(request, deps.baseDomain, { error: "Server not found." }, 404);
     if (instance.id !== input.serverId) {
@@ -426,17 +425,21 @@ export async function handleOperatorRequest(
 
       if (connections && input.revoke?.expireSetup) {
         const rotated = await deps.db
-          .prepare(
-            `UPDATE onboarding_sessions
-             SET access_token = ?, pair_url = NULL, mobile_app_link = NULL, pair_expires_at = NULL, updated_at = ?
-             WHERE handle = ? AND org_slug = ? AND sprite_name = ? AND status = 'ready'`,
-          )
-          .bind(
-            randomHex(32),
-            new Date().toISOString(),
-            handle,
-            instance.org_slug,
-            instance.sprite_name,
+          .update(onboardingSessions)
+          .set({
+            accessToken: randomHex(32),
+            pairUrl: null,
+            mobileAppLink: null,
+            pairExpiresAt: null,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(
+            and(
+              eq(onboardingSessions.handle, handle),
+              eq(onboardingSessions.orgSlug, instance.org_slug),
+              eq(onboardingSessions.spriteName, instance.sprite_name),
+              eq(onboardingSessions.status, "ready"),
+            ),
           )
           .run();
         return jsonWithCors(request, deps.baseDomain, {
@@ -477,11 +480,17 @@ export async function handleOperatorRequest(
     const { serverId, action } = decoded.value;
 
     const instance = await deps.db
-      .prepare(
-        "SELECT id, sprite_name, provider, status FROM instances WHERE handle = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1",
-      )
-      .bind(handle)
-      .first<{ id: string; sprite_name: string; provider: string | null; status: string }>();
+      .select({
+        id: instanceTable.id,
+        sprite_name: instanceTable.spriteName,
+        provider: instanceTable.provider,
+        status: instanceTable.status,
+      })
+      .from(instanceTable)
+      .where(and(eq(instanceTable.handle, handle), ne(instanceTable.status, "deleted")))
+      .orderBy(desc(instanceTable.createdAt))
+      .limit(1)
+      .get();
     if (!instance)
       return jsonWithCors(request, deps.baseDomain, { error: "Server not found." }, 404);
     if (instance.id !== serverId) {
@@ -536,10 +545,13 @@ export async function handleOperatorRequest(
           // Non-JSON health body is still healthy.
         }
         await deps.db
-          .prepare(
-            "UPDATE instances SET status = 'running', t3_version = COALESCE(?, t3_version), updated_at = ? WHERE id = ?",
-          )
-          .bind(t3Version, now, instance.id)
+          .update(instanceTable)
+          .set({
+            status: "running",
+            t3Version: sql`COALESCE(${t3Version}, ${instanceTable.t3Version})`,
+            updatedAt: now,
+          })
+          .where(eq(instanceTable.id, instance.id))
           .run();
         await recordAuditEvent(
           deps.db,
@@ -589,8 +601,9 @@ export async function handleOperatorRequest(
           );
         }
         await deps.db
-          .prepare("UPDATE instances SET status = 'running', updated_at = ? WHERE id = ?")
-          .bind(now, instance.id)
+          .update(instanceTable)
+          .set({ status: "running", updatedAt: now })
+          .where(eq(instanceTable.id, instance.id))
           .run();
         await recordAuditEvent(
           deps.db,
@@ -625,8 +638,9 @@ export async function handleOperatorRequest(
             await sprites.suspendSprite(instance.sprite_name).catch(() => undefined);
           }
           await deps.db
-            .prepare("UPDATE instances SET status = 'sleeping', updated_at = ? WHERE id = ?")
-            .bind(now, instance.id)
+            .update(instanceTable)
+            .set({ status: "sleeping", updatedAt: now })
+            .where(eq(instanceTable.id, instance.id))
             .run();
         }
         await recordAuditEvent(
@@ -652,7 +666,7 @@ export async function handleOperatorRequest(
 
       return jsonWithCors(request, deps.baseDomain, { error: "Unsupported action." }, 400);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Operator action failed.";
+      const msg = operationError(err, "Operator action failed.");
       await recordAuditEvent(
         deps.db,
         handle,
@@ -669,23 +683,20 @@ export async function handleOperatorRequest(
   const eventsMatch = /^\/api\/operator\/instances\/([a-z0-9-]+)\/events$/.exec(pathname);
   if (eventsMatch && method === "GET") {
     const handle = eventsMatch[1]!;
-    const { results } = await deps.db
-      .prepare(
-        `SELECT id, event_type, status_code, latency_ms, detail, created_at
-         FROM health_events
-         WHERE instance_handle = ?
-         ORDER BY created_at DESC
-         LIMIT 20`,
-      )
-      .bind(handle)
-      .all<{
-        id: string;
-        event_type: string;
-        status_code: number | null;
-        latency_ms: number | null;
-        detail: string | null;
-        created_at: string;
-      }>();
+    const results = await deps.db
+      .select({
+        id: healthEvents.id,
+        event_type: healthEvents.eventType,
+        status_code: healthEvents.statusCode,
+        latency_ms: healthEvents.latencyMs,
+        detail: healthEvents.detail,
+        created_at: healthEvents.createdAt,
+      })
+      .from(healthEvents)
+      .where(eq(healthEvents.instanceHandle, handle))
+      .orderBy(desc(healthEvents.createdAt))
+      .limit(20)
+      .all();
     const events: OperatorHealthEvent[] = (results ?? []).map((row) => ({
       id: row.id,
       eventType: row.event_type,

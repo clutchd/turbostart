@@ -2,6 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
+import { drizzle } from "drizzle-orm/d1";
 
 function d1Result<T>(results: T[], changes: number): cf.D1Result<T> {
   return {
@@ -19,9 +20,12 @@ function d1Result<T>(results: T[], changes: number): cf.D1Result<T> {
   };
 }
 
-export function testDatabase() {
+export function testDatabase(schema: "control" | "assistant" = "control") {
   const sqlite = new Database(":memory:");
-  const dir = resolve(import.meta.dir, "../../../migrations");
+  const dir = resolve(
+    import.meta.dir,
+    schema === "control" ? "../../../migrations" : "../assistant-migrations",
+  );
   for (const file of readdirSync(dir)
     .filter((f) => f.endsWith(".sql"))
     .sort()) {
@@ -35,7 +39,7 @@ export function testDatabase() {
     prepare(sql: string) {
       const bind = (...args: SQLQueryBindings[]): cf.D1PreparedStatement => {
         const statement = {
-          first: async <T>() => sqlite.query<T, SQLQueryBindings[]>(sql).get(...args),
+          raw: async () => sqlite.query(sql).values(...args),
           all: async <T>() => d1Result(sqlite.query<T, SQLQueryBindings[]>(sql).all(...args), 0),
           run: <T>() => {
             const { changes } = sqlite.query(sql).run(...args);
@@ -43,15 +47,15 @@ export function testDatabase() {
           },
           bind,
         };
-        // SAFETY: testDatabase implements the bind/first/all/run subset of D1PreparedStatement exercised by router tests.
+        // SAFETY: testDatabase implements the bind/raw/all/run subset of D1PreparedStatement exercised by router tests.
         return statement as cf.D1PreparedStatement;
       };
       return bind();
     },
   };
   // SAFETY: testDatabase implements the prepare/batch subset of D1Database exercised by router tests.
-  const db = dbStub as cf.D1Database;
-  return { sqlite, db };
+  const binding = dbStub as cf.D1Database;
+  return { sqlite, binding, db: drizzle(binding) };
 }
 
 export interface TestKvOptions {

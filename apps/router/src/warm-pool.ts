@@ -1,4 +1,6 @@
-import type * as cf from "@cloudflare/workers-types";
+import { type DatabaseRow, databaseFields } from "@turbostart/core/fields";
+import { warmSprites } from "@turbostart/core/schema";
+import { and, asc, count, eq } from "drizzle-orm";
 import {
   DEFAULT_AGENTS_MD,
   REMOTE_HOST_PROXY_SRC,
@@ -14,22 +16,13 @@ import {
   TURBOSTART_RUN_T3_SCRIPT,
   buildBootstrapWrapper,
 } from "./blueprint.ts";
+import type { Database } from "./database.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 
-export interface WarmSpriteRow {
-  readonly sprite_name: string;
-  readonly package: string;
-  readonly sprite_url: string;
-  readonly t3_version: string;
-  readonly baseline_checkpoint_id: string;
-  readonly status: "ready" | "claimed";
-  readonly claimed_by_handle: string | null;
-  readonly created_at: string;
-  readonly claimed_at: string | null;
-}
+export type WarmSpriteRow = DatabaseRow<typeof warmSprites>;
 
 export interface WarmPoolDeps {
-  readonly db: cf.D1Database;
+  readonly db: Database;
   readonly flyApiToken: string;
   readonly flyOrg: string;
 }
@@ -136,12 +129,16 @@ export async function createWarmStandbySprite(deps: WarmPoolDeps): Promise<WarmS
   const now = new Date().toISOString();
 
   await deps.db
-    .prepare(
-      `INSERT INTO warm_sprites
-        (sprite_name, package, sprite_url, t3_version, baseline_checkpoint_id, status, created_at)
-       VALUES (?, 't3code', ?, ?, ?, 'ready', ?)`,
-    )
-    .bind(sprite.name, sprite.url, t3Version, checkpoint.id, now)
+    .insert(warmSprites)
+    .values({
+      spriteName: sprite.name,
+      package: "t3code",
+      spriteUrl: sprite.url,
+      t3Version,
+      baselineCheckpointId: checkpoint.id,
+      status: "ready",
+      createdAt: now,
+    })
     .run();
 
   return {
@@ -159,24 +156,24 @@ export async function createWarmStandbySprite(deps: WarmPoolDeps): Promise<WarmS
 
 /** Atomically claims one ready standby Sprite for an incoming customer handle. */
 export async function claimWarmSprite(
-  db: cf.D1Database,
+  db: Database,
   handle: string,
   pkg = "t3code",
 ): Promise<WarmSpriteRow | null> {
   const candidates = await db
-    .prepare(
-      "SELECT * FROM warm_sprites WHERE package = ? AND status = 'ready' ORDER BY created_at ASC LIMIT 3",
-    )
-    .bind(pkg)
-    .all<WarmSpriteRow>();
+    .select(databaseFields(warmSprites))
+    .from(warmSprites)
+    .where(and(eq(warmSprites.package, pkg), eq(warmSprites.status, "ready")))
+    .orderBy(asc(warmSprites.createdAt))
+    .limit(3)
+    .all();
 
   const now = new Date().toISOString();
-  for (const row of candidates.results ?? []) {
+  for (const row of candidates) {
     const claimed = await db
-      .prepare(
-        "UPDATE warm_sprites SET status = 'claimed', claimed_by_handle = ?, claimed_at = ? WHERE sprite_name = ? AND status = 'ready'",
-      )
-      .bind(handle, now, row.sprite_name)
+      .update(warmSprites)
+      .set({ status: "claimed", claimedByHandle: handle, claimedAt: now })
+      .where(and(eq(warmSprites.spriteName, row.sprite_name), eq(warmSprites.status, "ready")))
       .run();
     if ((claimed.meta?.changes ?? 0) > 0) {
       return {
@@ -196,8 +193,11 @@ export async function replenishWarmPoolIfNeeded(
   targetSize = TARGET_WARM_POOL_SIZE,
 ): Promise<void> {
   const countRow = await deps.db
-    .prepare("SELECT COUNT(*) as total FROM warm_sprites WHERE status = 'ready'")
-    .first<{ total: number }>();
+    .select({ total: count() })
+    .from(warmSprites)
+    .where(eq(warmSprites.status, "ready"))
+    .limit(1)
+    .get();
   const readyCount = countRow?.total ?? 0;
   if (readyCount >= targetSize) return;
   await createWarmStandbySprite(deps);

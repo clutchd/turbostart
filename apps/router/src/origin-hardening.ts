@@ -1,5 +1,7 @@
 import type * as cf from "@cloudflare/workers-types";
 import { routeKeyForHandle, type TenantRouteRecord } from "@turbostart/core";
+import { instances } from "@turbostart/core/schema";
+import { and, desc, eq, ne } from "drizzle-orm";
 import { randomHex, resolveAppHost } from "./auth.ts";
 import {
   REMOTE_HOST_PROXY_BIN,
@@ -12,11 +14,12 @@ import {
   TURBOSTART_HOST_PROXY_GO,
   TURBOSTART_RUN_T3_SCRIPT,
 } from "./blueprint.ts";
+import type { Database } from "./database.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
 
 export interface HardenOriginDeps {
-  readonly db: cf.D1Database;
+  readonly db: Database;
   readonly kv: cf.KVNamespace;
   readonly baseDomain: string;
   readonly stage?: string;
@@ -77,11 +80,12 @@ export async function hardenSpriteOrigin(
   if (!route) return { ok: false, status: 404, error: "Route not found." };
 
   const instance = await deps.db
-    .prepare(
-      "SELECT provider, sprite_name FROM instances WHERE handle = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(handle)
-    .first<{ provider: string; sprite_name: string }>();
+    .select({ provider: instances.provider, sprite_name: instances.spriteName })
+    .from(instances)
+    .where(and(eq(instances.handle, handle), ne(instances.status, "deleted")))
+    .orderBy(desc(instances.createdAt))
+    .limit(1)
+    .get();
   const spriteName = instance?.sprite_name ?? route.spriteName;
   const provider = instance?.provider ?? (deps.sprites2ApiToken ? "fly-sprite-v2" : "fly-sprite");
   const sprites =

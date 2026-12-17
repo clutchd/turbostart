@@ -1,7 +1,9 @@
-import type * as cf from "@cloudflare/workers-types";
 import type { EdgeConnectionEvent, EdgeConnectionEventType } from "@turbostart/core";
+import { connectionEvents } from "@turbostart/core/schema";
+import { and, desc, eq, lt, notInArray, or } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { Database } from "./database.ts";
 
 const MAX_EVENTS_PER_HANDLE = 50;
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -81,7 +83,7 @@ export function extractEdgeMetadata(request: Request) {
 }
 
 export async function recordEdgeConnectionEvent(
-  db: cf.D1Database,
+  db: Database,
   handle: string,
   request: Request,
   eventType: EdgeConnectionEventType,
@@ -92,67 +94,63 @@ export async function recordEdgeConnectionEvent(
   const cutoff = new Date(now.getTime() - RETENTION_MS).toISOString();
 
   await db.batch([
+    db.insert(connectionEvents).values({
+      id: crypto.randomUUID(),
+      instanceHandle: handle,
+      eventType,
+      clientIp: meta.clientIp,
+      country: meta.country,
+      city: meta.city,
+      asn: meta.asn,
+      asOrganization: meta.asOrganization,
+      clientSummary: meta.clientSummary,
+      createdAt,
+    }),
     db
-      .prepare(
-        `INSERT INTO connection_events
-          (id, instance_handle, event_type, client_ip, country, city, asn, as_organization, client_summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        handle,
-        eventType,
-        meta.clientIp,
-        meta.country,
-        meta.city,
-        meta.asn,
-        meta.asOrganization,
-        meta.clientSummary,
-        createdAt,
+      .delete(connectionEvents)
+      .where(
+        and(
+          eq(connectionEvents.instanceHandle, handle),
+          or(
+            lt(connectionEvents.createdAt, cutoff),
+            notInArray(
+              connectionEvents.id,
+              db
+                .select({ id: connectionEvents.id })
+                .from(connectionEvents)
+                .where(eq(connectionEvents.instanceHandle, handle))
+                .orderBy(desc(connectionEvents.createdAt))
+                .limit(MAX_EVENTS_PER_HANDLE),
+            ),
+          ),
+        ),
       ),
-    db
-      .prepare(
-        `DELETE FROM connection_events
-         WHERE instance_handle = ?
-           AND (created_at < ? OR id NOT IN (
-             SELECT id FROM connection_events
-             WHERE instance_handle = ?
-             ORDER BY created_at DESC
-             LIMIT ?
-           ))`,
-      )
-      .bind(handle, cutoff, handle, MAX_EVENTS_PER_HANDLE),
   ]);
 }
 
-interface ConnectionEventRow {
-  readonly id: string;
-  readonly event_type: EdgeConnectionEventType;
-  readonly client_ip: string | null;
-  readonly country: string | null;
-  readonly city: string | null;
-  readonly asn: number | null;
-  readonly as_organization: string | null;
-  readonly client_summary: string | null;
-  readonly created_at: string;
-}
-
 export async function listRecentEdgeConnections(
-  db: cf.D1Database,
+  db: Database,
   handle: string,
   limit = 20,
 ): Promise<EdgeConnectionEvent[]> {
   try {
-    const { results } = await db
-      .prepare(
-        `SELECT id, event_type, client_ip, country, city, asn, as_organization, client_summary, created_at
-         FROM connection_events
-         WHERE instance_handle = ?
-         ORDER BY created_at DESC
-         LIMIT ?`,
-      )
-      .bind(handle, limit)
-      .all<ConnectionEventRow>();
+    const results = await db
+      .select({
+        id: connectionEvents.id,
+        event_type: connectionEvents.eventType,
+        client_ip: connectionEvents.clientIp,
+        country: connectionEvents.country,
+        city: connectionEvents.city,
+        asn: connectionEvents.asn,
+        as_organization: connectionEvents.asOrganization,
+        client_summary: connectionEvents.clientSummary,
+        created_at: connectionEvents.createdAt,
+      })
+      .from(connectionEvents)
+      .where(eq(connectionEvents.instanceHandle, handle))
+      .orderBy(desc(connectionEvents.createdAt))
+      .limit(limit)
+      .all();
     return (results ?? []).map((row) => ({
       id: row.id,
       eventType: row.event_type,
@@ -170,9 +168,9 @@ export async function listRecentEdgeConnections(
   }
 }
 
-export async function clearEdgeConnectionEvents(db: cf.D1Database, handle: string): Promise<void> {
+export async function clearEdgeConnectionEvents(db: Database, handle: string): Promise<void> {
   try {
-    await db.prepare("DELETE FROM connection_events WHERE instance_handle = ?").bind(handle).run();
+    await db.delete(connectionEvents).where(eq(connectionEvents.instanceHandle, handle)).run();
   } catch {
     // Ignore if the migration has not been applied yet.
   }
