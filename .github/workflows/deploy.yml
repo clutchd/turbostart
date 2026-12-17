@@ -1,4 +1,4 @@
-name: deploy
+name: Deploy
 
 on:
   workflow_call:
@@ -30,6 +30,7 @@ permissions:
 
 jobs:
   deploy:
+    name: Deploy
     if: >-
       github.repository == 'clutchd/turbostart' &&
       ((github.ref == 'refs/heads/main' && inputs.stage != '') ||
@@ -42,34 +43,34 @@ jobs:
     env:
       STAGE: ${{ inputs.stage || 'prod' }}
     steps:
-      - name: checkout
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: resolve
+      - name: Select release
         env:
           INPUT_REF: ${{ inputs.ref }}
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/resolve.sh
-      - name: checkout-release
+      - name: Release checkout
         if: env.DEPLOY_SHA != github.sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
-      - name: check-revision
+      - name: Check revision
         if: env.STAGE == 'canary' && github.event_name == 'push'
         id: revision
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash "$SCRIPTS/revision.sh"
-      - name: setup
+      - name: Setup
         if: steps.revision.outputs.skip != 'true'
         uses: ./.github/actions/setup
-      - name: verify
+      - name: Run checks
         if: steps.revision.outputs.skip != 'true' && (env.STAGE == 'prod' || github.event_name == 'workflow_dispatch')
         run: bash "$SCRIPTS/check.sh"
-      - name: deploy
+      - name: Deploy
         if: steps.revision.outputs.skip != 'true'
         env:
           WITH_ROUTER: ${{ github.event_name != 'workflow_dispatch' || inputs.with_router != false }}
@@ -96,7 +97,7 @@ jobs:
           CANARY_GOOGLE_CLIENT_ID: ${{ vars.CANARY_GOOGLE_CLIENT_ID }}
           VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
         run: bash "$SCRIPTS/deploy.sh"
-      - name: check-health
+      - name: Check health
         if: steps.revision.outputs.skip != 'true'
         env:
           DOMAIN: ${{ vars.TURBOSTART_DOMAIN || 'turbostart.dev' }}

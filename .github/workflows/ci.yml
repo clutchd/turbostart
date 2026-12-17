@@ -1,4 +1,4 @@
-name: ci
+name: CI
 
 on:
   pull_request:
@@ -15,21 +15,23 @@ concurrency:
 
 jobs:
   check:
+    name: Check
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: namespace-profile-default
     timeout-minutes: 15
     steps:
-      - name: checkout
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: setup
+      - name: Setup
         uses: ./.github/actions/setup
-      - name: check
+      - name: Run checks
         run: bash .github/scripts/check.sh --build
 
   deploy:
+    name: Canary
     needs: check
     if: github.event_name == 'push'
     permissions:
