@@ -1,6 +1,13 @@
 import { test, expect } from "bun:test";
 import { Schema } from "effect";
-import { standbyEligible, backgroundReport, pendingRequest, rpc, isT3Socket } from "./standby.ts";
+import {
+  interactionWindow,
+  standbyEligible,
+  backgroundReport,
+  pendingRequest,
+  rpc,
+  isT3Socket,
+} from "./standby.ts";
 
 const RpcActivityRequest = Schema.TaggedStruct("Request", {
   id: Schema.String,
@@ -10,6 +17,7 @@ const RpcActivityRequest = Schema.TaggedStruct("Request", {
     focused: Schema.optional(Schema.Boolean),
     recentlyInteracted: Schema.optional(Schema.Boolean),
     clientId: Schema.optional(Schema.String),
+    ttlMs: Schema.optional(Schema.Number),
     appState: Schema.optional(Schema.String),
   }),
 });
@@ -83,4 +91,33 @@ test("only explicit hidden activity reports can be renewed while the machine sle
   expect(pendingRequest({ ...input, tag: "server.updateSettings" })).toBe(true);
   expect(pendingRequest({ ...input, tag: "orchestration.subscribeShell" })).toBe(false);
   expect(pendingRequest({ ...input, tag: "subscribeServerConfig" })).toBe(false);
+});
+
+test("only an actively used foreground client earns a bounded return window", () => {
+  const payload = {
+    clientId: "app",
+    visible: true,
+    focused: true,
+    recentlyInteracted: true,
+    appState: "active",
+    ttlMs: 120_000,
+  };
+  const message = RpcActivityRequest.make({ id: "2", tag: "server.reportClientActivity", payload });
+  expect(interactionWindow(message)).toBe(120_000);
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 30_000 } })).toBe(30_000);
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 86_400_000 } })).toBe(
+    120_000,
+  );
+  for (const patch of [
+    { recentlyInteracted: false },
+    { focused: false },
+    { visible: false },
+    { appState: "background" },
+    { ttlMs: undefined },
+    { ttlMs: -1 },
+    { ttlMs: Infinity },
+  ]) {
+    expect(interactionWindow({ ...message, payload: { ...payload, ...patch } })).toBe(0);
+  }
+  expect(interactionWindow({ ...message, tag: "server.getConfig" })).toBe(0);
 });

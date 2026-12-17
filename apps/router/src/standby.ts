@@ -37,7 +37,14 @@ interface Message {
   tag?: string;
   id?: string;
   requestId?: string;
-  payload?: { visible?: boolean; focused?: boolean; appState?: string; clientId?: string };
+  payload?: {
+    visible?: boolean;
+    focused?: boolean;
+    appState?: string;
+    clientId?: string;
+    recentlyInteracted?: boolean;
+    ttlMs?: number;
+  };
 }
 
 export function rpc(data: string | ArrayBuffer): Message {
@@ -83,6 +90,28 @@ export const RpcResponseFrame = Schema.Union([
 export function backgroundReport(message: Message) {
   const decoded = Schema.decodeUnknownOption(RpcClientActivityRequest)(message);
   return Option.isSome(decoded) && decoded.value.payload.appState !== "active";
+}
+
+const RpcRecentInteraction = Schema.TaggedStruct("Request", {
+  id: Schema.String,
+  tag: Schema.Literal("server.reportClientActivity"),
+  payload: Schema.Struct({
+    clientId: Schema.NonEmptyString,
+    visible: Schema.Literal(true),
+    focused: Schema.Literal(true),
+    recentlyInteracted: Schema.Literal(true),
+    appState: Schema.optional(Schema.String),
+    ttlMs: Schema.Int,
+  }),
+});
+
+// Only a recently used foreground client can extend the window.
+export function interactionWindow(message: Message) {
+  const decoded = Schema.decodeUnknownOption(RpcRecentInteraction)(message);
+  if (Option.isNone(decoded)) return 0;
+  const { appState, ttlMs } = decoded.value.payload;
+  if (appState === "background" || appState === "inactive") return 0;
+  return Math.max(0, Math.min(ttlMs, 120_000));
 }
 
 // Some T3 subscriptions wait indefinitely for the next event. Keeping the
