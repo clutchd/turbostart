@@ -80,9 +80,9 @@ IGNORE_COMMS = frozenset({
 def work_state(db, now):
     busy = bool(db.execute("""${T3_BUSY_SQL}""").fetchone())
     task = db.execute("""
-        SELECT MIN(unixepoch(next_run_at)) FROM scheduled_tasks
+        SELECT MIN(CAST(strftime('%s', next_run_at) AS INTEGER)) FROM scheduled_tasks
         WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
-        AND unixepoch(next_run_at) >= ? - 600
+        AND CAST(strftime('%s', next_run_at) AS INTEGER) >= ? - 600
     """, (now,)).fetchone()[0]
     hook = db.execute("""
         SELECT MIN(due_at) FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at >= ?
