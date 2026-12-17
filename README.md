@@ -12,6 +12,8 @@ Small code changes are a good fit. For large builds, full development environmen
 
 The edge proxy, provisioning scripts and control plane are open for review. Operational analytics exclude prompts, code and credentials. If you enable shared provider keys, the control plane decrypts them to deliver them to your private servers.
 
+After checks pass on `main`, Turbo selects changes that need a canary deployment. To release, tag the verified canary commit with a `v*.*.*` version. Alchemy checks its deployment record and Cloudflare Access before promoting. A manual web-only canary cannot be promoted.
+
 See the [Canary guide](docs/canary.md) for test deployments, device access and the optional setup tools.
 
 ## Stack
@@ -27,11 +29,7 @@ cp .env.example .env
 # Fill in CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, and FLY_API_TOKEN
 
 bun install
-bun run typecheck
-bun run test
-
-# Deploy Cloudflare router, KV, D1 (+ migrations), and wildcard DNS
-bun run deploy -- --stage prod
+bun run check
 
 # Provision a hosted T3 Code instance (supports --dry-run)
 bun run turbostart provision \

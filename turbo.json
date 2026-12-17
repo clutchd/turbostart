@@ -18,6 +18,9 @@
     "STRIPE_TEST_EMAILS",
     "TURBOSTART_API_URL"
   ],
+  "futureFlags": {
+    "affectedUsingTaskInputs": true
+  },
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
@@ -32,6 +35,35 @@
     },
     "typecheck": {
       "dependsOn": ["^build", "^typecheck"]
+    },
+    "//#check:env": {
+      "cache": false
+    },
+    "//#format:check": {
+      "cache": false
+    },
+    "//#lint:check": {
+      "cache": false
+    },
+    "//#check:types": {
+      "cache": false
+    },
+    "//#deploy": {
+      "cache": false,
+      "inputs": [
+        "alchemy.run.ts",
+        "deployment.ts",
+        "tsconfig.json",
+        "apps/web/**",
+        "apps/router/**",
+        "packages/core/**",
+        "migrations/**",
+        "scripts/infra.ts",
+        "scripts/prepare-hosted-web.ts",
+        "tsconfig.base.json",
+        "!**/*.test.ts",
+        "!**/*.test.tsx"
+      ]
     }
   }
 }

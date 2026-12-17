@@ -17,6 +17,7 @@ import {
 } from "./apps/router/src/infra/resources.ts";
 import { StageSettings } from "./apps/router/src/infra/stage.ts";
 import * as RouterWorker from "./apps/router/src/worker.ts";
+import { VerifyDeployment, verifyCanary } from "./deployment.ts";
 import { prepareHostedWeb } from "./scripts/prepare-hosted-web.ts";
 
 export default Alchemy.Stack(
@@ -66,6 +67,10 @@ export default Alchemy.Stack(
           throw new Error(`Missing ${stage} configuration for ${name}.`);
       }
     }
+    const revision = yield* Config.String("DEPLOY_REVISION").pipe(Config.withDefault("local"));
+    const deployment = yield* Config.String("DEPLOY_ID").pipe(Config.withDefault(revision));
+    if (production && !dev) yield* verifyCanary(revision, baseDomain);
+
     if (hostedWeb !== "off") yield* Effect.promise(prepareHostedWeb);
     const routesKv = yield* TenantRoutes;
     const controlDb = yield* ControlPlaneDb;
@@ -177,6 +182,19 @@ export default Alchemy.Stack(
           STRIPE_PORTAL_CONFIG_ID: stripe.portalId,
           STRIPE_WEBHOOK_SECRET: stripe.webhookSecret,
         },
+      });
+    }
+
+    if (attachCustomDomains) {
+      const withRouter =
+        production || (yield* Config.Boolean("WITH_ROUTER").pipe(Config.withDefault(false)));
+      yield* VerifyDeployment({
+        stage: production ? "prod" : "canary",
+        revision,
+        run: deployment,
+        domain: baseDomain,
+        web: web.workerName,
+        router: withRouter ? router.workerName : undefined,
       });
     }
 
