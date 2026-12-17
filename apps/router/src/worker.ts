@@ -148,6 +148,7 @@ export const layer = Router.make(
       "",
     );
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
+    const revision = yield* Config.withDefault(Config.String("DEPLOY_REVISION"), "local");
 
     yield* Cloudflare.Workers.cron("* * * * *", () =>
       Effect.gen(function* () {
@@ -302,6 +303,7 @@ export const layer = Router.make(
               resendApiKey,
               flyOrg,
               stage,
+              revision,
               baseDomain,
               scheduleBackground: (task) => {
                 execCtx.raw.waitUntil(task.catch(() => undefined));

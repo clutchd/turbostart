@@ -283,6 +283,7 @@ describe("control API auth & routes", () => {
       db: unusedDb,
       adminToken: "secret-admin-token",
       stage: "test",
+      revision: "a".repeat(40),
       baseDomain: "turbostart.dev",
     };
 
@@ -291,6 +292,12 @@ describe("control API auth & routes", () => {
       deps,
     );
     expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({
+      ok: true,
+      service: "turbostart-router",
+      stage: "test",
+      revision: "a".repeat(40),
+    });
 
     const denied = await handleControlRequest(
       new Request("https://api.turbostart.dev/api/routes/jake", {

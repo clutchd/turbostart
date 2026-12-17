@@ -25,16 +25,16 @@ import { prepareHostedWeb } from "./scripts/prepare-hosted-web.ts";
 
 const get = (url: string) => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(15000) });
 
-async function checkHealth(stage: string, domain: string) {
+async function checkHealth(stage: string, domain: string, revision?: string) {
   if (stage === "prod") {
     const api = await get(`https://api.${domain}/api/health`);
     assert(api.ok, "Router health failed");
-    assert.partialDeepStrictEqual(await api.json(), {
-      ok: true,
-      service: "turbostart-router",
-      stage: "prod",
-      domain,
-    });
+    assert.partialDeepStrictEqual(
+      await api.json(),
+      revision
+        ? { ok: true, service: "turbostart-router", stage: "prod", revision, domain }
+        : { ok: true, service: "turbostart-router", stage: "prod", domain },
+    );
     assert.equal((await get(`https://${domain}/`)).status, 200);
   } else {
     for (const url of [`https://canary.${domain}/`, `https://api.canary.${domain}/api/health`]) {
@@ -59,7 +59,7 @@ const VerifyDeployment = Alchemy.Action(
     domain: string;
     router?: string;
   }) {
-    yield* Effect.tryPromise(() => checkHealth(input.stage, input.domain)).pipe(
+    yield* Effect.tryPromise(() => checkHealth(input.stage, input.domain, input.revision)).pipe(
       Effect.retry({ times: 5, schedule: Schedule.spaced("3 seconds") }),
     );
     return input.router ? input.revision : null;
