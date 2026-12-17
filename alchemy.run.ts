@@ -189,20 +189,34 @@ export default Alchemy.Stack(
     // Static marketing & onboarding site hosted on Cloudflare Workers Assets.
     const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
     const posthogKey = yield* Config.String("VITE_POSTHOG_KEY").pipe(Config.withDefault(""));
-    const webBase = {
+    interface StaticSiteBase {
+      name: string;
+      cwd: string;
+      command: string;
+      outdir: string;
+      assets: {
+        notFoundHandling: "single-page-application";
+        runWorkerFirst: string[];
+      };
+      dev: { command: string };
+      domain?: string;
+    }
+    const webBase: StaticSiteBase = {
       name: webWorkerName,
       cwd: "apps/web",
       command: canary ? "bun run build:canary" : "bun run build",
       outdir: "dist",
       assets: {
-        notFoundHandling: "single-page-application" as const,
+        notFoundHandling: "single-page-application",
         runWorkerFirst: canary
           ? ["/assistant-api/*", "/ingest", "/ingest/*"]
           : ["/ingest", "/ingest/*"],
       },
       dev: { command: "bun run dev" },
-      ...(attachCustomDomains && webDomain ? { domain: webDomain } : {}),
     };
+    if (attachCustomDomains && webDomain) {
+      webBase.domain = webDomain;
+    }
     const web =
       canary && !dev
         ? yield* Cloudflare.Website.StaticSite("Web", {
@@ -279,7 +293,35 @@ export default Alchemy.Stack(
       });
     }
 
-    return {
+    interface StackOutput {
+      stage: typeof stage;
+      baseDomain: typeof baseDomain;
+      webUrl: string | typeof web.url;
+      routerUrl: string | typeof router.url;
+      routerWorkerName: typeof router.workerName;
+      routesKvNamespaceId: typeof routesKv.namespaceId;
+      controlPlaneDbId: typeof controlDb.databaseId;
+      adminToken: typeof adminToken;
+      zoneId?: NonNullable<typeof wildcard>["zone"]["zoneId"];
+      wildcardPattern?: NonNullable<typeof wildcard>["route"]["pattern"];
+      wildcardDnsRecordId?: NonNullable<typeof wildcard>["dnsRecord"]["recordId"];
+      canaryWebRoute?: NonNullable<typeof canaryRoutes>["webRoute"]["pattern"];
+      canaryApiRoute?: NonNullable<typeof canaryRoutes>["apiRoute"]["pattern"];
+      emailSendingDomain?: NonNullable<typeof emailSending>["domain"];
+      emailSendingSubdomainId?: Extract<
+        NonNullable<typeof emailSending>,
+        { managedByThisStage: true }
+      >["subdomainId"];
+      emailSendingEnabled?: Extract<
+        NonNullable<typeof emailSending>,
+        { managedByThisStage: true }
+      >["enabled"];
+      stripeProductId?: NonNullable<typeof stripe>["productId"];
+      stripeMonthlyPriceId?: NonNullable<typeof stripe>["monthlyPriceId"];
+      stripeWebhookId?: NonNullable<typeof stripe>["webhookId"];
+      stripePortalConfigId?: NonNullable<typeof stripe>["portalId"];
+    }
+    const output: StackOutput = {
       stage,
       baseDomain,
       webUrl: attachCustomDomains && webDomain ? `https://${webDomain}` : web.url,
@@ -288,44 +330,29 @@ export default Alchemy.Stack(
       routesKvNamespaceId: routesKv.namespaceId,
       controlPlaneDbId: controlDb.databaseId,
       adminToken,
-      ...(wildcard
-        ? {
-            zoneId: wildcard.zone.zoneId,
-            wildcardPattern: wildcard.route.pattern,
-            wildcardDnsRecordId: wildcard.dnsRecord.recordId,
-          }
-        : {}),
-      ...(canaryRoutes
-        ? {
-            canaryWebRoute: canaryRoutes.webRoute.pattern,
-            canaryApiRoute: canaryRoutes.apiRoute.pattern,
-          }
-        : {}),
-      ...(emailSending
-        ? {
-            emailSendingDomain: emailSending.domain,
-            ...(canaryRoutes
-              ? {
-                  canaryWebRoute: canaryRoutes.webRoute.pattern,
-                  canaryApiRoute: canaryRoutes.apiRoute.pattern,
-                }
-              : {}),
-            ...(emailSending.managedByThisStage
-              ? {
-                  emailSendingSubdomainId: emailSending.subdomainId,
-                  emailSendingEnabled: emailSending.enabled,
-                }
-              : {}),
-          }
-        : {}),
-      ...(stripe
-        ? {
-            stripeProductId: stripe.productId,
-            stripeMonthlyPriceId: stripe.monthlyPriceId,
-            stripeWebhookId: stripe.webhookId,
-            stripePortalConfigId: stripe.portalId,
-          }
-        : {}),
     };
+    if (wildcard) {
+      output.zoneId = wildcard.zone.zoneId;
+      output.wildcardPattern = wildcard.route.pattern;
+      output.wildcardDnsRecordId = wildcard.dnsRecord.recordId;
+    }
+    if (canaryRoutes) {
+      output.canaryWebRoute = canaryRoutes.webRoute.pattern;
+      output.canaryApiRoute = canaryRoutes.apiRoute.pattern;
+    }
+    if (emailSending) {
+      output.emailSendingDomain = emailSending.domain;
+      if (emailSending.managedByThisStage) {
+        output.emailSendingSubdomainId = emailSending.subdomainId;
+        output.emailSendingEnabled = emailSending.enabled;
+      }
+    }
+    if (stripe) {
+      output.stripeProductId = stripe.productId;
+      output.stripeMonthlyPriceId = stripe.monthlyPriceId;
+      output.stripeWebhookId = stripe.webhookId;
+      output.stripePortalConfigId = stripe.portalId;
+    }
+    return output;
   }).pipe(Effect.provide(RouterWorker.layer)),
 );

@@ -1,4 +1,6 @@
+import { flow } from "effect/Function";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as S from "effect/Schema";
 import { applicationIds } from "./companions.ts";
 
@@ -17,6 +19,9 @@ const Plan = S.Struct({
   time: S.String.check(S.isPattern(/^([01]\d|2[0-3]):[0-5]\d$/)),
   zone: clean,
 });
+export const key = (name: string) =>
+  name.trim().normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
+
 const Assistant = S.Struct({
   version: S.Literal(1),
   application: S.Literals(applicationIds),
@@ -24,7 +29,27 @@ const Assistant = S.Struct({
   daily: S.NullOr(Plan),
   tasks: S.optionalKey(S.Array(clean).check(S.isMaxLength(100))),
   model: S.optionalKey(S.Literals(["llama", "granite", "off"])),
-});
+}).check(
+  S.makeFilter(({ items, daily, tasks }) => {
+    if (tasks && (tasks.some((t) => !key(t)) || new Set(tasks).size !== tasks.length)) {
+      return false;
+    }
+    if (
+      items.some((item) => !key(item.name)) ||
+      new Set(items.map((item) => key(item.name))).size !== items.length
+    ) {
+      return false;
+    }
+    if (daily) {
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: daily.zone });
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }),
+);
 export type Assistant = typeof Assistant.Type;
 export const initialAssistant: Assistant = {
   version: 1,
@@ -32,32 +57,7 @@ export const initialAssistant: Assistant = {
   items: [],
   daily: null,
 };
-export const key = (name: string) =>
-  name.trim().normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
-export function readAssistant(value: unknown): Assistant | undefined {
-  const parsed = S.decodeUnknownOption(Assistant)(value);
-  if (Option.isNone(parsed)) return;
-  const { items, daily } = parsed.value;
-  if (
-    parsed.value.tasks &&
-    (parsed.value.tasks.some((t) => !key(t)) ||
-      new Set(parsed.value.tasks).size !== parsed.value.tasks.length)
-  )
-    return;
-  if (
-    items.some((item) => !key(item.name)) ||
-    new Set(items.map((item) => key(item.name))).size !== items.length
-  )
-    return;
-  if (daily) {
-    try {
-      new Intl.DateTimeFormat("en", { timeZone: daily.zone });
-    } catch {
-      return;
-    }
-  }
-  return parsed.value;
-}
+export const readAssistant = flow(S.decodeUnknownOption(Assistant), Option.getOrUndefined);
 
 export function groceries(note: string) {
   const names = new Map<string, string>();
@@ -202,15 +202,16 @@ export function readProposal(text: string) {
 const Completion = S.Struct({
   choices: S.Array(S.Struct({ message: S.Struct({ content: S.String }) })),
 });
-export function modelText(value: unknown) {
-  if (typeof value === "string") return value;
-  if (
-    value &&
-    typeof value === "object" &&
-    "response" in value &&
-    typeof value.response === "string"
-  )
-    return value.response;
-  const decoded = S.decodeUnknownOption(Completion)(value);
-  return Option.isSome(decoded) ? (decoded.value.choices[0]?.message.content ?? "") : "";
-}
+const NativeResponse = S.Struct({ response: S.String });
+const ModelOutput = S.Union([S.String, NativeResponse, Completion]);
+
+const extractModelText = (output: typeof ModelOutput.Type): string => {
+  if (Predicate.isString(output)) return output;
+  if ("response" in output) return output.response;
+  return output.choices[0]?.message.content ?? "";
+};
+
+export const modelText = flow(
+  S.decodeUnknownOption(ModelOutput),
+  Option.match({ onNone: () => "", onSome: extractModelText }),
+);

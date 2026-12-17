@@ -1,4 +1,20 @@
 import type * as cf from "@cloudflare/workers-types";
+import * as Schema from "effect/Schema";
+
+const StripeSubscription = Schema.Struct({
+  status: Schema.optionalKey(Schema.String),
+  items: Schema.optionalKey(
+    Schema.Struct({
+      data: Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          quantity: Schema.optionalKey(Schema.Number),
+          price: Schema.Struct({ id: Schema.String }),
+        }),
+      ),
+    }),
+  ),
+});
 
 // A D1 batch cannot span Stripe requests. Claim the workspace and recheck the
 // subscription snapshot in the same statement, then release before provisioning.
@@ -60,17 +76,8 @@ export async function syncTeamStripeQuantity(input: {
   const readSubscription = async () => {
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`Stripe subscription lookup failed (${res.status}).`);
-    const subscription = (await res.json()) as {
-      readonly status: string;
-      readonly items: {
-        readonly data: ReadonlyArray<{
-          readonly id: string;
-          readonly quantity: number;
-          readonly price: { readonly id: string };
-        }>;
-      };
-    };
-    if (input.requireActive && !["active", "trialing"].includes(subscription.status)) {
+    const subscription = Schema.decodeUnknownSync(StripeSubscription)(await res.json());
+    if (input.requireActive && !["active", "trialing"].includes(subscription.status ?? "")) {
       throw new Error("The subscription is not active.");
     }
     return subscription;
@@ -96,7 +103,7 @@ export async function syncTeamStripeQuantity(input: {
   const line = input.line;
   if (!line?.priceId) throw new Error("Missing price for this server size.");
   const sub = await readSubscription();
-  const item = sub.items.data.find((row) => row.price.id === line.priceId);
+  const item = sub.items?.data.find((row) => row.price.id === line.priceId);
   if ((item?.quantity ?? 0) === line.quantity) {
     return {
       action: "skipped",
@@ -119,7 +126,7 @@ export async function syncTeamStripeQuantity(input: {
   }).catch(() => null);
   if (!updateRes?.ok) {
     const latest = await readSubscription();
-    const actual = latest.items.data.find((row) => row.price.id === line.priceId);
+    const actual = latest.items?.data.find((row) => row.price.id === line.priceId);
     if ((actual?.quantity ?? 0) !== line.quantity) {
       throw new Error("Stripe did not confirm the updated quantity.");
     }

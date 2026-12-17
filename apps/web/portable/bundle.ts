@@ -16,7 +16,7 @@ async function build(entry: string, target: "browser" | "node") {
 }
 const html =
   '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Turbostart</title><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><link rel="stylesheet" href="/style.css"><link href="/favicon.svg" rel="icon"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>';
-const files: Record<string, Uint8Array> = {
+const files = {
   "host.mjs": await build("portable/host.ts", "node"),
   "app.js": await build("src/assistant/portable.tsx", "browser"),
   "style.css": await readFile("src/assistant/everyday.css"),
@@ -24,11 +24,10 @@ const files: Record<string, Uint8Array> = {
   "Read-me.txt": await readFile("portable/Read-me.txt"),
   "Start.sh": await readFile("portable/Start.sh"),
   LICENSE: await readFile("../../LICENSE"),
+  "favicon.svg": await readFile("public/favicon.svg"),
+  "fonts/geist-latin-wght-normal.woff2": await readFile(
+    "public/fonts/geist-latin-wght-normal.woff2",
+  ),
+  "fonts/geist-LICENSE.txt": await readFile("public/fonts/geist-LICENSE.txt"),
 };
-for (const file of [
-  "favicon.svg",
-  "fonts/geist-latin-wght-normal.woff2",
-  "fonts/geist-LICENSE.txt",
-])
-  files[file] = await readFile("public/" + file);
 await Bun.write("dist/assistant-base.zip", zipSync(files));

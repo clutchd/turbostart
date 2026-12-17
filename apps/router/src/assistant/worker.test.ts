@@ -1,8 +1,42 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import type {
+  Ai,
+  AiModels,
+  D1Database,
+  D1PreparedStatement,
+  D1Result,
+} from "@cloudflare/workers-types";
 import { initialAssistant } from "@turbostart/core";
+import { Schema } from "effect";
 import worker, { assistantApi, dailyChecks } from "./worker.ts";
+
+type AssistantEnv = Parameters<typeof assistantApi>[1];
+
+type AssistantRequestBody =
+  | { readonly revision?: string | null; readonly state?: typeof initialAssistant }
+  | { readonly note: string };
+
+const RevisionResponse = Schema.Struct({
+  revision: Schema.String,
+});
+
+function d1Result<T>(results: T[], changes: number): D1Result<T> {
+  return {
+    success: true,
+    results,
+    meta: {
+      duration: 0,
+      size_after: 0,
+      rows_read: results.length,
+      rows_written: changes,
+      last_row_id: 0,
+      changed_db: changes > 0,
+      changes,
+    },
+  };
+}
 
 const origin = "https://canary.example.test";
 function harness() {
@@ -10,23 +44,40 @@ function harness() {
   sqlite.exec(
     readFileSync(new URL("../../assistant-migrations/0001_checks.sql", import.meta.url), "utf8"),
   );
-  const db = {
+  const dbStub: Pick<D1Database, "prepare"> = {
     prepare(sql: string) {
-      const stmt = sqlite.query(sql);
-      const bind = (...args: SQLQueryBindings[]) => ({
-        first: async () => stmt.get(...args),
-        all: async () => ({ results: stmt.all(...args) }),
-        run: async () => ({ meta: { changes: stmt.run(...args).changes } }),
-      });
-      return { ...bind(), bind };
+      const bind = (...args: SQLQueryBindings[]): D1PreparedStatement => {
+        const statement = {
+          first: async <T>() => sqlite.query<T, SQLQueryBindings[]>(sql).get(...args),
+          all: async <T>() => d1Result(sqlite.query<T, SQLQueryBindings[]>(sql).all(...args), 0),
+          run: async <T>() => d1Result<T>([], sqlite.query(sql).run(...args).changes),
+          bind,
+        };
+        // SAFETY: assistant worker tests only invoke bind/first/all/run on D1PreparedStatement.
+        return statement as D1PreparedStatement;
+      };
+      return bind();
     },
   };
-  const env = {
-    CHECKS: db,
+  type TextModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+  const aiStub = {
+    async run(
+      _model: TextModel,
+      _inputs: AiModels[TextModel]["inputs"],
+    ): Promise<AiModels[TextModel]["postProcessedOutputs"]> {
+      return { response: '["Fresh milk"]' };
+    },
+  };
+  const envStub: Partial<AssistantEnv> = {
+    // SAFETY: assistant worker tests only invoke prepare on the CHECKS D1Database binding.
+    CHECKS: dbStub as D1Database,
     ASSISTANT_ORIGIN: origin,
-    AI: { run: async () => ({ response: '["Fresh milk"]' }) },
-  } as unknown as Parameters<typeof assistantApi>[1];
-  function request(method: string, body?: unknown, source = origin, route = "state") {
+    // SAFETY: assistant worker tests only invoke run on the AI binding.
+    AI: aiStub as Ai,
+  };
+  // SAFETY: assistant worker tests only exercise CHECKS, ASSISTANT_ORIGIN, and AI bindings.
+  const env = envStub as AssistantEnv;
+  function request(method: string, body?: AssistantRequestBody, source = origin, route = "state") {
     const data = JSON.stringify(body);
     return new Request(origin + "/assistant-api/" + route, {
       method,
@@ -57,10 +108,7 @@ test("daily check, account isolation, stale writes and erasing the synced copy",
     assistantApi(request("PUT", { revision, state }), env, "alice");
   const read = async (who: string) => (await assistantApi(request("GET"), env, who)).json();
   const first = await store(null);
-  const body = await first.json();
-  if (!body || typeof body !== "object" || !("revision" in body))
-    throw new Error("Missing revision");
-  const { revision } = body;
+  const { revision } = Schema.decodeUnknownSync(RevisionResponse)(await first.json());
   expect(revision).toBeString();
   expect((await store(null)).status).toBe(409);
   expect((await store("wrong-revision")).status).toBe(409);

@@ -42,12 +42,14 @@ async function fixture(count = 3, release: Release = serverUpdate) {
   const busy = new Set<string>();
   const sleeping = new Set<string>();
   const offline = new Set<string>();
-  const kv = {
-    get: async (key: string) => {
+  const kvStub = {
+    get: async (key: string, _type?: "json") => {
       const handle = key.slice(6);
       return { handle, orgSlug: "team", spriteName: "ts-" + handle, status: "active" };
     },
-  } as unknown as KVNamespace;
+  };
+  // SAFETY: fleet rollout tests only call kv.get(key, "json") to read tenant route records.
+  const kv = kvStub as KVNamespace;
   const sleepInstalls: string[][] = [];
   const sprites = {
     configureSleep: async (name: string, handle: string, domain: string, verify: boolean) => {

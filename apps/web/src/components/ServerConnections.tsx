@@ -4,6 +4,7 @@ import type {
   EdgeConnectionEvent,
   ServerConnections,
 } from "@turbostart/core";
+import * as Match from "effect/Match";
 import {
   AppWindow,
   Bot,
@@ -27,25 +28,25 @@ type Device = ServerConnections["devices"][number];
 type Pairing = ServerConnections["pairings"][number];
 type Entry = Session | Device | Pairing;
 
-const permissionNames: Record<string, string> = {
-  "orchestration:read": "Read conversations",
-  "orchestration:operate": "Run agents",
-  "terminal:read": "Read terminal output",
-  "terminal:operate": "Run commands",
-  "filesystem:read": "Read files",
-  "filesystem:write": "Edit files",
-  "source-control:write": "Change repositories",
-  "access:read": "See connections",
-  "access:write": "Manage access",
-  "settings:write": "Change settings",
-  "providers:manage": "Manage AI providers",
-  "environment:maintain": "Maintain the server",
-  "diagnostics:read": "Read diagnostics",
-  "preview:operate": "Use previews",
-  "relay:read": "View T3 Connect",
-  "relay:write": "Manage T3 Connect",
-  "relay:configure": "Configure T3 Connect",
-};
+const permissionNames = new Map<string, string>([
+  ["orchestration:read", "Read conversations"],
+  ["orchestration:operate", "Run agents"],
+  ["terminal:read", "Read terminal output"],
+  ["terminal:operate", "Run commands"],
+  ["filesystem:read", "Read files"],
+  ["filesystem:write", "Edit files"],
+  ["source-control:write", "Change repositories"],
+  ["access:read", "See connections"],
+  ["access:write", "Manage access"],
+  ["settings:write", "Change settings"],
+  ["providers:manage", "Manage AI providers"],
+  ["environment:maintain", "Maintain the server"],
+  ["diagnostics:read", "Read diagnostics"],
+  ["preview:operate", "Use previews"],
+  ["relay:read", "View T3 Connect"],
+  ["relay:write", "Manage T3 Connect"],
+  ["relay:configure", "Configure T3 Connect"],
+]);
 
 function when(value: string) {
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -161,14 +162,12 @@ function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOri
     ]);
   }
   if ("method" in entry) {
-    const method =
-      entry.method === "browser-session-cookie"
-        ? "Browser"
-        : entry.method === "dpop-access-token"
-          ? "Device-bound token"
-          : entry.method === "bearer-access-token"
-            ? "Access token"
-            : entry.method;
+    const method = Match.value(entry.method).pipe(
+      Match.when("browser-session-cookie", () => "Browser"),
+      Match.when("dpop-access-token", () => "Device-bound token"),
+      Match.when("bearer-access-token", () => "Access token"),
+      Match.orElse((value) => value),
+    );
     fields.push(["Sign-in", method]);
     if (entry.lastConnectedAt) fields.push(["Last connected", when(entry.lastConnectedAt)]);
   }
@@ -206,7 +205,7 @@ function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOri
             {entry.permissions.length
               ? entry.permissions.map((scope) => (
                   <span className="[overflow-wrap:anywhere]" key={scope}>
-                    {permissionNames[scope] ?? scope}
+                    {permissionNames.get(scope) ?? scope}
                   </span>
                 ))
               : "None"}
@@ -425,11 +424,19 @@ export function ServerConnectionsPanel({
           )}
           {snapshot.revocation && !busy && (
             <p role="status" className="mt-2 text-[13px]">
-              {snapshot.revocation === "revoked_all"
-                ? "All sessions, pairing links and trusted devices were revoked."
-                : snapshot.revocation === "revoked"
-                  ? "Access revoked. The list has been refreshed."
-                  : "That entry was already gone. Review the refreshed sessions for any new access."}
+              {Match.value(snapshot.revocation).pipe(
+                Match.when(
+                  "revoked_all",
+                  () => "All sessions, pairing links and trusted devices were revoked.",
+                ),
+                Match.when("revoked", () => "Access revoked. The list has been refreshed."),
+                Match.when(
+                  "gone",
+                  () =>
+                    "That entry was already gone. Review the refreshed sessions for any new access.",
+                ),
+                Match.exhaustive,
+              )}
               {snapshot.setupLinksExpired === true && " Previous setup links have expired."}
               {snapshot.setupLinksExpired === false && " No previous setup links were found."}
             </p>

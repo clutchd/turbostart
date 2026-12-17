@@ -8,6 +8,7 @@ import {
   type OperatorOverviewPayload,
   type ServerConnections,
 } from "@turbostart/core";
+import * as Predicate from "effect/Predicate";
 import {
   Activity,
   Check,
@@ -54,7 +55,7 @@ const shortDateTime = new Intl.DateTimeFormat(undefined, {
 
 function formatTimestamp(iso: string | number | null | undefined): string {
   if (iso == null) return "—";
-  const ms = typeof iso === "number" ? iso * 1000 : Date.parse(iso);
+  const ms = Predicate.isNumber(iso) ? iso * 1000 : Date.parse(iso);
   if (Number.isNaN(ms)) return String(iso);
   return shortDateTime.format(new Date(ms));
 }
@@ -608,12 +609,12 @@ function ServerInspectorDrawer({
                 <button
                   type="button"
                   disabled={connBusy}
-                  onClick={() =>
-                    void loadConnections(true, {
-                      ...revokeConfirm.target,
-                      ...(revokeConfirm.expireSetup ? { expireSetup: true } : {}),
-                    })
-                  }
+                  onClick={() => {
+                    const target: ConnectionTarget = revokeConfirm.expireSetup
+                      ? { ...revokeConfirm.target, expireSetup: true }
+                      : revokeConfirm.target;
+                    void loadConnections(true, target);
+                  }}
                   className="btn-primary h-7 cursor-pointer px-3 text-xs"
                 >
                   Revoke access

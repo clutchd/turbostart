@@ -10,6 +10,8 @@ import {
   routeKeyForHandle,
   spriteNameForHandle,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import {
   isEmailTransportConfigured,
   normalizeEmail,
@@ -119,12 +121,18 @@ export interface PublicOnboardingView {
   readonly updatedAt: string;
 }
 
+const PairingCreateOutput = Schema.Struct({
+  credential: Schema.NonEmptyString,
+  pairUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  expiresAt: Schema.NonEmptyString,
+});
+
 export function toPublicOnboardingView(
   row: OnboardingSessionRow,
   baseDomain: string,
   logTail?: string,
 ): PublicOnboardingView {
-  return {
+  const view: PublicOnboardingView = {
     id: row.id,
     handle: row.handle,
     publicUrl: `https://${row.handle}.${baseDomain}`,
@@ -141,10 +149,10 @@ export function toPublicOnboardingView(
           }
         : null,
     errorDetail: row.error_detail,
-    ...(logTail ? { logTail } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+  return logTail ? { ...view, logTail } : view;
 }
 
 export type ActiveSpritesClient = WorkerSpritesClient | Sprites2Client;
@@ -374,16 +382,12 @@ async function mintPairingOnSprite(
       `t3 auth pairing create returned empty output (stderr: ${execResult.stderr.slice(0, 200)})`,
     );
   }
-  const parsed = JSON.parse(rawJson) as {
-    readonly credential?: string;
-    readonly pairUrl?: string;
-    readonly expiresAt?: string;
-  };
-  if (!parsed.credential || !parsed.expiresAt) {
+  const parsed = Schema.decodeUnknownOption(PairingCreateOutput)(JSON.parse(rawJson));
+  if (Option.isNone(parsed)) {
     throw new Error("t3 auth pairing create returned unexpected output");
   }
-  const pairUrl = parsed.pairUrl ?? buildDirectPairUrl(publicUrl, parsed.credential);
-  return { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: parsed.expiresAt };
+  const pairUrl = parsed.value.pairUrl ?? buildDirectPairUrl(publicUrl, parsed.value.credential);
+  return { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: parsed.value.expiresAt };
 }
 
 async function personalizeAndMintOnWarmSprite(
@@ -424,16 +428,13 @@ async function personalizeAndMintOnWarmSprite(
       `Warm Sprite pairing returned empty output (stderr: ${execResult.stderr.slice(0, 200)})`,
     );
   }
-  const parsed = JSON.parse(rawJson) as {
-    readonly credential?: string;
-    readonly pairUrl?: string;
-    readonly expiresAt?: string;
-  };
-  if (!parsed.credential || !parsed.expiresAt) {
+  const parsed = Schema.decodeUnknownOption(PairingCreateOutput)(JSON.parse(rawJson));
+  if (Option.isNone(parsed)) {
     throw new Error("Warm Sprite pairing returned unexpected output");
   }
-  const pairUrl = parsed.pairUrl ?? buildDirectPairUrl(input.publicUrl, parsed.credential);
-  return { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: parsed.expiresAt };
+  const pairUrl =
+    parsed.value.pairUrl ?? buildDirectPairUrl(input.publicUrl, parsed.value.credential);
+  return { pairUrl, mobileAppLink: T3_ADD_ENVIRONMENT_URL, expiresAt: parsed.value.expiresAt };
 }
 
 async function persistReadyInstance(
@@ -545,15 +546,17 @@ async function persistReadyInstance(
     )
     .run();
 
-  const routeRecord: TenantRouteRecord = {
+  const baseRoute: TenantRouteRecord = {
     handle: initial.handle,
     orgSlug: initial.org_slug,
     spriteName: ready.spriteName,
     spriteUrl: ready.spriteUrl,
     status: "active",
-    ...(ready.originSecret ? { originSecret: ready.originSecret } : {}),
     updatedAt: now,
   };
+  const routeRecord: TenantRouteRecord = ready.originSecret
+    ? { ...baseRoute, originSecret: ready.originSecret }
+    : baseRoute;
   await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
 
   const transition = await deps.db

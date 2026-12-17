@@ -1,25 +1,83 @@
 import { describe, expect, test } from "bun:test";
-import type * as cf from "@cloudflare/workers-types";
+import { Schema } from "effect";
 import { sha256Hex } from "./auth.ts";
 import { handleControlRequest, type ControlPlaneDeps } from "./control-api.ts";
 import { pruneOperatorActivity, recordOperatorActivity } from "./operator-activity.ts";
-import { testDatabase } from "./test-database.ts";
+import { mockFetch, testDatabase, testKv } from "./test-database.ts";
+
+const OperatorActivityResponse = Schema.Struct({
+  checkedAt: Schema.Number,
+  outcomes: Schema.Array(
+    Schema.Struct({
+      instanceId: Schema.String,
+      client: Schema.String,
+      operation: Schema.Literals(["connect", "upload"]),
+      step: Schema.Literals(["ticket_check", "ticket", "socket", "upload_check", "upload"]),
+      source: Schema.Literals(["router", "upstream", "proxy"]),
+      statusCode: Schema.Number,
+      latencyMs: Schema.Number,
+      observedAt: Schema.Number,
+      count: Schema.Number,
+      success: Schema.Boolean,
+    }),
+  ),
+});
+
+const MeAccountResponse = Schema.Struct({
+  account: Schema.Struct({
+    isPlatformOperator: Schema.optionalKey(Schema.Boolean),
+  }),
+});
+
+const SpriteUrlSettingsBody = Schema.Struct({
+  url_settings: Schema.optionalKey(
+    Schema.Struct({
+      auth: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
+
+const OperatorOverviewResponse = Schema.Struct({
+  summary: Schema.Struct({
+    totalInstances: Schema.Number,
+    workspaces: Schema.Number,
+  }),
+  instances: Schema.Array(
+    Schema.Struct({
+      handle: Schema.String,
+      orgSlug: Schema.String,
+      originHardened: Schema.Boolean,
+      status: Schema.String,
+      idleSeconds: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+      liveSpriteStatus: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      scheduledWake: Schema.optionalKey(
+        Schema.NullOr(
+          Schema.Struct({
+            reportedAt: Schema.Number,
+            dueAt: Schema.Number,
+          }),
+        ),
+      ),
+    }),
+  ),
+});
+
+const StoredRouteSchema = Schema.Struct({
+  originSecret: Schema.optionalKey(Schema.String),
+  status: Schema.optionalKey(Schema.String),
+});
+
+const OperatorEventsResponse = Schema.Struct({
+  events: Schema.Array(
+    Schema.Struct({
+      detail: Schema.NullOr(Schema.String),
+    }),
+  ),
+});
 
 async function setupFixture(operatorEmails?: readonly string[]) {
   const { sqlite, db } = testDatabase();
-  const kvStore = new Map<string, string>();
-  const kv = {
-    get: async (key: string, type?: string) => {
-      const value = kvStore.get(key) ?? null;
-      return value && type === "json" ? JSON.parse(value) : value;
-    },
-    put: async (key: string, value: string) => {
-      kvStore.set(key, value);
-    },
-    delete: async (key: string) => {
-      kvStore.delete(key);
-    },
-  } as unknown as cf.KVNamespace;
+  const { store: kvStore, kv } = testKv();
 
   const now = "2026-12-16T10:00:00Z";
   const expires = "2030-01-01T00:00:00Z";
@@ -130,7 +188,7 @@ async function setupFixture(operatorEmails?: readonly string[]) {
 
   function handleWorkosFetch(url: URL): Response | null {
     if (url.origin !== "https://api.workos.com") return null;
-    const list = (data: unknown[]) =>
+    const list = <T>(data: readonly T[]) =>
       Response.json({ object: "list", data, list_metadata: { after: null, before: null } });
     if (url.pathname === "/user_management/users/wos_op") {
       return Response.json({ id: "wos_op", email: "william@clutchd.com", email_verified: true });
@@ -177,11 +235,11 @@ describe("platform operator dev tools API", () => {
   test("operator activity separates final outcomes by client and server without storing request details", async () => {
     const { sqlite, deps, handleWorkosFetch } = await setupFixture(["william@clutchd.com"]);
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = mockFetch(async (input) => {
       const result = handleWorkosFetch(new URL(new Request(input).url));
       if (!result) throw new Error("Unexpected provider call");
       return result;
-    }) as typeof fetch;
+    }, originalFetch);
     const route = {
       handle: "acmebox",
       orgSlug: "acme",
@@ -194,17 +252,19 @@ describe("platform operator dev tools API", () => {
     const signed = "/api/attachments/upload/eyJ" + "a".repeat(100) + "." + "b".repeat(43);
     const ticket = "/api/auth/websocket-ticket/rpc";
     const desktop = "Mozilla/5.0 (Windows NT 10.0) T3CodeBeta/0.1.16 Chrome/152 Electron/44";
-    const request = (path: string, method: string, agent = desktop) =>
-      new Request("https://acmebox.turbostart.dev" + path + "?wsTicket=never-store", {
-        method,
-        headers: {
-          "user-agent": agent,
-          authorization: "Bearer never-store",
-          "cf-connecting-ip": "203.0.113.12",
-          ...(method === "OPTIONS" ? { "access-control-request-method": "POST" } : {}),
-          ...(path === "/ws" ? { upgrade: "websocket" } : {}),
-        },
+    const request = (path: string, method: string, agent = desktop) => {
+      const headers = new Headers({
+        "user-agent": agent,
+        authorization: "Bearer never-store",
+        "cf-connecting-ip": "203.0.113.12",
       });
+      if (method === "OPTIONS") headers.set("access-control-request-method", "POST");
+      if (path === "/ws") headers.set("upgrade", "websocket");
+      return new Request("https://acmebox.turbostart.dev" + path + "?wsTicket=never-store", {
+        method,
+        headers,
+      });
+    };
     const read = (cookie: string) =>
       handleControlRequest(
         new Request("https://api.turbostart.dev/api/operator/activity", {
@@ -248,7 +308,7 @@ describe("platform operator dev tools API", () => {
       const result = await read("op-workos-cookie");
       expect(result.status).toBe(200);
       expect(result.headers.get("cache-control")).toBe("no-store");
-      const payload = (await result.json()) as import("@turbostart/core").OperatorActivity;
+      const payload = Schema.decodeUnknownSync(OperatorActivityResponse)(await result.json());
       expect(payload.outcomes).toMatchObject([
         {
           operation: "upload",
@@ -285,12 +345,12 @@ describe("platform operator dev tools API", () => {
   test("hides operator flag and returns 404 for non-operators, legacy sessions, agent keys, and empty allowlist", async () => {
     const { sqlite, deps, handleWorkosFetch } = await setupFixture(["william@clutchd.com"]);
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = mockFetch(async (input, init) => {
       const req = new Request(input, init);
       const workosRes = handleWorkosFetch(new URL(req.url));
       if (workosRes) return workosRes;
       throw new Error("Unexpected fetch: " + req.url);
-    }) as typeof fetch;
+    }, originalFetch);
     try {
       // Unauthenticated -> 404
       expect(
@@ -310,7 +370,7 @@ describe("platform operator dev tools API", () => {
         deps,
       );
       expect(custMe.status).toBe(200);
-      const custMeBody = (await custMe.json()) as { account: Record<string, unknown> };
+      const custMeBody = Schema.decodeUnknownSync(MeAccountResponse)(await custMe.json());
       expect(custMeBody.account.isPlatformOperator).toBeUndefined();
 
       expect(
@@ -384,7 +444,7 @@ describe("platform operator dev tools API", () => {
     const originalFetch = globalThis.fetch;
     const calls: string[] = [];
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = mockFetch(async (input, init) => {
       const req = new Request(input, init);
       const url = new URL(req.url);
       const workosRes = handleWorkosFetch(url);
@@ -435,7 +495,7 @@ describe("platform operator dev tools API", () => {
         return new Response("");
       }
       if (url.pathname === "/v1/sprites/ts-acmebox" && req.method === "PUT") {
-        const body = (await req.json()) as { url_settings?: { auth?: string } };
+        const body = Schema.decodeUnknownSync(SpriteUrlSettingsBody)(await req.json());
         calls.push(`url-auth:${body.url_settings?.auth ?? "unknown"}`);
         return new Response("");
       }
@@ -444,7 +504,7 @@ describe("platform operator dev tools API", () => {
         return new Response("");
       }
       return Response.json({});
-    }) as typeof fetch;
+    }, originalFetch);
 
     try {
       // /api/auth/me exposes isPlatformOperator: true for operator
@@ -471,18 +531,9 @@ describe("platform operator dev tools API", () => {
       expect(overviewRes.status).toBe(200);
       const rawOverview = await overviewRes.text();
       expect(rawOverview).not.toContain("super-secret-existing-hex-value-do-not-leak");
-      const overview = JSON.parse(rawOverview) as {
-        summary: {
-          totalInstances: number;
-          workspaces: number;
-        };
-        instances: Array<{
-          handle: string;
-          orgSlug: string;
-          originHardened: boolean;
-          status: string;
-        }>;
-      };
+      const overview = Schema.decodeUnknownSync(Schema.fromJsonString(OperatorOverviewResponse))(
+        rawOverview,
+      );
       expect(overview.summary).toMatchObject({
         totalInstances: 2,
         workspaces: 2,
@@ -523,10 +574,9 @@ describe("platform operator dev tools API", () => {
       );
       expect(hardenRes.status).toBe(200);
       const hardenText = await hardenRes.text();
-      const updatedRoute = JSON.parse(kvStore.get("route:acmebox") ?? "{}") as {
-        originSecret?: string;
-        status?: string;
-      };
+      const updatedRoute = Schema.decodeUnknownSync(Schema.fromJsonString(StoredRouteSchema))(
+        kvStore.get("route:acmebox") ?? "{}",
+      );
       expect(updatedRoute.originSecret).toMatch(/^[0-9a-f]{64}$/);
       expect(hardenText).not.toContain(updatedRoute.originSecret ?? "never");
       expect(JSON.parse(hardenText)).toMatchObject({
@@ -578,9 +628,9 @@ describe("platform operator dev tools API", () => {
         deps,
       );
       expect(eventsRes.status).toBe(200);
-      const eventsPayload = (await eventsRes.json()) as {
-        events: Array<{ detail: string | null }>;
-      };
+      const eventsPayload = Schema.decodeUnknownSync(OperatorEventsResponse)(
+        await eventsRes.json(),
+      );
       expect(eventsPayload.events.length).toBeGreaterThanOrEqual(3);
       expect(eventsPayload.events.some((e) => e.detail?.includes("Origin hardened"))).toBe(true);
     } finally {

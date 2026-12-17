@@ -66,7 +66,7 @@ const T3_ASSET_PATH = /^\/api\/assets\/eyJ[\w-]{32,}\.[\w-]{43}\/[^/]+$/;
 const isPreflightFor = (request: Request, method: "POST" | "GET"): boolean =>
   request.method === "OPTIONS" && request.headers.get("access-control-request-method") === method;
 
-export const hasTenantCredentialShape = (request: Request): boolean => {
+export const hasTenantCredential = (request: Request): boolean => {
   const cookie = request.headers.get("cookie") ?? "";
   if (SESSION_COOKIE_PATTERN.test(cookie)) return true;
 
@@ -110,7 +110,7 @@ export const isTenantAuthHandshakeRequest = (request: Request): boolean => {
  * pass through.
  */
 export const shouldAllowTenantRequest = (request: Request): boolean => {
-  if (hasTenantCredentialShape(request)) return true;
+  if (hasTenantCredential(request)) return true;
 
   const url = new URL(request.url);
   const path = url.pathname;

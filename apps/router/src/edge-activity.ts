@@ -1,18 +1,20 @@
 import type * as cf from "@cloudflare/workers-types";
 import type { EdgeConnectionEvent, EdgeConnectionEventType } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 const MAX_EVENTS_PER_HANDLE = 50;
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-interface CfRequestMetadata {
-  readonly country?: unknown;
-  readonly city?: unknown;
-  readonly asn?: unknown;
-  readonly asOrganization?: unknown;
-}
+const CfRequestMetadata = Schema.Struct({
+  country: Schema.optional(Schema.NullOr(Schema.String)),
+  city: Schema.optional(Schema.NullOr(Schema.String)),
+  asn: Schema.optional(Schema.NullOr(Schema.Number)),
+  asOrganization: Schema.optional(Schema.NullOr(Schema.String)),
+});
 
-function cleanText(value: unknown, maxLength: number): string | null {
-  if (typeof value !== "string") return null;
+function cleanText(value: string | null | undefined, maxLength: number): string | null {
+  if (value === null || value === undefined) return null;
   const cleaned = value
     .replaceAll(/[\p{Cc}\p{Cf}]/gu, "")
     .trim()
@@ -61,11 +63,16 @@ export function summarizeUserAgent(raw: string | null): string | null {
 export function extractEdgeMetadata(request: Request) {
   const rawIp = request.headers.get("cf-connecting-ip")?.trim() ?? "";
   const clientIp = /^[\da-fA-F.:]{2,45}$/.test(rawIp) ? rawIp : null;
-  const cfMeta = (request as Request & { readonly cf?: CfRequestMetadata }).cf;
+  const cfOption =
+    "cf" in request ? Schema.decodeUnknownOption(CfRequestMetadata)(request.cf) : Option.none();
+  const cfMeta = Option.isSome(cfOption) ? cfOption.value : undefined;
   const country = cleanText(cfMeta?.country, 8);
   const city = cleanText(cfMeta?.city, 64);
   const asn =
-    typeof cfMeta?.asn === "number" && Number.isInteger(cfMeta.asn) && cfMeta.asn > 0
+    cfMeta?.asn !== undefined &&
+    cfMeta.asn !== null &&
+    Number.isInteger(cfMeta.asn) &&
+    cfMeta.asn > 0
       ? cfMeta.asn
       : null;
   const asOrganization = cleanText(cfMeta?.asOrganization, 80);

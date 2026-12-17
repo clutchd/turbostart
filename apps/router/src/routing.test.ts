@@ -1,10 +1,8 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
 import { validateHandle } from "@turbostart/core";
+import { Schema } from "effect";
 import {
   buildSessionCookie,
   ensureAccountForEmail,
@@ -14,7 +12,11 @@ import {
   sessionCookieName,
 } from "./auth.ts";
 import { GOLDEN_T3_VERSION } from "./blueprint.ts";
-import { handleControlRequest, verifyStripeSignature } from "./control-api.ts";
+import {
+  handleControlRequest,
+  verifyStripeSignature,
+  type ControlPlaneDeps,
+} from "./control-api.ts";
 import { ensureDefaultTeam } from "./dashboard-api.ts";
 import { ensureGoldenSprites2Checkpoint, runFullProvisioning } from "./onboarding.ts";
 import {
@@ -29,7 +31,87 @@ import {
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
 import { syncTeamStripeQuantity } from "./stripe-billing.ts";
+import { mockFetch, testDatabase, testKv } from "./test-database.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
+
+const SlugRow = Schema.Struct({ slug: Schema.String });
+const RoleRow = Schema.Struct({ role: Schema.String });
+const StatusRow = Schema.Struct({ status: Schema.String });
+const DetailRow = Schema.Struct({ detail: Schema.String });
+const OrgSubscriptionRow = Schema.Struct({
+  stripe_subscription_id: Schema.String,
+  subscription_status: Schema.String,
+});
+
+const DashboardAccountTeamsResponse = Schema.Struct({
+  account: Schema.Struct({ email: Schema.String }),
+  teams: Schema.Array(Schema.Struct({ slug: Schema.String, name: Schema.String })),
+});
+
+const DashboardTeamsListResponse = Schema.Struct({
+  teams: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      slug: Schema.String,
+      name: Schema.String,
+      billableServers: Schema.optionalKey(Schema.Number),
+      monthlyUsd: Schema.optionalKey(Schema.Number),
+    }),
+  ),
+});
+
+const TeamCreatedResponse = Schema.Struct({
+  team: Schema.Struct({
+    id: Schema.String,
+    slug: Schema.String,
+    subscriptionStatus: Schema.optionalKey(Schema.String),
+  }),
+});
+
+const AssignServerResponse = Schema.Struct({
+  assigneeEmail: Schema.String,
+  shareText: Schema.String,
+});
+
+const AuthMeEmailConfigResponse = Schema.Struct({
+  emailDeliveryConfigured: Schema.Boolean,
+});
+
+const BatchCheckoutResponse = Schema.Struct({
+  mode: Schema.String,
+  count: Schema.Number,
+  checkoutUrl: Schema.String,
+});
+
+const InviteActionResponse = Schema.Struct({
+  invite: Schema.Struct({
+    emailed: Schema.Boolean,
+    messageId: Schema.optionalKey(Schema.String),
+    connectUrl: Schema.optionalKey(Schema.String),
+  }),
+});
+
+const MemberInviteFailResponse = Schema.Struct({
+  emailed: Schema.Boolean,
+  emailError: Schema.optionalKey(Schema.String),
+});
+
+const ForkSpriteBody = Schema.Struct({
+  new_sprite_name: Schema.String,
+});
+
+const StoredRouteRecord = Schema.Struct({
+  originSecret: Schema.optionalKey(Schema.String),
+  status: Schema.optionalKey(Schema.String),
+});
+
+const SpriteUrlSettingsBody = Schema.Struct({
+  url_settings: Schema.optionalKey(
+    Schema.Struct({
+      auth: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
 
 // Pre-migration sessions stay usable until their original expiry.
 async function legacyCookie(db: cf.D1Database, email: string, stage = "test") {
@@ -254,86 +336,69 @@ describe("Stripe webhook HMAC verification", () => {
 });
 
 describe("control API auth & routes", () => {
-  const makeFakeKv = () => {
-    const store = new Map<string, string>();
-    return {
-      store,
-      kv: {
-        get: async (key: string, type?: string) => {
-          const val = store.get(key) ?? null;
-          if (val === null) return null;
-          return type === "json" ? JSON.parse(val) : val;
-        },
-        put: async (key: string, value: string) => {
-          store.set(key, value);
-        },
-        delete: async (key: string) => {
-          store.delete(key);
-        },
-      } as unknown as cf.KVNamespace,
-    };
-  };
-
-  const unusedDb = {} as cf.D1Database;
-
   test("serves public health check and gates route mutations behind admin bearer token", async () => {
-    const { kv, store } = makeFakeKv();
-    const deps = {
-      kv,
-      db: unusedDb,
-      adminToken: "secret-admin-token",
-      stage: "test",
-      revision: "a".repeat(40),
-      baseDomain: "turbostart.dev",
-    };
+    const { sqlite, db } = testDatabase();
+    const { kv, store } = testKv();
+    try {
+      const deps = {
+        kv,
+        db,
+        adminToken: "secret-admin-token",
+        stage: "test",
+        revision: "a".repeat(40),
+        baseDomain: "turbostart.dev",
+      };
 
-    const health = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/health"),
-      deps,
-    );
-    expect(health.status).toBe(200);
-    expect(await health.json()).toMatchObject({
-      ok: true,
-      service: "turbostart-router",
-      stage: "test",
-      revision: "a".repeat(40),
-    });
+      const health = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/health"),
+        deps,
+      );
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({
+        ok: true,
+        service: "turbostart-router",
+        stage: "test",
+        revision: "a".repeat(40),
+      });
 
-    const denied = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/routes/jake", {
-        method: "PUT",
-        body: JSON.stringify({
-          spriteName: "ts-jake",
-          spriteUrl: "https://ts-jake.sprites.app",
+      const denied = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/routes/jake", {
+          method: "PUT",
+          body: JSON.stringify({
+            spriteName: "ts-jake",
+            spriteUrl: "https://ts-jake.sprites.app",
+          }),
         }),
-      }),
-      deps,
-    );
-    expect(denied.status).toBe(401);
+        deps,
+      );
+      expect(denied.status).toBe(401);
 
-    const allowed = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/routes/jake", {
-        method: "PUT",
-        headers: {
-          authorization: "Bearer secret-admin-token",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          orgSlug: "acme",
-          spriteName: "ts-jake",
-          spriteUrl: "https://ts-jake.sprites.app",
+      const allowed = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/routes/jake", {
+          method: "PUT",
+          headers: {
+            authorization: "Bearer secret-admin-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            orgSlug: "acme",
+            spriteName: "ts-jake",
+            spriteUrl: "https://ts-jake.sprites.app",
+          }),
         }),
-      }),
-      deps,
-    );
-    expect(allowed.status).toBe(200);
-    expect(store.has("route:jake")).toBe(true);
+        deps,
+      );
+      expect(allowed.status).toBe(200);
+      expect(store.has("route:jake")).toBe(true);
+    } finally {
+      sqlite.close();
+    }
   });
 
   test("retired server invites cannot create a server or start a charge", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
     const deps = {
-      kv: makeFakeKv().kv,
+      kv: testKv().kv,
       db: d1,
       adminToken: "test",
       stage: "test",
@@ -346,36 +411,40 @@ describe("control API auth & routes", () => {
       resendApiKey: "test",
     };
     const cookie = await legacyCookie(d1, "owner@example.com");
-    const request = (path: string, body?: object, admin = false) =>
+    const request = (path: string, body?: Schema.Json, admin = false) =>
       handleControlRequest(
         new Request("https://api.turbostart.dev/api/" + path, {
-          method: body ? "POST" : "GET",
+          method: body !== undefined ? "POST" : "GET",
           headers: {
             "content-type": "application/json",
             origin: "https://turbostart.dev",
             ...(admin ? { authorization: "Bearer test" } : { cookie }),
           },
-          body: body && JSON.stringify(body),
+          body: body !== undefined ? JSON.stringify(body) : undefined,
         }),
         deps,
       );
     const original = globalThis.fetch;
     let requests = 0;
-    globalThis.fetch = (async (_input: RequestInfo | URL) => {
+    globalThis.fetch = mockFetch(async () => {
       requests++;
       return new Response(null, { status: 503 });
-    }) as typeof fetch;
+    }, original);
     try {
       for (const body of [undefined, { code: "OLD", percentOff: 100 }]) {
         expect((await request("promo-codes", body, true)).status).toBe(404);
       }
-      const { slug: team } = sqlite.query("SELECT slug FROM organizations").get() as {
-        slug: string;
-      };
+      const { slug: team } = Schema.decodeUnknownSync(SlugRow)(
+        sqlite.query("SELECT slug FROM organizations").get(),
+      );
       sqlite.exec(
         "UPDATE organizations SET stripe_subscription_id='sub_existing',subscription_status='active'",
       );
-      for (const old of [{ promoCode: "OLD" }, { useInvite: true }]) {
+      const legacyPayloads: readonly Schema.JsonObject[] = [
+        { promoCode: "OLD" },
+        { useInvite: true },
+      ];
+      for (const old of legacyPayloads) {
         expect(
           (await request("public/signup", { handle: "former", email: "owner@example.com", ...old }))
             .status,
@@ -421,39 +490,22 @@ describe("control API auth & routes", () => {
   });
 
   test("atomically claims a standby warm Sprite once and returns null when empty", async () => {
-    const sqlite = new Database(":memory:");
-    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
-    sqlite.exec(readFileSync(resolve(migrationsDir, "0003_warm_pool.sql"), "utf8"));
-    sqlite.exec(
-      `INSERT INTO warm_sprites (sprite_name, package, sprite_url, t3_version, baseline_checkpoint_id, status, created_at)
-       VALUES ('ts-pool-aaaa', 't3code', 'https://ts-pool-aaaa.sprites.app', 't3 v0.1.15', 'v2', 'ready', '2026-12-11T00:00:00Z')`,
-    );
+    const { sqlite, db: d1 } = testDatabase();
+    try {
+      sqlite.exec(
+        `INSERT INTO warm_sprites (sprite_name, package, sprite_url, t3_version, baseline_checkpoint_id, status, created_at)
+         VALUES ('ts-pool-aaaa', 't3code', 'https://ts-pool-aaaa.sprites.app', 't3 v0.1.15', 'v2', 'ready', '2026-12-11T00:00:00Z')`,
+      );
 
-    const d1 = {
-      prepare: (sql: string) => {
-        const makeBound = (args: ReadonlyArray<unknown>) => ({
-          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
-          all: async <T>() => ({
-            results: sqlite.query(sql).all(...(args as never[])) as T[],
-          }),
-          run: async () => {
-            const info = sqlite.query(sql).run(...(args as never[]));
-            return { meta: { changes: info.changes } };
-          },
-        });
-        return {
-          ...makeBound([]),
-          bind: (...args: unknown[]) => makeBound(args),
-        };
-      },
-    } as unknown as cf.D1Database;
+      const first = await claimWarmSprite(d1, "alice");
+      expect(first?.sprite_name).toBe("ts-pool-aaaa");
+      expect(first?.status).toBe("claimed");
 
-    const first = await claimWarmSprite(d1, "alice");
-    expect(first?.sprite_name).toBe("ts-pool-aaaa");
-    expect(first?.status).toBe("claimed");
-
-    const second = await claimWarmSprite(d1, "bob");
-    expect(second).toBeNull();
+      const second = await claimWarmSprite(d1, "bob");
+      expect(second).toBeNull();
+    } finally {
+      sqlite.close();
+    }
   });
 
   test("desktop uploads and previews use signed T3 URLs without a session cookie", async () => {
@@ -640,13 +692,9 @@ describe("control API auth & routes", () => {
   });
 
   test("an existing email session loads the dashboard and creates isolated teams", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
 
-    const kv = {
-      get: async () => null,
-      put: async () => undefined,
-      delete: async () => undefined,
-    } as unknown as cf.KVNamespace;
+    const { kv } = testKv();
 
     const deps = {
       kv,
@@ -675,10 +723,7 @@ describe("control API auth & routes", () => {
       deps,
     );
     expect(dashRes.status).toBe(200);
-    const dash = (await dashRes.json()) as {
-      readonly account: { readonly email: string };
-      readonly teams: ReadonlyArray<{ readonly slug: string }>;
-    };
+    const dash = Schema.decodeUnknownSync(DashboardAccountTeamsResponse)(await dashRes.json());
     expect(dash.account.email).toBe("owner@acme.example");
     expect(dash.teams.length).toBe(1);
 
@@ -696,14 +741,16 @@ describe("control API auth & routes", () => {
     );
     expect(teamRes.status).toBe(201);
 
-    const dashAfter = (await (
-      await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/dashboard", {
-          headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
-        }),
-        deps,
-      )
-    ).json()) as { readonly teams: ReadonlyArray<{ readonly name: string }> };
+    const dashAfter = Schema.decodeUnknownSync(DashboardTeamsListResponse)(
+      await (
+        await handleControlRequest(
+          new Request("https://api.turbostart.dev/api/dashboard", {
+            headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+          }),
+          deps,
+        )
+      ).json(),
+    );
     expect(dashAfter.teams.length).toBe(2);
     expect(dashAfter.teams.some((t) => t.name === "Acme Inc")).toBe(true);
 
@@ -721,8 +768,8 @@ describe("control API auth & routes", () => {
     const calls: Array<{ readonly url: string; readonly method: string; readonly body?: string }> =
       [];
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
+    globalThis.fetch = mockFetch(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
       const method = init?.method ?? "GET";
       const body = init?.body instanceof URLSearchParams ? init.body.toString() : undefined;
       calls.push({ url, method, body });
@@ -741,7 +788,7 @@ describe("control API auth & routes", () => {
         );
       }
       return new Response(JSON.stringify({ id: "sub_123" }), { status: 200 });
-    }) as typeof fetch;
+    }, originalFetch);
 
     try {
       const inc = await syncTeamStripeQuantity({
@@ -802,56 +849,8 @@ describe("control API auth & routes", () => {
     pro: { personal: "price_power", business: "price_team_power" },
   };
 
-  function billingDatabase() {
-    const sqlite = new Database(":memory:");
-    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
-    for (const file of [
-      "0001_initial.sql",
-      "0002_onboarding.sql",
-      "0003_warm_pool.sql",
-      "0004_accounts_and_sprites2.sql",
-      "0005_team_permissions.sql",
-      "0006_subscriptions.sql",
-      "0007_first_connection.sql",
-      "0008_machine_tiers.sql",
-      "0009_billing_locks.sql",
-      "0010_team_access.sql",
-      "0011_agent_approvals.sql",
-      "0012_shared_api_keys.sql",
-      "0013_social_login.sql",
-      "0014_workos_email.sql",
-      "0015_reserved_server_handles.sql",
-      "0016_connection_origins.sql",
-      "0017_fleet_rollouts.sql",
-      "0018_connection_activity.sql",
-    ]) {
-      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
-    }
-
-    const d1 = {
-      // Keep a D1 batch atomic even when two signups run concurrently.
-      batch: async (statements: { run: () => unknown }[]) =>
-        sqlite.transaction(() => statements.map((s) => s.run()))(),
-      prepare: (sql: string) => {
-        const makeBound = (args: ReadonlyArray<unknown>) => ({
-          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
-          all: async <T>() => ({
-            results: sqlite.query(sql).all(...(args as never[])) as T[],
-          }),
-          run: () => {
-            const info = sqlite.query(sql).run(...(args as never[]));
-            return { meta: { changes: info.changes } };
-          },
-        });
-        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
-      },
-    } as unknown as cf.D1Database;
-
-    return { sqlite, d1 };
-  }
-
   test("only a healthy upgrade replaces the previous golden checkpoint", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
     const name = "ts-golden-t3code";
     sqlite.exec(
       `INSERT INTO golden_checkpoints (package,sprite_name,checkpoint_id,version,updated_at) VALUES ('t3code','${name}','v4','t3 v0.1.15','now')`,
@@ -861,7 +860,7 @@ describe("control API auth & routes", () => {
     let healthy = false;
     let restarts = 0;
     let checkpoints = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = mockFetch(async (input) => {
       const url = new URL(String(input));
       const action = url.pathname.split("/").at(-1);
       if (action === name) return Response.json({ id: name, name });
@@ -879,7 +878,7 @@ describe("control API auth & routes", () => {
         return Response.json({ type: "info", data: "  ID: v5" });
       }
       return Response.json({});
-    }) as typeof fetch;
+    }, originalFetch);
     try {
       await expect(ensureGoldenSprites2Checkpoint(d1, client)).rejects.toThrow("health");
       expect(sqlite.query("SELECT checkpoint_id FROM golden_checkpoints").get()).toEqual({
@@ -906,7 +905,7 @@ describe("control API auth & routes", () => {
   });
 
   test("a paid setup uses the published image, reuses its fork on retry and sends one ready email", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
     sqlite.exec(`
       INSERT INTO organizations
         (id,slug,name,kind,owner_email,stripe_subscription_id,subscription_status,created_at,updated_at)
@@ -921,7 +920,7 @@ describe("control API auth & routes", () => {
     `);
     const deps = {
       db: d1,
-      kv: { put: async () => undefined } as unknown as cf.KVNamespace,
+      kv: testKv().kv,
       adminToken: "test",
       stage: "test",
       baseDomain: "turbostart.dev",
@@ -930,45 +929,51 @@ describe("control API auth & routes", () => {
       resendApiKey: "test",
     };
     const ownerCookie = await legacyCookie(d1, "owner@example.org");
-    const retry = (cookie?: string) =>
-      handleControlRequest(
+    const retry = (cookie?: string) => {
+      const headers = new Headers({
+        origin: "https://turbostart.dev",
+        "content-type": "application/json",
+      });
+      if (cookie) headers.set("cookie", cookie);
+      return handleControlRequest(
         new Request("https://api.turbostart.dev/api/public/onboarding/paid/actions", {
           method: "POST",
-          headers: {
-            origin: "https://turbostart.dev",
-            "content-type": "application/json",
-            ...(cookie ? { cookie } : {}),
-          },
+          headers,
           body: JSON.stringify({ token: "token", action: "retry" }),
         }),
         deps,
       );
+    };
     const originalFetch = globalThis.fetch;
     const emails: string[] = [];
     const forks: string[] = [];
     const sprite = (name: string) => ({ id: name, name, url: `https://${name}.sprites.app` });
     let configurations = 0;
-    const sleepServices: unknown[] = [];
-    const sleepPolicies: unknown[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const sleepServices: Schema.JsonObject[] = [];
+    const sleepPolicies: Schema.JsonObject[] = [];
+    globalThis.fetch = mockFetch(async (input, init) => {
       const url = new URL(String(input));
       const name = url.pathname.split("/").at(-1)!;
       if (url.hostname === "api.resend.com") emails.push(String(init?.body));
       if (name === "fork") {
-        const { new_sprite_name } = JSON.parse(String(init?.body)) as { new_sprite_name: string };
+        const { new_sprite_name } = Schema.decodeUnknownSync(Schema.fromJsonString(ForkSpriteBody))(
+          String(init?.body),
+        );
         forks.push(new_sprite_name);
         return Response.json({ sprite: sprite(new_sprite_name) });
       }
       if (init?.method === "PUT" && !url.pathname.endsWith("/fs/write")) {
-        const body: unknown = JSON.parse(String(init.body));
+        const body = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.JsonObject))(
+          String(init.body),
+        );
         if (name === "turbostart-keepalive") sleepServices.push(body);
-        else if (typeof body === "object" && body && "labels" in body) {
+        else if ("labels" in body) {
           if (++configurations === 1) return new Response(null, { status: 503 });
         } else sleepPolicies.push(body);
       }
       if (name === "turbostart-keepalive" && init?.method !== "PUT")
         return Response.json({
-          data: { ...(sleepServices.at(-1) as object), runtime: { running: true, ready: true } },
+          data: { ...sleepServices.at(-1), runtime: { running: true, ready: true } },
         });
       if (name === "exec")
         return Response.json({
@@ -993,7 +998,7 @@ describe("control API auth & routes", () => {
           : new Response(null, { status: 404 });
       }
       return Response.json({});
-    }) as typeof fetch;
+    }, originalFetch);
     try {
       const failed = await runFullProvisioning("paid", deps);
       expect(failed.status).toBe("failed");
@@ -1051,8 +1056,8 @@ describe("control API auth & routes", () => {
   });
 
   test("tearing down one handle keeps the organization and its other servers", async () => {
-    const { sqlite, d1 } = billingDatabase();
-    const { kv } = makeFakeKv();
+    const { sqlite, db: d1 } = testDatabase();
+    const { kv } = testKv();
     try {
       sqlite.exec(`
         PRAGMA foreign_keys = ON;
@@ -1080,27 +1085,30 @@ describe("control API auth & routes", () => {
   });
 
   test("teammate assignment, server spin-down deletion, and Prometheus admin metrics", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
 
     const deletedKvKeys: string[] = [];
-    const kv = {
-      get: async () => null,
-      put: async () => undefined,
-      delete: async (key: string) => {
+    const { kv } = testKv({
+      onDelete: (key) => {
         deletedKvKeys.push(key);
       },
-    } as unknown as cf.KVNamespace;
+    });
 
-    const scheduled: Array<Promise<unknown>> = [];
-    const deps = {
+    const scheduled: Array<Promise<void>> = [];
+    const deps: ControlPlaneDeps = {
       kv,
       db: d1,
       adminToken: "admin-secret",
       stage: "test",
       baseDomain: "turbostart.dev",
-      scheduleBackground: (task: Promise<unknown>) => {
+      scheduleBackground: (task) => {
         // Swallow background errors in offline unit test where no Fly token is set.
-        scheduled.push(task.catch(() => undefined));
+        scheduled.push(
+          task.then(
+            () => undefined,
+            () => undefined,
+          ),
+        );
       },
     };
 
@@ -1118,18 +1126,16 @@ describe("control API auth & routes", () => {
       }),
       deps,
     );
-    const { team } = (await teamRes.json()) as {
-      readonly team: { readonly id: string; readonly slug: string };
-    };
+    const { team } = Schema.decodeUnknownSync(TeamCreatedResponse)(await teamRes.json());
     expect(team.slug).toBe("acmeinc");
 
     const placeOrder = async (cookie: string, handle: string, assigneeEmail?: string) => {
       const original = globalThis.fetch;
-      globalThis.fetch = (async (url) => {
+      globalThis.fetch = mockFetch(async (url) => {
         if (!String(url).startsWith("https://api.stripe.com/v1/subscriptions/sub_example"))
           throw new Error("Offline VM");
         return Response.json({ id: "sub_example", status: "active", items: { data: [] } });
-      }) as typeof fetch;
+      }, original);
       try {
         const res = await handleControlRequest(
           new Request(`https://api.turbostart.dev/api/teams/${team.slug}/servers`, {
@@ -1155,15 +1161,14 @@ describe("control API auth & routes", () => {
     );
     const assignRes = await placeOrder(cookiePair, "alexbox", "alex@acme.example");
     expect(assignRes.status).toBe(201);
-    const assignPayload = (await assignRes.json()) as {
-      readonly assigneeEmail: string;
-      readonly shareText: string;
-    };
+    const assignPayload = Schema.decodeUnknownSync(AssignServerResponse)(await assignRes.json());
     expect(assignPayload.assigneeEmail).toBe("alex@acme.example");
     expect(assignPayload.shareText).toContain("https://alexbox.turbostart.dev");
-    const memberRow = sqlite
-      .query("SELECT role FROM members WHERE org_id = ? AND email = ?")
-      .get(team.id, "alex@acme.example") as { readonly role: string } | null;
+    const memberRow = Schema.decodeUnknownSync(Schema.NullOr(RoleRow))(
+      sqlite
+        .query("SELECT role FROM members WHERE org_id = ? AND email = ?")
+        .get(team.id, "alex@acme.example"),
+    );
     expect(memberRow?.role).toBe("member");
 
     // Previously comped servers remain removable without changing a subscription.
@@ -1197,11 +1202,11 @@ describe("control API auth & routes", () => {
     );
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = mockFetch(async (input, init) => {
       expect(String(input)).toBe("https://api.sprites.dev/v1/sprites/ts-alexbox");
       expect(init?.method).toBe("DELETE");
       return Response.json({});
-    }) as typeof fetch;
+    }, originalFetch);
     try {
       const deleteRes = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/servers/alexbox", {
@@ -1258,42 +1263,18 @@ describe("control API auth & routes", () => {
   });
 
   test("Cloudflare sends workspace links but cannot substitute for WorkOS sign-in", async () => {
-    const sqlite = new Database(":memory:");
-    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
-    for (const file of ["0001_initial.sql", "0004_accounts_and_sprites2.sql"]) {
-      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
-    }
+    const { sqlite, db: d1 } = testDatabase();
 
-    const d1 = {
-      prepare: (sql: string) => {
-        const makeBound = (args: ReadonlyArray<unknown>) => ({
-          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
-          all: async <T>() => ({
-            results: sqlite.query(sql).all(...(args as never[])) as T[],
-          }),
-          run: async () => {
-            const info = sqlite.query(sql).run(...(args as never[]));
-            return { meta: { changes: info.changes } };
-          },
-        });
-        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
-      },
-    } as unknown as cf.D1Database;
-
-    const sent: Array<Record<string, unknown>> = [];
-    const sendEmailBinding = {
-      send: async (message: Record<string, unknown>) => {
-        sent.push(message);
+    const sent: cf.EmailMessageBuilder[] = [];
+    const sendEmailBinding: cf.SendEmail = {
+      async send(message) {
+        if ("subject" in message) sent.push(message);
         return { messageId: "msg_test_1" };
       },
-    } as unknown as cf.SendEmail;
+    };
 
     const deps = {
-      kv: {
-        get: async () => null,
-        put: async () => undefined,
-        delete: async () => undefined,
-      } as unknown as cf.KVNamespace,
+      kv: testKv().kv,
       db: d1,
       adminToken: "admin-secret",
       sendEmailBinding,
@@ -1302,44 +1283,49 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
     };
 
-    const meRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/me", {
-        headers: { origin: "https://turbostart.dev" },
-      }),
-      deps,
-    );
-    expect(meRes.status).toBe(200);
-    expect(
-      ((await meRes.json()) as { emailDeliveryConfigured: boolean }).emailDeliveryConfigured,
-    ).toBe(false);
+    try {
+      const meRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/auth/me", {
+          headers: { origin: "https://turbostart.dev" },
+        }),
+        deps,
+      );
+      expect(meRes.status).toBe(200);
+      expect(
+        Schema.decodeUnknownSync(AuthMeEmailConfigResponse)(await meRes.json())
+          .emailDeliveryConfigured,
+      ).toBe(false);
 
-    const codeRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/auth/request-code", {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-        body: JSON.stringify({ email: "alex@acme.example" }),
-      }),
-      deps,
-    );
-    expect(codeRes.status).toBe(503);
-    expect(sent.length).toBe(0);
-    await sendServerReadyEmail({
-      transport: { sendEmailBinding, sendingDomain: deps.emailSendingDomain },
-      baseDomain: deps.baseDomain,
-      publicUrl: "https://alex-box.turbostart.dev",
-      teamName: "Personal",
-      toEmail: "alex@acme.example",
-      handle: "alex-box",
-    });
-    expect(sent[0]?.text).toContain("https://turbostart.dev/dashboard?connect=alex-box");
-    expect(sent[0]?.html).not.toContain("token=");
-    expect(sent[0]?.html).not.toContain("assigned");
+      const codeRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/auth/request-code", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
+          body: JSON.stringify({ email: "alex@acme.example" }),
+        }),
+        deps,
+      );
+      expect(codeRes.status).toBe(503);
+      expect(sent.length).toBe(0);
+      await sendServerReadyEmail({
+        transport: { sendEmailBinding, sendingDomain: deps.emailSendingDomain },
+        baseDomain: deps.baseDomain,
+        publicUrl: "https://alex-box.turbostart.dev",
+        teamName: "Personal",
+        toEmail: "alex@acme.example",
+        handle: "alex-box",
+      });
+      expect(sent[0]?.text).toContain("https://turbostart.dev/dashboard?connect=alex-box");
+      expect(sent[0]?.html).not.toContain("token=");
+      expect(sent[0]?.html).not.toContain("assigned");
+    } finally {
+      sqlite.close();
+    }
   });
 
   test("public signup requires a verified address and reuses its reserved checkout", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
     const deps = {
-      kv: { get: async () => null } as unknown as cf.KVNamespace,
+      kv: testKv().kv,
       db: d1,
       adminToken: "test",
       stage: "test",
@@ -1353,11 +1339,11 @@ describe("control API auth & routes", () => {
     };
     const email = "first@example.com";
     const origin = "https://turbostart.dev";
-    const request = (path: string, body?: object, cookie = "") =>
+    const request = (path: string, body?: Schema.Json, cookie = "") =>
       new Request("https://api.turbostart.dev/api/" + path, {
-        method: body ? "POST" : "GET",
+        method: body !== undefined ? "POST" : "GET",
         headers: { cookie, origin, "content-type": "application/json" },
-        body: body ? JSON.stringify(body) : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     const closed = { ...deps, stripeWebhookSecret: undefined };
     for (const address of [email, email.toUpperCase()]) {
@@ -1373,7 +1359,9 @@ describe("control API auth & routes", () => {
     const signup = (cookie?: string, machineTier?: string) =>
       request(
         "public/signup",
-        { email, machineTier, handle: "myoffice", returnOrigin: "https://wrong.example" },
+        machineTier !== undefined
+          ? { email, machineTier, handle: "myoffice", returnOrigin: "https://wrong.example" }
+          : { email, handle: "myoffice", returnOrigin: "https://wrong.example" },
         cookie,
       );
     expect((await handleControlRequest(signup(), closed)).status).toBe(503);
@@ -1411,7 +1399,7 @@ describe("control API auth & routes", () => {
     const originalFetch = globalThis.fetch;
     let created = 0;
     let order = new URLSearchParams();
-    globalThis.fetch = (async (_url, init) => {
+    globalThis.fetch = mockFetch(async (_url, init) => {
       if (String(_url).endsWith("/expire")) return Response.json({ status: "expired" });
       if (init?.method === "POST") {
         created++;
@@ -1422,7 +1410,7 @@ describe("control API auth & routes", () => {
         status: "open",
         url: "https://checkout.stripe.com/c/pay/test",
       });
-    }) as typeof fetch;
+    }, originalFetch);
     try {
       expect((await handleControlRequest(signup(cookie), deps)).status).toBe(201);
       expect(order.get("success_url")).toBe(
@@ -1460,8 +1448,8 @@ describe("control API auth & routes", () => {
   });
 
   test("enforces payment before multi-server provisioning and protects team deletion", async () => {
-    const { sqlite, d1 } = billingDatabase();
-    const { kv, store } = makeFakeKv();
+    const { sqlite, db: d1 } = testDatabase();
+    const { kv, store } = testKv();
 
     const deps = {
       kv,
@@ -1479,14 +1467,16 @@ describe("control API auth & routes", () => {
     const cookiePair = await legacyCookie(d1, "owner@acme.example", deps.stage);
 
     // Cannot delete the only workspace on the account.
-    const dash = (await (
-      await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/dashboard", {
-          headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
-        }),
-        deps,
-      )
-    ).json()) as { readonly teams: ReadonlyArray<{ readonly slug: string }> };
+    const dash = Schema.decodeUnknownSync(DashboardTeamsListResponse)(
+      await (
+        await handleControlRequest(
+          new Request("https://api.turbostart.dev/api/dashboard", {
+            headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
+          }),
+          deps,
+        )
+      ).json(),
+    );
 
     const deleteLast = await handleControlRequest(
       new Request(`https://api.turbostart.dev/api/teams/${dash.teams[0]!.slug}`, {
@@ -1511,13 +1501,7 @@ describe("control API auth & routes", () => {
       deps,
     );
     expect(teamRes.status).toBe(201);
-    const { team } = (await teamRes.json()) as {
-      readonly team: {
-        readonly id: string;
-        readonly slug: string;
-        readonly subscriptionStatus: string;
-      };
-    };
+    const { team } = Schema.decodeUnknownSync(TeamCreatedResponse)(await teamRes.json());
     expect(team.subscriptionStatus).toBe("inactive");
 
     let checkoutBody = "";
@@ -1525,8 +1509,8 @@ describe("control API auth & routes", () => {
     let priceId = "price_team_dev";
     let unitAmount = 3200;
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
+    globalThis.fetch = mockFetch(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
       if (url.includes("/v1/checkout/sessions") && init?.method === "POST") {
         checkoutBody = init.body instanceof URLSearchParams ? init.body.toString() : "";
         return new Response(
@@ -1564,7 +1548,7 @@ describe("control API auth & routes", () => {
         );
       }
       return new Response("{}", { status: 200 });
-    }) as typeof fetch;
+    }, originalFetch);
 
     try {
       const batchRes = await handleControlRequest(
@@ -1586,11 +1570,7 @@ describe("control API auth & routes", () => {
         { ...deps, sprites2ApiToken: "test" },
       );
       expect(batchRes.status).toBe(201);
-      const batchJson = (await batchRes.json()) as {
-        readonly mode: string;
-        readonly count: number;
-        readonly checkoutUrl: string;
-      };
+      const batchJson = Schema.decodeUnknownSync(BatchCheckoutResponse)(await batchRes.json());
       expect(batchJson.mode).toBe("checkout");
       expect(batchJson.count).toBe(2);
       const order = new URLSearchParams(checkoutBody);
@@ -1598,12 +1578,14 @@ describe("control API auth & routes", () => {
       expect(order.get("line_items[0][price]")).toBe("price_team_dev");
 
       // Zero Sprites started before payment completes.
-      const pendingBefore = sqlite
-        .query("SELECT status FROM onboarding_sessions WHERE stripe_session_id = 'cs_test_batch'")
-        .all() as Array<{ readonly status: string }>;
+      const pendingBefore = Schema.decodeUnknownSync(Schema.Array(StatusRow))(
+        sqlite
+          .query("SELECT status FROM onboarding_sessions WHERE stripe_session_id = 'cs_test_batch'")
+          .all(),
+      );
       expect(pendingBefore.map((r) => r.status)).toEqual(["awaiting_payment", "awaiting_payment"]);
 
-      const webhook = async (type: string, object: object) => {
+      const webhook = async (type: string, object: Schema.JsonObject) => {
         const payload = JSON.stringify({ type, data: { object } });
         const ts = Math.floor(Date.now() / 1000);
         const sig = createHmac("sha256", deps.stripeWebhookSecret)
@@ -1652,16 +1634,19 @@ describe("control API auth & routes", () => {
         deps,
       );
       expect(completeRes.status).toBe(200);
-      const pendingAfter = sqlite
-        .query("SELECT status FROM onboarding_sessions WHERE stripe_session_id = 'cs_test_batch'")
-        .all() as Array<{ readonly status: string }>;
+      const pendingAfter = Schema.decodeUnknownSync(Schema.Array(StatusRow))(
+        sqlite
+          .query("SELECT status FROM onboarding_sessions WHERE stripe_session_id = 'cs_test_batch'")
+          .all(),
+      );
       expect(pendingAfter.map((r) => r.status)).toEqual(["creating_sprite", "creating_sprite"]);
-      const orgAfter = sqlite
-        .query("SELECT stripe_subscription_id, subscription_status FROM organizations WHERE id = ?")
-        .get(team.id) as {
-        readonly stripe_subscription_id: string;
-        readonly subscription_status: string;
-      };
+      const orgAfter = Schema.decodeUnknownSync(OrgSubscriptionRow)(
+        sqlite
+          .query(
+            "SELECT stripe_subscription_id, subscription_status FROM organizations WHERE id = ?",
+          )
+          .get(team.id),
+      );
       expect(orgAfter.stripe_subscription_id).toBe("sub_test_1");
       expect(orgAfter.subscription_status).toBe("active");
 
@@ -1676,9 +1661,9 @@ describe("control API auth & routes", () => {
         }),
         deps,
       );
-      const workspace = (await dashboard.json()) as {
-        teams: { slug: string; billableServers: number; monthlyUsd: number }[];
-      };
+      const workspace = Schema.decodeUnknownSync(DashboardTeamsListResponse)(
+        await dashboard.json(),
+      );
       expect(workspace.teams.find((t) => t.slug === team.slug)).toMatchObject({
         billableServers: 2,
         monthlyUsd: 64,
@@ -1726,59 +1711,20 @@ describe("control API auth & routes", () => {
   });
 
   test("invite emails use scanner-safe dashboard links, log telemetry, and report delivery errors honestly", async () => {
-    const sqlite = new Database(":memory:");
-    const migrationsDir = resolve(import.meta.dir, "../../../migrations");
-    for (const file of [
-      "0001_initial.sql",
-      "0002_onboarding.sql",
-      "0003_warm_pool.sql",
-      "0004_accounts_and_sprites2.sql",
-      "0005_team_permissions.sql",
-      "0010_team_access.sql",
-      "0011_agent_approvals.sql",
-      "0012_shared_api_keys.sql",
-      "0013_social_login.sql",
-      "0014_workos_email.sql",
-      "0015_reserved_server_handles.sql",
-      "0016_connection_origins.sql",
-      "0017_fleet_rollouts.sql",
-      "0018_connection_activity.sql",
-    ]) {
-      sqlite.exec(readFileSync(resolve(migrationsDir, file), "utf8"));
-    }
+    const { sqlite, db: d1 } = testDatabase();
 
-    const d1 = {
-      prepare: (sql: string) => {
-        const makeBound = (args: ReadonlyArray<unknown>) => ({
-          first: async <T>() => (sqlite.query(sql).get(...(args as never[])) as T | null) ?? null,
-          all: async <T>() => ({
-            results: sqlite.query(sql).all(...(args as never[])) as T[],
-          }),
-          run: async () => {
-            const info = sqlite.query(sql).run(...(args as never[]));
-            return { meta: { changes: info.changes } };
-          },
-        });
-        return { ...makeBound([]), bind: (...args: unknown[]) => makeBound(args) };
-      },
-    } as unknown as cf.D1Database;
-
-    const sent: Array<Record<string, unknown>> = [];
+    const sent: cf.EmailMessageBuilder[] = [];
     let shouldFail = false;
-    const sendEmailBinding = {
-      send: async (message: Record<string, unknown>) => {
+    const sendEmailBinding: cf.SendEmail = {
+      async send(message) {
         if (shouldFail) throw new Error("Simulated Cloudflare Email error");
-        sent.push(message);
+        if ("subject" in message) sent.push(message);
         return { messageId: "msg_invite_42" };
       },
-    } as unknown as cf.SendEmail;
+    };
 
     const deps = {
-      kv: {
-        get: async () => null,
-        put: async () => undefined,
-        delete: async () => undefined,
-      } as unknown as cf.KVNamespace,
+      kv: testKv().kv,
       db: d1,
       adminToken: "admin-secret",
       sendEmailBinding,
@@ -1787,92 +1733,93 @@ describe("control API auth & routes", () => {
       baseDomain: "turbostart.dev",
     };
 
-    const cookiePair = await legacyCookie(d1, "owner@acme.example", deps.stage);
-    expect(cookiePair).toStartWith("turbostart_session_staging=");
+    try {
+      const cookiePair = await legacyCookie(d1, "owner@acme.example", deps.stage);
+      expect(cookiePair).toStartWith("turbostart_session_staging=");
 
-    const dash = (await (
-      await handleControlRequest(
-        new Request("https://api.canary.turbostart.dev/api/dashboard", {
-          headers: { cookie: cookiePair, origin: "https://canary.turbostart.dev" },
+      const dash = Schema.decodeUnknownSync(DashboardTeamsListResponse)(
+        await (
+          await handleControlRequest(
+            new Request("https://api.canary.turbostart.dev/api/dashboard", {
+              headers: { cookie: cookiePair, origin: "https://canary.turbostart.dev" },
+            }),
+            deps,
+          )
+        ).json(),
+      );
+      const team = dash.teams[0]!;
+
+      // Seed an instance and test scanner-safe invite email (no raw /pair#token=).
+      sqlite.exec(
+        `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+         VALUES ('inst-inv', '${team.id}', 'owner@acme.example', 'demo-box', 'demo-box', 'fly-sprite-v2', 'starter', 'ts-demo-box', 'https://ts-demo-box.sprites.app', 'https://demo-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
+      );
+
+      const inviteRes = await handleControlRequest(
+        new Request("https://api.canary.turbostart.dev/api/servers/demo-box/actions", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: cookiePair,
+            origin: "https://canary.turbostart.dev",
+          },
+          body: JSON.stringify({
+            action: "invite",
+            recipientEmail: "owner@acme.example",
+          }),
         }),
         deps,
-      )
-    ).json()) as { readonly teams: ReadonlyArray<{ readonly id: string; readonly slug: string }> };
-    const team = dash.teams[0]!;
+      );
+      expect(inviteRes.status).toBe(200);
+      const invitePayload = Schema.decodeUnknownSync(InviteActionResponse)(await inviteRes.json());
+      expect(invitePayload.invite.emailed).toBe(true);
+      expect(invitePayload.invite.messageId).toBe("msg_invite_42");
+      expect(invitePayload.invite.connectUrl).toBe(
+        "https://canary.turbostart.dev/dashboard?connect=demo-box&email=owner%40acme.example",
+      );
+      expect(sent.length).toBe(1);
+      expect(String(sent[0]?.html)).not.toContain("/pair#token=");
+      expect(String(sent[0]?.html)).toContain(
+        "https://canary.turbostart.dev/dashboard?connect=demo-box&amp;email=owner%40acme.example",
+      );
 
-    // Seed an instance and test scanner-safe invite email (no raw /pair#token=).
-    sqlite.exec(
-      `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
-       VALUES ('inst-inv', '${team.id}', 'owner@acme.example', 'demo-box', 'demo-box', 'fly-sprite-v2', 'starter', 'ts-demo-box', 'https://ts-demo-box.sprites.app', 'https://demo-box.turbostart.dev', 'running', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
-    );
+      // Telemetry recorded in health_events.
+      const eventRow = Schema.decodeUnknownSync(Schema.NullOr(DetailRow))(
+        sqlite
+          .query("SELECT detail FROM health_events WHERE instance_handle = 'demo-box' LIMIT 1")
+          .get(),
+      );
+      expect(eventRow?.detail).toContain("msg_invite_42");
 
-    const inviteRes = await handleControlRequest(
-      new Request("https://api.canary.turbostart.dev/api/servers/demo-box/actions", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: cookiePair,
-          origin: "https://canary.turbostart.dev",
-        },
-        body: JSON.stringify({
-          action: "invite",
-          recipientEmail: "owner@acme.example",
+      // Failed member invite email must report emailed: false + emailError honestly.
+      shouldFail = true;
+      const memberFailRes = await handleControlRequest(
+        new Request(`https://api.canary.turbostart.dev/api/teams/${team.slug}/members`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: cookiePair,
+            origin: "https://canary.turbostart.dev",
+          },
+          body: JSON.stringify({ email: "alex@acme.example", role: "member" }),
         }),
-      }),
-      deps,
-    );
-    expect(inviteRes.status).toBe(200);
-    const invitePayload = (await inviteRes.json()) as {
-      readonly invite: {
-        readonly emailed: boolean;
-        readonly messageId?: string;
-        readonly connectUrl?: string;
-      };
-    };
-    expect(invitePayload.invite.emailed).toBe(true);
-    expect(invitePayload.invite.messageId).toBe("msg_invite_42");
-    expect(invitePayload.invite.connectUrl).toBe(
-      "https://canary.turbostart.dev/dashboard?connect=demo-box&email=owner%40acme.example",
-    );
-    expect(sent.length).toBe(1);
-    expect(String(sent[0]?.html)).not.toContain("/pair#token=");
-    expect(String(sent[0]?.html)).toContain(
-      "https://canary.turbostart.dev/dashboard?connect=demo-box&amp;email=owner%40acme.example",
-    );
-
-    // Telemetry recorded in health_events.
-    const eventRow = sqlite
-      .query("SELECT detail FROM health_events WHERE instance_handle = 'demo-box' LIMIT 1")
-      .get() as { readonly detail: string } | null;
-    expect(eventRow?.detail).toContain("msg_invite_42");
-
-    // Failed member invite email must report emailed: false + emailError honestly.
-    shouldFail = true;
-    const memberFailRes = await handleControlRequest(
-      new Request(`https://api.canary.turbostart.dev/api/teams/${team.slug}/members`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: cookiePair,
-          origin: "https://canary.turbostart.dev",
-        },
-        body: JSON.stringify({ email: "alex@acme.example", role: "member" }),
-      }),
-      deps,
-    );
-    expect(memberFailRes.status).toBe(201);
-    const memberFail = (await memberFailRes.json()) as {
-      readonly emailed: boolean;
-      readonly emailError?: string;
-    };
-    expect(memberFail.emailed).toBe(false);
-    expect(memberFail.emailError).toContain("Simulated Cloudflare Email error");
+        deps,
+      );
+      expect(memberFailRes.status).toBe(201);
+      const memberFail = Schema.decodeUnknownSync(MemberInviteFailResponse)(
+        await memberFailRes.json(),
+      );
+      expect(memberFail.emailed).toBe(false);
+      expect(memberFail.emailError).toContain("Simulated Cloudflare Email error");
+    } finally {
+      sqlite.close();
+    }
   });
 
   test("serializes subscription changes and keeps failed setups removable through Stripe retries", async () => {
-    const { sqlite, d1 } = billingDatabase();
+    const { sqlite, db: d1 } = testDatabase();
     const deps = {
-      kv: { get: async () => null, delete: async () => undefined } as unknown as cf.KVNamespace,
+      kv: testKv().kv,
       db: d1,
       stage: "test",
       baseDomain: "turbostart.dev",
@@ -1883,12 +1830,12 @@ describe("control API auth & routes", () => {
     };
     const email = "billingqa@example.invalid";
     const cookie = await legacyCookie(d1, email);
-    const request = (path: string, body?: object) =>
+    const request = (path: string, body?: Schema.Json) =>
       handleControlRequest(
         new Request("https://api.turbostart.dev/api/" + path, {
-          method: body ? "POST" : "DELETE",
+          method: body !== undefined ? "POST" : "DELETE",
           headers: { cookie, origin: "https://turbostart.dev", "content-type": "application/json" },
-          body: body ? JSON.stringify(body) : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
         }),
         deps,
       );
@@ -1912,7 +1859,7 @@ describe("control API auth & routes", () => {
     let removedSprites = 0;
     let providerDown = false;
     let cancellations = 0;
-    globalThis.fetch = (async (url, init) => {
+    globalThis.fetch = mockFetch(async (url, init) => {
       if (String(url).startsWith("https://api.sprites.dev/")) {
         if (init?.method === "DELETE") {
           if (providerDown) return new Response("Removal unavailable", { status: 503 });
@@ -1943,7 +1890,7 @@ describe("control API auth & routes", () => {
           ],
         },
       });
-    }) as typeof fetch;
+    }, originalFetch);
     const add = (handle: string) =>
       request("teams/billingqa/servers", { handle, machineTier: "pro", confirmProration: true });
     const rows = () =>
@@ -2017,8 +1964,9 @@ describe("control API auth & routes", () => {
   });
 
   test("redacts and preserves originSecret, locks Fly URL auth on suspension, and hardens existing Sprites in zero-downtime order", async () => {
-    const { sqlite, d1 } = billingDatabase();
-    const { kv, store } = makeFakeKv();
+    const { sqlite, db: d1 } = testDatabase();
+    const { kv, store } = testKv();
+    const decodeStoredRoute = Schema.decodeUnknownSync(Schema.fromJsonString(StoredRouteRecord));
     sqlite.exec(`
       INSERT INTO organizations
         (id,slug,name,kind,owner_email,stripe_customer_id,stripe_subscription_id,subscription_status,created_at,updated_at)
@@ -2053,13 +2001,13 @@ describe("control API auth & routes", () => {
     const events: string[] = [];
     let writtenSecret = "";
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = mockFetch(async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname.endsWith("/fs/write")) {
         const path = url.searchParams.get("path") ?? "";
         if (path.startsWith("/home/sprite/.turbostart/origin-secret.")) {
           events.push("stage-origin-secret");
-          const kvNow = JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string };
+          const kvNow = decodeStoredRoute(store.get("route:devbox") ?? "{}");
           expect(kvNow.originSecret).toMatch(/^[0-9a-f]{64}$/);
           writtenSecret = (await new Response(init?.body).text()).trim();
           expect(writtenSecret).toBe(kvNow.originSecret ?? "");
@@ -2076,7 +2024,7 @@ describe("control API auth & routes", () => {
         }
         if (cmd.includes("go build")) {
           events.push("build-proxy");
-          const kvNow = JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string };
+          const kvNow = decodeStoredRoute(store.get("route:devbox") ?? "{}");
           expect(kvNow.originSecret).toBeUndefined();
           return Response.json({ type: "exec", exit_status: 0 });
         }
@@ -2096,7 +2044,9 @@ describe("control API auth & routes", () => {
         return new Response("");
       }
       if (url.pathname === "/v1/sprites/ts-devbox" && init?.method === "PUT") {
-        const body = JSON.parse(String(init.body)) as { url_settings?: { auth?: string } };
+        const body = Schema.decodeUnknownSync(Schema.fromJsonString(SpriteUrlSettingsBody))(
+          String(init.body),
+        );
         events.push(`url-auth:${body.url_settings?.auth ?? "unknown"}`);
         return new Response("");
       }
@@ -2105,7 +2055,7 @@ describe("control API auth & routes", () => {
         return new Response("");
       }
       return Response.json({});
-    }) as typeof fetch;
+    }, originalFetch);
 
     try {
       const hardenRes = await handleControlRequest(
@@ -2157,9 +2107,7 @@ describe("control API auth & routes", () => {
       );
       expect(putRoute.status).toBe(200);
       expect(await putRoute.text()).not.toContain(writtenSecret);
-      expect(
-        (JSON.parse(store.get("route:devbox") ?? "{}") as { originSecret?: string }).originSecret,
-      ).toBe(writtenSecret);
+      expect(decodeStoredRoute(store.get("route:devbox") ?? "{}").originSecret).toBe(writtenSecret);
 
       // Simulate Stripe subscription cancellation webhook and verify Fly URL auth + suspend + secret preservation.
       const payload = JSON.stringify({
@@ -2177,10 +2125,7 @@ describe("control API auth & routes", () => {
         deps,
       );
       expect(webhookRes.status).toBe(200);
-      const suspendedRoute = JSON.parse(store.get("route:devbox") ?? "{}") as {
-        status?: string;
-        originSecret?: string;
-      };
+      const suspendedRoute = decodeStoredRoute(store.get("route:devbox") ?? "{}");
       expect(suspendedRoute.status).toBe("suspended");
       expect(suspendedRoute.originSecret).toBe(writtenSecret);
       expect(events.slice(-2)).toEqual(["url-auth:sprite", "suspend"]);

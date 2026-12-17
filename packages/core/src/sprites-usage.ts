@@ -50,14 +50,14 @@ const usageReport = Schema.Struct({
 });
 
 // Only use the organization endpoints. Connecting to an individual VM can wake it.
-async function readReport<A>(token: string, path: string, shape: Schema.Decoder<A>) {
+async function readReport<A>(token: string, path: string, reportSchema: Schema.Decoder<A>) {
   const res = await fetch("https://api.sprites.dev/v1/" + path, {
     headers: { authorization: "Bearer " + token, "Sprites-Api-Beta": SPRITES2_BETA_HEADER },
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`Sprites report failed (${res.status})`);
   const data: unknown = await res.json();
-  if (!Schema.is(shape)(data)) throw new Error("Invalid Sprites report");
+  if (!Schema.is(reportSchema)(data)) throw new Error("Invalid Sprites report");
   return data;
 }
 

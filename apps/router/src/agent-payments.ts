@@ -1,4 +1,5 @@
 import { MACHINE_TIER_SPECS, MachineTier, validateHandle } from "@turbostart/core";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   type AuthenticatedAccount,
@@ -25,6 +26,11 @@ const Order = Schema.Struct({
     Schema.Struct({ handle: Schema.String, displayName: Schema.String, ownerEmail: Schema.String }),
   ),
 });
+const OwnerOrderResponse = Schema.Union([
+  Schema.Struct({ mode: Schema.Literal("checkout"), onboardingId: Schema.String }),
+  Schema.Struct({ mode: Schema.Literal("prorated") }),
+]);
+
 type Order = typeof Order.Type;
 type Team = {
   readonly id: string;
@@ -317,17 +323,16 @@ export async function handleAgentApproval(
     if (response) {
       const body: unknown = await response.json();
       if (!response.ok) return { status: response.status, body };
-      if (typeof body === "object" && body && "mode" in body) {
-        if (
-          body.mode === "checkout" &&
-          "onboardingId" in body &&
-          typeof body.onboardingId === "string"
-        ) {
+      const parsed = Schema.decodeUnknownOption(OwnerOrderResponse)(body);
+      if (Option.isSome(parsed)) {
+        if (parsed.value.mode === "checkout") {
           status = "checkout";
-          checkoutId = body.onboardingId;
-        } else if (body.mode === "prorated") status = "provisioning";
+          checkoutId = parsed.value.onboardingId;
+        } else {
+          status = "provisioning";
+        }
+        return { status: response.status, body };
       }
-      if (status !== "failed") return { status: response.status, body };
     }
   } catch {
     // A network failure after submission is ambiguous. Never replay automatically.

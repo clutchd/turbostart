@@ -133,7 +133,7 @@ function suggestHandleFromEmail(email: string): string {
   return validateHandle(cleaned).ok ? cleaned : "";
 }
 
-function serverStatusMeta(status: string): { readonly label: string; readonly color: string } {
+function serverStatusMeta(status: string) {
   if (status === "running") return { label: "Running", color: "var(--signal)" };
   if (status === "sleeping") return { label: "Sleeping", color: "var(--ink-muted)" };
   if (status === "error") return { label: "Error", color: "var(--danger)" };
@@ -443,8 +443,7 @@ export function DashboardPage({
   useEffect(() => {
     if (!openMenuHandle) return;
     function onPointerDown(e: MouseEvent) {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("[data-menu-root]")) return;
+      if (e.target instanceof Element && e.target.closest("[data-menu-root]")) return;
       setOpenMenuHandle(null);
     }
     window.addEventListener("mousedown", onPointerDown);
@@ -518,7 +517,9 @@ export function DashboardPage({
         }
         assigneeEmail = trimmedEmail;
       }
-      prepared.push({ handle: check.handle, ...(assigneeEmail ? { assigneeEmail } : {}) });
+      prepared.push(
+        assigneeEmail ? { handle: check.handle, assigneeEmail } : { handle: check.handle },
+      );
     }
 
     const canUseCheckout = Boolean(data?.checkoutEnabled || activeTeam.hasStripeSubscription);

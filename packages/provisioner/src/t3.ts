@@ -53,16 +53,11 @@ export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+const T3PairingCredentialFromJson = Schema.fromJsonString(T3PairingCredential);
+const T3ConnectRequestResultFromJson = Schema.fromJsonString(T3ConnectRequestResult);
+
 export const parsePairingJson = Effect.fn("T3.parsePairingJson")(function* (raw: string) {
-  const parsed = yield* Effect.try({
-    try: () => JSON.parse(raw) as unknown,
-    catch: (cause) =>
-      new T3OutputParseError({
-        command: "t3 auth pairing create --json",
-        detail: cause instanceof Error ? cause.message : "Invalid JSON",
-      }),
-  });
-  return yield* Schema.decodeUnknownEffect(T3PairingCredential)(parsed).pipe(
+  return yield* Schema.decodeUnknownEffect(T3PairingCredentialFromJson)(raw).pipe(
     Effect.mapError(
       (err) =>
         new T3OutputParseError({
@@ -76,15 +71,7 @@ export const parsePairingJson = Effect.fn("T3.parsePairingJson")(function* (raw:
 export const parseConnectRequestJson = Effect.fn("T3.parseConnectRequestJson")(function* (
   raw: string,
 ) {
-  const parsed = yield* Effect.try({
-    try: () => JSON.parse(raw) as unknown,
-    catch: (cause) =>
-      new T3OutputParseError({
-        command: "t3 connect --for --json",
-        detail: cause instanceof Error ? cause.message : "Invalid JSON",
-      }),
-  });
-  return yield* Schema.decodeUnknownEffect(T3ConnectRequestResult)(parsed).pipe(
+  return yield* Schema.decodeUnknownEffect(T3ConnectRequestResultFromJson)(raw).pipe(
     Effect.mapError(
       (err) =>
         new T3OutputParseError({

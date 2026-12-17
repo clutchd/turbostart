@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import type { Fetcher, Response as CfResponse } from "@cloudflare/workers-types";
 import { handleAssistantRequest } from "./assistant/worker.ts";
 import { handleWebRequest, type WebEnv } from "./web-worker.ts";
+
+type AssistantEnv = Parameters<typeof handleAssistantRequest>[1];
 
 const webEnv: WebEnv = {
   ASSETS: {
@@ -81,14 +84,18 @@ test("PostHog assets and events stay pinned to their fixed hosts and cache rules
 test("non-ingest routes fall through to static assets in both web and canary workers", async () => {
   expect(await (await handleWebRequest(request("/ingested"), webEnv)).text()).toBe("/ingested");
 
-  const canaryEnv = {
-    ASSETS: {
-      async fetch(input: string) {
-        return new Response(new URL(input).pathname);
-      },
+  const assetsStub = {
+    async fetch(input: string): Promise<Pick<CfResponse, "status" | "text">> {
+      return new Response(new URL(input).pathname);
     },
+  };
+  const canaryEnvStub: Partial<AssistantEnv> = {
+    // SAFETY: posthog-proxy tests only invoke ASSETS.fetch(request.url, ...) and read the response text.
+    ASSETS: assetsStub as Fetcher,
     ASSISTANT_ORIGIN: "https://canary.turbostart.dev",
-  } as unknown as Parameters<typeof handleAssistantRequest>[1];
+  };
+  // SAFETY: posthog-proxy tests only exercise the ASSETS and ASSISTANT_ORIGIN bindings of handleAssistantRequest.
+  const canaryEnv = canaryEnvStub as AssistantEnv;
 
   const canaryIngest = await handleAssistantRequest(
     new Request("https://canary.turbostart.dev/ingest/e/", {

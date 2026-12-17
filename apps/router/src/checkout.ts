@@ -84,14 +84,15 @@ async function stripeSession(
   body?: URLSearchParams,
   idempotencyKey?: string,
 ) {
+  const headers = new Headers({
+    authorization: `Bearer ${key}`,
+    "stripe-version": "2026-09-30.endive",
+    "content-type": "application/x-www-form-urlencoded",
+  });
+  if (idempotencyKey) headers.set("idempotency-key", idempotencyKey);
   const res = await fetch("https://api.stripe.com/v1/checkout/sessions" + path, {
     method: body ? "POST" : "GET",
-    headers: {
-      authorization: `Bearer ${key}`,
-      "stripe-version": "2026-09-30.endive",
-      "content-type": "application/x-www-form-urlencoded",
-      ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
-    },
+    headers,
     body,
   });
   if (!res.ok) throw new Error(`Stripe Checkout request failed (${res.status}).`);
@@ -352,12 +353,20 @@ export async function fulfillCheckout(
     }
   } else if (!isSubscriptionEntitled(order.subscription_status)) return null;
   const first = sessions[0];
-  return {
+  const fulfillment: CheckoutFulfillment = {
     count: sessions.length,
     handles: sessions.map((s) => s.handle),
     teamSlug: order.slug,
-    ...(caller && sessions.length === 1 && first?.owner_email === caller.email
-      ? { setup: { id: first.id, token: first.access_token } }
-      : {}),
   };
+  if (caller && sessions.length === 1 && first?.owner_email === caller.email) {
+    fulfillment.setup = { id: first.id, token: first.access_token };
+  }
+  return fulfillment;
+}
+
+interface CheckoutFulfillment {
+  count: number;
+  handles: string[];
+  teamSlug: string;
+  setup?: { id: string; token: string };
 }

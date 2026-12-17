@@ -1,8 +1,5 @@
-import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
-import { resolve } from "node:path";
-import type * as cf from "@cloudflare/workers-types";
+import { Schema } from "effect";
 import { sha256Hex } from "./auth.ts";
 import { handleControlRequest } from "./control-api.ts";
 import {
@@ -12,30 +9,17 @@ import {
   recordEdgeConnectionEvent,
   summarizeUserAgent,
 } from "./edge-activity.ts";
+import { mockFetch, testDatabase, testKv } from "./test-database.ts";
 
-function makeDb() {
-  const sqlite = new Database(":memory:");
-  const dir = resolve(import.meta.dir, "../../../migrations");
-  for (const file of readdirSync(dir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort()) {
-    sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
-  }
-  const db = {
-    batch: async (items: { run: () => unknown }[]) =>
-      sqlite.transaction(() => items.map((i) => i.run()))(),
-    prepare(sql: string) {
-      const query = sqlite.query(sql);
-      const bind = (...args: SQLQueryBindings[]) => ({
-        first: async () => query.get(...args),
-        all: async () => ({ results: query.all(...args) }),
-        run: () => ({ meta: { changes: query.run(...args).changes } }),
-      });
-      return { ...bind(), bind };
-    },
-  } as unknown as cf.D1Database;
-  return { sqlite, db };
-}
+const ConnectionsResponse = Schema.Struct({
+  connections: Schema.Null,
+  recentActivity: Schema.Array(
+    Schema.Struct({
+      clientIp: Schema.String,
+      city: Schema.String,
+    }),
+  ),
+});
 
 test("classifies edge connection events and extracts coarse metadata without storing secrets", () => {
   expect(classifyEdgeConnectionEvent("/ws", "GET", 101)).toBe("ws_connect");
@@ -81,7 +65,7 @@ test("classifies edge connection events and extracts coarse metadata without sto
 });
 
 test("records, prunes, and returns recent edge activity in Connections even while a server sleeps", async () => {
-  const { sqlite, db } = makeDb();
+  const { sqlite, db } = testDatabase();
   const now = new Date("2026-12-16T12:00:00Z");
   const req = new Request("https://josh.turbostart.dev/ws", {
     headers: {
@@ -131,14 +115,27 @@ test("records, prunes, and returns recent edge activity in Connections even whil
 
   const originalFetch = globalThis.fetch;
   let execCalls = 0;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = mockFetch(async (input) => {
     const url = new URL(String(input));
     if (url.pathname === "/v1/sprites/ts-josh") {
       return Response.json({ id: "s1", name: "ts-josh", status: "suspended" });
     }
     execCalls++;
     throw new Error("Should not wake sleeping Sprite");
-  }) as typeof fetch;
+  }, originalFetch);
+
+  const { kv, store } = testKv();
+  store.set(
+    "route:josh",
+    JSON.stringify({
+      handle: "josh",
+      orgSlug: "city",
+      spriteName: "ts-josh",
+      spriteUrl: "https://ts-josh.sprites.app",
+      status: "active",
+      updatedAt: "now",
+    }),
+  );
 
   try {
     const res = await handleControlRequest(
@@ -153,16 +150,7 @@ test("records, prunes, and returns recent edge activity in Connections even whil
       }),
       {
         db,
-        kv: {
-          get: async () => ({
-            handle: "josh",
-            orgSlug: "city",
-            spriteName: "ts-josh",
-            spriteUrl: "https://ts-josh.sprites.app",
-            status: "active",
-            updatedAt: "now",
-          }),
-        } as unknown as cf.KVNamespace,
+        kv,
         adminToken: "admin",
         sprites2ApiToken: "s2",
         stage: "prod",
@@ -171,10 +159,7 @@ test("records, prunes, and returns recent edge activity in Connections even whil
     );
     expect(res.status).toBe(200);
     expect(execCalls).toBe(0);
-    const body = (await res.json()) as {
-      connections: unknown;
-      recentActivity: Array<{ clientIp: string; city: string }>;
-    };
+    const body = Schema.decodeUnknownSync(ConnectionsResponse)(await res.json());
     expect(body.connections).toBeNull();
     expect(body.recentActivity).toHaveLength(1);
     expect(body.recentActivity[0]).toMatchObject({

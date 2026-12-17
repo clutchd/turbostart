@@ -1,7 +1,26 @@
 import { parseArgs } from "node:util";
+import * as Match from "effect/Match";
+import * as Schema from "effect/Schema";
 import { sha256Hex } from "../apps/router/src/auth.ts";
 import { releaseDigest, releases } from "../apps/router/src/server-updates.ts";
 import { queryD1, resolveCfEnv } from "../packages/provisioner/src/ops.ts";
+
+const FleetTargetRow = Schema.Struct({
+  instance: Schema.String,
+  org: Schema.String,
+  handle: Schema.String,
+  sprite: Schema.String,
+  version: Schema.NullOr(Schema.String),
+});
+
+const RolloutStatusRow = Schema.StructWithRest(
+  Schema.Struct({ id: Schema.String, state: Schema.String }),
+  [Schema.Record(Schema.String, Schema.Json)],
+);
+
+const TargetStatusRow = Schema.StructWithRest(Schema.Struct({ state: Schema.String }), [
+  Schema.Record(Schema.String, Schema.Json),
+]);
 
 const usage = `bun run fleet plan   --stage canary|prod --release <patch> --pilot <handle> [--wake]
 bun run fleet start  <same options> --approve <plan hash>
@@ -33,24 +52,36 @@ if (positionals.length !== 1 || (values.stage !== "prod" && values.stage !== "ca
   throw new Error(usage);
 const stage = values.stage;
 const cf = resolveCfEnv(stage);
-const query = <T = Record<string, unknown>>(sql: string, args: readonly (string | number)[] = []) =>
-  queryD1<T>(cf, sql, args);
+function query(
+  sql: string,
+  args?: readonly (string | number)[],
+): Promise<ReadonlyArray<Schema.JsonObject>>;
+function query<A>(
+  sql: string,
+  args: readonly (string | number)[],
+  rowSchema: Schema.Decoder<A>,
+): Promise<ReadonlyArray<A>>;
+function query<A>(
+  sql: string,
+  args: readonly (string | number)[] = [],
+  rowSchema?: Schema.Decoder<A>,
+) {
+  return rowSchema ? queryD1(cf, sql, args, rowSchema) : queryD1(cf, sql, args);
+}
 
 async function schedule() {
   const { pilot, release: id } = values;
   const release = releases.find((r) => r.id === id);
   if (!release || !pilot) throw new Error(usage);
   const digest = await releaseDigest(release);
-  const targets = await query<{
-    instance: string;
-    org: string;
-    handle: string;
-    sprite: string;
-    version: string | null;
-  }>(`
+  const targets = await query(
+    `
     SELECT id AS instance,org_id AS org,handle,sprite_name AS sprite,t3_version AS version
     FROM instances WHERE provider='fly-sprite-v2' AND status IN ('running','sleeping')
-      AND handle!='studio' AND sprite_name!='ts-studio' AND sprite_name NOT LIKE 'ts-golden-%' ORDER BY handle`);
+      AND handle!='studio' AND sprite_name!='ts-studio' AND sprite_name NOT LIKE 'ts-golden-%' ORDER BY handle`,
+    [],
+    FleetTargetRow,
+  );
   if (!targets.some((t) => t.handle === pilot))
     throw new Error("Choose a registered private pilot server.");
   const excluded =
@@ -115,17 +146,19 @@ async function schedule() {
 async function manage() {
   const id = values.id;
   if (command === "status") {
-    const [run] = await query<{ id: string; state: string }>(
+    const [run] = await query(
       id
         ? "SELECT * FROM fleet_rollouts WHERE id=?"
         : "SELECT * FROM fleet_rollouts ORDER BY created_at DESC,rowid DESC LIMIT 1",
       id ? [id] : [],
+      RolloutStatusRow,
     );
     if (!run) return { stage, message: "No matching rollout." };
-    const targets = await query<{ state: string }>(
+    const targets = await query(
       `SELECT handle,state,version,checkpoint,attempts,reason,datetime(updated_at,'unixepoch') AS checkedUtc
         FROM fleet_targets WHERE rollout=? ORDER BY handle`,
       [run.id],
+      TargetStatusRow,
     );
     const counts: Record<string, number> = {};
     for (const t of targets) counts[t.state] = (counts[t.state] ?? 0) + 1;
@@ -144,20 +177,18 @@ async function manage() {
       [id],
     );
   }
-  const transition =
-    command === "resume"
-      ? ["running", "paused"]
-      : command === "pause"
-        ? ["paused", "running"]
-        : command === "cancel"
-          ? ["cancelled", "staging", "paused", "running"]
-          : null;
+  const transition = Match.value(command).pipe(
+    Match.when("resume", () => ["running", "paused"] as const),
+    Match.when("pause", () => ["paused", "running"] as const),
+    Match.when("cancel", () => ["cancelled", "staging", "paused", "running"] as const),
+    Match.orElse(() => null),
+  );
   if (!transition) throw new Error(usage);
   const [state, ...from] = transition;
   const [changed] = await query(
     `UPDATE fleet_rollouts SET state=?,reason=NULL,updated_at=unixepoch()
     WHERE id=? AND state IN (SELECT value FROM json_each(?)) RETURNING id,state`,
-    [state!, id, JSON.stringify(from)],
+    [state, id, JSON.stringify(from)],
   );
   if (!changed) throw new Error("That rollout cannot make this transition.");
   return { stage, ...changed };

@@ -1,4 +1,5 @@
 import { T3_RELEASE } from "@turbostart/core";
+import * as Match from "effect/Match";
 import { useEffect, useState } from "react";
 import {
   InvalidSetupLinkError,
@@ -203,12 +204,11 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
       ? inferCompletedBeforeFailure(session)
       : STEP_RANK[session.status]
     : 0;
-  const progressFraction =
-    session?.status === "ready"
-      ? 1
-      : session?.status === "failed"
-        ? Math.max(0.25, currentRank / PROGRESS_STEPS.length)
-        : Math.max(0, Math.min(0.92, (currentRank + 0.5) / PROGRESS_STEPS.length));
+  const progressFraction = Match.value(session?.status).pipe(
+    Match.when("ready", () => 1),
+    Match.when("failed", () => Math.max(0.25, currentRank / PROGRESS_STEPS.length)),
+    Match.orElse(() => Math.max(0, Math.min(0.92, (currentRank + 0.5) / PROGRESS_STEPS.length))),
+  );
 
   return (
     <section className="mx-auto max-w-[870px] pt-5 pb-14 sm:pt-10">
@@ -284,11 +284,11 @@ export function OnboardingPage({ id, token, onBackHome, onOpenDashboard }: Onboa
             <div className="flex flex-wrap items-baseline justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="font-display text-[28px] leading-tight text-[var(--ink-primary)]">
-                  {session.status === "failed"
-                    ? "Server setup ran into an error"
-                    : session.status === "awaiting_payment"
-                      ? "Confirming checkout"
-                      : "Setting up your server"}
+                  {Match.value(session.status).pipe(
+                    Match.when("failed", () => "Server setup ran into an error"),
+                    Match.when("awaiting_payment", () => "Confirming checkout"),
+                    Match.orElse(() => "Setting up your server"),
+                  )}
                 </h1>
                 {session.status === "failed" ? (
                   <span className="badge badge-error">Failed</span>

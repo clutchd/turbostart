@@ -7,9 +7,17 @@ export interface ClientOptions {
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue | undefined };
+
 export class ClientError extends Error {}
 
-export function decode<A>(schema: S.ConstraintDecoder<A>, data: unknown): A {
+export function decode<A>(schema: S.ConstraintDecoder<A>, data: S.Json): A {
   try {
     return S.decodeUnknownSync(schema)(data);
   } catch {
@@ -96,7 +104,7 @@ export function createApi(options: ClientOptions) {
       if (!response.ok && !(config.acceptApproval && response.status === 402)) {
         throw new ClientError(failure(response.status));
       }
-      return { status: response.status, data: (await response.json()) as unknown };
+      return { status: response.status, data: S.decodeUnknownSync(S.Json)(await response.json()) };
     } catch (error) {
       if (error instanceof ClientError) throw error;
       throw new ClientError(
@@ -110,7 +118,7 @@ export function createApi(options: ClientOptions) {
     return decode(schema, result.data);
   }
 
-  function guard(result: unknown) {
+  function guard<T>(result: T): T {
     const text = JSON.stringify(result);
     if (
       [token, accessToken].some((secret) => secret && text.includes(secret)) ||

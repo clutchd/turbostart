@@ -6,10 +6,17 @@ import {
   type AgentScope,
 } from "@turbostart/core";
 import * as S from "effect/Schema";
-import { ClientError, createApi, decode, type Api, type ClientOptions } from "./api.ts";
+import {
+  ClientError,
+  createApi,
+  decode,
+  type Api,
+  type ClientOptions,
+  type JsonValue,
+} from "./api.ts";
 import * as fields from "./schemas.ts";
 
-export { ClientError, type ClientOptions };
+export { ClientError, type ClientOptions, type JsonValue };
 
 const { workspace, handle, newHandle, email, confirm, nothing, inWorkspace, approvalId } = fields;
 
@@ -34,7 +41,7 @@ function operation<const Name extends string, A, Output>(
   return {
     spec,
     parse,
-    execute(api: Api, args: unknown) {
+    execute(api: Api, args: JsonValue) {
       let input: A;
       try {
         input = parse(args);
@@ -76,7 +83,7 @@ async function listServers(api: Api, slug: string) {
   return result.servers.map(withAddress);
 }
 
-function paymentRequest(api: Api, data: unknown) {
+function paymentRequest(api: Api, data: S.Json) {
   const summary = decode(fields.approval, data);
   if (
     summary.approvalUrl !== api.dashboardUrl + "?approval=" + summary.approvalId ||
@@ -336,14 +343,15 @@ export type Command = ClientOperation["name"];
 type ByName<N extends Command> = Extract<Entry, { spec: { name: N } }>;
 export type Input<N extends Command> = ReturnType<ByName<N>["parse"]>;
 export type Output<N extends Command> = Awaited<ReturnType<ByName<N>["execute"]>>;
+export type OperationResult = Output<Command>;
 export const operations: readonly ClientOperation[] = catalog.map((op) => op.spec);
 
 export function createClient(options: ClientOptions = {}) {
   const api = createApi(options);
   const readOnly = options.readOnly;
   function run<N extends Command>(name: N, args: Input<N>): Promise<Output<N>>;
-  function run(name: string, args?: unknown): Promise<unknown>;
-  async function run(name: string, args: unknown = {}): Promise<unknown> {
+  function run(name: string, args?: JsonValue): Promise<OperationResult>;
+  async function run(name: string, args: JsonValue = {}): Promise<OperationResult> {
     const entry = catalog.find((op) => op.spec.name === name);
     if (!entry) throw new ClientError("Unknown command. Use --help for the available commands.");
     if (readOnly && !entry.spec.readOnly)

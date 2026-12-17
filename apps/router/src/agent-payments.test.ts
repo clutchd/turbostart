@@ -1,13 +1,20 @@
-import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
-import { resolve } from "node:path";
-import type * as cf from "@cloudflare/workers-types";
+import { Schema } from "effect";
 import { createAgentApproval, handleAgentApproval } from "./agent-payments.ts";
 import { type AuthenticatedAccount, sha256Hex } from "./auth.ts";
 import { releaseExpiredCheckout } from "./checkout.ts";
 import { handleControlRequest } from "./control-api.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
+import { mockFetch, testDatabase, testKv } from "./test-database.ts";
+
+const ApprovalQuoteResponse = Schema.Struct({
+  approvalId: Schema.String,
+});
+
+const IssuedKeyResponse = Schema.Struct({
+  id: Schema.String,
+  token: Schema.String,
+});
 
 const owner: AuthenticatedAccount = {
   id: "account",
@@ -22,26 +29,7 @@ const servers = [
 ];
 
 async function setup(active = false) {
-  const sqlite = new Database(":memory:");
-  const dir = resolve(import.meta.dir, "../../../migrations");
-  for (const file of readdirSync(dir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort()) {
-    sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
-  }
-  const db = {
-    batch: async (items: { run: () => unknown }[]) =>
-      sqlite.transaction(() => items.map((i) => i.run()))(),
-    prepare(sql: string) {
-      const statement = sqlite.query(sql);
-      const bind = (...args: SQLQueryBindings[]) => ({
-        first: async () => statement.get(...args),
-        all: async () => ({ results: statement.all(...args) }),
-        run: () => ({ meta: { changes: statement.run(...args).changes } }),
-      });
-      return { ...bind(), bind };
-    },
-  } as unknown as cf.D1Database;
+  const { sqlite, db } = testDatabase();
   sqlite.exec(`
     INSERT INTO accounts (id,email,created_at,updated_at) VALUES ('account','owner@example.org','now','now');
     INSERT INTO organizations(id,slug,name,kind,owner_email,created_at,updated_at,workos_org_id)
@@ -67,7 +55,7 @@ async function setup(active = false) {
   };
   const deps = {
     db,
-    kv: { get: async () => null } as unknown as cf.KVNamespace,
+    kv: testKv().kv,
     stage: "canary",
     baseDomain: "turbostart.dev",
     flyOrg: "test",
@@ -90,14 +78,7 @@ async function fixture(active = false) {
   const quote = () => createAgentApproval(deps, agent, team, "standard", servers);
   const { status, body } = await quote();
   expect(status).toBe(402);
-  if (
-    !body ||
-    typeof body !== "object" ||
-    !("approvalId" in body) ||
-    typeof body.approvalId !== "string"
-  )
-    throw Error("Missing approval id");
-  const id = body.approvalId;
+  const { approvalId: id } = Schema.decodeUnknownSync(ApprovalQuoteResponse)(body);
   const url = "https://api.canary.turbostart.dev/api/agent/approvals/" + id;
   const read = async (who: AuthenticatedAccount = agent) =>
     handleAgentApproval(new Request(url), deps, who, async () => null);
@@ -202,7 +183,7 @@ test("an issued key can request and follow one checkout, but cannot approve it o
   const calls: URLSearchParams[] = [];
   let paid = false;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = mockFetch(async (input, init) => {
     if (String(input).startsWith("https://api.stripe.com/v1/checkout/sessions/cs_secret?")) {
       return Response.json({
         id: "cs_secret",
@@ -225,8 +206,8 @@ test("an issued key can request and follow one checkout, but cannot approve it o
       throw Error("Unexpected payment operation");
     calls.push(init.body);
     return Response.json({ id: "cs_secret", url: "https://checkout.stripe.com/private" });
-  }) as typeof fetch;
-  const api = (path: string, method: string, body?: unknown, token?: string) =>
+  }, originalFetch);
+  const api = (path: string, method: string, body?: Schema.Json, token?: string) =>
     handleControlRequest(
       new Request("https://api.canary.turbostart.dev/api/" + path, {
         method,
@@ -255,7 +236,7 @@ test("an issued key can request and follow one checkout, but cannot approve it o
       scopes: ["provision"],
     });
     expect(issued.status).toBe(201);
-    const { id, token } = (await issued.json()) as { id: string; token: string };
+    const { id, token } = Schema.decodeUnknownSync(IssuedKeyResponse)(await issued.json());
     expect(token).toStartWith("ts_agent_");
     const request = async (handle: string) => {
       const response = await api(
@@ -271,8 +252,9 @@ test("an issued key can request and follow one checkout, but cannot approve it o
         token,
       );
       expect(response.status).toBe(402);
-      const quote = (await response.json()) as { approvalId: string };
-      expect(quote).toMatchObject({
+      const rawQuote = await response.json();
+      const quote = Schema.decodeUnknownSync(ApprovalQuoteResponse)(rawQuote);
+      expect(rawQuote).toMatchObject({
         status: "pending",
         unitAmountCents: 3200,
         monthlyIncreaseCents: 6400,

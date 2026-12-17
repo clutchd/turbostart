@@ -1,4 +1,5 @@
 import { applicationIds, applications, type Assistant } from "@turbostart/core";
+import * as Match from "effect/Match";
 import {
   ArrowUpRight,
   Check,
@@ -244,7 +245,12 @@ export function Setup({ state, host, save, home }: Settings) {
                   onClick={() => save({ ...state, model: value })}
                 >
                   {(state.model ?? "llama") === value && <Check />}
-                  {value === "llama" ? "Meta Llama" : value === "granite" ? "IBM Granite" : "Off"}
+                  {Match.value(value).pipe(
+                    Match.when("llama", () => "Meta Llama"),
+                    Match.when("granite", () => "IBM Granite"),
+                    Match.when("off", () => "Off"),
+                    Match.exhaustive,
+                  )}
                 </button>
               ))}
             </div>

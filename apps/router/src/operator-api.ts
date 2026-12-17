@@ -9,6 +9,7 @@ import {
   type TenantRouteRecord,
   routeKeyForHandle,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { isPlatformOperator, randomHex, resolveAppHost } from "./auth.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./blueprint.ts";
@@ -50,7 +51,16 @@ const OperatorActionPayload = Schema.Struct({
   action: Schema.Literals(["wake", "restart", "suspend", "reactivate", "health"]),
 });
 
-function jsonWithCors(request: Request, baseDomain: string, data: unknown, status = 200): Response {
+const LocalHealthPayload = Schema.Struct({
+  serverVersion: Schema.String,
+});
+
+function jsonWithCors<Data>(
+  request: Request,
+  baseDomain: string,
+  data: Data,
+  status = 200,
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
@@ -328,12 +338,10 @@ export async function handleOperatorRequest(
         latencyMs,
         `Operator harden-origin failed (${account.email}): ${result.error}`,
       );
-      return jsonWithCors(
-        request,
-        deps.baseDomain,
-        { error: result.error, ...(result.detail ? { detail: result.detail } : {}) },
-        result.status,
-      );
+      const payload = result.detail
+        ? { error: result.error, detail: result.detail }
+        : { error: result.error };
+      return jsonWithCors(request, deps.baseDomain, payload, result.status);
     }
     await recordAuditEvent(
       deps.db,
@@ -357,7 +365,7 @@ export async function handleOperatorRequest(
       return jsonWithCors(request, deps.baseDomain, { error: "Invalid JSON body." }, 400);
     }
     const decoded = Schema.decodeUnknownOption(ConnectionsRequest)(body);
-    if (decoded._tag === "None") {
+    if (Option.isNone(decoded)) {
       return jsonWithCors(request, deps.baseDomain, { error: "Invalid access check." }, 400);
     }
     const input = decoded.value;
@@ -463,7 +471,7 @@ export async function handleOperatorRequest(
       return jsonWithCors(request, deps.baseDomain, { error: "Invalid JSON body." }, 400);
     }
     const decoded = Schema.decodeUnknownOption(OperatorActionPayload)(body);
-    if (decoded._tag === "None") {
+    if (Option.isNone(decoded)) {
       return jsonWithCors(request, deps.baseDomain, { error: "Invalid operator action." }, 400);
     }
     const { serverId, action } = decoded.value;
@@ -520,9 +528,9 @@ export async function handleOperatorRequest(
         }
         let t3Version: string | null = null;
         try {
-          const parsed = JSON.parse(res.stdout) as { serverVersion?: string };
-          if (typeof parsed.serverVersion === "string" && parsed.serverVersion.trim()) {
-            t3Version = `t3 v${parsed.serverVersion.trim().replace(/^v/i, "")}`;
+          const parsed = Schema.decodeUnknownOption(LocalHealthPayload)(JSON.parse(res.stdout));
+          if (Option.isSome(parsed) && parsed.value.serverVersion.trim()) {
+            t3Version = `t3 v${parsed.value.serverVersion.trim().replace(/^v/i, "")}`;
           }
         } catch {
           // Non-JSON health body is still healthy.

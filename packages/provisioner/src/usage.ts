@@ -2,21 +2,31 @@ import {
   DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
   type InventorySprite,
   MACHINE_TIER_SPECS,
-  type MachineTier,
+  MachineTier,
   hostingBudget,
   readSpriteInventory,
   readSpriteUsage,
 } from "@turbostart/core";
+import * as Schema from "effect/Schema";
 import { queryD1, resolveCfEnv } from "./ops.ts";
 
-interface Registration {
-  readonly name: string;
-  readonly tier: MachineTier | null;
-  readonly kind: "paid" | "nonbillable" | "unpaid" | "setup" | "failed" | "deleting" | "template";
-}
+const Registration = Schema.Struct({
+  name: Schema.String,
+  tier: Schema.NullOr(MachineTier),
+  kind: Schema.Literals([
+    "paid",
+    "nonbillable",
+    "unpaid",
+    "setup",
+    "failed",
+    "deleting",
+    "template",
+  ]),
+});
+interface Registration extends Schema.Schema.Type<typeof Registration> {}
 
 async function registrations(stage: string) {
-  return queryD1<Registration>(
+  return queryD1(
     resolveCfEnv(stage),
     `
     SELECT i.sprite_name name, i.machine_tier tier,
@@ -30,6 +40,8 @@ async function registrations(stage: string) {
     SELECT sprite_name, machine_tier, CASE WHEN status IN ('failed','deleting') THEN status ELSE 'setup' END
     FROM onboarding_sessions WHERE status != 'ready' AND sprite_name IS NOT NULL
     UNION ALL SELECT sprite_name, NULL, 'template' FROM golden_checkpoints`,
+    [],
+    Registration,
   );
 }
 

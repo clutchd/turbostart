@@ -1,4 +1,6 @@
-import { MACHINE_TIERS, MACHINE_TIER_SPECS, type MachineTier } from "@turbostart/core";
+import { MACHINE_TIER_SPECS, MachineTier } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { useEffect, useState } from "react";
 import { getApiBaseUrl, serverDomain } from "../api.ts";
 import { CloseIcon } from "./Icons.tsx";
@@ -18,21 +20,46 @@ const statusText = {
   failed: "We couldn't confirm this order. Check the workspace before requesting another one.",
 };
 
-interface Quote {
-  approvalId: string;
-  workspace: string;
-  requestedBy: string;
-  status: "pending" | keyof typeof statusText;
-  billing: "checkout" | "proration";
-  machineTier: MachineTier;
-  quantity: number;
-  currency: "usd";
-  unitAmountCents: number;
-  monthlyIncreaseCents: number;
-  servers: { handle: string; ownerEmail: string }[];
-  sendInvite: boolean;
-  expiresAt: string;
-}
+const NonEmptyString = Schema.String.check(Schema.isMinLength(1));
+
+const QuoteSchema = Schema.Struct({
+  approvalId: Schema.String,
+  workspace: NonEmptyString,
+  requestedBy: NonEmptyString,
+  status: Schema.Literals([
+    "pending",
+    "processing",
+    "checkout",
+    "provisioning",
+    "rejected",
+    "expired",
+    "failed",
+  ]),
+  billing: Schema.Literals(["checkout", "proration"]),
+  machineTier: MachineTier,
+  quantity: Schema.Number,
+  currency: Schema.Literal("usd"),
+  unitAmountCents: Schema.Number.check(
+    Schema.makeFilter((value) => Number.isSafeInteger(value) && value > 0),
+  ),
+  monthlyIncreaseCents: Schema.Number,
+  servers: Schema.Array(
+    Schema.Struct({
+      handle: NonEmptyString,
+      ownerEmail: NonEmptyString,
+    }),
+  ).check(Schema.isBetweenLength(1, 10)),
+  sendInvite: Schema.Boolean,
+  expiresAt: Schema.String.check(Schema.makeFilter((value) => Number.isFinite(Date.parse(value)))),
+});
+
+type Quote = typeof QuoteSchema.Type;
+
+const DecisionResultSchema = Schema.Struct({
+  status: Schema.optionalKey(Schema.String),
+  mode: Schema.optionalKey(Schema.String),
+  checkoutUrl: Schema.optionalKey(Schema.String),
+});
 
 interface AgentApprovalProps {
   approvalId: string;
@@ -62,30 +89,13 @@ async function getQuote(url: string, approvalId: string, signal: AbortSignal) {
     signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
   });
   if (!response.ok) throw new Error();
-  const quote = (await response.json()) as Quote;
+  const decoded = Schema.decodeUnknownOption(QuoteSchema)(await response.json());
+  if (Option.isNone(decoded)) throw new Error();
+  const quote = decoded.value;
   if (
     quote.approvalId !== approvalId ||
-    typeof quote.workspace !== "string" ||
-    !quote.workspace ||
-    typeof quote.requestedBy !== "string" ||
-    !quote.requestedBy ||
-    typeof quote.sendInvite !== "boolean" ||
-    (quote.status !== "pending" && !Object.hasOwn(statusText, quote.status)) ||
-    (quote.billing !== "checkout" && quote.billing !== "proration") ||
-    !MACHINE_TIERS.includes(quote.machineTier) ||
-    quote.currency !== "usd" ||
-    !Number.isSafeInteger(quote.unitAmountCents) ||
-    quote.unitAmountCents <= 0 ||
-    !Array.isArray(quote.servers) ||
-    quote.servers.length < 1 ||
-    quote.servers.length > 10 ||
-    quote.servers.some(
-      ({ handle, ownerEmail }) =>
-        typeof handle !== "string" || !handle || typeof ownerEmail !== "string" || !ownerEmail,
-    ) ||
     quote.quantity !== quote.servers.length ||
-    quote.monthlyIncreaseCents !== quote.quantity * quote.unitAmountCents ||
-    !Number.isFinite(Date.parse(quote.expiresAt))
+    quote.monthlyIncreaseCents !== quote.quantity * quote.unitAmountCents
   )
     throw new Error();
   return quote;
@@ -145,12 +155,9 @@ export function AgentApproval({
         body: "{}",
         signal: AbortSignal.timeout(45_000),
       });
-      const result = (await response.json()) as {
-        status?: string;
-        mode?: string;
-        checkoutUrl?: string;
-      };
-      if (!response.ok) throw new Error();
+      const decoded = Schema.decodeUnknownOption(DecisionResultSchema)(await response.json());
+      if (!response.ok || Option.isNone(decoded)) throw new Error();
+      const result = decoded.value;
       if (decision === "reject" && result.status === "rejected") {
         setQuote({ ...quote, status: "rejected" });
       } else if (

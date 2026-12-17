@@ -1,7 +1,15 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import { AGENT_SCOPES, teamPermissions, type TeamPolicy, type TeamRole } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { normalizeEmail, randomHex, sha256Hex, type AuthenticatedAccount } from "./auth.ts";
 import type { DashboardDeps } from "./dashboard-api.ts";
+
+const CreateAgentKeyPayload = Schema.Struct({
+  name: Schema.String,
+  days: Schema.Literals([1, 7, 30, 90]),
+  scopes: Schema.Array(Schema.Literals(AGENT_SCOPES)),
+});
 
 export interface TeamRow {
   id: string;
@@ -162,22 +170,14 @@ export async function agentKeys(
   }
   if (request.method !== "POST" || keyId)
     return { status: 405, body: { error: "Unsupported operation." } };
-  const payload = (await request.json().catch(() => null)) as {
-    name?: unknown;
-    scopes?: unknown;
-    days?: unknown;
-  } | null;
-  const name = typeof payload?.name === "string" ? payload.name.trim() : "";
-  const days = payload?.days;
-  const scopes = payload?.scopes;
-  if (
-    !name ||
-    name.length > 48 ||
-    typeof days !== "number" ||
-    ![1, 7, 30, 90].includes(days) ||
-    !Array.isArray(scopes) ||
-    scopes.some((s) => !AGENT_SCOPES.includes(s))
-  )
+  const decoded = Schema.decodeUnknownOption(CreateAgentKeyPayload)(
+    await request.json().catch(() => null),
+  );
+  if (Option.isNone(decoded))
+    return { status: 400, body: { error: "Choose a key name, expiry, and valid permissions." } };
+  const name = decoded.value.name.trim();
+  const { days, scopes } = decoded.value;
+  if (!name || name.length > 48)
     return { status: 400, body: { error: "Choose a key name, expiry, and valid permissions." } };
   const token = "ts_agent_" + randomHex(32);
   const id = crypto.randomUUID();

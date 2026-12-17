@@ -102,9 +102,11 @@ function fixture() {
     originSecret: "secret",
     status: "active",
   };
-  const kv = {
-    get: async (key: string) => (key === "route:alpha" ? route : null),
-  } as unknown as KVNamespace;
+  const kvStub = {
+    get: async (key: string, _type?: "json") => (key === "route:alpha" ? route : null),
+  };
+  // SAFETY: scheduled wake tests only call kv.get(key, "json") to look up the alpha route.
+  const kv = kvStub as KVNamespace;
   const wakes: string[] = [];
   const ctx = {
     db,

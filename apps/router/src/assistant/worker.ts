@@ -9,6 +9,9 @@ import {
   suggestions,
   type Report,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { isPostHogIngestPath, proxyPostHog, type FetchUpstream } from "../posthog-proxy.ts";
 
@@ -27,7 +30,11 @@ interface Row {
   revision: string;
   report: string | null;
 }
-const reply = (body: unknown, status = 200) =>
+const PromptPayload = Schema.Struct({ note: Schema.String });
+const GraniteModelPayload = Schema.Struct({ model: Schema.Literal("granite") });
+const RevisionValue = Schema.NullOr(Schema.String);
+
+const reply = <Body>(body: Body, status = 200) =>
   Response.json(body, {
     status,
     headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" },
@@ -117,15 +124,11 @@ export async function assistantApi(request: Request, env: Env, account: string) 
   } catch {
     return reply({ error: "Invalid request." }, 400);
   }
-  if (!body || typeof body !== "object") return reply({ error: "Invalid request." }, 400);
+  if (!Predicate.isObjectOrArray(body)) return reply({ error: "Invalid request." }, 400);
   const plan = url.pathname === "/assistant-api/plan";
   if ((plan || url.pathname === "/assistant-api/suggest") && request.method === "POST") {
-    if (
-      !("note" in body) ||
-      typeof body.note !== "string" ||
-      !body.note.trim() ||
-      body.note.length > 1200
-    )
+    const prompt = Schema.decodeUnknownOption(PromptPayload)(body);
+    if (Option.isNone(prompt) || !prompt.value.note.trim() || prompt.value.note.length > 1200)
       return reply({ error: "Try a shorter note." }, 400);
     const day = new Date().toISOString().slice(0, 10);
     const quota = await db
@@ -139,14 +142,13 @@ export async function assistantApi(request: Request, env: Env, account: string) 
         { error: "Today's AI limit is reached. Add items directly or try again tomorrow." },
         429,
       );
-    const model =
-      "model" in body && body.model === "granite"
-        ? "@cf/ibm-granite/granite-4.0-h-micro"
-        : "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+    const model = Schema.is(GraniteModelPayload)(body)
+      ? "@cf/ibm-granite/granite-4.0-h-micro"
+      : "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
     const answer = await env.AI.run(model, {
       messages: [
         { role: "system", content: plan ? plannerPrompt : shoppingPrompt },
-        { role: "user", content: body.note },
+        { role: "user", content: prompt.value.note },
       ],
       max_tokens: 300,
       temperature: 0,
@@ -156,8 +158,9 @@ export async function assistantApi(request: Request, env: Env, account: string) 
   }
   if (url.pathname !== "/assistant-api/state" || !("revision" in body))
     return reply({ error: "Unknown request." }, 404);
-  const previous = body.revision;
-  if (previous !== null && typeof previous !== "string") return conflict();
+  const previousOption = Schema.decodeUnknownOption(RevisionValue)(body.revision);
+  if (Option.isNone(previousOption)) return conflict();
+  const previous = previousOption.value;
   if (request.method === "DELETE") {
     const deleted = await db
       .prepare("DELETE FROM assistants WHERE account=? AND revision=?")
