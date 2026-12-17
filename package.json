@@ -13,14 +13,13 @@
   ],
   "type": "module",
   "scripts": {
-    "ci": "bun .github/ci.ts",
-    "check": "turbo run check:env format:check lint:check check:types typecheck test --continue=dependencies-successful",
+    "check": "bun run --parallel --no-exit-on-error format:check lint:check typecheck test check:env",
     "check:env": "files=$(git ls-files -- '.env' '.env.*' '*/.env' '*/.env.*' ':!*.example') && test -z \"$files\"",
     "format:check": "oxfmt --check .",
     "lint:check": "oxlint --deny-warnings .",
     "lint": "oxlint .",
-    "typecheck": "turbo run typecheck && tsc -p tsconfig.json",
-    "test": "turbo run test",
+    "typecheck": "tsc -p tsconfig.json && turbo run typecheck",
+    "test": "bun test",
     "build": "turbo run build",
     "deploy": "bun scripts/infra.ts deploy",
     "db:studio": "bun run turbostart db studio --stage prod",
@@ -33,8 +32,7 @@
     "format": "oxfmt --write .",
     "turboctl": "bun packages/client/src/cli.ts",
     "mcp": "bun packages/mcp/src/index.ts",
-    "turbostart": "bun packages/provisioner/src/cli.ts",
-    "check:types": "tsc -p tsconfig.json --noEmit"
+    "turbostart": "bun packages/provisioner/src/cli.ts"
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "catalog:",

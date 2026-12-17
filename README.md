@@ -12,7 +12,7 @@ Small code changes are a good fit. For large builds, full development environmen
 
 The edge proxy, provisioning scripts and control plane are open for review. Operational analytics exclude prompts, code and credentials. If you enable shared provider keys, the control plane decrypts them to deliver them to your private servers.
 
-After checks pass on `main`, Turbo selects changes that need a canary deployment. To release, tag the verified canary commit with a `v*.*.*` version. Alchemy checks its deployment record and Cloudflare Access before promoting. A manual web-only canary cannot be promoted.
+Merging to `main` deploys canary automatically. To release, tag the verified canary commit with a `v*.*.*` version. Alchemy checks its deployment record and Cloudflare Access before promoting. A manual web-only canary cannot be promoted.
 
 See the [Canary guide](docs/canary.md) for test deployments, device access and the optional setup tools.
 

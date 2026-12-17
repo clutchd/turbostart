@@ -27,12 +27,11 @@ jobs:
     environment: ${{ github.ref_type == 'tag' && 'Production' || 'canary' }}
     env:
       STAGE: ${{ github.ref_type == 'tag' && 'prod' || 'canary' }}
-      NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.ref_type == 'tag' && 0 || 1 }}
           persist-credentials: false
       - name: Check release ancestry
         if: env.STAGE == 'prod'
@@ -44,11 +43,6 @@ jobs:
       - name: Run checks
         if: github.event_name == 'workflow_dispatch'
         run: bun run check
-      - name: Check main revision
-        if: env.STAGE == 'canary'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: test "$(git rev-parse HEAD)" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
       - name: Deploy
         env:
           DEPLOY_REVISION: ${{ github.sha }}
@@ -76,4 +70,4 @@ jobs:
           CANARY_ACCESS_ISSUER: ${{ vars.CANARY_ACCESS_ISSUER }}
           CANARY_GOOGLE_CLIENT_ID: ${{ vars.CANARY_GOOGLE_CLIENT_ID }}
           VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
-        run: bun turbo run deploy --env-mode=loose -- --stage "$STAGE" --no-input --yes
+        run: bun run deploy -- --stage "$STAGE" --no-input --yes

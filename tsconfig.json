@@ -4,5 +4,5 @@
     "jsx": "react-jsx",
     "types": ["bun"]
   },
-  "include": [".github/*.ts", "alchemy.run.ts", "scripts/*.ts", "apps/web/portable/*.ts"]
+  "include": ["alchemy.run.ts", "scripts/*.ts", "apps/web/portable/*.ts"]
 }

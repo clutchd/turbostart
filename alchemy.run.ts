@@ -1,11 +1,15 @@
+import assert from "node:assert/strict";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Fly from "@alchemy.run/fly";
 import * as Stripe from "@alchemy.run/stripe";
 import * as Alchemy from "alchemy";
+import { isActionState, State } from "alchemy/State";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import {
   CanaryEdgeRoutes,
   ControlPlaneDb,
@@ -17,8 +21,64 @@ import {
 } from "./apps/router/src/infra/resources.ts";
 import { StageSettings } from "./apps/router/src/infra/stage.ts";
 import * as RouterWorker from "./apps/router/src/worker.ts";
-import { VerifyDeployment, verifyCanary } from "./deployment.ts";
 import { prepareHostedWeb } from "./scripts/prepare-hosted-web.ts";
+
+const get = (url: string) => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(15000) });
+
+async function checkHealth(stage: string, domain: string) {
+  if (stage === "prod") {
+    const api = await get(`https://api.${domain}/api/health`);
+    assert(api.ok, "Router health failed");
+    assert.partialDeepStrictEqual(await api.json(), {
+      ok: true,
+      service: "turbostart-router",
+      stage: "prod",
+      domain,
+    });
+    assert.equal((await get(`https://${domain}/`)).status, 200);
+  } else {
+    for (const url of [`https://canary.${domain}/`, `https://api.canary.${domain}/api/health`]) {
+      const res = await get(url);
+      assert(
+        res.status === 403 ||
+          (res.status === 302 &&
+            /^https:\/\/[^/]+\.cloudflareaccess\.com\//.test(res.headers.get("location") ?? "")),
+        `Expected Access on ${url}`,
+      );
+    }
+  }
+}
+
+const VerifyDeployment = Alchemy.Action(
+  "VerifyDeployment",
+  Effect.fn(function* (input: {
+    stage: string;
+    revision: string;
+    run: string;
+    web: string;
+    domain: string;
+    router?: string;
+  }) {
+    yield* Effect.tryPromise(() => checkHealth(input.stage, input.domain)).pipe(
+      Effect.retry({ times: 5, schedule: Schedule.spaced("3 seconds") }),
+    );
+    return input.router ? input.revision : null;
+  }),
+);
+
+const verifyCanary = Effect.fn(function* (revision: string, domain: string) {
+  assert.match(revision, /^[a-f0-9]{40}$/);
+  const { name } = yield* Alchemy.Stack;
+  const state = yield* Option.getOrThrow(yield* Effect.serviceOption(State));
+  const verified = yield* state
+    .get({ stack: name, stage: "staging", fqn: VerifyDeployment.Type })
+    .pipe(Effect.orDie);
+  assert(
+    isActionState(verified) && verified.status === "ran" && verified.output === revision,
+    "Release the revision that passed canary health checks.",
+  );
+  yield* Effect.tryPromise(() => checkHealth("canary", domain)).pipe(Effect.orDie);
+});
 
 export default Alchemy.Stack(
   "turbostart",
