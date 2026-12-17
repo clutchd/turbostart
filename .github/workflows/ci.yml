@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [canary, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: namespace-profile-default
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Run checks in parallel
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -o pipefail
+          names=(format lint root-typecheck turbo)
+          pids=()
+
+          bun run format:check & pids+=($!)
+          (
+            bun run lint
+            if [[ "$EVENT" == pull_request ]]; then
+              mapfile -t changed < <(git diff --name-only --diff-filter=ACMR HEAD^1 -- '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs')
+              if (( ${#changed[@]} > 0 )); then
+                bun x oxlint --deny-warnings "${changed[@]}"
+              fi
+            fi
+          ) & pids+=($!)
+          bun x tsc -p tsconfig.json & pids+=($!)
+          if [[ "$REF" == refs/heads/main ]]; then
+            bun x turbo run typecheck test build --force & pids+=($!)
+          else
+            bun x turbo run typecheck test build & pids+=($!)
+          fi
+
+          failed=0
+          summary="| Check | Result |"$'\n'"| --- | --- |"$'\n'
+          for i in "${!pids[@]}"; do
+            if wait "${pids[$i]}"; then
+              summary+="| \`${names[$i]}\` | pass |"$'\n'
+            else
+              summary+="| \`${names[$i]}\` | fail |"$'\n'
+              echo "::error::${names[$i]} failed"
+              failed=1
+            fi
+          done
+          printf '%s' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  deploy:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/canary' || github.ref == 'refs/heads/main')
+    needs: [check]
+    uses: ./.github/workflows/deploy.yml
+    with:
+      stage: ${{ github.ref == 'refs/heads/main' && 'prod' || 'canary' }}
+    secrets: inherit
