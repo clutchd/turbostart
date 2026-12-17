@@ -16,4 +16,4 @@ turbostart (`turbostart.dev`) is an open-source, auditable managed hosting contr
 - Never fork or rebrand T3 Code binaries inside this repo. Customer VMs install official `t3`, pair with the official T3 Code mobile/desktop apps, and users manage their own T3 updates.
 - Keep it simple (YAGNI): organization-first schema supports both 1-VM personal subscribers and multi-VM business orgs without adding UI bloat.
 - Operational analytics (`health_events`) must only record operational metadata (latency, HTTP status, recovery events) — never user prompts, code, or credentials.
-- Strict TypeScript (zero `any`), Effect v4 (`Context.Service`, `Schema.TaggedErrorClass`, `Effect.fn`, `Layer`), verified with `bun run format:check && bun run lint && bun run typecheck && bun run test`.
+- Strict TypeScript (zero `any`), Effect v4 (`Context.Service`, `Schema.TaggedErrorClass`, `Effect.fn`, `Layer`), verified with `bun run check`.

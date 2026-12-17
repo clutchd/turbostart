@@ -131,8 +131,8 @@ bun run turbostart deprovision --handle acme --stage prod
 bun run turbostart auth code --email you@acme.com --stage prod
 
 # Open Drizzle Studio against live Cloudflare D1 (prod or Canary)
-bun run db:studio
-bun run db:studio:canary
+bun run turbostart db studio --stage prod
+bun run turbostart db studio --stage canary
 ```
 
 ## License
