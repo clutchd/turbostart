@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import { recordAuditEvent } from "./operator-activity.ts";
 import {
   RpcResponseFrame,
+  interactionWindow,
   backgroundReport,
   graceMs,
   isClientActivityReport,
@@ -25,6 +26,12 @@ interface Env {
   TENANT_HOST: string;
 }
 
+type RelayState = Pick<
+  DurableObjectState,
+  "getWebSockets" | "setWebSocketAutoResponse" | "acceptWebSocket" | "waitUntil"
+> & {
+  storage: Pick<DurableObjectStorage, "setAlarm">;
+};
 type Socket = WebSocket;
 interface Attachment {
   id: string;
@@ -33,9 +40,11 @@ interface Attachment {
 interface Peer {
   key: Attachment;
   link?: Socket;
-  hidden: boolean;
+  hiddenSince?: number;
+  recentUntil?: number;
+  opening?: Promise<void>;
   pending: Set<string>;
-  first?: { id: string; start: number };
+  first?: { id: string; start: number; reused: boolean };
   park?: (ok: boolean) => void;
   queued: number;
   tail?: Promise<void>;
@@ -64,12 +73,12 @@ export default {
 
 export class MachineRelay {
   private peers = new Map<Socket, Peer>();
-  private transition?: Promise<void>;
+  private parking?: Promise<void>;
   private lastUse = Date.now();
   private alarmSet = false;
 
   constructor(
-    private ctx: DurableObjectState,
+    private ctx: RelayState,
     private env: Env,
   ) {
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(ping, pong));
@@ -77,7 +86,7 @@ export class MachineRelay {
       // Hibernation is possible only after every outbound link has closed.
       this.peers.set(ws, {
         key: ws.deserializeAttachment(),
-        hidden: true,
+        hiddenSince: Date.now(),
         pending: new Set(),
         queued: 0,
       });
@@ -159,7 +168,7 @@ export class MachineRelay {
       ws = pair[1];
     this.ctx.acceptWebSocket(ws);
     ws.serializeAttachment(key);
-    const peer: Peer = { key, hidden: false, pending: new Set(), queued: 0 };
+    const peer: Peer = { key, pending: new Set(), queued: 0 };
     this.peers.set(ws, peer);
     this.bridge(ws, peer, link);
     return new Response(null, { status: 101, webSocket: client });
@@ -202,7 +211,8 @@ export class MachineRelay {
   }
   private measured(peer: Peer, answered: boolean) {
     if (!peer.first) return;
-    const elapsed = Date.now() - peer.first.start;
+    const { start, reused } = peer.first;
+    const elapsed = Date.now() - start;
     peer.first = undefined;
     this.ctx.waitUntil(
       recordAuditEvent(
@@ -211,9 +221,11 @@ export class MachineRelay {
         "wake",
         answered ? 200 : 503,
         elapsed,
-        answered
-          ? "Standby ended. Time from the edge receiving a request to the first T3 reply."
-          : "The standby session ended before T3 replied.",
+        !answered
+          ? "The standby session ended before T3 replied."
+          : reused
+            ? "Returned to an open session. Time to the first T3 reply."
+            : "Standby ended. Time from the edge receiving a request to the first T3 reply.",
       ),
     );
   }
@@ -234,17 +246,20 @@ export class MachineRelay {
     const peer = this.peers.get(ws);
     if (peer) this.drop(ws, peer);
   }
+  private parkAt() {
+    let deadline = this.lastUse;
+    for (const peer of this.peers.values()) deadline = Math.max(deadline, peer.recentUntil ?? 0);
+    return deadline + graceMs;
+  }
   private schedule() {
     if (
       this.alarmSet ||
       !this.peers.size ||
-      [...this.peers.values()].some((p) => !p.hidden || !p.link)
+      [...this.peers.values()].some((p) => p.hiddenSince === undefined || !p.link)
     )
       return;
     this.alarmSet = true;
-    this.ctx.waitUntil(
-      this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, this.lastUse + graceMs)),
-    );
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, this.parkAt())));
   }
   private park(ws: Socket, peer: Peer) {
     return new Promise<boolean>((resolve) => {
@@ -264,10 +279,10 @@ export class MachineRelay {
   async alarm() {
     this.alarmSet = false;
     const clients = [...this.peers];
-    if (!clients.length || clients.some(([, p]) => !p.link || !p.hidden)) return;
+    if (!clients.length || clients.some(([, p]) => !p.link || p.hiddenSince === undefined)) return;
     if (
-      this.transition ||
-      this.lastUse + graceMs > Date.now() ||
+      this.parking ||
+      this.parkAt() > Date.now() ||
       clients.some(([, p]) => p.queued || p.pending.size)
     ) {
       this.lastUse = Math.max(this.lastUse, Date.now() - graceMs + 5000);
@@ -275,44 +290,49 @@ export class MachineRelay {
       return;
     }
     // The guest checks actual work as the last step before detaching.
-    this.transition = Promise.all(clients.map(([ws, p]) => this.park(ws, p)))
-      .then(async (results) => {
+    this.parking = Promise.all(clients.map(([ws, p]) => this.park(ws, p)))
+      .then((results) => {
         if (results.includes(false)) {
           this.lastUse = Date.now();
-          await this.reattach();
+          this.reattach();
           this.schedule();
         }
       })
       .finally(() => {
-        this.transition = undefined;
+        this.parking = undefined;
       });
-    await this.transition;
+    await this.parking;
   }
-  private async reattach() {
-    const parked = [...this.peers].filter(([, p]) => !p.link);
+  // Reconnect all subscriptions, but let the requesting client run as soon
+  // as its own socket is ready. A stalled second device must not block input.
+  private reattach() {
+    const parked = [...this.peers].filter(([, p]) => !p.link && !p.opening);
     if (!parked.length) return;
-    const route = await this.route().catch(() => undefined);
-    await Promise.all(
-      parked.map(async ([ws, p]) => {
-        if (!route || p.key.sprite !== route.sprite) return this.drop(ws, p);
-        const link = await this.connect(p.key, route.origin).catch(() => undefined);
-        // Never replay a request on a new T3 session after a restart or revocation.
-        if (!link) return this.drop(ws, p);
-        if (!this.peers.has(ws)) return end(link);
-        this.bridge(ws, p, link);
-      }),
-    );
-    this.schedule();
-  }
-  private async resume() {
-    if (this.transition) await this.transition;
-    if (!this.transition && [...this.peers.values()].some((p) => !p.link)) {
-      this.lastUse = Date.now();
-      this.transition = this.reattach().finally(() => {
-        this.transition = undefined;
-      });
+    const route = this.route().catch(() => undefined);
+    this.lastUse = Date.now();
+    for (const [ws, peer] of parked) {
+      peer.opening = route
+        .then(async (current) => {
+          if (!this.peers.has(ws)) return;
+          if (!current || peer.key.sprite !== current.sprite) return this.drop(ws, peer);
+          const link = await this.connect(peer.key, current.origin);
+          // A revoked or lost T3 session must authenticate again. Never replay.
+          if (!link) return this.drop(ws, peer);
+          if (!this.peers.has(ws)) return end(link);
+          this.bridge(ws, peer, link);
+        })
+        .catch(() => this.drop(ws, peer))
+        .finally(() => {
+          peer.opening = undefined;
+          this.schedule();
+        });
+      this.ctx.waitUntil(peer.opening);
     }
-    await this.transition;
+  }
+  private async resume(peer?: Peer) {
+    if (this.parking) await this.parking;
+    this.reattach();
+    if (peer) await peer.opening;
   }
   async webSocketMessage(ws: Socket, data: string | ArrayBuffer) {
     const peer = this.peers.get(ws);
@@ -328,7 +348,7 @@ export class MachineRelay {
       if (!this.peers.has(ws)) return;
       const msg = rpc(data);
       const hidden = backgroundReport(msg);
-      if (hidden && peer.hidden && !peer.link && !this.transition) {
+      if (hidden && peer.hiddenSince !== undefined && !peer.link && !this.parking) {
         // Only renew a hidden client's disposable visibility hint locally.
         ws.send(
           JSON.stringify(
@@ -340,13 +360,26 @@ export class MachineRelay {
         );
         return;
       }
-      if (!hidden || !peer.hidden || !peer.link) this.lastUse = Date.now();
-      if (isClientActivityReport(msg)) peer.hidden = hidden;
+      const now = Date.now();
+      const away = peer.hiddenSince;
+      if (!hidden || away === undefined) this.lastUse = now;
+      if (isClientActivityReport(msg)) {
+        peer.hiddenSince = hidden ? (away ?? now) : undefined;
+        const windowMs = interactionWindow(msg);
+        if (windowMs) peer.recentUntil = now + windowMs;
+      }
       if (pendingRequest(msg) && msg.id) {
         peer.pending.add(msg.id);
-        if (!peer.link && !peer.first) peer.first = { id: msg.id, start: Date.now() };
+        const returning =
+          msg.tag === "server.reportClientActivity" &&
+          msg.payload?.visible === true &&
+          away !== undefined &&
+          now - away >= graceMs;
+        if (!peer.first && (!peer.link || returning)) {
+          peer.first = { id: msg.id, start: now, reused: !!peer.link && !this.parking };
+        }
       }
-      if (this.transition || !peer.link) await this.resume();
+      if (this.parking || !peer.link) await this.resume(peer);
       if (!peer.link || !this.peers.has(ws)) return;
       peer.link.send(Predicate.isString(data) ? "0" + data : data);
       this.schedule();
