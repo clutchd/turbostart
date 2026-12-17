@@ -15,7 +15,6 @@ concurrency:
 
 jobs:
   check:
-    name: Check
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: namespace-profile-default
     timeout-minutes: 15
@@ -65,18 +64,10 @@ jobs:
           printf '%s' "$summary" >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"
 
-  deploy-canary:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/canary'
+  deploy:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/canary' || github.ref == 'refs/heads/main')
     needs: [check]
     uses: ./.github/workflows/deploy.yml
     with:
-      stage: canary
-    secrets: inherit
-
-  deploy-prod:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check]
-    uses: ./.github/workflows/deploy.yml
-    with:
-      stage: prod
+      stage: ${{ github.ref == 'refs/heads/main' && 'prod' || 'canary' }}
     secrets: inherit
