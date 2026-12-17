@@ -12,10 +12,12 @@ if (stage === "canary" || stage === "staging") {
     throw new Error("Use --with-router to include the Canary API with the web app.");
   const index = args.findIndex((arg) => arg === "--stage" || arg.startsWith("--stage="));
   if (index !== -1) args.splice(index, args[index] === "--stage" ? 2 : 1);
-  args.push("--stage", "staging", "--include", "Web");
+  args.push("--stage", "staging", "--include", "Web", "--include", "VerifyDeployment");
   const router = args.indexOf("--with-router");
-  if (router !== -1) {
-    args.splice(router, 1, "--include", "Router");
+  if (router !== -1) args.splice(router, 1);
+  if (router !== -1 || process.env.WITH_ROUTER === "true") {
+    process.env.WITH_ROUTER = "true";
+    args.push("--include", "Router");
     for (const handle of (process.env.CANARY_SERVER_HANDLES ?? "").split(",")) {
       if (handle.trim()) args.push("--include", "CanaryServerRoute-" + handle.trim());
     }

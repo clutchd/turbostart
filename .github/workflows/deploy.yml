@@ -2,161 +2,52 @@ name: Deploy
 
 on:
   workflow_call:
-    inputs:
-      stage:
-        description: Alchemy stage
-        type: string
-        default: canary
-        required: false
   push:
-    tags:
-      - "v*.*.*"
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
-      stage:
-        description: Deploy main to canary, or promote the verified canary commit to production
-        type: choice
-        options: [canary, prod]
-        default: canary
-        required: true
-      ref:
-        description: Optional commit SHA or tag for production (blank promotes live canary revision)
-        type: string
-        required: false
       with_router:
-        description: Include the canary router Worker (canary stage only)
+        description: Include the canary router
         type: boolean
         default: true
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
-  resolve:
+  deploy:
+    name: Deploy
     if: >-
       github.repository == 'clutchd/turbostart' &&
-      (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.stage == 'prod')
-        && vars.PAUSE_PROD != 'true'
-       || (github.ref == 'refs/heads/main' && (inputs.stage || 'canary') == 'canary'))
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && vars.PAUSE_PROD != 'true'))
+    concurrency: deploy
     runs-on: namespace-profile-default
-    timeout-minutes: 5
-    outputs:
-      stage: ${{ steps.resolve.outputs.stage }}
-      sha: ${{ steps.resolve.outputs.sha }}
-    steps:
-      - name: Resolve target stage and verified commit
-        id: resolve
-        env:
-          EVENT: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref }}
-          INPUT_STAGE: ${{ inputs.stage }}
-          INPUT_REF: ${{ inputs.ref }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          stage=canary
-          if [[ ("$EVENT" == push && "$REF_NAME" == refs/tags/v*) || "$INPUT_STAGE" == prod ]]; then
-            stage=prod
-          fi
-
-          if [[ "$stage" == canary ]]; then
-            sha="$GITHUB_SHA"
-          elif [[ "$EVENT" == push && "$REF_NAME" == refs/tags/v* ]]; then
-            sha="$GITHUB_SHA"
-          elif [[ -n "${INPUT_REF:-}" ]]; then
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$INPUT_REF" --jq .sha)
-          else
-            # Canary is behind Cloudflare Access, so resolve the latest green canary deploy on main.
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '[.workflow_runs[] | select(.conclusion == "success") | .head_sha][0] // empty')
-          fi
-
-          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Expected a 40-character commit SHA, got: $sha"
-            exit 1
-          fi
-
-          if [[ "$stage" == prod ]]; then
-            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${sha}...main" --jq .status)
-            if [[ "$status" != identical && "$status" != ahead ]]; then
-              echo "::error::Refusing to deploy $sha to prod: commit is not contained in main ($status)."
-              exit 1
-            fi
-          fi
-
-          echo "stage=$stage" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Resolved $stage deploy commit: $sha" >> "$GITHUB_STEP_SUMMARY"
-
-  check:
-    needs: [resolve]
-    if: needs.resolve.outputs.stage == 'prod' || github.event_name == 'workflow_dispatch'
-    runs-on: namespace-profile-default
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Run format, lint, typecheck, and tests in parallel
-        run: |
-          set -o pipefail
-          names=(format lint root-typecheck turbo)
-          pids=()
-          bun run format:check & pids+=($!)
-          bun run lint & pids+=($!)
-          bun x tsc -p tsconfig.json & pids+=($!)
-          bun x turbo run typecheck test & pids+=($!)
-          failed=0
-          for i in "${!pids[@]}"; do
-            if ! wait "${pids[$i]}"; then
-              echo "::error::${names[$i]} check failed"
-              failed=1
-            fi
-          done
-          exit "$failed"
-
-  deploy:
-    needs: [resolve, check]
-    if: >-
-      !cancelled() &&
-      needs.resolve.result == 'success' &&
-      (needs.check.result == 'success' || needs.check.result == 'skipped')
-    concurrency:
-      group: deploy-turbostart-${{ needs.resolve.outputs.stage }}
-      cancel-in-progress: false
-    runs-on: namespace-profile-default
-    timeout-minutes: 25
-    environment: ${{ needs.resolve.outputs.stage == 'prod' && 'Production' || 'canary' }}
+    timeout-minutes: 30
+    environment: ${{ github.ref_type == 'tag' && 'Production' || 'canary' }}
     env:
-      STAGE: ${{ needs.resolve.outputs.stage }}
-      DEPLOY_SHA: ${{ needs.resolve.outputs.sha }}
-      WITH_ROUTER: ${{ github.event_name != 'workflow_dispatch' || inputs.with_router != false }}
+      STAGE: ${{ github.ref_type == 'tag' && 'prod' || 'canary' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: ${{ github.ref_type == 'tag' && 0 || 1 }}
           persist-credentials: false
-      - name: Skip superseded revisions
-        id: revision
+      - name: Check release ancestry
+        if: env.STAGE == 'prod'
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Run checks
+        if: github.event_name == 'workflow_dispatch'
+        run: bun run check
+      - name: Deploy
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ "$STAGE" == canary && "$GITHUB_EVENT_NAME" == push ]]; then
-            git -c credential.https://github.com.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin main
-            latest=$(git rev-parse FETCH_HEAD)
-            if [[ "$latest" != "$DEPLOY_SHA" ]]; then
-              echo "Skipping superseded $STAGE deploy ($DEPLOY_SHA). Current tip is $latest."
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-      - if: steps.revision.outputs.skip != 'true'
-        uses: ./.github/actions/setup
-      - name: Deploy with Alchemy
-        if: steps.revision.outputs.skip != 'true'
-        env:
+          DEPLOY_REVISION: ${{ github.sha }}
+          DEPLOY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          WITH_ROUTER: ${{ github.event_name != 'workflow_dispatch' || inputs.with_router != false }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           TURBOSTART_DOMAIN: ${{ vars.TURBOSTART_DOMAIN || 'turbostart.dev' }}
@@ -179,37 +70,4 @@ jobs:
           CANARY_ACCESS_ISSUER: ${{ vars.CANARY_ACCESS_ISSUER }}
           CANARY_GOOGLE_CLIENT_ID: ${{ vars.CANARY_GOOGLE_CLIENT_ID }}
           VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
-        run: |
-          required=(CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN SPRITES2_API_TOKEN)
-          if [[ "$STAGE" == prod ]]; then
-            required+=(STRIPE_API_KEY WORKOS_PROD_CLIENT_ID WORKOS_PROD_API_KEY)
-          else
-            required+=(CANARY_ACCESS_AUD CANARY_ACCESS_ISSUER WORKOS_CANARY_CLIENT_ID WORKOS_CANARY_API_KEY)
-          fi
-          for name in "${required[@]}"; do
-            if [[ ! ${!name} =~ [^[:space:]] ]]; then
-              echo "::error::Missing $STAGE environment setting for $name"
-              exit 1
-            fi
-          done
-          args=(deploy --stage "$STAGE" --no-input --yes)
-          if [[ "$STAGE" == canary && "$WITH_ROUTER" == true ]]; then
-            args+=(--with-router)
-          fi
-          PATH="$PWD/node_modules/.bin:$PATH" bun scripts/infra.ts "${args[@]}"
-      - name: Verify deployed health and Access protection
-        if: steps.revision.outputs.skip != 'true'
-        env:
-          DOMAIN: ${{ vars.TURBOSTART_DOMAIN || 'turbostart.dev' }}
-        run: |
-          if [[ "$STAGE" == prod ]]; then
-            curl --fail --silent --show-error --retry 5 --max-time 15 --retry-all-errors "https://api.$DOMAIN/api/health" |
-              jq -e --arg domain "$DOMAIN" '.ok == true and .service == "turbostart-router" and .stage == "prod" and .domain == $domain'
-            code=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "https://$DOMAIN/")
-            [[ "$code" == 200 ]]
-          else
-            for url in "https://canary.$DOMAIN/" "https://api.canary.$DOMAIN/api/health"; do
-              result=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code} %{redirect_url}' "$url")
-              [[ "$result" == '302 https://'*'.cloudflareaccess.com/'* || "$result" == '403 '* ]]
-            done
-          fi
+        run: bun run deploy -- --stage "$STAGE" --no-input --yes
