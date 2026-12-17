@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.sha }}
-          fetch-depth: ${{ inputs.stage == 'prod' && 0 || 1 }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Check release ancestry
         if: env.STAGE == 'prod'
