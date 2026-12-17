@@ -82,9 +82,25 @@ export default Alchemy.Stack(
 
     // Static marketing & onboarding site hosted on Cloudflare Workers Assets.
     const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
-    const assistant =
+    const posthogKey = yield* Config.String("VITE_POSTHOG_KEY").pipe(Config.withDefault(""));
+    const webBase = {
+      name: webWorkerName,
+      cwd: "apps/web",
+      command: canary ? "bun run build:canary" : "bun run build",
+      outdir: "dist",
+      assets: {
+        notFoundHandling: "single-page-application" as const,
+        runWorkerFirst: canary
+          ? ["/assistant-api/*", "/ingest", "/ingest/*"]
+          : ["/ingest", "/ingest/*"],
+      },
+      dev: { command: "bun run dev" },
+      ...(attachCustomDomains && webDomain ? { domain: webDomain } : {}),
+    };
+    const web =
       canary && !dev
-        ? {
+        ? yield* Cloudflare.Website.StaticSite("Web", {
+            ...webBase,
             main: "./apps/router/src/assistant/worker.ts",
             compatibility: { date: "2026-05-22", flags: ["nodejs_compat"] },
             workersDev: false,
@@ -101,22 +117,17 @@ export default Alchemy.Stack(
               GOOGLE_CLIENT_ID: yield* Config.String("CANARY_GOOGLE_CLIENT_ID").pipe(
                 Config.withDefault(""),
               ),
+              VITE_POSTHOG_KEY: posthogKey,
             },
-          }
-        : {};
-    const web = yield* Cloudflare.Website.StaticSite("Web", {
-      ...assistant,
-      name: webWorkerName,
-      cwd: "apps/web",
-      command: canary ? "bun run build:canary" : "bun run build",
-      outdir: "dist",
-      assets: {
-        notFoundHandling: "single-page-application",
-        ...(canary ? { runWorkerFirst: ["/assistant-api/*"] } : {}),
-      },
-      dev: { command: "bun run dev" },
-      ...(attachCustomDomains && webDomain ? { domain: webDomain } : {}),
-    });
+          })
+        : yield* Cloudflare.Website.StaticSite("Web", {
+            ...webBase,
+            main: "./apps/router/src/web-worker.ts",
+            compatibility: { date: "2026-05-22" },
+            env: {
+              VITE_POSTHOG_KEY: posthogKey,
+            },
+          });
 
     // Attach *.turbostart.dev wildcard DNS + Worker route in production.
     const wildcard = attachLiveDomains ? yield* WildcardEdgeRouting(router.workerName) : undefined;

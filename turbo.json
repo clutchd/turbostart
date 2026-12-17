@@ -6,7 +6,8 @@
     "INSTALL_EXECUTOR",
     "NODE_ENV",
     "TURBOSTART_DOMAIN",
-    "TURBOSTART_ZONE_ID"
+    "TURBOSTART_ZONE_ID",
+    "VITE_POSTHOG_KEY"
   ],
   "globalPassThroughEnv": [
     "CLOUDFLARE_ACCOUNT_ID",
