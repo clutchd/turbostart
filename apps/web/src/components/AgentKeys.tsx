@@ -268,19 +268,19 @@ export function AgentKeys({ team }: { team: DashboardTeam }) {
         <span>Connect your tools</span>
         <a
           className="text-link"
-          href="https://github.com/clutchd/turbostart/blob/main/docs/cli.md"
+          href="https://github.com/clutchd/turbostart/blob/main/packages/client/src/cli.ts"
           target="_blank"
           rel="noreferrer"
         >
-          CLI guide
+          CLI
         </a>
         <a
           className="text-link"
-          href="https://github.com/clutchd/turbostart/blob/main/docs/mcp.md"
+          href="https://github.com/clutchd/turbostart/blob/main/packages/mcp/src/index.ts"
           target="_blank"
           rel="noreferrer"
         >
-          MCP guide
+          MCP
         </a>
       </div>
     </>
