@@ -14,6 +14,8 @@ import {
   teamSlugError,
   validateHandle,
 } from "@turbostart/core";
+import * as Match from "effect/Match";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { createAgentApproval, handleAgentApproval } from "./agent-payments.ts";
 import {
@@ -213,10 +215,18 @@ const BillingPortalPayload = Schema.Struct({
   teamSlug: Schema.String,
 });
 
-export function corsHeadersForRequest(
-  request: Request,
-  baseDomain: string,
-): Record<string, string> {
+const DashboardPairingOutput = Schema.Struct({
+  id: Schema.NonEmptyString,
+  credential: Schema.NonEmptyString,
+  pairUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  expiresAt: Schema.NonEmptyString,
+});
+
+const BillingPortalSession = Schema.Struct({
+  url: Schema.NonEmptyString,
+});
+
+export function corsHeadersForRequest(request: Request, baseDomain: string) {
   const origin = request.headers.get("origin");
   const apiHost = new URL(request.url).hostname;
   const stage =
@@ -241,10 +251,10 @@ export function corsHeadersForRequest(
   };
 }
 
-function jsonWithCors(
+function jsonWithCors<Body>(
   request: Request,
   baseDomain: string,
-  body: unknown,
+  body: Body,
   status = 200,
   extraHeaders?: Record<string, string>,
 ): Response {
@@ -714,20 +724,12 @@ export async function handleDashboardRequest(
           access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
             ? await billableServers(deps.db, team.slug)
             : undefined;
-        return {
+        const teamView = {
           id: team.id,
           slug: team.slug,
           name: team.name,
           ...access,
           identity,
-          ...(account.agent
-            ? {
-                agentScopes: account.agent.scopes,
-                canProvision: account.agent.scopes.includes("provision"),
-                canInvite: account.agent.scopes.includes("members"),
-                canDeleteOwn: account.agent.scopes.includes("delete"),
-              }
-            : {}),
           subscriptionStatus: team.subscription_status,
           hasStripeCustomer: Boolean(team.stripe_customer_id),
           hasStripeSubscription: Boolean(team.stripe_subscription_id),
@@ -781,6 +783,16 @@ export async function handleDashboardRequest(
             })),
           ],
         };
+        if (account.agent) {
+          return {
+            ...teamView,
+            agentScopes: account.agent.scopes,
+            canProvision: account.agent.scopes.includes("provision"),
+            canInvite: account.agent.scopes.includes("members"),
+            canDeleteOwn: account.agent.scopes.includes("delete"),
+          };
+        }
+        return teamView;
       }),
     );
 
@@ -1114,25 +1126,21 @@ export async function handleDashboardRequest(
       }
     }
 
-    return jsonWithCors(
-      request,
-      deps.baseDomain,
-      {
-        ok: true,
-        member: {
-          id: memberId,
-          email,
-          role: nextRole,
-          serverCount: 0,
-          createdAt: now,
-        },
-        emailed,
-        ...(messageId ? { messageId } : {}),
-        ...(emailError ? { emailError } : {}),
-        shareText,
+    const baseInviteBody = {
+      ok: true,
+      member: {
+        id: memberId,
+        email,
+        role: nextRole,
+        serverCount: 0,
+        createdAt: now,
       },
-      201,
-    );
+      emailed,
+      shareText,
+    };
+    const withMessageId = messageId ? { ...baseInviteBody, messageId } : baseInviteBody;
+    const responseBody = emailError ? { ...withMessageId, emailError } : withMessageId;
+    return jsonWithCors(request, deps.baseDomain, responseBody, 201);
   }
 
   const teamMemberItemMatch = /^\/api\/teams\/([^/]+)\/members\/([^/]+)$/.exec(pathname);
@@ -1596,23 +1604,21 @@ export async function handleDashboardRequest(
           ? teammateShares.map((s) => `${s.ownerEmail}\n${s.shareText}`).join("\n\n---\n\n")
           : undefined;
 
-    return jsonWithCors(
-      request,
-      deps.baseDomain,
-      {
-        mode: "prorated",
-        count: createdSessions.length,
-        onboardingId: first.id,
-        accessToken: first.accessToken,
-        onboardingUrl: first.onboardingUrl,
-        assigneeEmail: first.ownerEmail,
-        inviteEmailQueued: Boolean(teammateShares.length > 0 && emailReady),
-        servers: createdSessions,
-        ...(proration ? { proration } : {}),
-        ...(combinedShareText ? { shareText: combinedShareText } : {}),
-      },
-      201,
-    );
+    const baseProrationBody = {
+      mode: "prorated",
+      count: createdSessions.length,
+      onboardingId: first.id,
+      accessToken: first.accessToken,
+      onboardingUrl: first.onboardingUrl,
+      assigneeEmail: first.ownerEmail,
+      inviteEmailQueued: Boolean(teammateShares.length > 0 && emailReady),
+      servers: createdSessions,
+    };
+    const withProration = proration ? { ...baseProrationBody, proration } : baseProrationBody;
+    const responseBody = combinedShareText
+      ? { ...withProration, shareText: combinedShareText }
+      : withProration;
+    return jsonWithCors(request, deps.baseDomain, responseBody, 201);
   }
 
   const serverActionMatch = /^\/api\/servers\/([a-z0-9-]+)\/(actions|connections)$/.exec(pathname);
@@ -1738,15 +1744,13 @@ export async function handleDashboardRequest(
         if (execRes.exitCode !== 0) {
           throw new Error("T3 Code couldn’t create the pairing link.");
         }
-        const data = JSON.parse(execRes.stdout.trim()) as {
-          readonly id?: string;
-          readonly credential?: string;
-          readonly pairUrl?: string;
-          readonly expiresAt?: string;
-        };
-        if (!data.id || !data.credential || !data.expiresAt) {
+        const decoded = Schema.decodeUnknownOption(DashboardPairingOutput)(
+          JSON.parse(execRes.stdout.trim()),
+        );
+        if (Option.isNone(decoded)) {
           throw new Error("Unexpected pairing output from T3 Code.");
         }
+        const data = decoded.value;
         await deps.db
           .prepare(
             `INSERT INTO connection_origins (instance_id,org_id,fingerprint,source,account_id,role,recorded_by)
@@ -1991,6 +1995,17 @@ export async function handleDashboardRequest(
           }
         }
 
+        const baseInvite = {
+          recipientEmail,
+          emailed,
+          transferred,
+          connectUrl,
+          shareText,
+        };
+        const withMessageId = messageId ? { ...baseInvite, messageId } : baseInvite;
+        const withEmailError = emailError ? { ...withMessageId, emailError } : withMessageId;
+        const invite =
+          accessRevoked !== undefined ? { ...withEmailError, accessRevoked } : withEmailError;
         return jsonWithCors(request, deps.baseDomain, {
           ok: true,
           message: emailed
@@ -1999,16 +2014,7 @@ export async function handleDashboardRequest(
               ? `${transferred ? `Assigned server to ${recipientEmail}, but email failed` : "Email failed"}: ${emailError}`
               : `${transferred ? `Assigned server to ${recipientEmail} and prepared` : "Prepared"} sign-in link.`,
           latencyMs: Date.now() - startedAt,
-          invite: {
-            recipientEmail,
-            emailed,
-            ...(messageId ? { messageId } : {}),
-            ...(emailError ? { emailError } : {}),
-            transferred,
-            ...(accessRevoked !== undefined ? { accessRevoked } : {}),
-            connectUrl,
-            shareText,
-          },
+          invite,
         });
       }
 
@@ -2084,12 +2090,16 @@ export async function handleDashboardRequest(
         : false;
     }
 
-    return jsonWithCors(request, deps.baseDomain, {
+    const baseResponse = {
       ok: true,
       handle: target.instance.handle,
       ownerEmail: nextOwner,
-      ...(accessRevoked !== undefined ? { accessRevoked } : {}),
-    });
+    };
+    return jsonWithCors(
+      request,
+      deps.baseDomain,
+      accessRevoked !== undefined ? { ...baseResponse, accessRevoked } : baseResponse,
+    );
   }
 
   const serverDeleteMatch = /^\/api\/servers\/([a-z0-9-]+)$/.exec(pathname);
@@ -2142,12 +2152,11 @@ export async function handleDashboardRequest(
       }
 
       const spriteName = instance?.sprite_name ?? setup?.sprite_name;
-      const providerReady =
-        instance?.provider === "fly-sprite-v2"
-          ? deps.sprites2ApiToken
-          : instance?.provider === "fly-sprite"
-            ? deps.flyApiToken
-            : deps.sprites2ApiToken || deps.flyApiToken;
+      const providerReady = Match.value(instance?.provider).pipe(
+        Match.when("fly-sprite-v2", () => deps.sprites2ApiToken),
+        Match.when("fly-sprite", () => deps.flyApiToken),
+        Match.orElse(() => deps.sprites2ApiToken || deps.flyApiToken),
+      );
       if (spriteName && !providerReady) {
         return jsonWithCors(
           request,
@@ -2378,8 +2387,8 @@ export async function handleDashboardRequest(
         502,
       );
     }
-    const data = (await res.json()) as { readonly url?: string };
-    if (!data.url) {
+    const data = Schema.decodeUnknownOption(BillingPortalSession)(await res.json());
+    if (Option.isNone(data)) {
       return jsonWithCors(
         request,
         deps.baseDomain,
@@ -2387,7 +2396,7 @@ export async function handleDashboardRequest(
         502,
       );
     }
-    return jsonWithCors(request, deps.baseDomain, { url: data.url });
+    return jsonWithCors(request, deps.baseDomain, { url: data.value.url });
   }
 
   return null;

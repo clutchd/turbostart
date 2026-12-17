@@ -7,6 +7,9 @@ import {
   monthlyPriceUsd,
   validateHandle,
 } from "@turbostart/core";
+import * as Match from "effect/Match";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccountInfo,
@@ -44,6 +47,10 @@ import "./home.css";
 import { flashPressed, isEditableTarget } from "./keyboard.ts";
 
 const GITHUB_URL = "https://github.com/clutchd/turbostart";
+
+const HealthResponseSchema = Schema.Struct({
+  checkoutEnabled: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+});
 
 type AppRoute =
   | { readonly kind: "home" }
@@ -144,15 +151,12 @@ export function App() {
     if (edgeStatus !== "unknown") return;
     let active = true;
     fetch(`${getApiBaseUrl()}/api/health`, { signal: AbortSignal.timeout(8000) })
-      .then((res) =>
-        res.ok
-          ? (res.json() as Promise<{ readonly checkoutEnabled?: boolean }>)
-          : Promise.reject(new Error("unhealthy")),
-      )
-      .then((data) => {
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error("unhealthy"))))
+      .then(Schema.decodeUnknownOption(HealthResponseSchema))
+      .then((parsed) => {
         if (active) {
           setEdgeStatus("online");
-          setCheckoutEnabled(Boolean(data.checkoutEnabled));
+          setCheckoutEnabled(Option.isSome(parsed) && Boolean(parsed.value.checkoutEnabled));
         }
       })
       .catch(() => {
@@ -426,311 +430,320 @@ export function App() {
         id="main-content"
         className={`page-width flex-1 ${route.kind === "home" ? "home-width" : ""}`}
       >
-        {route.kind === "onboarding" ? (
-          <OnboardingPage
-            key={route.id}
-            id={route.id}
-            token={route.token}
-            onBackHome={goHome}
-            onOpenDashboard={goDashboard}
-          />
-        ) : route.kind === "login" ? (
-          <LoginPage
-            initialEmail={route.initialEmail}
-            onAuthenticated={(signedIn) => {
-              setAccount(signedIn);
-              if (route.nextPath) {
-                navigateTo(route.nextPath, { kind: "dashboard" });
-              } else {
-                goDashboard();
-              }
-            }}
-            onBackHome={goHome}
-          />
-        ) : route.kind === "dashboard" ? (
-          <DashboardPage
-            onSignedIn={setAccount}
-            onRequireLogin={requireDashboardLogin}
-            onSignedOut={() => {
-              setAccount(null);
-              goHome();
-            }}
-            onOpenOnboarding={openOnboarding}
-          />
-        ) : (
-          <>
-            {checkoutCanceled && (
-              <div className="surface-well mx-auto mt-6 flex max-w-2xl items-center justify-between gap-4 px-4 py-2.5 text-[13.5px] text-[var(--ink-secondary)]">
-                <span>Checkout canceled. You can pick up where you left off.</span>
-                <button
-                  type="button"
-                  className="text-link cursor-pointer"
-                  onClick={() => setModalState({ open: true, instant: false })}
-                >
-                  Resume
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCheckoutCanceled(false)}
-                  className="btn-ghost h-7 cursor-pointer px-2 text-[12.5px]"
-                >
-                  Dismiss
-                </button>
-              </div>
-            )}
-
-            <section className="hero">
-              <Canopy />
-              <h1>
-                Your AI agent, <em>anywhere.</em>
-              </h1>
-              <p className="hero-copy">
-                Check sales or draft a reply from your phone, even with your laptop closed. Connect
-                your tools to T3 Code through MCP.
-              </p>
-              <form
-                className="claim"
-                aria-busy={edgeStatus === "unknown"}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!collectingEmails && rawHandle.trim()) {
-                    setHandleTouched(true);
-                    if (!handleCheck.ok && !handleCheck.requiresVerification) return;
-                  }
-                  setModalState({ open: true, instant: false });
-                }}
-                noValidate
-              >
-                <div
-                  className={
-                    collectingEmails ? "flex items-center justify-center gap-5 py-1.5" : "claim-row"
-                  }
-                >
-                  {!collectingEmails && (
-                    <label className="input-shell" data-invalid={showHandleError || undefined}>
-                      <GlobeIcon className="size-[18px]" />
-                      <input
-                        ref={heroInputRef}
-                        id="hero-handle"
-                        type="text"
-                        aria-label="Server address"
-                        aria-describedby="address-hint"
-                        value={rawHandle}
-                        onChange={(e) => setRawHandle(e.target.value.toLowerCase())}
-                        maxLength={32}
-                        onBlur={() => {
-                          if (rawHandle.trim()) setHandleTouched(true);
-                        }}
-                        spellCheck={false}
-                        autoCorrect="off"
-                        autoComplete="off"
-                        data-lpignore="true"
-                        data-1p-ignore=""
-                        autoCapitalize="none"
-                        placeholder="mystudio"
-                        aria-invalid={showHandleError}
-                      />
-                      <span>.turbostart.dev</span>
-                    </label>
-                  )}
-                  <button
-                    ref={heroSubmitRef}
-                    type="submit"
-                    title={collectingEmails ? "Get notified (G)" : "Get started (G)"}
-                    className="btn-primary"
-                  >
-                    {collectingEmails ? "Get notified" : "Get started"} <ArrowRightIcon />
-                  </button>
-                  {collectingEmails && (
-                    <a
-                      className="text-link inline-flex items-center gap-1 text-sm"
-                      href={STUDIO_DEMO_URL}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={() => countSignupStep("demo")}
-                    >
-                      Try the demo <ArrowUpRightIcon />
-                    </a>
-                  )}
-                </div>
-                <div id="address-hint">
-                  {showHandleError ? (
-                    <span role="alert" className="text-[var(--danger)]">
-                      {handleCheck.reason}
-                    </span>
-                  ) : (
-                    <>
-                      {collectingEmails
-                        ? `Coming soon · From $${monthlyPriceUsd("starter")}/month`
-                        : `From $${monthlyPriceUsd("starter")}/month per server · Cancel anytime`}
-                      <span aria-hidden="true">·</span>AI usage separate
-                    </>
-                  )}
-                </div>
-              </form>
-              <ServerPreview
-                handle={previewHandle}
-                theme={theme}
-                shortcutsEnabled={!modalState.open}
+        {Match.value(route).pipe(
+          Match.discriminatorsExhaustive("kind")({
+            onboarding: (current) => (
+              <OnboardingPage
+                key={current.id}
+                id={current.id}
+                token={current.token}
+                onBackHome={goHome}
+                onOpenDashboard={goDashboard}
               />
-            </section>
+            ),
+            login: (current) => (
+              <LoginPage
+                initialEmail={current.initialEmail}
+                onAuthenticated={(signedIn) => {
+                  setAccount(signedIn);
+                  if (current.nextPath) {
+                    navigateTo(current.nextPath, { kind: "dashboard" });
+                  } else {
+                    goDashboard();
+                  }
+                }}
+                onBackHome={goHome}
+              />
+            ),
+            dashboard: () => (
+              <DashboardPage
+                onSignedIn={setAccount}
+                onRequireLogin={requireDashboardLogin}
+                onSignedOut={() => {
+                  setAccount(null);
+                  goHome();
+                }}
+                onOpenOnboarding={openOnboarding}
+              />
+            ),
+            home: () => (
+              <>
+                {checkoutCanceled && (
+                  <div className="surface-well mx-auto mt-6 flex max-w-2xl items-center justify-between gap-4 px-4 py-2.5 text-[13.5px] text-[var(--ink-secondary)]">
+                    <span>Checkout canceled. You can pick up where you left off.</span>
+                    <button
+                      type="button"
+                      className="text-link cursor-pointer"
+                      onClick={() => setModalState({ open: true, instant: false })}
+                    >
+                      Resume
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCheckoutCanceled(false)}
+                      className="btn-ghost h-7 cursor-pointer px-2 text-[12.5px]"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
-            <section id="how-it-works" className="home-section">
-              <h2>
-                From signup to <em>first task.</em>
-              </h2>
-              <ol className="steps">
-                <li>
-                  <div className="step-art">
-                    <span className="step-host">
-                      <GlobeIcon />
-                      <span className="truncate">{previewHandle}</span>
-                      <span>.turbostart.dev</span>
-                    </span>
-                  </div>
-                  <h3>Pick your address</h3>
-                  <p>
-                    Choose an address and confirm your email. When you subscribe, we install
-                    official T3 Code on your private server.
+                <section className="hero">
+                  <Canopy />
+                  <h1>
+                    Your AI agent, <em>anywhere.</em>
+                  </h1>
+                  <p className="hero-copy">
+                    Check sales or draft a reply from your phone, even with your laptop closed.
+                    Connect your tools to T3 Code through MCP.
                   </p>
-                </li>
-                <li>
-                  <div className="step-art">
-                    <div className="scan-icon">
-                      <QrIcon className="size-[66px]" />
+                  <form
+                    className="claim"
+                    aria-busy={edgeStatus === "unknown"}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!collectingEmails && rawHandle.trim()) {
+                        setHandleTouched(true);
+                        if (!handleCheck.ok && !handleCheck.requiresVerification) return;
+                      }
+                      setModalState({ open: true, instant: false });
+                    }}
+                    noValidate
+                  >
+                    <div
+                      className={
+                        collectingEmails
+                          ? "flex items-center justify-center gap-5 py-1.5"
+                          : "claim-row"
+                      }
+                    >
+                      {!collectingEmails && (
+                        <label className="input-shell" data-invalid={showHandleError || undefined}>
+                          <GlobeIcon className="size-[18px]" />
+                          <input
+                            ref={heroInputRef}
+                            id="hero-handle"
+                            type="text"
+                            aria-label="Server address"
+                            aria-describedby="address-hint"
+                            value={rawHandle}
+                            onChange={(e) => setRawHandle(e.target.value.toLowerCase())}
+                            maxLength={32}
+                            onBlur={() => {
+                              if (rawHandle.trim()) setHandleTouched(true);
+                            }}
+                            spellCheck={false}
+                            autoCorrect="off"
+                            autoComplete="off"
+                            data-lpignore="true"
+                            data-1p-ignore=""
+                            autoCapitalize="none"
+                            placeholder="mystudio"
+                            aria-invalid={showHandleError}
+                          />
+                          <span>.turbostart.dev</span>
+                        </label>
+                      )}
+                      <button
+                        ref={heroSubmitRef}
+                        type="submit"
+                        title={collectingEmails ? "Get notified (G)" : "Get started (G)"}
+                        className="btn-primary"
+                      >
+                        {collectingEmails ? "Get notified" : "Get started"} <ArrowRightIcon />
+                      </button>
+                      {collectingEmails && (
+                        <a
+                          className="text-link inline-flex items-center gap-1 text-sm"
+                          href={STUDIO_DEMO_URL}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={() => countSignupStep("demo")}
+                        >
+                          Try the demo <ArrowUpRightIcon />
+                        </a>
+                      )}
                     </div>
-                  </div>
-                  <h3>Open T3 Code</h3>
-                  <p>
-                    Use your browser or paste the pairing link into T3 Code on{" "}
-                    <a
-                      href={OFFICIAL_MOBILE_APPS.ios}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-link"
-                    >
-                      iPhone
-                    </a>{" "}
-                    or{" "}
-                    <a
-                      href={OFFICIAL_MOBILE_APPS.android}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-link"
-                    >
-                      Android
-                    </a>
-                    .
-                  </p>
-                </li>
-                <li>
-                  <div className="step-art">
-                    {(["Claude", "Codex", "Gemini"] as const).map((name) => (
-                      <span className="step-provider" key={name}>
-                        <ProviderMark name={name} />
-                      </span>
+                    <div id="address-hint">
+                      {showHandleError ? (
+                        <span role="alert" className="text-[var(--danger)]">
+                          {handleCheck.reason}
+                        </span>
+                      ) : (
+                        <>
+                          {collectingEmails
+                            ? `Coming soon · From $${monthlyPriceUsd("starter")}/month`
+                            : `From $${monthlyPriceUsd("starter")}/month per server · Cancel anytime`}
+                          <span aria-hidden="true">·</span>AI usage separate
+                        </>
+                      )}
+                    </div>
+                  </form>
+                  <ServerPreview
+                    handle={previewHandle}
+                    theme={theme}
+                    shortcutsEnabled={!modalState.open}
+                  />
+                </section>
+
+                <section id="how-it-works" className="home-section">
+                  <h2>
+                    From signup to <em>first task.</em>
+                  </h2>
+                  <ol className="steps">
+                    <li>
+                      <div className="step-art">
+                        <span className="step-host">
+                          <GlobeIcon />
+                          <span className="truncate">{previewHandle}</span>
+                          <span>.turbostart.dev</span>
+                        </span>
+                      </div>
+                      <h3>Pick your address</h3>
+                      <p>
+                        Choose an address and confirm your email. When you subscribe, we install
+                        official T3 Code on your private server.
+                      </p>
+                    </li>
+                    <li>
+                      <div className="step-art">
+                        <div className="scan-icon">
+                          <QrIcon className="size-[66px]" />
+                        </div>
+                      </div>
+                      <h3>Open T3 Code</h3>
+                      <p>
+                        Use your browser or paste the pairing link into T3 Code on{" "}
+                        <a
+                          href={OFFICIAL_MOBILE_APPS.ios}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-link"
+                        >
+                          iPhone
+                        </a>{" "}
+                        or{" "}
+                        <a
+                          href={OFFICIAL_MOBILE_APPS.android}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-link"
+                        >
+                          Android
+                        </a>
+                        .
+                      </p>
+                    </li>
+                    <li>
+                      <div className="step-art">
+                        {(["Claude", "Codex", "Gemini"] as const).map((name) => (
+                          <span className="step-provider" key={name}>
+                            <ProviderMark name={name} />
+                          </span>
+                        ))}
+                      </div>
+                      <h3>Connect your tools</h3>
+                      <p>
+                        Sign in with your own Claude, Codex, or Gemini account. Use MCP to give your
+                        agent access to the apps you choose.
+                      </p>
+                    </li>
+                  </ol>
+                </section>
+
+                <section id="features" className="home-section">
+                  <h2>
+                    Your agent <em>at work.</em>
+                  </h2>
+                  <div className="features">
+                    {[
+                      {
+                        icon: ActivityIcon,
+                        title: "How did sales change?",
+                        text: "Ask for a chart of last week’s revenue, then find out which orders drove Sunday’s jump.",
+                      },
+                      {
+                        icon: UsersIcon,
+                        title: "Who’s waiting on us?",
+                        text: "Find support tickets that need a reply and have your agent draft a response for each one.",
+                      },
+                      {
+                        icon: PhoneIcon,
+                        title: "What’s my next meeting?",
+                        text: "Check your calendar and pull up the notes from your last call before you walk in.",
+                      },
+                      {
+                        icon: CodeIcon,
+                        title: "Where your tools run",
+                        text: "Connect a remote MCP server or run one in your workspace. Tools that run only on your laptop need it to stay online.",
+                      },
+                      {
+                        icon: ShieldIcon,
+                        title: "Your private workspace",
+                        text: "Your files and tool settings stay on your private disk between sessions. Restore a snapshot from your dashboard.",
+                      },
+                      {
+                        icon: BoltIcon,
+                        title: "Away from your desk",
+                        text: "Active tasks can keep running when you close your laptop. Your server sleeps when idle and wakes when you reconnect.",
+                      },
+                    ].map(({ icon: Icon, title, text }) => (
+                      <div key={title}>
+                        <Icon className="size-[22px]" />
+                        <h3>{title}</h3>
+                        <p>{text}</p>
+                      </div>
                     ))}
                   </div>
-                  <h3>Connect your tools</h3>
+                </section>
+
+                <section id="pricing" className="pricing" aria-labelledby="pricing-title">
+                  <h2 id="pricing-title">
+                    Choose your <em>server.</em>
+                  </h2>
                   <p>
-                    Sign in with your own Claude, Codex, or Gemini account. Use MCP to give your
-                    agent access to the apps you choose.
+                    Every size includes private T3 Code hosting, mobile access, snapshots, and MCP
+                    support.
                   </p>
-                </li>
-              </ol>
-            </section>
-
-            <section id="features" className="home-section">
-              <h2>
-                Your agent <em>at work.</em>
-              </h2>
-              <div className="features">
-                {[
-                  {
-                    icon: ActivityIcon,
-                    title: "How did sales change?",
-                    text: "Ask for a chart of last week’s revenue, then find out which orders drove Sunday’s jump.",
-                  },
-                  {
-                    icon: UsersIcon,
-                    title: "Who’s waiting on us?",
-                    text: "Find support tickets that need a reply and have your agent draft a response for each one.",
-                  },
-                  {
-                    icon: PhoneIcon,
-                    title: "What’s my next meeting?",
-                    text: "Check your calendar and pull up the notes from your last call before you walk in.",
-                  },
-                  {
-                    icon: CodeIcon,
-                    title: "Where your tools run",
-                    text: "Connect a remote MCP server or run one in your workspace. Tools that run only on your laptop need it to stay online.",
-                  },
-                  {
-                    icon: ShieldIcon,
-                    title: "Your private workspace",
-                    text: "Your files and tool settings stay on your private disk between sessions. Restore a snapshot from your dashboard.",
-                  },
-                  {
-                    icon: BoltIcon,
-                    title: "Away from your desk",
-                    text: "Active tasks can keep running when you close your laptop. Your server sleeps when idle and wakes when you reconnect.",
-                  },
-                ].map(({ icon: Icon, title, text }) => (
-                  <div key={title}>
-                    <Icon className="size-[22px]" />
-                    <h3>{title}</h3>
-                    <p>{text}</p>
+                  <div className="machine-grid">
+                    {MACHINE_TIERS.map((size) => {
+                      const spec = MACHINE_TIER_SPECS[size];
+                      return (
+                        <article key={size}>
+                          <h3>{spec.label}</h3>
+                          <div className="price">
+                            <span>${monthlyPriceUsd(size)}</span> / month
+                          </div>
+                          <p>{spec.description}</p>
+                          <div className="machine-specs">
+                            Up to {spec.maxCpus} vCPUs · {spec.maxRamGb} GB RAM
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTier(size);
+                              setModalState({ open: true, instant: false });
+                            }}
+                            className="btn-primary h-11 w-full cursor-pointer px-4 text-sm"
+                          >
+                            <span>
+                              {collectingEmails ? "Notify me about " : "Choose "}
+                              {spec.label}
+                            </span>
+                            <ArrowRightIcon />
+                          </button>
+                        </article>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
-            </section>
-
-            <section id="pricing" className="pricing" aria-labelledby="pricing-title">
-              <h2 id="pricing-title">
-                Choose your <em>server.</em>
-              </h2>
-              <p>
-                Every size includes private T3 Code hosting, mobile access, snapshots, and MCP
-                support.
-              </p>
-              <div className="machine-grid">
-                {MACHINE_TIERS.map((size) => {
-                  const spec = MACHINE_TIER_SPECS[size];
-                  return (
-                    <article key={size}>
-                      <h3>{spec.label}</h3>
-                      <div className="price">
-                        <span>${monthlyPriceUsd(size)}</span> / month
-                      </div>
-                      <p>{spec.description}</p>
-                      <div className="machine-specs">
-                        Up to {spec.maxCpus} vCPUs · {spec.maxRamGb} GB RAM
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTier(size);
-                          setModalState({ open: true, instant: false });
-                        }}
-                        className="btn-primary h-11 w-full cursor-pointer px-4 text-sm"
-                      >
-                        <span>
-                          {collectingEmails ? "Notify me about " : "Choose "}
-                          {spec.label}
-                        </span>
-                        <ArrowRightIcon />
-                      </button>
-                    </article>
-                  );
-                })}
-              </div>
-              <p className="pricing-note">
-                Prices are per server. Servers sleep when idle and wake on demand. Bring your own AI
-                account. Cancel anytime in Billing.
-              </p>
-            </section>
-          </>
+                  <p className="pricing-note">
+                    Prices are per server. Servers sleep when idle and wake on demand. Bring your
+                    own AI account. Cancel anytime in Billing.
+                  </p>
+                </section>
+              </>
+            ),
+          }),
         )}
       </main>
 

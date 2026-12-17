@@ -1,4 +1,7 @@
+import { z } from "zod";
+
 // Loaded only in the test child process, before the client captures fetch.
+const CreateServersBody = z.object({ servers: z.array(z.object({ handle: z.string() })) });
 const token = "ts_agent_" + "a".repeat(64);
 const approvalId = "35c28ac7-e022-4edd-b1ca-ab3a134af694";
 const approval = {
@@ -48,7 +51,7 @@ async function mockApi(input: string, init?: RequestInit) {
     });
   }
   if (request.method === "POST" && pathname === "/api/teams/sample/servers") {
-    const body = (await request.json()) as { servers: { handle: string }[] };
+    const body = CreateServersBody.parse(await request.json());
     if (body.servers[0]?.handle === "misdirected") {
       return Response.json(
         { ...approval, servers: body.servers, approvalUrl: "https://checkout.stripe.com/private" },

@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { main } from "./cli.ts";
-import { createClient, operations, type ClientOptions, type Input } from "./index.ts";
+import {
+  createClient,
+  operations,
+  type ClientOptions,
+  type Input,
+  type JsonValue,
+} from "./index.ts";
 
 const token = "ts_agent_" + "1".repeat(64);
 const workspace = "example";
@@ -28,7 +34,7 @@ const approval = {
   expiresAt: "2026-01-01T00:00:00Z",
 } as const;
 
-function fixture(body: unknown, status = 200, options: ClientOptions = {}) {
+function fixture(body: JsonValue, status = 200, options: ClientOptions = {}) {
   const calls: { url: string; init: RequestInit }[] = [];
   const client = createClient({
     token,

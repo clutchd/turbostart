@@ -9,7 +9,7 @@ import {
   ToolSchema,
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ClientError, createClient, operations } from "@turbostart/client";
+import { ClientError, createClient, operations, type OperationResult } from "@turbostart/client";
 import { z } from "zod";
 import { version } from "../package.json";
 
@@ -75,7 +75,7 @@ const approvalSchema = z.object({
   currency: z.literal("usd"),
 });
 
-function result(value: unknown): CallToolResult {
+function result(value: OperationResult): CallToolResult {
   const structuredContent = { result: value };
   const text = JSON.stringify(structuredContent);
   return { content: [{ type: "text", text }], structuredContent };
@@ -92,8 +92,12 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal, req
 
   try {
     signal.throwIfAborted();
-    const data = await client.run(params.name, params.arguments ?? {});
-    if (typeof data === "object" && data !== null && "mode" in data && data.mode === "approval") {
+    const args = z.json().safeParse(params.arguments ?? {});
+    if (!args.success) {
+      throw new ClientError("Invalid tool arguments.");
+    }
+    const data = await client.run(params.name, args.data);
+    if ("mode" in data && data.mode === "approval") {
       const approval = approvalSchema.safeParse(data);
       if (!approval.success)
         return failure(

@@ -32,10 +32,9 @@ export function QrCode({ value, size = 200 }: QrCodeProps) {
         width={size}
         height={size}
         viewBox={`0 0 ${dimension} ${dimension}`}
-        shapeRendering="crispEdges"
         role="img"
         aria-label="T3 Code server pairing QR code"
-        className="block h-auto max-w-full shrink-0"
+        className="block h-auto max-w-full shrink-0 [shape-rendering:crispEdges]"
       >
         <rect width={dimension} height={dimension} fill="#ffffff" />
         <path d={pathData} fill="#111111" />

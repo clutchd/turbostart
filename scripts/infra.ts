@@ -1,5 +1,11 @@
 import { SPRITES2_BETA_HEADER } from "@turbostart/core";
 import { spawn } from "bun";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+const AttenuatedToken = Schema.Struct({
+  token: Schema.NonEmptyString,
+});
 
 // Preserve the existing state key and stage lock. Router changes require an explicit opt-in.
 const args = process.argv.slice(2);
@@ -41,17 +47,12 @@ if (stage === "canary" || stage === "staging") {
         },
         body: JSON.stringify({ sprites: { [machine]: ["proxy"] }, services: { idle: [3792] } }),
       });
-      const result: unknown = response.ok ? await response.json() : null;
-      if (
-        !result ||
-        typeof result !== "object" ||
-        !("token" in result) ||
-        typeof result.token !== "string" ||
-        !result.token ||
-        result.token === key
-      )
+      const result = response.ok
+        ? Schema.decodeUnknownOption(AttenuatedToken)(await response.json())
+        : Option.none();
+      if (Option.isNone(result) || result.value.token === key)
         throw Error("Could not restrict the Canary relay credential.");
-      process.env.CANARY_STANDBY_TOKEN = result.token;
+      process.env.CANARY_STANDBY_TOKEN = result.value.token;
       args.push("--include", "CanaryRelay");
     }
     for (const handle of (process.env.CANARY_SERVER_HANDLES ?? "").split(",")) {

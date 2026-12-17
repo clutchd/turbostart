@@ -7,6 +7,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { T3_HEALTH_PATH } from "./blueprint.ts";
@@ -28,7 +29,7 @@ import {
   buildUpstreamRequest,
   classifyHost,
   decoratePublicDemoResponse,
-  hasTenantCredentialShape,
+  hasTenantCredential,
   isAllowedPublicDemoRequest,
   isTenantAuthHandshakeRequest,
   renderStatusPage,
@@ -52,7 +53,25 @@ const workosConfig = Effect.gen(function* () {
 const decodeRoute = Schema.decodeUnknownOption(TenantRouteRecord);
 
 function readSecret(value: string | Redacted.Redacted<string> | undefined) {
-  return typeof value === "string" ? value : value && Redacted.value(value);
+  return Predicate.isString(value) ? value : value && Redacted.value(value);
+}
+
+interface RouterWorkerConfig {
+  name: string;
+  main: string;
+  compatibility: typeof COMPATIBILITY;
+  assets?: {
+    directory: string;
+    runWorkerFirst: boolean;
+    htmlHandling: "none";
+  };
+  domain?:
+    | string
+    | {
+        name: string;
+        aliases: string[];
+        zoneName: string;
+      };
 }
 
 const toEffectResponse = (webResponse: Response): HttpServerResponse.HttpServerResponse => {
@@ -79,31 +98,30 @@ export const layer = Router.make(
         baseDomain,
         attachCustomDomains,
         canaryServers,
-      }) => ({
-        name: workerName,
-        main: import.meta.filename,
-        compatibility: COMPATIBILITY,
-        ...(hostedWeb !== "off"
-          ? {
-              assets: {
-                directory: webAssetsDir,
-                runWorkerFirst: true,
-                htmlHandling: "none" as const,
-              },
-            }
-          : {}),
-        ...(attachCustomDomains && apiDomain
-          ? {
-              domain: legacyApiDomain
-                ? {
-                    name: apiDomain,
-                    aliases: [legacyApiDomain, ...canaryServers.map((server) => server.hostname)],
-                    zoneName: baseDomain,
-                  }
-                : apiDomain,
-            }
-          : {}),
-      }),
+      }) => {
+        const config: RouterWorkerConfig = {
+          name: workerName,
+          main: import.meta.filename,
+          compatibility: COMPATIBILITY,
+        };
+        if (hostedWeb !== "off") {
+          config.assets = {
+            directory: webAssetsDir,
+            runWorkerFirst: true,
+            htmlHandling: "none",
+          };
+        }
+        if (attachCustomDomains && apiDomain) {
+          config.domain = legacyApiDomain
+            ? {
+                name: apiDomain,
+                aliases: [legacyApiDomain, ...canaryServers.map((server) => server.hostname)],
+                zoneName: baseDomain,
+              }
+            : apiDomain;
+        }
+        return config;
+      },
     ),
   ),
   Effect.gen(function* () {
@@ -388,7 +406,7 @@ export const layer = Router.make(
               detail: `${route.handle}.${tenantDomain}`,
             }),
           );
-        } else if (!hasTenantCredentialShape(request) && isTenantAuthHandshakeRequest(request)) {
+        } else if (!hasTenantCredential(request) && isTenantAuthHandshakeRequest(request)) {
           const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown";
           const limit = yield* tenantAuthLimiter
             .limit({ key: `${clientIp}:${route.handle}` })

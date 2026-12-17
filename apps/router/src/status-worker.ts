@@ -1,4 +1,22 @@
-import type { KVNamespace } from "@cloudflare/workers-types";
+import type { KVNamespace, ScheduledController } from "@cloudflare/workers-types";
+import * as Schema from "effect/Schema";
+
+const HealthResponse = Schema.Struct({
+  ok: Schema.Literal(true),
+  service: Schema.Literal("turbostart-router"),
+  domain: Schema.String,
+  checkoutEnabled: Schema.Literal(true),
+});
+
+const AuthMeResponse = Schema.Struct({
+  account: Schema.Null,
+  emailDeliveryConfigured: Schema.Literal(true),
+});
+
+const AvailabilityResponse = Schema.Struct({
+  handle: Schema.Literal("checkstatus"),
+  available: Schema.Boolean,
+});
 
 type Env = { HISTORY: KVNamespace; DOMAIN: string };
 type Sample = { at: number; times: Record<string, number | null> };
@@ -19,10 +37,15 @@ async function checkApp(origin: string, title: string, signal: AbortSignal) {
   return asset.ok && !!asset.headers.get("content-type")?.includes("javascript");
 }
 
-async function getJson(url: string, signal: AbortSignal) {
+async function getJson<S extends Schema.Constraint>(
+  url: string,
+  signal: AbortSignal,
+  schema: S,
+): Promise<S["Type"] | null> {
   const response = await fetch(url, { signal, redirect: "manual" });
   if (!response.ok) throw new Error("Unsuccessful health check");
-  return (await response.json()) as Record<string, unknown>;
+  const data = await response.json();
+  return Schema.is(schema)(data) ? data : null;
 }
 
 function services(domain: string) {
@@ -39,13 +62,8 @@ function services(domain: string) {
       name: "Hosting API",
       detail: "The production router responds and reports that checkout is enabled.",
       async check(signal: AbortSignal) {
-        const data = await getJson(api + "/health", signal);
-        return (
-          data.ok === true &&
-          data.service === "turbostart-router" &&
-          data.domain === domain &&
-          data.checkoutEnabled === true
-        );
+        const data = await getJson(api + "/health", signal, HealthResponse);
+        return data?.domain === domain;
       },
     },
     {
@@ -53,8 +71,7 @@ function services(domain: string) {
       name: "Sign-in",
       detail: "Session lookup responds and email delivery is configured.",
       async check(signal: AbortSignal) {
-        const data = await getJson(api + "/auth/me", signal);
-        return data.account === null && data.emailDeliveryConfigured === true;
+        return (await getJson(api + "/auth/me", signal, AuthMeResponse)) !== null;
       },
     },
     {
@@ -62,8 +79,13 @@ function services(domain: string) {
       name: "Server addresses",
       detail: "Address lookup reads the routing table and account database.",
       async check(signal: AbortSignal) {
-        const data = await getJson(api + "/public/availability?handle=checkstatus", signal);
-        return data.handle === "checkstatus" && typeof data.available === "boolean";
+        return (
+          (await getJson(
+            api + "/public/availability?handle=checkstatus",
+            signal,
+            AvailabilityResponse,
+          )) !== null
+        );
       },
     },
     {
@@ -123,7 +145,7 @@ export function summarize(samples: Sample[], domain: string) {
 }
 
 export default {
-  async scheduled(_event: unknown, { HISTORY, DOMAIN }: Env) {
+  async scheduled(_event: ScheduledController, { HISTORY, DOMAIN }: Env) {
     const [previous, results] = await Promise.all([
       HISTORY.get<Sample[]>(historyKey, "json"),
       Promise.all(

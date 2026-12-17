@@ -5,6 +5,9 @@ import {
   readSpriteUsage,
   SPRITES2_BETA_HEADER,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import {
   KEEPALIVE_SERVICE_NAME,
   REMOTE_KEEPALIVE_PATH,
@@ -59,22 +62,103 @@ export interface SpriteLiveMetrics {
   readonly usage?: Sprites2UsageSummary;
 }
 
-interface NdjsonEvent {
-  readonly status?: string;
-  readonly type?: string;
-  readonly error?: string;
-  readonly message?: string;
-  readonly stdout?: string;
-  readonly stderr?: string;
-  readonly data?: string;
-  readonly exit_status?: number;
-  readonly sprite?: {
-    readonly id: string;
-    readonly name: string;
-    readonly url?: string;
-    readonly status?: string;
-    readonly labels?: ReadonlyArray<string>;
-    readonly services?: Record<string, { readonly public_url?: string }>;
+const RawSpriteMetadata = Schema.Struct({
+  id: Schema.optionalKey(Schema.String),
+  name: Schema.String,
+  url: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  labels: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+  services: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({ public_url: Schema.optionalKey(Schema.NullOr(Schema.String)) }),
+      ),
+    ),
+  ),
+});
+
+const RawSpriteResponse = Schema.Union([
+  Schema.Struct({ data: RawSpriteMetadata }),
+  RawSpriteMetadata,
+]);
+type RawSpriteResponse = typeof RawSpriteResponse.Type;
+
+const NdjsonEventSchema = Schema.Struct({
+  status: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  type: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  error: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  message: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  stdout: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  stderr: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  data: Schema.optionalKey(Schema.Unknown),
+  exit_status: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  sprite: Schema.optionalKey(RawSpriteMetadata),
+});
+type NdjsonEvent = typeof NdjsonEventSchema.Type;
+
+const SleepServiceResponse = Schema.Struct({
+  data: Schema.optionalKey(
+    Schema.Struct({
+      process: Schema.optionalKey(
+        Schema.Struct({
+          argv: Schema.optionalKey(Schema.Array(Schema.String)),
+        }),
+      ),
+      runtime: Schema.optionalKey(
+        Schema.Struct({
+          running: Schema.optionalKey(Schema.Boolean),
+          ready: Schema.optionalKey(Schema.Boolean),
+          circuit_open: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
+    }),
+  ),
+});
+
+const IdlePolicyReadback = Schema.Struct({
+  config: Schema.optionalKey(
+    Schema.Struct({
+      auto_idle: Schema.optionalKey(Schema.Union([Schema.String, Schema.Boolean])),
+      idle_timeout_ms: Schema.optionalKey(Schema.Number),
+    }),
+  ),
+});
+
+const RawS2Checkpoint = Schema.Struct({
+  id: Schema.String,
+  comment: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  create_time: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+const RawS2CheckpointList = Schema.Array(RawS2Checkpoint);
+const RawS2CheckpointsEnvelope = Schema.Struct({
+  checkpoints: Schema.optionalKey(RawS2CheckpointList),
+});
+
+const RawUsageBucket = Schema.Struct({
+  start: Schema.optionalKey(Schema.String),
+  cpu_time_sec: Schema.optionalKey(Schema.Number),
+  reserved_memory_byte_sec: Schema.optionalKey(Schema.Number),
+  hot_storage_byte_sec: Schema.optionalKey(Schema.Number),
+  storage_byte_sec: Schema.optionalKey(Schema.Number),
+});
+
+const RawUsagePayload = Schema.Struct({
+  partial: Schema.optionalKey(Schema.Boolean),
+  usage: Schema.optionalKey(Schema.Array(RawUsageBucket)),
+});
+
+interface Sprites2ServiceBody {
+  process: {
+    argv: string[];
+    cwd: string;
+  };
+  desired_state: "running";
+  restart: "always";
+  endpoint?: {
+    port: number;
+    protocol: "http";
   };
 }
 
@@ -84,7 +168,8 @@ function parseNdjsonEvents(text: string): ReadonlyArray<NdjsonEvent> {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      events.push(JSON.parse(trimmed) as NdjsonEvent);
+      const decoded = Schema.decodeUnknownOption(NdjsonEventSchema)(JSON.parse(trimmed));
+      if (Option.isSome(decoded)) events.push(decoded.value);
     } catch {
       // Ignore non-JSON preamble/progress lines
     }
@@ -92,33 +177,18 @@ function parseNdjsonEvents(text: string): ReadonlyArray<NdjsonEvent> {
   return events;
 }
 
-function toWorkerSpriteStatus(raw?: string): "cold" | "warm" | "running" {
+function toWorkerSpriteStatus(raw?: string | null): "cold" | "warm" | "running" {
   if (raw === "running") return "running";
   if (raw === "warm" || raw === "warm_stopped" || raw === "suspended") return "warm";
   return "cold";
 }
 
-function normalizeSpritePayload(raw: {
-  readonly id: string;
-  readonly name: string;
-  readonly url?: string;
-  readonly status?: string;
-  readonly labels?: ReadonlyArray<string>;
-  readonly services?: Record<string, { readonly public_url?: string }>;
-  readonly data?: {
-    readonly id: string;
-    readonly name: string;
-    readonly url?: string;
-    readonly status?: string;
-    readonly labels?: ReadonlyArray<string>;
-    readonly services?: Record<string, { readonly public_url?: string }>;
-  };
-}): WorkerSpriteInfo {
-  const sprite = raw.data ?? raw;
+function normalizeSpritePayload(raw: RawSpriteResponse): WorkerSpriteInfo {
+  const sprite = "data" in raw ? raw.data : raw;
   const serviceUrl = sprite.services?.http?.public_url ?? sprite.services?.t3code?.public_url;
   const url = (sprite.url ?? serviceUrl ?? "").replace(/\/+$/, "");
   return {
-    id: sprite.id,
+    id: sprite.id ?? "",
     name: sprite.name,
     url,
     status: toWorkerSpriteStatus(sprite.status),
@@ -127,19 +197,16 @@ function normalizeSpritePayload(raw: {
 }
 
 function sanitizeSprites2Labels(labels: ReadonlyArray<string>): string[] {
-  return Array.from(
-    new Set(
-      labels
-        .map((label) =>
-          label
-            .toLowerCase()
-            .replace(/[^a-z0-9-]+/g, "-")
-            .replace(/^-+|-+$/g, "")
-            .slice(0, 48),
-        )
-        .filter((l) => l.length > 0),
-    ),
-  );
+  const sanitized = new Set<string>();
+  for (const label of labels) {
+    const normalized = label
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    if (normalized.length > 0) sanitized.add(normalized);
+  }
+  return Array.from(sanitized);
 }
 
 /**
@@ -173,27 +240,32 @@ export class Sprites2Client {
       const text = await res.text().catch(() => "");
       throw new Error(`S2 getSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    const raw = (await res.json()) as Parameters<typeof normalizeSpritePayload>[0];
+    const raw = Schema.decodeUnknownSync(RawSpriteResponse)(await res.json());
     return normalizeSpritePayload(raw);
   }
 
   /** Lists all Sprites in the org with real-time state & machine sizing without waking sleeping VMs. */
   async listSprites(): Promise<ReadonlyArray<Sprites2ListItem>> {
     const sprites = await readSpriteInventory(this.#token);
-    return sprites.map((item) => ({
-      name: item.name,
-      status:
-        item.status === "running"
-          ? "running"
-          : item.status === "suspended" || item.status === "warm" || item.status === "warm_stopped"
-            ? "suspended"
-            : "cold",
-      maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
-      maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
-      ...(item.config.auto_idle === "suspend" && item.config.idle_timeout_ms
-        ? { idleSeconds: item.config.idle_timeout_ms / 1000 }
-        : {}),
-    }));
+    return sprites.map((item) => {
+      const entry: Sprites2ListItem = {
+        name: item.name,
+        status:
+          item.status === "running"
+            ? "running"
+            : item.status === "suspended" ||
+                item.status === "warm" ||
+                item.status === "warm_stopped"
+              ? "suspended"
+              : "cold",
+        maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
+        maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
+      };
+      if (item.config.auto_idle === "suspend" && item.config.idle_timeout_ms) {
+        return { ...entry, idleSeconds: item.config.idle_timeout_ms / 1000 };
+      }
+      return entry;
+    });
   }
 
   async ensureSprite(
@@ -345,12 +417,7 @@ export class Sprites2Client {
       `/sprites/${encodeURIComponent(name)}/services/${KEEPALIVE_SERVICE_NAME}`,
     );
     if (!response.ok) throw Error("Could not inspect sleep service");
-    const { data } = (await response.json()) as {
-      data?: {
-        process?: { argv?: string[] };
-        runtime?: { running?: boolean; ready?: boolean; circuit_open?: boolean };
-      };
-    };
+    const { data } = Schema.decodeUnknownSync(SleepServiceResponse)(await response.json());
     return data;
   }
 
@@ -405,9 +472,7 @@ export class Sprites2Client {
     await response.text();
     const readback = await this.#request(`/sprites/${encodeURIComponent(name)}`);
     if (!readback.ok) throw Error("Could not verify idle policy");
-    const { config: current } = (await readback.json()) as {
-      config?: { auto_idle?: string; idle_timeout_ms?: number };
-    };
+    const { config: current } = Schema.decodeUnknownSync(IdlePolicyReadback)(await readback.json());
     if (
       current?.auto_idle !== "suspend" ||
       current.idle_timeout_ms !== DEFAULT_SPRITE_IDLE_TIMEOUT_MS
@@ -520,14 +585,12 @@ export class Sprites2Client {
         };
       }
       const stdout = events
-        .filter((e) => e.type === "stdout" && typeof e.data === "string")
-        .map((e) => e.data)
+        .flatMap((e) => (e.type === "stdout" && Predicate.isString(e.data) ? [e.data] : []))
         .join("");
       const stderr = events
-        .filter((e) => e.type === "stderr" && typeof e.data === "string")
-        .map((e) => e.data)
+        .flatMap((e) => (e.type === "stderr" && Predicate.isString(e.data) ? [e.data] : []))
         .join("");
-      const exitEvent = [...events].reverse().find((e) => typeof e.exit_status === "number");
+      const exitEvent = [...events].reverse().find((e) => Predicate.isNumber(e.exit_status));
       return { stdout, stderr, exitCode: exitEvent?.exit_status ?? 0 };
     }
     return { stdout: text, stderr: "", exitCode: 0 };
@@ -543,7 +606,7 @@ export class Sprites2Client {
   }): Promise<void> {
     // In Sprites 2, registering the built-in `http` service serves the Sprite's main URL.
     const serviceKey = input.serviceName === "t3code" ? "http" : input.serviceName;
-    const body: Record<string, unknown> = {
+    const body: Sprites2ServiceBody = {
       process: {
         argv: [input.cmd, ...input.args],
         cwd: input.dir ?? "/home/sprite/workspace",
@@ -590,19 +653,15 @@ export class Sprites2Client {
       const text = await res.text().catch(() => "");
       throw new Error(`S2 listCheckpoints(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    type RawCheckpoint = {
-      readonly id: string;
-      readonly comment?: string;
-      readonly create_time?: string;
-    };
-    const raw: unknown = await res.json();
-    const items: ReadonlyArray<RawCheckpoint> = Array.isArray(raw)
-      ? (raw as ReadonlyArray<RawCheckpoint>)
-      : ((raw as { readonly checkpoints?: ReadonlyArray<RawCheckpoint> }).checkpoints ?? []);
+    const raw = await res.json();
+    const list = Schema.decodeUnknownOption(RawS2CheckpointList)(raw);
+    const items = Option.isSome(list)
+      ? list.value
+      : (Schema.decodeUnknownSync(RawS2CheckpointsEnvelope)(raw).checkpoints ?? []);
     return items.map((item) => ({
       id: item.id,
-      comment: item.comment,
-      createTime: item.create_time,
+      comment: item.comment ?? undefined,
+      createTime: item.create_time ?? undefined,
     }));
   }
 
@@ -622,7 +681,7 @@ export class Sprites2Client {
     }
     // Sprites can return checkpoints oldest first. Prefer the ID in the creation stream.
     for (const event of events) {
-      if (typeof event.data !== "string") continue;
+      if (!Predicate.isString(event.data)) continue;
       const id = event.data.trim().match(/^ID:\s*(v\d+)$/)?.[1];
       if (id) return { id, comment };
     }
@@ -653,18 +712,6 @@ export class Sprites2Client {
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const dayStart = new Date(now.getTime() - 24 * 3600 * 1000);
 
-    type RawUsageBucket = {
-      readonly start?: string;
-      readonly cpu_time_sec?: number;
-      readonly reserved_memory_byte_sec?: number;
-      readonly hot_storage_byte_sec?: number;
-      readonly storage_byte_sec?: number;
-    };
-    type RawUsagePayload = {
-      readonly partial?: boolean;
-      readonly usage?: ReadonlyArray<RawUsageBucket>;
-    };
-
     const [monthRes, seriesRes] = await Promise.all([
       this.#request(
         `/usage/${encodeURIComponent(name)}?${new URLSearchParams({
@@ -682,7 +729,7 @@ export class Sprites2Client {
     ]);
 
     if (!monthRes.ok) return undefined;
-    const payload = (await monthRes.json()) as RawUsagePayload;
+    const payload = Schema.decodeUnknownSync(RawUsagePayload)(await monthRes.json());
     const GiB = 1024 ** 3;
 
     let cpuSeconds = 0;
@@ -699,9 +746,11 @@ export class Sprites2Client {
 
     let series24h: Sprites2UsageBucketPoint[] | undefined;
     if (seriesRes?.ok) {
-      const seriesPayload = (await seriesRes.json().catch(() => null)) as RawUsagePayload | null;
-      if (seriesPayload?.usage) {
-        series24h = seriesPayload.usage.map((b) => ({
+      const seriesPayload = Schema.decodeUnknownOption(RawUsagePayload)(
+        await seriesRes.json().catch(() => null),
+      );
+      if (Option.isSome(seriesPayload) && seriesPayload.value.usage) {
+        series24h = seriesPayload.value.usage.map((b) => ({
           start: b.start ?? "",
           cpuSeconds: Math.round((b.cpu_time_sec ?? 0) * 10) / 10,
           ramGbHours: Math.round(((b.reserved_memory_byte_sec ?? 0) / (GiB * 3600)) * 1000) / 1000,
@@ -709,13 +758,13 @@ export class Sprites2Client {
       }
     }
 
-    return {
+    const summary: Sprites2UsageSummary = {
       cpuSeconds: Math.round(cpuSeconds * 10) / 10,
       ramGbHours: Math.round(ramGbHours * 100) / 100,
       storageGbAvg: Math.round(storageGbAvg * 100) / 100,
       partial: Boolean(payload.partial),
-      ...(series24h ? { series24h } : {}),
     };
+    return series24h ? { ...summary, series24h } : summary;
   }
 
   /** Organization-wide month-to-date usage grouped by Sprite (for Grafana / Prometheus export). */
@@ -762,7 +811,7 @@ export async function collectSpriteLiveMetrics(
   const [memTotal = "0", memUsed = "0", memAvail = "0"] = memStr.trim().split(/\s+/);
   const [diskTotal = "0G", diskUsed = "0G", diskPct = "0%"] = dfStr.trim().split(/\s+/);
 
-  return {
+  let metrics: SpriteLiveMetrics = {
     cpus: Number.parseInt(cpusStr || "1", 10) || 1,
     memTotalMb: Number.parseInt(memTotal, 10) || 0,
     memUsedMb: Number.parseInt(memUsed, 10) || 0,
@@ -773,7 +822,8 @@ export async function collectSpriteLiveMetrics(
     diskUsedPercent: diskPct,
     loadAvg: loadAvg.trim(),
     uptimeSeconds: Number.parseInt(upStr, 10) || 0,
-    ...(extra?.spriteStatus ? { spriteStatus: extra.spriteStatus } : {}),
-    ...(extra?.usage ? { usage: extra.usage } : {}),
   };
+  if (extra?.spriteStatus) metrics = { ...metrics, spriteStatus: extra.spriteStatus };
+  if (extra?.usage) metrics = { ...metrics, usage: extra.usage };
+  return metrics;
 }

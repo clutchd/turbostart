@@ -4,6 +4,8 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { SpritesClient, SpritesClientLive } from "./sprites.ts";
 import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./t3.ts";
 
@@ -11,6 +13,50 @@ const CF_API = "https://api.cloudflare.com/client/v4";
 const BLUEPRINT_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../../../blueprints/t3code",
+);
+
+const D1ListResponse = Schema.Struct({
+  result: Schema.optional(
+    Schema.Array(Schema.Struct({ uuid: Schema.String, name: Schema.String })),
+  ),
+});
+
+const KvListResponse = Schema.Struct({
+  result: Schema.optional(Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String }))),
+});
+
+const D1QueryPayload = Schema.Struct({
+  success: Schema.Boolean,
+  result: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        results: Schema.optional(Schema.Array(Schema.JsonObject)),
+      }),
+    ),
+  ),
+  errors: Schema.optional(Schema.Array(Schema.Struct({ message: Schema.optional(Schema.String) }))),
+});
+
+const WarmSpriteRow = Schema.Struct({
+  sprite_name: Schema.String,
+  package: Schema.String,
+  sprite_url: Schema.String,
+  t3_version: Schema.String,
+  baseline_checkpoint_id: Schema.String,
+  status: Schema.String,
+  claimed_by_handle: Schema.NullOr(Schema.String),
+  created_at: Schema.String,
+});
+
+const SpriteNameRow = Schema.Struct({ sprite_name: Schema.String });
+const NullableSpriteNameRow = Schema.Struct({ sprite_name: Schema.NullOr(Schema.String) });
+
+const HardenOriginBody = Schema.StructWithRest(
+  Schema.Struct({
+    error: Schema.optional(Schema.Json),
+    detail: Schema.optional(Schema.Json),
+  }),
+  [Schema.Record(Schema.String, Schema.Json)],
 );
 
 interface CfEnv {
@@ -46,9 +92,7 @@ async function resolveD1DatabaseId(env: CfEnv): Promise<string> {
   if (!res.ok) {
     throw new Error(`Cloudflare D1 list failed (${res.status})`);
   }
-  const data = (await res.json()) as {
-    readonly result?: ReadonlyArray<{ readonly uuid: string; readonly name: string }>;
-  };
+  const data = Schema.decodeUnknownSync(D1ListResponse)(await res.json());
   const found = data.result?.find((db) => db.name === expectedName);
   if (!found) {
     throw new Error(`D1 database '${expectedName}' not found`);
@@ -66,9 +110,7 @@ async function resolveKvNamespaceId(env: CfEnv): Promise<string> {
   if (!res.ok) {
     throw new Error(`Cloudflare KV list failed (${res.status})`);
   }
-  const data = (await res.json()) as {
-    readonly result?: ReadonlyArray<{ readonly id: string; readonly title: string }>;
-  };
+  const data = Schema.decodeUnknownSync(KvListResponse)(await res.json());
   const found = data.result?.find((ns) => ns.title === expectedTitle);
   if (!found) {
     throw new Error(`KV namespace '${expectedTitle}' not found`);
@@ -76,11 +118,23 @@ async function resolveKvNamespaceId(env: CfEnv): Promise<string> {
   return found.id;
 }
 
-export async function queryD1<T = Record<string, unknown>>(
+export async function queryD1(
+  env: CfEnv,
+  sql: string,
+  params?: ReadonlyArray<string | number | null>,
+): Promise<ReadonlyArray<Schema.JsonObject>>;
+export async function queryD1<A>(
+  env: CfEnv,
+  sql: string,
+  params: ReadonlyArray<string | number | null>,
+  rowSchema: Schema.Decoder<A>,
+): Promise<ReadonlyArray<A>>;
+export async function queryD1<A>(
   env: CfEnv,
   sql: string,
   params: ReadonlyArray<string | number | null> = [],
-): Promise<ReadonlyArray<T>> {
+  rowSchema?: Schema.Decoder<A>,
+): Promise<ReadonlyArray<A> | ReadonlyArray<Schema.JsonObject>> {
   const dbId = await resolveD1DatabaseId(env);
   const res = await fetch(`${CF_API}/accounts/${env.accountId}/d1/database/${dbId}/query`, {
     method: "POST",
@@ -94,15 +148,12 @@ export async function queryD1<T = Record<string, unknown>>(
     const text = await res.text().catch(() => "");
     throw new Error(`D1 query failed (${res.status}): ${text.slice(0, 240)}`);
   }
-  const payload = (await res.json()) as {
-    readonly success: boolean;
-    readonly result?: ReadonlyArray<{ readonly results?: ReadonlyArray<T> }>;
-    readonly errors?: ReadonlyArray<{ readonly message?: string }>;
-  };
+  const payload = Schema.decodeUnknownSync(D1QueryPayload)(await res.json());
   if (!payload.success) {
     throw new Error(payload.errors?.[0]?.message ?? "D1 query failed");
   }
-  return payload.result?.[0]?.results ?? [];
+  const rows = payload.result?.[0]?.results ?? [];
+  return rowSchema ? Schema.decodeUnknownSync(Schema.Array(rowSchema))(rows) : rows;
 }
 
 async function deleteKvKey(env: CfEnv, key: string): Promise<void> {
@@ -147,16 +198,12 @@ export async function signupFunnel(stage = "prod") {
 
 export async function getPoolStatus(stage = "prod") {
   const env = resolveCfEnv(stage);
-  const rows = await queryD1<{
-    readonly sprite_name: string;
-    readonly package: string;
-    readonly sprite_url: string;
-    readonly t3_version: string;
-    readonly baseline_checkpoint_id: string;
-    readonly status: string;
-    readonly claimed_by_handle: string | null;
-    readonly created_at: string;
-  }>(env, "SELECT * FROM warm_sprites ORDER BY created_at DESC LIMIT 50");
+  const rows = await queryD1(
+    env,
+    "SELECT * FROM warm_sprites ORDER BY created_at DESC LIMIT 50",
+    [],
+    WarmSpriteRow,
+  );
 
   return {
     stage,
@@ -302,7 +349,9 @@ export async function hardenOriginHandle(input: {
       },
     },
   );
-  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const rawBody: unknown = await res.json().catch(() => ({}));
+  const decodedBody = Schema.decodeUnknownOption(HardenOriginBody)(rawBody);
+  const body = Option.isSome(decodedBody) ? decodedBody.value : {};
   if (!res.ok) {
     throw new Error(
       `harden-origin(${handle}) failed (${res.status}): ${String(body.error ?? body.detail ?? res.statusText)}`,
@@ -357,20 +406,18 @@ export async function deprovisionHandle(input: {
   const handle = input.handle.trim().toLowerCase();
 
   const [instanceRows, sessionRows, warmRows] = await Promise.all([
-    queryD1<{ readonly sprite_name: string }>(
-      env,
-      "SELECT sprite_name FROM instances WHERE handle = ?",
-      [handle],
-    ),
-    queryD1<{ readonly sprite_name: string | null }>(
+    queryD1(env, "SELECT sprite_name FROM instances WHERE handle = ?", [handle], SpriteNameRow),
+    queryD1(
       env,
       "SELECT sprite_name FROM onboarding_sessions WHERE handle = ?",
       [handle],
+      NullableSpriteNameRow,
     ),
-    queryD1<{ readonly sprite_name: string }>(
+    queryD1(
       env,
       "SELECT sprite_name FROM warm_sprites WHERE claimed_by_handle = ?",
       [handle],
+      SpriteNameRow,
     ),
   ]);
 

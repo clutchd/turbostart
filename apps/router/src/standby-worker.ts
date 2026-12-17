@@ -1,14 +1,19 @@
 import type * as CF from "@cloudflare/workers-types";
 import type { TenantRouteRecord } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import { recordAuditEvent } from "./operator-activity.ts";
 import {
-  pendingRequest,
-  standbyEligible,
+  RpcResponseFrame,
   backgroundReport,
-  rpc,
   graceMs,
+  isClientActivityReport,
+  pendingRequest,
   ping,
   pong,
+  rpc,
+  standbyEligible,
 } from "./standby.ts";
 
 interface Env {
@@ -38,6 +43,15 @@ interface Peer {
 function end(socket: Socket | undefined, code = 1012) {
   if (socket && socket.readyState < 2) socket.close(code);
 }
+const RpcSuccessExit = Schema.TaggedStruct("Success", {
+  value: Schema.Null,
+});
+
+const RpcExitFrame = Schema.TaggedStruct("Exit", {
+  requestId: Schema.optional(Schema.String),
+  exit: RpcSuccessExit,
+});
+
 const decline = () => new Response(null, { status: 503, headers: { "x-standby": "unavailable" } });
 
 // This Worker has no public routes. Only the Canary router can supply a request.
@@ -169,13 +183,13 @@ export class MachineRelay {
         peer.park(frame === "parked");
         return;
       }
-      if (typeof frame === "string" && !frame.startsWith("0")) return fail();
-      const data = typeof frame === "string" ? frame.slice(1) : frame;
+      if (Predicate.isString(frame) && !frame.startsWith("0")) return fail();
+      const data = Predicate.isString(frame) ? frame.slice(1) : frame;
       if (peer.pending.size) {
-        const msg = rpc(data);
-        if ((msg._tag === "Exit" || msg._tag === "Chunk") && msg.requestId) {
-          peer.pending.delete(msg.requestId);
-          if (peer.first?.id === msg.requestId) this.measured(peer, true);
+        const response = Schema.decodeUnknownOption(RpcResponseFrame)(rpc(data));
+        if (Option.isSome(response)) {
+          peer.pending.delete(response.value.requestId);
+          if (peer.first?.id === response.value.requestId) this.measured(peer, true);
         }
       }
       try {
@@ -304,7 +318,7 @@ export class MachineRelay {
     const peer = this.peers.get(ws);
     if (!peer) return;
     if (data === ping) return ws.send(pong);
-    const bytes = typeof data === "string" ? data.length * 2 : data.byteLength;
+    const bytes = Predicate.isString(data) ? data.length * 2 : data.byteLength;
     if (peer.queued + bytes > 32 * 1024 * 1024 || peer.pending.size > 1024)
       return this.drop(ws, peer);
     peer.queued += bytes;
@@ -317,23 +331,24 @@ export class MachineRelay {
       if (hidden && peer.hidden && !peer.link && !this.transition) {
         // Only renew a hidden client's disposable visibility hint locally.
         ws.send(
-          JSON.stringify({
-            _tag: "Exit",
-            requestId: msg.id,
-            exit: { _tag: "Success", value: null },
-          }),
+          JSON.stringify(
+            RpcExitFrame.make({
+              requestId: msg.id,
+              exit: RpcSuccessExit.make({ value: null }),
+            }),
+          ),
         );
         return;
       }
       if (!hidden || !peer.hidden || !peer.link) this.lastUse = Date.now();
-      if (msg._tag === "Request" && msg.tag === "server.reportClientActivity") peer.hidden = hidden;
+      if (isClientActivityReport(msg)) peer.hidden = hidden;
       if (pendingRequest(msg) && msg.id) {
         peer.pending.add(msg.id);
         if (!peer.link && !peer.first) peer.first = { id: msg.id, start: Date.now() };
       }
       if (this.transition || !peer.link) await this.resume();
       if (!peer.link || !this.peers.has(ws)) return;
-      peer.link.send(typeof data === "string" ? "0" + data : data);
+      peer.link.send(Predicate.isString(data) ? "0" + data : data);
       this.schedule();
     };
     const task = work().catch(() => this.drop(ws, peer));

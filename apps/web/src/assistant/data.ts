@@ -23,16 +23,27 @@ export const device: Host = {
   report: null,
   state: null,
 };
-export async function call(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {
-  const r = await fetch("/assistant-api/" + path, {
+export type AssistantRequestBody =
+  | { readonly note: string; readonly model?: Assistant["model"] }
+  | { readonly revision: string | null; readonly state: Assistant };
+
+export async function call(
+  path: string,
+  method = "GET",
+  data?: AssistantRequestBody,
+  signal?: AbortSignal,
+) {
+  const init: RequestInit = {
     method,
     signal,
     redirect: "error",
     cache: "no-store",
-    ...(data
-      ? { headers: { "content-type": "application/json" }, body: JSON.stringify(data) }
-      : {}),
-  });
+  };
+  if (data) {
+    init.headers = { "content-type": "application/json" };
+    init.body = JSON.stringify(data);
+  }
+  const r = await fetch("/assistant-api/" + path, init);
   if (!r.headers.get("content-type")?.includes("application/json"))
     throw new Error("Reconnect to the assistant to use this feature.");
   const payload = await r.json();

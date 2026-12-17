@@ -3,6 +3,22 @@ import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
 
+function d1Result<T>(results: T[], changes: number): cf.D1Result<T> {
+  return {
+    success: true,
+    results,
+    meta: {
+      duration: 0,
+      size_after: 0,
+      rows_read: results.length,
+      rows_written: changes,
+      last_row_id: 0,
+      changed_db: changes > 0,
+      changes,
+    },
+  };
+}
+
 export function testDatabase() {
   const sqlite = new Database(":memory:");
   const dir = resolve(import.meta.dir, "../../../migrations");
@@ -11,18 +27,73 @@ export function testDatabase() {
     .sort()) {
     sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
   }
-  const db = {
-    batch: async (items: { run: () => unknown }[]) =>
-      sqlite.transaction(() => items.map((i) => i.run()))(),
-    prepare(sql: string) {
-      const query = sqlite.query(sql);
-      const bind = (...args: SQLQueryBindings[]) => ({
-        first: async () => query.get(...args),
-        all: async () => ({ results: query.all(...args) }),
-        run: () => ({ meta: { changes: query.run(...args).changes } }),
-      });
-      return { ...bind(), bind };
+  const dbStub: Pick<cf.D1Database, "prepare" | "batch"> = {
+    async batch<T>(statements: cf.D1PreparedStatement[]): Promise<cf.D1Result<T>[]> {
+      const pending = sqlite.transaction(() => statements.map((item) => item.run<T>()))();
+      return Promise.all(pending);
     },
-  } as unknown as cf.D1Database;
+    prepare(sql: string) {
+      const bind = (...args: SQLQueryBindings[]): cf.D1PreparedStatement => {
+        const statement = {
+          first: async <T>() => sqlite.query<T, SQLQueryBindings[]>(sql).get(...args),
+          all: async <T>() => d1Result(sqlite.query<T, SQLQueryBindings[]>(sql).all(...args), 0),
+          run: <T>() => {
+            const { changes } = sqlite.query(sql).run(...args);
+            return Promise.resolve(d1Result<T>([], changes));
+          },
+          bind,
+        };
+        // SAFETY: testDatabase implements the bind/first/all/run subset of D1PreparedStatement exercised by router tests.
+        return statement as cf.D1PreparedStatement;
+      };
+      return bind();
+    },
+  };
+  // SAFETY: testDatabase implements the prepare/batch subset of D1Database exercised by router tests.
+  const db = dbStub as cf.D1Database;
   return { sqlite, db };
+}
+
+export interface TestKvOptions {
+  readonly store?: Map<string, string>;
+  readonly onDelete?: (key: string) => void;
+}
+
+export function testKv(options?: TestKvOptions) {
+  const store = options?.store ?? new Map<string, string>();
+  function get(key: string): Promise<string | null>;
+  function get(key: string, type: "text"): Promise<string | null>;
+  function get<ExpectedValue>(key: string, type: "json"): Promise<ExpectedValue | null>;
+  async function get<ExpectedValue>(
+    key: string,
+    type?: "text" | "json",
+  ): Promise<string | ExpectedValue | null> {
+    const value = store.get(key) ?? null;
+    if (value === null) return null;
+    if (type === "json") {
+      // SAFETY: callers supply the ExpectedValue type matching the JSON serialized into the test KV store.
+      return JSON.parse(value) as ExpectedValue;
+    }
+    return value;
+  }
+  const kvStub = {
+    get,
+    put: async (key: string, value: string) => {
+      store.set(key, value);
+    },
+    delete: async (key: string) => {
+      options?.onDelete?.(key);
+      store.delete(key);
+    },
+  };
+  // SAFETY: testKv implements the get/put/delete subset of KVNamespace exercised by router tests.
+  const kv = kvStub as cf.KVNamespace;
+  return { store, kv };
+}
+
+export function mockFetch(
+  handler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+  original: typeof fetch = globalThis.fetch,
+): typeof fetch {
+  return Object.assign(handler, { preconnect: original.preconnect });
 }

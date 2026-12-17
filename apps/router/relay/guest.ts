@@ -3,6 +3,7 @@
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
+import * as Predicate from "effect/Predicate";
 import { T3_BUSY_SQL } from "../src/work-status.ts";
 
 const root = process.env.HOME!;
@@ -62,7 +63,7 @@ function deliver(session: Session, frame: string | Buffer) {
     return;
   }
   if (
-    dest.send(typeof frame === "string" ? "0" + frame : frame) === 0 ||
+    dest.send(Predicate.isString(frame) ? "0" + frame : frame) === 0 ||
     dest.getBufferedAmount() > maxBytes * 2
   )
     dispose(session);
@@ -96,7 +97,7 @@ async function connect(id: string, request: Request) {
       resolve(undefined);
     }, 9000);
     socket.onmessage = (e) =>
-      deliver(session, typeof e.data === "string" ? e.data : Buffer.from(e.data));
+      deliver(session, Predicate.isString(e.data) ? e.data : Buffer.from(e.data));
     socket.onclose = socket.onerror = () => {
       clearTimeout(timeout);
       dispose(session);
@@ -192,9 +193,9 @@ Bun.serve<Session>({
         ws.close(1000);
         return;
       }
-      if (typeof data === "string" && !data.startsWith("0")) return dispose(s);
+      if (Predicate.isString(data) && !data.startsWith("0")) return dispose(s);
       if (s.socket.readyState !== 1 || s.socket.bufferedAmount > maxBytes * 2) return dispose(s);
-      s.socket.send(typeof data === "string" ? data.slice(1) : data);
+      s.socket.send(Predicate.isString(data) ? data.slice(1) : data);
     },
     close(ws) {
       if (ws.data.link === ws) dispose(ws.data);

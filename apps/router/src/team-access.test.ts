@@ -1,9 +1,48 @@
 import { expect, test } from "bun:test";
 import type * as cf from "@cloudflare/workers-types";
+import { Schema } from "effect";
 import { sha256Hex } from "./auth.ts";
 import { handleControlRequest } from "./control-api.ts";
 import { syncPrivateServer } from "./credentials.ts";
-import { testDatabase } from "./test-database.ts";
+import { mockFetch, testDatabase } from "./test-database.ts";
+
+const DashboardTeamsResponse = Schema.Struct({
+  teams: Schema.Array(
+    Schema.Struct({
+      slug: Schema.String,
+      name: Schema.optionalKey(Schema.String),
+      role: Schema.optionalKey(Schema.String),
+      locked: Schema.optionalKey(Schema.Boolean),
+      canProvision: Schema.optionalKey(Schema.Boolean),
+      canInvite: Schema.optionalKey(Schema.Boolean),
+      canSeeAll: Schema.optionalKey(Schema.Boolean),
+      billableServers: Schema.optionalKey(Schema.Number),
+      monthlyUsd: Schema.optionalKey(Schema.Number),
+      servers: Schema.Array(Schema.Struct({ handle: Schema.String })),
+      members: Schema.Array(Schema.Struct({ email: Schema.String })),
+    }),
+  ),
+});
+
+const IssuedTokenResponse = Schema.Struct({
+  token: Schema.String,
+});
+
+const ConnectionOriginsResponse = Schema.Struct({
+  connections: Schema.Struct({
+    origins: Schema.optionalKey(
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          source: Schema.String,
+          role: Schema.String,
+          self: Schema.Boolean,
+          email: Schema.optionalKey(Schema.String),
+        }),
+      ),
+    ),
+  }),
+});
 
 async function workspace(sprites2ApiToken?: string) {
   const { sqlite, db } = testDatabase();
@@ -34,6 +73,16 @@ async function workspace(sprites2ApiToken?: string) {
       [role, email, role, "user_" + role],
     );
   }
+  const kvStub = {
+    get: async (key: string, _type?: "json") =>
+      !sprites2ApiToken
+        ? null
+        : {
+            handle: key.slice("route:".length),
+            orgSlug: "acme",
+            spriteName: key.slice("route:".length),
+          },
+  };
   const providers = {
     credentialsKey: "test-only-workspace-key",
     sprites2ApiToken,
@@ -41,52 +90,39 @@ async function workspace(sprites2ApiToken?: string) {
     flyOrg: "turbostart",
     baseDomain: "turbostart.dev",
     stage: "prod",
-    kv: {
-      get: async (key: string) =>
-        !sprites2ApiToken
-          ? null
-          : {
-              handle: key.slice("route:".length),
-              orgSlug: "acme",
-              spriteName: key.slice("route:".length),
-            },
-    } as unknown as cf.KVNamespace,
+    // SAFETY: team-access tests only call kv.get(key, "json") to resolve workspace routes.
+    kv: kvStub as cf.KVNamespace,
   };
-  const api = (user: string, path: string, method = "GET", body?: unknown, key?: string) =>
-    handleControlRequest(
-      new Request("https://api.turbostart.dev/api/" + path, {
-        method,
-        headers: {
-          origin: "https://turbostart.dev",
-          cookie: "turbostart_session=" + user,
-          "content-type": "application/json",
-          ...(key ? { authorization: "Bearer " + key } : {}),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-      {
-        ...providers,
-        adminToken: "test",
-        baseDomain: "turbostart.dev",
-        stage: "prod",
-        workos: {
-          apiKey: "sk_test_placeholder",
-          clientId: "client_test",
-        },
+  const api = (user: string, path: string, method = "GET", body?: Schema.Json, key?: string) => {
+    const headers = new Headers({
+      origin: "https://turbostart.dev",
+      cookie: "turbostart_session=" + user,
+      "content-type": "application/json",
+    });
+    if (key) headers.set("authorization", "Bearer " + key);
+    const init: RequestInit = { method, headers };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    return handleControlRequest(new Request("https://api.turbostart.dev/api/" + path, init), {
+      ...providers,
+      adminToken: "test",
+      baseDomain: "turbostart.dev",
+      stage: "prod",
+      workos: {
+        apiKey: "sk_test_placeholder",
+        clientId: "client_test",
       },
-    );
+    });
+  };
   const dashboard = async (user: string, key?: string) => {
     const res = await api(user, "dashboard", "GET", undefined, key);
     expect(res.status).toBe(200);
-    const { teams } = (await res.json()) as {
-      teams: { slug: string; servers: { handle: string }[]; members: { email: string }[] }[];
-    };
+    const { teams } = Schema.decodeUnknownSync(DashboardTeamsResponse)(await res.json());
     return teams;
   };
   const issue = async (scopes: string[]) => {
     const res = await api("owner", "teams/acme/keys", "POST", { name: "Test", days: 7, scopes });
     expect(res.status).toBe(201);
-    const { token } = (await res.json()) as { token: string };
+    const { token } = Schema.decodeUnknownSync(IssuedTokenResponse)(await res.json());
     return token;
   };
   return { api, sqlite, dashboard, issue, providers };
@@ -214,7 +250,7 @@ test("required SSO hides workspace data and setup links until a current WorkOS m
   );
   const originalFetch = globalThis.fetch;
   let active = true;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = mockFetch(async (input) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.pathname === "/user_management/users/user_member")
       return Response.json({
@@ -243,7 +279,7 @@ test("required SSO hides workspace data and setup links until a current WorkOS m
           ]
         : [],
     });
-  }) as typeof fetch;
+  }, originalFetch);
   try {
     expect((await dashboard("member"))[0]).toMatchObject({ locked: true });
     sqlite.exec("UPDATE account_sessions SET workos_method='SSO' WHERE id='member'");
@@ -345,7 +381,7 @@ test("shared API keys stay encrypted, owner-only, and scoped to private workspac
   const puts: string[] = [];
   const destinations: string[] = [];
   let fail = true;
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = mockFetch(async (input, init) => {
     const url = new URL(String(input));
     destinations.push(decodeURIComponent(url.href));
     if (url.pathname.endsWith("/fs/write")) {
@@ -355,7 +391,7 @@ test("shared API keys stay encrypted, owner-only, and scoped to private workspac
     if (url.pathname.endsWith("/exec")) return new Response('{"type":"exec","exit_status":0}\n');
     if (!url.pathname.endsWith("/services/http/restart")) throw new Error("Unexpected route");
     return new Response("");
-  }) as typeof fetch;
+  }, original);
   try {
     const result = await api("owner", endpoint, "POST", patch);
     expect(await result.json()).toEqual({
@@ -410,6 +446,7 @@ test("connection checks require a private matching route and an assigned member 
   const original = globalThis.fetch;
   let calls = 0;
   const id = "a".repeat(64);
+  let revocation: string | null = null;
   let output = {
     live: true,
     sessions: [
@@ -428,10 +465,9 @@ test("connection checks require a private matching route and an assigned member 
     ],
     devices: [],
     pairings: [],
-    revocation: null as string | null,
   };
   const commands: string[][] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = mockFetch(async (input) => {
     const url = new URL(String(input));
     calls++;
     if (url.pathname === "/v1/sprites/memberbox")
@@ -441,9 +477,9 @@ test("connection checks require a private matching route and an assigned member 
     return Response.json({
       type: "exec",
       exit_status: 0,
-      stdout: JSON.stringify({ ...output, credential: "secret" }),
+      stdout: JSON.stringify({ ...output, revocation, credential: "secret" }),
     });
-  }) as typeof fetch;
+  }, original);
   try {
     expect(
       (
@@ -481,7 +517,7 @@ test("connection checks require a private matching route and an assigned member 
       connections: { live: true, sessions: [{ label: "Phone", connected: true }] },
     });
     const revoke = { ...check, wake: true, revoke: { kind: "session", id } };
-    output.revocation = "revoked";
+    revocation = "revoked";
     expect((await api("admin", path, "POST", revoke)).status).toBe(502);
     output.sessions = [];
     const removed = await api("owner", path, "POST", revoke);
@@ -491,7 +527,7 @@ test("connection checks require a private matching route and an assigned member 
     expect(commands.at(-1)?.slice(-2)).toEqual(["session", id]);
     const oldSetup = "public/onboarding/ready?token=old-setup";
     expect((await api("member", oldSetup)).status).toBe(200);
-    output.revocation = "gone";
+    revocation = "gone";
     const expired = await api("member", path, "POST", {
       ...revoke,
       revoke: { ...revoke.revoke, expireSetup: true },
@@ -539,7 +575,7 @@ test("connection origins follow the issuing account, stay server-local and never
   };
   let pending = true;
   let command = "";
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = mockFetch(async (input) => {
     const cmd = new URL(String(input)).searchParams.getAll("cmd");
     const issue = cmd.at(-1)?.includes("t3 auth pairing create");
     if (issue) command = cmd.at(-1)!;
@@ -571,7 +607,7 @@ test("connection origins follow the issuing account, stay server-local and never
           },
     );
     return Response.json({ type: "exec", exit_status: 0, stdout });
-  }) as typeof fetch;
+  }, original);
   try {
     const issue = await api("admin", "servers/memberbox/actions", "POST", {
       action: "pair",
@@ -586,7 +622,8 @@ test("connection origins follow the issuing account, stay server-local and never
         wake: true,
       });
       expect(res.status).toBe(200);
-      return ((await res.json()) as { connections: { origins?: unknown } }).connections.origins;
+      return Schema.decodeUnknownSync(ConnectionOriginsResponse)(await res.json()).connections
+        .origins;
     };
     const admin = { source: "link", role: "admin", email: "admin@example.org", self: false };
     expect(await read("owner")).toEqual({ [grant]: admin });
@@ -621,7 +658,7 @@ test("pairing verifies route ownership and origin, and revokeAll / reassignment 
 
   const original = globalThis.fetch;
   const commands: string[][] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = mockFetch(async (input) => {
     const url = new URL(String(input));
     if (!url.pathname.endsWith("/exec")) throw new Error("Unexpected call: " + url.pathname);
     const cmd = url.searchParams.getAll("cmd");
@@ -648,7 +685,7 @@ test("pairing verifies route ownership and origin, and revokeAll / reassignment 
         devices: [],
       }),
     });
-  }) as typeof fetch;
+  }, original);
 
   try {
     // Missing Origin header on pair is rejected.

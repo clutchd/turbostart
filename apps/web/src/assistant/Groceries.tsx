@@ -1,4 +1,5 @@
 import { addItems, dueItems, groceries, key, type Assistant, type Item } from "@turbostart/core";
+import * as Match from "effect/Match";
 import {
   Check,
   Circle,
@@ -45,11 +46,11 @@ export function Groceries({ state, ai, save, daily, local }: Props) {
     setNote("");
     setProposed([]);
     setStatus(
-      count === 0
-        ? "Already on your list."
-        : count === 1
-          ? "Added one item."
-          : "Added " + count + " items.",
+      Match.value(count).pipe(
+        Match.when(0, () => "Already on your list."),
+        Match.when(1, () => "Added one item."),
+        Match.orElse((n) => "Added " + n + " items."),
+      ),
     );
   }
   async function extract() {
@@ -233,13 +234,12 @@ export function Groceries({ state, ai, save, daily, local }: Props) {
                       >
                         {[0, 1, 3, 7, 14, 30].map((d) => (
                           <option key={d} value={d}>
-                            {d === 0
-                              ? "No repeat"
-                              : d === 1
-                                ? "Daily"
-                                : d === 7
-                                  ? "Weekly"
-                                  : "Every " + d + " days"}
+                            {Match.value(d).pipe(
+                              Match.when(0, () => "No repeat"),
+                              Match.when(1, () => "Daily"),
+                              Match.when(7, () => "Weekly"),
+                              Match.orElse((days) => "Every " + days + " days"),
+                            )}
                           </option>
                         ))}
                       </select>

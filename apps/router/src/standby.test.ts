@@ -1,5 +1,18 @@
 import { test, expect } from "bun:test";
+import { Schema } from "effect";
 import { standbyEligible, backgroundReport, pendingRequest, rpc, isT3Socket } from "./standby.ts";
+
+const RpcActivityRequest = Schema.TaggedStruct("Request", {
+  id: Schema.String,
+  tag: Schema.String,
+  payload: Schema.Struct({
+    visible: Schema.optional(Schema.Boolean),
+    focused: Schema.optional(Schema.Boolean),
+    recentlyInteracted: Schema.optional(Schema.Boolean),
+    clientId: Schema.optional(Schema.String),
+    appState: Schema.optional(Schema.String),
+  }),
+});
 
 test("standby requires the dedicated private Canary server and a T3 v2 handshake", () => {
   const route = {
@@ -49,7 +62,11 @@ test("only explicit hidden activity reports can be renewed while the machine sle
     clientId: "web",
     appState: "background",
   };
-  const input = { _tag: "Request", id: "3", tag: "server.reportClientActivity", payload };
+  const input = RpcActivityRequest.make({
+    id: "3",
+    tag: "server.reportClientActivity",
+    payload,
+  });
   expect(backgroundReport(rpc(JSON.stringify(input)))).toBe(true);
   for (const patch of [
     { focused: true },

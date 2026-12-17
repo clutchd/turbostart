@@ -49,32 +49,36 @@ test("ignores the always-on demo, accounts for deleted VMs and flags runaway com
 test("uses organization GETs only, follows pagination and fails closed on missing data", async () => {
   const original = globalThis.fetch;
   const requests: string[] = [];
-  globalThis.fetch = (async (input: string | Request | URL, init?: RequestInit) => {
-    const url = new URL(input instanceof Request ? input.url : input);
-    requests.push([init?.method ?? "GET", url.pathname + url.search].join(" "));
-    if (url.pathname === "/v1/usage")
-      return Response.json({
-        partial: true,
-        usage: [
-          {
-            sprite_ref: "team/ts-studio",
-            cpu_time_sec: 3600,
-            reserved_memory_byte_sec: 0,
-            storage_write_requests: 2000,
-            hot_storage_byte_sec: 0,
-            storage_byte_sec: 0,
-          },
-        ],
-      });
-    if (requests.length === 1)
-      return Response.json({
-        data: [studio],
-        pagination: { next_page_token: "page/2" },
-        has_more: true,
-      });
-    if (requests.length === 2) return Response.json({ sprites: [server] });
-    return Response.json({ data: [], has_more: true });
-  }) as typeof fetch;
+  const stubFetch: typeof fetch = Object.assign(
+    async (input: string | Request | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      requests.push([init?.method ?? "GET", url.pathname + url.search].join(" "));
+      if (url.pathname === "/v1/usage")
+        return Response.json({
+          partial: true,
+          usage: [
+            {
+              sprite_ref: "team/ts-studio",
+              cpu_time_sec: 3600,
+              reserved_memory_byte_sec: 0,
+              storage_write_requests: 2000,
+              hot_storage_byte_sec: 0,
+              storage_byte_sec: 0,
+            },
+          ],
+        });
+      if (requests.length === 1)
+        return Response.json({
+          data: [studio],
+          pagination: { next_page_token: "page/2" },
+          has_more: true,
+        });
+      if (requests.length === 2) return Response.json({ sprites: [server] });
+      return Response.json({ data: [], has_more: true });
+    },
+    { preconnect: original.preconnect },
+  );
+  globalThis.fetch = stubFetch;
   try {
     expect(await readSpriteInventory("fixture")).toEqual([studio, server]);
     expect(requests).toEqual(["GET /v1/sprites", "GET /v1/sprites?page_token=page%2F2"]);

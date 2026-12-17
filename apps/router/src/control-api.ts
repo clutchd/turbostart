@@ -17,6 +17,7 @@ import {
   validateHandle,
   validateManagedHandle,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { countSignupEvent, normalizeEmail, resolveAppHost } from "./auth.ts";
 import {
@@ -161,21 +162,51 @@ interface InstanceRow {
   readonly updated_at: string;
 }
 
-const json = (data: unknown, status = 200, cors = false): Response =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      ...(cors
-        ? {
-            "access-control-allow-origin": "*",
-            "access-control-allow-methods": "GET, POST, OPTIONS",
-            "access-control-allow-headers": "content-type, authorization",
-          }
-        : {}),
-    },
+const json = <Data>(data: Data, status = 200, cors = false): Response => {
+  const headers = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
   });
+  if (cors) {
+    headers.set("access-control-allow-origin", "*");
+    headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+    headers.set("access-control-allow-headers", "content-type, authorization");
+  }
+  return new Response(JSON.stringify(data), { status, headers });
+};
+
+const StripeWebhookEvent = Schema.Struct({
+  type: Schema.optionalKey(Schema.String),
+  data: Schema.optionalKey(
+    Schema.Struct({
+      object: Schema.optionalKey(
+        Schema.Struct({
+          id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          customer: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          subscription: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          parent: Schema.optionalKey(
+            Schema.NullOr(
+              Schema.Struct({
+                subscription_details: Schema.optionalKey(
+                  Schema.NullOr(
+                    Schema.Struct({
+                      subscription: Schema.optionalKey(Schema.NullOr(Schema.String)),
+                    }),
+                  ),
+                ),
+              }),
+            ),
+          ),
+          status: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        }),
+      ),
+    }),
+  ),
+});
+
+const WarmPoolPayload = Schema.Struct({
+  count: Schema.Number,
+});
 
 const SignupCount = Schema.Struct({
   event: Schema.Literals(["visit", "signup", "verify", "demo"]),
@@ -319,17 +350,18 @@ const syncOrgRouteStatus = async (
     : undefined;
   for (const row of rows.results ?? []) {
     const existing = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(row.handle), "json");
-    const record: TenantRouteRecord = {
+    let record: TenantRouteRecord = {
       handle: row.handle,
       orgSlug,
       spriteName: row.sprite_name,
       spriteUrl: row.sprite_url,
       status: routeStatus,
-      ...(existing?.originSecret ? { originSecret: existing.originSecret } : {}),
-      ...(existing?.publicDemo ? { publicDemo: existing.publicDemo } : {}),
-      ...(existing?.demoBearerToken ? { demoBearerToken: existing.demoBearerToken } : {}),
       updatedAt: now,
     };
+    if (existing?.originSecret) record = { ...record, originSecret: existing.originSecret };
+    if (existing?.publicDemo) record = { ...record, publicDemo: existing.publicDemo };
+    if (existing?.demoBearerToken)
+      record = { ...record, demoBearerToken: existing.demoBearerToken };
     await deps.kv.put(routeKeyForHandle(row.handle), JSON.stringify(record));
     // Enforce suspension/reactivation at Fly's edge too so direct *.sprites.app access cannot bypass billing.
     const urlAuth = entitled ? "public" : "sprite";
@@ -355,15 +387,18 @@ export const handleControlRequest = async (
   const appHost = resolveAppHost(deps.baseDomain, deps.stage);
   const appOrigin = `https://${appHost}`;
 
-  const json = (data: unknown, status = 200, cors = false): Response =>
-    new Response(JSON.stringify(data), {
-      status,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        ...(cors ? corsHeadersForRequest(request, deps.baseDomain) : {}),
-      },
+  const json = <Data>(data: Data, status = 200, cors = false): Response => {
+    const headers = new Headers({
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
     });
+    if (cors) {
+      for (const [key, value] of Object.entries(corsHeadersForRequest(request, deps.baseDomain))) {
+        headers.set(key, value);
+      }
+    }
+    return new Response(JSON.stringify(data), { status, headers });
+  };
 
   if (method === "GET" && (pathname === "/" || pathname === "/api/health")) {
     return new Response(
@@ -675,21 +710,9 @@ export const handleControlRequest = async (
       return json({ error: "Invalid Stripe signature" }, 401);
     }
 
-    let event: {
-      readonly type?: string;
-      readonly data?: {
-        readonly object?: {
-          readonly id?: string;
-          readonly customer?: string;
-          readonly subscription?: string;
-          readonly parent?: { readonly subscription_details?: { readonly subscription?: string } };
-          readonly status?: string;
-          readonly metadata?: Record<string, string>;
-        };
-      };
-    };
+    let event: typeof StripeWebhookEvent.Type;
     try {
-      event = JSON.parse(rawBody) as typeof event;
+      event = Schema.decodeUnknownSync(StripeWebhookEvent)(JSON.parse(rawBody));
     } catch {
       return json({ error: "Malformed Stripe payload" }, 400);
     }
@@ -903,9 +926,9 @@ export const handleControlRequest = async (
     }
     let count = 1;
     try {
-      const body = (await request.json()) as { readonly count?: number };
-      if (typeof body.count === "number" && Number.isFinite(body.count)) {
-        count = Math.max(1, Math.min(5, Math.round(body.count)));
+      const body = Schema.decodeUnknownOption(WarmPoolPayload)(await request.json());
+      if (Option.isSome(body) && Number.isFinite(body.value.count)) {
+        count = Math.max(1, Math.min(5, Math.round(body.value.count)));
       }
     } catch {
       // default count = 1
@@ -1214,10 +1237,10 @@ export const handleControlRequest = async (
   if (hardenOriginMatch && method === "POST") {
     const result = await hardenSpriteOrigin(deps, hardenOriginMatch[1]!);
     if (!result.ok) {
-      return json(
-        { error: result.error, ...(result.detail ? { detail: result.detail } : {}) },
-        result.status,
-      );
+      const payload = result.detail
+        ? { error: result.error, detail: result.detail }
+        : { error: result.error };
+      return json(payload, result.status);
     }
     return json(result);
   }
@@ -1251,17 +1274,18 @@ export const handleControlRequest = async (
         "json",
       );
       const originSecret = parsed.value.originSecret ?? existing?.originSecret;
-      const record: TenantRouteRecord = {
+      let record: TenantRouteRecord = {
         handle: handleCheck.handle,
         orgSlug,
         spriteName: parsed.value.spriteName,
         spriteUrl: parsed.value.spriteUrl,
         status: parsed.value.status ?? "active",
-        ...(originSecret ? { originSecret } : {}),
-        ...(existing?.publicDemo ? { publicDemo: existing.publicDemo } : {}),
-        ...(existing?.demoBearerToken ? { demoBearerToken: existing.demoBearerToken } : {}),
         updatedAt: new Date().toISOString(),
       };
+      if (originSecret) record = { ...record, originSecret };
+      if (existing?.publicDemo) record = { ...record, publicDemo: existing.publicDemo };
+      if (existing?.demoBearerToken)
+        record = { ...record, demoBearerToken: existing.demoBearerToken };
       await deps.kv.put(routeKeyForHandle(handleCheck.handle), JSON.stringify(record));
       const { demoBearerToken: _redacted, originSecret: _originSecret, ...safeRoute } = record;
       return json({ route: safeRoute });

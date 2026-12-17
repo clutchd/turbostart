@@ -1,4 +1,6 @@
 import type { WorkOS } from "@workos-inc/node/worker";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import {
   createAccountSession,
   deliverEmail,
@@ -15,6 +17,22 @@ import type { TeamRow } from "./team-access.ts";
 import { identityClient, linkAccount, type WorkOSConfig } from "./workos-sync.ts";
 
 export type { WorkOSConfig } from "./workos-sync.ts";
+
+const PendingOrgSelection = Schema.Struct({
+  code: Schema.Literal("organization_selection_required"),
+  pending_authentication_token: Schema.NonEmptyString,
+  user: Schema.Struct({
+    id: Schema.NonEmptyString,
+    email: Schema.String,
+    email_verified: Schema.Literal(true),
+  }),
+  organizations: Schema.Array(Schema.Struct({ id: Schema.String })),
+});
+
+const AccessTokenClaims = Schema.Struct({
+  sid: Schema.NonEmptyString,
+  sub: Schema.String,
+});
 
 export function identityInfo(team: TeamRow, deps: DashboardDeps, account: AuthenticatedAccount) {
   return {
@@ -70,28 +88,16 @@ async function authenticate(
     // Use only a verified identity's linked workspace. The dashboard checks each
     // additional membership independently before returning it.
     if (!(error instanceof Error) || !("rawData" in error)) throw error;
-    const pending = error.rawData as {
-      code?: string;
-      pending_authentication_token?: string;
-      user?: { email?: string; id?: string; email_verified?: boolean };
-      organizations?: { id: string }[];
-    } | null;
-    if (
-      pending?.code !== "organization_selection_required" ||
-      !pending.user?.id ||
-      !pending.user.email_verified ||
-      normalizeEmail(pending.user.email ?? "") !== email ||
-      !pending.pending_authentication_token ||
-      !Array.isArray(pending.organizations)
-    )
-      throw error;
+    const decoded = Schema.decodeUnknownOption(PendingOrgSelection)(error.rawData);
+    if (Option.isNone(decoded) || normalizeEmail(decoded.value.user.email) !== email) throw error;
+    const pending = decoded.value;
     const { results } = await deps.db
       .prepare(`SELECT o.workos_org_id FROM organizations o
       JOIN members m ON m.org_id=o.id WHERE lower(m.email)=? AND m.workos_user_id=? ORDER BY o.created_at,o.id`)
       .bind(email, pending.user.id)
       .all<{ workos_org_id: string }>();
     const org = results.find((row) =>
-      pending.organizations?.some((o) => o.id === row.workos_org_id),
+      pending.organizations.some((o) => o.id === row.workos_org_id),
     );
     if (!org) throw error;
     const result = await client.userManagement.authenticateWithOrganizationSelection({
@@ -140,12 +146,11 @@ export async function verifyEmailCode(
   // the session with WorkOS before minting an opaque browser handle.
   const encoded = result.accessToken.split(".")[1];
   if (!encoded) return null;
-  const claims = JSON.parse(atob(encoded.replaceAll("-", "+").replaceAll("_", "/"))) as {
-    sid?: string;
-    sub?: string;
-  };
-  if (claims.sub !== user.id || !claims.sid) return null;
-  const session = await activeSession(client, user.id, claims.sid);
+  const claims = Schema.decodeUnknownOption(AccessTokenClaims)(
+    JSON.parse(atob(encoded.replaceAll("-", "+").replaceAll("_", "/"))),
+  );
+  if (Option.isNone(claims) || claims.value.sub !== user.id) return null;
+  const session = await activeSession(client, user.id, claims.value.sid);
   if (!session) return null;
   const account = await ensureAccountForEmail(deps.db, email);
   if (!(await linkAccount({ db: deps.db, stage: deps.stage, client }, account.id, user)))

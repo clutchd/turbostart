@@ -15,8 +15,29 @@ import {
   modelText,
   suggestions,
   type Assistant,
+  type Proposal,
   type Report,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+
+type HostResponse =
+  | { readonly error: string }
+  | {
+      readonly state: Assistant;
+      readonly revision: string;
+      readonly report: Report | null;
+      readonly kind: "local";
+      readonly ai: boolean;
+    }
+  | { readonly proposal: Proposal | undefined }
+  | { readonly items: readonly string[] }
+  | { readonly revision: string };
+
+const NotePayloadSchema = Schema.Struct({
+  note: Schema.String.check(Schema.isMaxLength(1200)),
+});
 
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 process.umask(0o077);
@@ -67,14 +88,13 @@ async function suggest(note: string, plan: boolean) {
     !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
   )
     throw new Error("Choose HTTPS or a local service.");
+  const headers = new Headers({ "content-type": "application/json" });
+  if (options.AI_KEY) headers.set("Authorization", "Bearer " + options.AI_KEY);
   const response = await fetch(url, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(30000),
-    headers: {
-      "content-type": "application/json",
-      ...(options.AI_KEY ? { Authorization: "Bearer " + options.AI_KEY } : {}),
-    },
+    headers,
     body: JSON.stringify({
       model,
       messages: [
@@ -115,7 +135,7 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
     "Content-Security-Policy",
     "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
   );
-  const send = (value: unknown, status = 200) => {
+  const send = (value: HostResponse, status = 200) => {
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(value));
   };
@@ -145,18 +165,18 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
     if (body.length > 240000) return send({ error: "File is too large." }, 413);
   }
   const payload: unknown = JSON.parse(body);
-  if (!payload || typeof payload !== "object") return send({ error: "Invalid request." }, 400);
+  if (!Predicate.isObjectOrArray(payload)) return send({ error: "Invalid request." }, 400);
   const plan = path === "/assistant-api/plan";
+  if ((plan || path === "/assistant-api/suggest") && req.method === "POST") {
+    const noteRequest = Schema.decodeUnknownOption(NotePayloadSchema)(payload);
+    if (Option.isSome(noteRequest)) return send(await suggest(noteRequest.value.note, plan));
+  }
   if (
-    (plan || path === "/assistant-api/suggest") &&
-    req.method === "POST" &&
-    "note" in payload &&
-    typeof payload.note === "string" &&
-    payload.note.length <= 1200
-  )
-    return send(await suggest(payload.note, plan));
-  if (path === "/assistant-api/state" && req.method === "PUT" && "state" in payload) {
-    if (!("revision" in payload) || payload.revision !== revision)
+    path === "/assistant-api/state" &&
+    req.method === "PUT" &&
+    Predicate.hasProperty(payload, "state")
+  ) {
+    if (!Predicate.hasProperty(payload, "revision") || payload.revision !== revision)
       return send({ error: "Reload to get the latest list." }, 409);
     const next = readAssistant(payload.state);
     if (!next) return send({ error: "Check your settings." }, 400);

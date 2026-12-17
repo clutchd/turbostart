@@ -1,11 +1,17 @@
-export function dashboardReturnPath(value: unknown): string | undefined {
-  return typeof value === "string" &&
-    /^\/dashboard(?:\?(?:(?:connect|inspect)=[a-z0-9]{2,32}|approval=[a-f0-9-]{36}|checkout=success&session_id=cs_[A-Za-z0-9_]{1,240}))?$/.test(
-      value,
-    )
-    ? value
-    : undefined;
-}
+import { flow } from "effect/Function";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+const DashboardReturnPath = Schema.String.check(
+  Schema.isPattern(
+    /^\/dashboard(?:\?(?:(?:connect|inspect)=[a-z0-9]{2,32}|approval=[a-f0-9-]{36}|checkout=success&session_id=cs_[A-Za-z0-9_]{1,240}))?$/,
+  ),
+);
+
+export const dashboardReturnPath = flow(
+  Schema.decodeUnknownOption(DashboardReturnPath),
+  Option.getOrUndefined,
+);
 
 export const LOGIN_POLICIES = ["optional", "workos", "sso"] as const;
 export const LOGIN_SCOPES = ["everyone", "admins", "members"] as const;

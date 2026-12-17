@@ -1,4 +1,39 @@
+import * as Schema from "effect/Schema";
+
 const SPRITES_API_BASE = "https://api.sprites.dev/v1";
+
+const TokenResponse = Schema.Struct({
+  token: Schema.optionalKey(Schema.String),
+});
+
+const RawSpriteResponse = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  url: Schema.String,
+  status: Schema.Literals(["cold", "warm", "running"]),
+  labels: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+});
+
+const RawExecResponse = Schema.Struct({
+  stdout: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  stderr: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  exit_code: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+});
+
+const RawCheckpointList = Schema.Array(
+  Schema.Struct({
+    id: Schema.String,
+    comment: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    create_time: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  }),
+);
+
+interface ServiceRequestBody {
+  cmd: string;
+  args: string[];
+  dir?: string;
+  http_port?: number;
+}
 
 export interface WorkerSpriteInfo {
   readonly id: string;
@@ -115,7 +150,7 @@ export class WorkerSpritesClient {
       const text = await res.text().catch(() => "");
       throw new Error(`Fly Sprites token exchange failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    const payload = (await res.json()) as { readonly token?: string };
+    const payload = Schema.decodeUnknownSync(TokenResponse)(await res.json());
     if (!payload.token) {
       throw new Error("Fly Sprites token exchange returned no token");
     }
@@ -142,13 +177,7 @@ export class WorkerSpritesClient {
       const text = await res.text().catch(() => "");
       throw new Error(`getSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    const raw = (await res.json()) as {
-      readonly id: string;
-      readonly name: string;
-      readonly url: string;
-      readonly status: "cold" | "warm" | "running";
-      readonly labels?: ReadonlyArray<string>;
-    };
+    const raw = Schema.decodeUnknownSync(RawSpriteResponse)(await res.json());
     return {
       id: raw.id,
       name: raw.name,
@@ -175,13 +204,7 @@ export class WorkerSpritesClient {
       const text = await res.text().catch(() => "");
       throw new Error(`createSprite(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    const raw = (await res.json()) as {
-      readonly id: string;
-      readonly name: string;
-      readonly url: string;
-      readonly status: "cold" | "warm" | "running";
-      readonly labels?: ReadonlyArray<string>;
-    };
+    const raw = Schema.decodeUnknownSync(RawSpriteResponse)(await res.json());
     return {
       id: raw.id,
       name: raw.name,
@@ -284,11 +307,7 @@ export class WorkerSpritesClient {
 
     const text = new TextDecoder().decode(bytes);
     try {
-      const parsed = JSON.parse(text) as {
-        readonly stdout?: string;
-        readonly stderr?: string;
-        readonly exit_code?: number;
-      };
+      const parsed = Schema.decodeUnknownSync(RawExecResponse)(JSON.parse(text));
       return {
         stdout: parsed.stdout ?? "",
         stderr: parsed.stderr ?? "",
@@ -307,17 +326,18 @@ export class WorkerSpritesClient {
     readonly dir?: string;
     readonly httpPort?: number;
   }): Promise<void> {
+    const serviceBody: ServiceRequestBody = {
+      cmd: input.cmd,
+      args: [...input.args],
+      dir: input.dir,
+    };
+    if (input.httpPort !== undefined) serviceBody.http_port = input.httpPort;
     const res = await this.#request(
       `/sprites/${encodeURIComponent(input.name)}/services/${encodeURIComponent(input.serviceName)}`,
       {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          cmd: input.cmd,
-          args: [...input.args],
-          dir: input.dir,
-          ...(input.httpPort !== undefined ? { http_port: input.httpPort } : {}),
-        }),
+        body: JSON.stringify(serviceBody),
       },
     );
     if (!res.ok) {
@@ -349,15 +369,11 @@ export class WorkerSpritesClient {
       const text = await res.text().catch(() => "");
       throw new Error(`listCheckpoints(${name}) failed (${res.status}): ${text.slice(0, 200)}`);
     }
-    const items = (await res.json()) as ReadonlyArray<{
-      readonly id: string;
-      readonly comment?: string;
-      readonly create_time?: string;
-    }>;
+    const items = Schema.decodeUnknownSync(RawCheckpointList)(await res.json());
     return items.map((item) => ({
       id: item.id,
-      comment: item.comment,
-      createTime: item.create_time,
+      comment: item.comment ?? undefined,
+      createTime: item.create_time ?? undefined,
     }));
   }
 

@@ -108,19 +108,21 @@ export async function scanMail(
 interface TokenResponse {
   access_token?: string;
 }
-interface GoogleWindow extends Window {
-  google?: {
-    accounts: {
-      oauth2: {
-        initTokenClient: (options: {
-          client_id: string;
-          scope: string;
-          callback: (result: TokenResponse) => void;
-          error_callback: () => void;
-        }) => { requestAccessToken: () => void };
+declare global {
+  interface Window {
+    google?: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (options: {
+            client_id: string;
+            scope: string;
+            callback: (result: TokenResponse) => void;
+            error_callback: () => void;
+          }) => { requestAccessToken: () => void };
+        };
       };
     };
-  };
+  }
 }
 export function loadGoogle() {
   const script = document.createElement("script");
@@ -136,7 +138,7 @@ export async function scanGmail(
   signal: AbortSignal,
 ) {
   const token = await new Promise<string>((resolve, reject) => {
-    const oauth = (window as GoogleWindow).google?.accounts.oauth2;
+    const oauth = window.google?.accounts.oauth2;
     if (!oauth)
       return reject(new Error("Google sign-in is unavailable. Try again or open Gmail directly."));
     const canceled = () => reject(new Error("Gmail access was canceled. You can try again."));

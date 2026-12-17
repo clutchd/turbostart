@@ -1,8 +1,14 @@
-import type { HealthEventInput, MachineTier, TenantRouteRecord } from "@turbostart/core";
+import { type HealthEventInput, type MachineTier, TenantRouteRecord } from "@turbostart/core";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+const UpsertRouteResponseFromJson = Schema.fromJsonString(
+  Schema.Struct({ route: TenantRouteRecord }),
+);
 
 export class RouterClientError extends Schema.TaggedError<RouterClientError>()(
   "Router.ClientError",
@@ -53,66 +59,69 @@ export const makeRouterClientLive = (config: RouterClientConfig): Layer.Layer<Ro
   Layer.sync(RouterClient, () => {
     const baseUrl = config.apiUrl.replace(/\/+$/g, "");
 
-    const call = <T>(
+    const requestText = (
       operation: string,
       path: string,
       init: RequestInit,
-    ): Effect.Effect<T, RouterClientError> =>
-      Effect.tryPromise({
-        try: async () => {
-          const headers = new Headers(init.headers);
-          headers.set("authorization", `Bearer ${config.adminToken}`);
-          headers.set("content-type", "application/json");
-          const response = await fetch(`${baseUrl}${path}`, {
-            ...init,
-            headers,
-          });
-          const text = await response.text();
-          if (!response.ok) {
-            throw { status: response.status, detail: text || response.statusText };
-          }
-          return (text ? JSON.parse(text) : undefined) as T;
-        },
-        catch: (cause) => {
-          if (typeof cause === "object" && cause !== null && "detail" in cause) {
-            const err = cause as { status?: number; detail: string };
-            return new RouterClientError({
-              operation,
-              status: err.status,
-              detail: err.detail,
+    ): Effect.Effect<string, RouterClientError> =>
+      Effect.gen(function* () {
+        const { response, text } = yield* Effect.tryPromise({
+          try: async () => {
+            const headers = new Headers(init.headers);
+            headers.set("authorization", `Bearer ${config.adminToken}`);
+            headers.set("content-type", "application/json");
+            const response = await fetch(`${baseUrl}${path}`, {
+              ...init,
+              headers,
             });
-          }
-          return new RouterClientError({
+            const text = await response.text();
+            return { response, text };
+          },
+          catch: (cause) =>
+            new RouterClientError({
+              operation,
+              detail: cause instanceof Error ? cause.message : String(cause),
+            }),
+        });
+        if (!response.ok) {
+          return yield* new RouterClientError({
             operation,
-            detail: cause instanceof Error ? cause.message : String(cause),
+            status: response.status,
+            detail: text || response.statusText,
           });
-        },
+        }
+        return text;
       });
 
     return RouterClient.of({
       upsertRoute: ({ handle, orgSlug, spriteName, spriteUrl, status }) =>
-        call<{ readonly route: TenantRouteRecord }>(
-          "upsertRoute",
-          `/api/routes/${encodeURIComponent(handle)}`,
-          {
-            method: "PUT",
-            body: JSON.stringify({ orgSlug, spriteName, spriteUrl, status }),
-          },
-        ).pipe(Effect.map((res) => res.route)),
+        requestText("upsertRoute", `/api/routes/${encodeURIComponent(handle)}`, {
+          method: "PUT",
+          body: JSON.stringify({ orgSlug, spriteName, spriteUrl, status }),
+        }).pipe(
+          Effect.flatMap((text) =>
+            Schema.decodeUnknownEffect(UpsertRouteResponseFromJson)(text).pipe(
+              Effect.mapError(
+                (err) => new RouterClientError({ operation: "upsertRoute", detail: String(err) }),
+              ),
+            ),
+          ),
+          Effect.map((res) => res.route),
+        ),
 
       deleteRoute: (handle) =>
-        call<unknown>("deleteRoute", `/api/routes/${encodeURIComponent(handle)}`, {
+        requestText("deleteRoute", `/api/routes/${encodeURIComponent(handle)}`, {
           method: "DELETE",
         }).pipe(Effect.asVoid),
 
       registerOrgInstance: ({ orgSlug, ...payload }) =>
-        call<unknown>("registerOrgInstance", `/api/orgs/${encodeURIComponent(orgSlug)}/instances`, {
+        requestText("registerOrgInstance", `/api/orgs/${encodeURIComponent(orgSlug)}/instances`, {
           method: "POST",
           body: JSON.stringify(payload),
         }).pipe(Effect.asVoid),
 
       recordHealthEvent: (handle, event) =>
-        call<unknown>("recordHealthEvent", `/api/instances/${encodeURIComponent(handle)}/events`, {
+        requestText("recordHealthEvent", `/api/instances/${encodeURIComponent(handle)}/events`, {
           method: "POST",
           body: JSON.stringify(event),
         }).pipe(Effect.asVoid),
@@ -136,3 +145,13 @@ export const RouterClientDryRun: Layer.Layer<RouterClient> = Layer.succeed(
     recordHealthEvent: () => Effect.void,
   }),
 );
+
+export const RouterClientLive: Layer.Layer<RouterClient> = Layer.unwrap(
+  Effect.gen(function* () {
+    const apiUrl = Option.getOrUndefined(yield* Config.option(Config.String("TURBOSTART_API_URL")));
+    const adminToken = Option.getOrUndefined(
+      yield* Config.option(Config.String("ROUTER_ADMIN_TOKEN")),
+    );
+    return apiUrl && adminToken ? makeRouterClientLive({ apiUrl, adminToken }) : RouterClientDryRun;
+  }),
+).pipe(Layer.orDie);

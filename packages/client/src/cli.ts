@@ -1,9 +1,12 @@
 #!/usr/bin/env bun
+import * as S from "effect/Schema";
 import { ClientError, createClient, operations } from "./index.ts";
 
-function json(value: string): unknown {
+const JsonFromString = S.fromJsonString(S.Json);
+
+function json(value: string): S.Json {
   try {
-    return JSON.parse(value);
+    return S.decodeUnknownSync(JsonFromString)(value);
   } catch {
     throw new ClientError("Expected valid JSON. Run turboctl --help to see command schemas.");
   }
@@ -15,7 +18,7 @@ async function parseInput(name: string, parts: string[]) {
     if (parts[0]?.trimStart().startsWith("{")) return json(parts[0]);
   }
 
-  const input: Record<string, unknown> = Object.create(null);
+  const input: Record<string, S.Json> = Object.create(null);
   for (let i = 0; i < parts.length; i++) {
     const flag = parts[i]!;
     if (!/^--[a-z]+(?:-[a-z]+)*$/.test(flag))
@@ -34,15 +37,13 @@ async function parseInput(name: string, parts: string[]) {
   if (name === "create_servers" && "handle" in input) {
     if ("servers" in input) throw new ClientError("Choose either --handle or --servers.");
     const { handle, displayName, assigneeEmail, ...rest } = input;
+    const server: Record<string, S.Json> = {};
+    if (handle !== undefined) server.handle = handle;
+    if (displayName) server.displayName = displayName;
+    if (assigneeEmail) server.assigneeEmail = assigneeEmail;
     return {
       ...rest,
-      servers: [
-        {
-          handle,
-          ...(displayName ? { displayName } : {}),
-          ...(assigneeEmail ? { assigneeEmail } : {}),
-        },
-      ],
+      servers: [server],
     };
   }
   return input;

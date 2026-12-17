@@ -1,17 +1,30 @@
 import {
-  type MachineTier,
-  type TeamPolicy,
+  AGENT_SCOPES,
+  ConnectionSnapshot,
+  EdgeConnectionEvent,
+  LOGIN_POLICIES,
+  LOGIN_SCOPES,
+  MachineTier,
+  SESSION_HOURS,
   type AgentScope,
   type ConnectionTarget,
-  type EdgeConnectionEvent,
   type OperatorActivity,
   type OperatorEdgeActivityItem,
   type OperatorHealthEvent,
   type OperatorInstanceAction,
   type OperatorOverviewPayload,
   type ServerConnections,
+  type TeamPolicy,
 } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { captureEvent } from "./lib/telemetry.ts";
+
+declare global {
+  interface ImportMetaEnv {
+    readonly VITE_API_URL?: string;
+  }
+}
 
 export const STATUS_URL = "https://status.turbostart.dev/";
 export const STUDIO_DEMO_ORIGIN = "https://studio.turbostart.dev";
@@ -165,9 +178,486 @@ export interface StripeProrationSummary {
   readonly detail: string;
 }
 
+const ErrorPayloadSchema = Schema.Struct({
+  error: Schema.optionalKey(Schema.String),
+});
+
+const TeamRoleSchema = Schema.Literals(["owner", "admin", "member"]);
+
+const OnboardingStatusSchema = Schema.Literals([
+  "awaiting_payment",
+  "creating_sprite",
+  "bootstrapping",
+  "starting_t3",
+  "ready",
+  "failed",
+]);
+
+const PairingLinkSchema = Schema.Struct({
+  pairUrl: Schema.String,
+  expiresAt: Schema.String,
+});
+
+const OnboardingViewSchema = Schema.Struct({
+  id: Schema.String,
+  handle: Schema.String,
+  publicUrl: Schema.String,
+  status: OnboardingStatusSchema,
+  spriteName: Schema.NullOr(Schema.String),
+  t3Version: Schema.NullOr(Schema.String),
+  baselineCheckpointId: Schema.NullOr(Schema.String),
+  pairing: Schema.NullOr(PairingLinkSchema),
+  errorDetail: Schema.NullOr(Schema.String),
+  logTail: Schema.optionalKey(Schema.String),
+  updatedAt: Schema.String,
+});
+
+const AccountInfoSchema = Schema.Struct({
+  canUseReservedHandles: Schema.optionalKey(Schema.Boolean),
+  reservedHandlesRequireSignIn: Schema.optionalKey(Schema.Boolean),
+  isPlatformOperator: Schema.optionalKey(Schema.Boolean),
+  workspaceScoped: Schema.optionalKey(Schema.Boolean),
+  id: Schema.String,
+  email: Schema.String,
+});
+
+const ServerUsagePointSchema = Schema.Struct({
+  start: Schema.String,
+  cpuSeconds: Schema.Number,
+  ramGbHours: Schema.Number,
+});
+
+const ServerMetricsSchema = Schema.Struct({
+  cpus: Schema.Number,
+  memTotalMb: Schema.Number,
+  memUsedMb: Schema.Number,
+  memAvailableMb: Schema.Number,
+  t3RssMb: Schema.Number,
+  diskUsedPercent: Schema.String,
+  diskUsed: Schema.String,
+  diskTotal: Schema.String,
+  loadAvg: Schema.String,
+  uptimeSeconds: Schema.Number,
+  spriteStatus: Schema.optionalKey(Schema.String),
+  usage: Schema.optionalKey(
+    Schema.Struct({
+      cpuSeconds: Schema.Number,
+      ramGbHours: Schema.Number,
+      storageGbAvg: Schema.Number,
+      partial: Schema.Boolean,
+      series24h: Schema.optionalKey(Schema.Array(ServerUsagePointSchema)),
+    }),
+  ),
+});
+
+const DashboardServerSchema = Schema.Struct({
+  machineTier: Schema.optionalKey(MachineTier),
+  id: Schema.String,
+  handle: Schema.String,
+  displayName: Schema.String,
+  ownerEmail: Schema.optionalKey(Schema.String),
+  publicUrl: Schema.String,
+  spriteName: Schema.NullOr(Schema.String),
+  status: Schema.String,
+  specs: Schema.optionalKey(Schema.Struct({ cpus: Schema.Number, ramGb: Schema.Number })),
+  t3Version: Schema.NullOr(Schema.String),
+  baselineCheckpointId: Schema.NullOr(Schema.String),
+  onboardingId: Schema.optionalKey(Schema.String),
+  deletionPending: Schema.optionalKey(Schema.Boolean),
+  onboardingToken: Schema.optionalKey(Schema.String),
+  createdAt: Schema.String,
+});
+
+const DashboardMemberSchema = Schema.Struct({
+  provisionOverride: Schema.NullOr(Schema.Boolean),
+  workosLinked: Schema.Boolean,
+  id: Schema.String,
+  email: Schema.String,
+  role: TeamRoleSchema,
+  serverCount: Schema.Number,
+  createdAt: Schema.String,
+});
+
+const AddedMemberSchema = Schema.Struct({
+  provisionOverride: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  workosLinked: Schema.optionalKey(Schema.Boolean),
+  id: Schema.String,
+  email: Schema.String,
+  role: TeamRoleSchema,
+  serverCount: Schema.Number,
+  createdAt: Schema.String,
+});
+
+const DashboardTeamSchema = Schema.Struct({
+  membersCanProvision: Schema.Boolean,
+  membersSeeAll: Schema.Boolean,
+  membersCanDelete: Schema.Boolean,
+  adminsCanInvite: Schema.Boolean,
+  loginPolicy: Schema.Literals(LOGIN_POLICIES),
+  loginScope: Schema.Literals(LOGIN_SCOPES),
+  loginHours: Schema.Literals(SESSION_HOURS),
+  identity: Schema.Struct({
+    configured: Schema.Boolean,
+    linked: Schema.Boolean,
+    verified: Schema.Boolean,
+    ssoVerified: Schema.Boolean,
+    enterpriseEnabled: Schema.Boolean,
+    method: Schema.NullOr(Schema.String),
+  }),
+  locked: Schema.Boolean,
+  canInvite: Schema.Boolean,
+  canSeeAll: Schema.Boolean,
+  canDeleteOwn: Schema.Boolean,
+  id: Schema.String,
+  slug: Schema.String,
+  name: Schema.String,
+  role: TeamRoleSchema,
+  canProvision: Schema.Boolean,
+  subscriptionStatus: Schema.String,
+  hasStripeCustomer: Schema.Boolean,
+  hasStripeSubscription: Schema.optionalKey(Schema.Boolean),
+  billableServers: Schema.optionalKey(Schema.Number),
+  monthlyUsd: Schema.optionalKey(Schema.Number),
+  members: Schema.Array(DashboardMemberSchema),
+  servers: Schema.Array(DashboardServerSchema),
+});
+
+const DashboardPayloadSchema = Schema.Struct({
+  account: AccountInfoSchema,
+  checkoutEnabled: Schema.Boolean,
+  emailDeliveryConfigured: Schema.optionalKey(Schema.Boolean),
+  spritesBackend: Schema.Literals(["sprites1", "sprites2"]),
+  teams: Schema.Array(DashboardTeamSchema),
+});
+
+const StripeProrationSummarySchema = Schema.Struct({
+  action: Schema.Literals(["incremented", "decremented", "canceled", "skipped"]),
+  quantity: Schema.Number,
+  detail: Schema.String,
+});
+
+const HandleAvailabilitySchema = Schema.Struct({
+  available: Schema.Boolean,
+  handle: Schema.String,
+  reason: Schema.optionalKey(Schema.String),
+});
+
+const CheckoutSignupResponseSchema = Schema.Struct({
+  mode: Schema.Literal("checkout"),
+  count: Schema.optionalKey(Schema.Number),
+  onboardingId: Schema.String,
+  checkoutUrl: Schema.String,
+});
+
+const ProratedSignupResponseSchema = Schema.Struct({
+  mode: Schema.Literal("prorated"),
+  count: Schema.optionalKey(Schema.Number),
+  onboardingId: Schema.String,
+  accessToken: Schema.String,
+  onboardingUrl: Schema.String,
+  assigneeEmail: Schema.optionalKey(Schema.String),
+  inviteEmailQueued: Schema.optionalKey(Schema.Boolean),
+  proration: Schema.optionalKey(StripeProrationSummarySchema),
+  shareText: Schema.optionalKey(Schema.String),
+});
+
+const SignupResponseSchema = Schema.Union([
+  ProratedSignupResponseSchema,
+  CheckoutSignupResponseSchema,
+]);
+
+const OnboardingStatusResponseSchema = Schema.Struct({
+  session: OnboardingViewSchema,
+});
+
+const OnboardingActionResponseSchema = Schema.Struct({
+  ok: Schema.optionalKey(Schema.Boolean),
+  message: Schema.optionalKey(Schema.String),
+  latencyMs: Schema.optionalKey(Schema.Number),
+  session: OnboardingViewSchema,
+});
+
+const CurrentAccountResponseSchema = Schema.Struct({
+  workosConfigured: Schema.optionalKey(Schema.Boolean),
+  workosSession: Schema.optionalKey(Schema.Boolean),
+  account: Schema.NullOr(AccountInfoSchema),
+  emailDeliveryConfigured: Schema.Boolean,
+});
+
+const RequestLoginCodeResponseSchema = Schema.Struct({
+  expiresAt: Schema.optionalKey(Schema.String),
+});
+
+const VerifyLoginCodeResponseSchema = Schema.Struct({
+  account: AccountInfoSchema,
+});
+
+const CreateTeamResponseSchema = Schema.Struct({
+  team: Schema.Struct({
+    slug: Schema.String,
+  }),
+});
+
+const TeamSettingsResponseSchema = Schema.Struct({
+  name: Schema.optionalKey(Schema.String),
+  membersCanProvision: Schema.optionalKey(Schema.Boolean),
+});
+
+const AddTeamMemberResponseSchema = Schema.Struct({
+  member: AddedMemberSchema,
+  emailed: Schema.optionalKey(Schema.Boolean),
+  messageId: Schema.optionalKey(Schema.String),
+  emailError: Schema.optionalKey(Schema.String),
+  shareText: Schema.optionalKey(Schema.String),
+});
+
+const VerificationErrorPayloadSchema = Schema.Struct({
+  error: Schema.optionalKey(Schema.String),
+  requiresVerification: Schema.optionalKey(Schema.Boolean),
+});
+
+const CompleteCheckoutResponseSchema = Schema.Struct({
+  count: Schema.optionalKey(Schema.Number),
+  handles: Schema.optionalKey(Schema.Array(Schema.String)),
+  teamSlug: Schema.optionalKey(Schema.String),
+  setup: Schema.optionalKey(Schema.Struct({ id: Schema.String, token: Schema.String })),
+});
+
+const ServerActionResponseSchema = Schema.Struct({
+  ok: Schema.optionalKey(Schema.Boolean),
+  message: Schema.optionalKey(Schema.String),
+  latencyMs: Schema.optionalKey(Schema.Number),
+  status: Schema.optionalKey(Schema.String),
+  pairing: Schema.optionalKey(PairingLinkSchema),
+  invite: Schema.optionalKey(
+    Schema.Struct({
+      recipientEmail: Schema.String,
+      emailed: Schema.Boolean,
+      messageId: Schema.optionalKey(Schema.String),
+      emailError: Schema.optionalKey(Schema.String),
+      transferred: Schema.optionalKey(Schema.Boolean),
+      accessRevoked: Schema.optionalKey(Schema.Boolean),
+      connectUrl: Schema.optionalKey(Schema.String),
+      shareText: Schema.String,
+    }),
+  ),
+  metrics: Schema.optionalKey(ServerMetricsSchema),
+  t3Version: Schema.optionalKey(Schema.String),
+});
+
+const SpinDownResponseSchema = Schema.Struct({
+  ok: Schema.optionalKey(Schema.Boolean),
+  deleted: Schema.optionalKey(Schema.Boolean),
+  handle: Schema.optionalKey(Schema.String),
+  remainingServers: Schema.optionalKey(Schema.Number),
+  proration: Schema.optionalKey(StripeProrationSummarySchema),
+});
+
+const BillingPortalResponseSchema = Schema.Struct({
+  url: Schema.String,
+});
+
+const ConnectionOriginSchema = Schema.Struct({
+  source: Schema.Literals(["link", "confirmed"]),
+  role: TeamRoleSchema,
+  email: Schema.optionalKey(Schema.String),
+  self: Schema.Boolean,
+});
+
+const ServerConnectionsSchema = Schema.Struct({
+  ...ConnectionSnapshot.fields,
+  checkedAt: Schema.String,
+  setupLinksExpired: Schema.optionalKey(Schema.Boolean),
+  origins: Schema.optionalKey(Schema.Record(Schema.String, ConnectionOriginSchema)),
+});
+
+const ServerConnectionsResponseSchema = Schema.Struct({
+  connections: Schema.NullOr(ServerConnectionsSchema),
+  recentActivity: Schema.optionalKey(Schema.mutable(Schema.Array(EdgeConnectionEvent))),
+});
+
+const AgentKeySchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  suffix: Schema.String,
+  expiresAt: Schema.Number,
+  lastUsedAt: Schema.NullOr(Schema.Number),
+  scopes: Schema.mutable(Schema.Array(Schema.Literals(AGENT_SCOPES))),
+});
+
+const AgentKeysResponseSchema = Schema.Struct({
+  keys: Schema.mutable(Schema.Array(AgentKeySchema)),
+});
+
+const IssueAgentKeyResponseSchema = Schema.Struct({
+  token: Schema.String,
+});
+
+const OkResponseSchema = Schema.Struct({
+  ok: Schema.Boolean,
+});
+
+const SharedKeyStateSchema = Schema.Struct({
+  version: Schema.Number,
+  names: Schema.mutable(Schema.Array(Schema.String)),
+  total: Schema.Number,
+  pending: Schema.mutable(Schema.Array(Schema.String)),
+});
+
+const OperatorInstanceViewSchema = Schema.Struct({
+  id: Schema.String,
+  handle: Schema.String,
+  publicUrl: Schema.String,
+  spriteName: Schema.String,
+  provider: Schema.String,
+  status: Schema.String,
+  liveSpriteStatus: Schema.NullOr(Schema.String),
+  idleSeconds: Schema.NullOr(Schema.Number),
+  scheduledWake: Schema.NullOr(
+    Schema.Struct({
+      reportedAt: Schema.Number,
+      dueAt: Schema.NullOr(Schema.Number),
+    }),
+  ),
+  t3Version: Schema.NullOr(Schema.String),
+  machineTier: MachineTier,
+  baselineCheckpointId: Schema.NullOr(Schema.String),
+  ownerEmail: Schema.NullOr(Schema.String),
+  orgId: Schema.String,
+  orgSlug: Schema.String,
+  orgName: Schema.String,
+  orgKind: Schema.String,
+  orgOwnerEmail: Schema.String,
+  subscriptionStatus: Schema.NullOr(Schema.String),
+  membersSeeAll: Schema.Boolean,
+  hasKvRoute: Schema.Boolean,
+  originHardened: Schema.Boolean,
+  routeStatus: Schema.NullOr(Schema.Literals(["active", "suspended"])),
+  publicDemo: Schema.Boolean,
+  routeMatchesSprite: Schema.Boolean,
+  routeUpdatedAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
+const OperatorFleetRolloutViewSchema = Schema.Struct({
+  id: Schema.String,
+  release: Schema.String,
+  pilot: Schema.String,
+  state: Schema.String,
+  wake: Schema.Boolean,
+  reason: Schema.NullOr(Schema.String),
+  verified: Schema.Number,
+  total: Schema.Number,
+  failed: Schema.Number,
+  updatedAt: Schema.Number,
+});
+
+const OperatorOverviewPayloadSchema = Schema.Struct({
+  stage: Schema.String,
+  tenantDomain: Schema.String,
+  checkedAt: Schema.String,
+  summary: Schema.Struct({
+    totalInstances: Schema.Number,
+    running: Schema.Number,
+    sleeping: Schema.Number,
+    routeDrift: Schema.Number,
+    workspaces: Schema.Number,
+  }),
+  instances: Schema.Array(OperatorInstanceViewSchema),
+  rollouts: Schema.Array(OperatorFleetRolloutViewSchema),
+});
+
+const OperatorRequestOutcomeSchema = Schema.Struct({
+  instanceId: Schema.String,
+  client: Schema.String,
+  operation: Schema.Literals(["connect", "upload"]),
+  step: Schema.Literals(["ticket_check", "ticket", "socket", "upload_check", "upload"]),
+  source: Schema.Literals(["router", "upstream", "proxy"]),
+  statusCode: Schema.Number,
+  latencyMs: Schema.Number,
+  observedAt: Schema.Number,
+  count: Schema.Number,
+  success: Schema.Boolean,
+});
+
+const OperatorActivitySchema = Schema.Struct({
+  checkedAt: Schema.Number,
+  outcomes: Schema.Array(OperatorRequestOutcomeSchema),
+});
+
+const OperatorEdgeActivityItemSchema = Schema.Struct({
+  id: Schema.String,
+  eventType: Schema.Literals(["ws_connect", "browser_pair", "token_exchange"]),
+  clientIp: Schema.NullOr(Schema.String),
+  country: Schema.NullOr(Schema.String),
+  city: Schema.NullOr(Schema.String),
+  asn: Schema.NullOr(Schema.Number),
+  asOrganization: Schema.NullOr(Schema.String),
+  clientSummary: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+});
+
+const OperatorConnectionsResponseSchema = Schema.Struct({
+  connections: Schema.NullOr(ServerConnectionsSchema),
+  recentActivity: Schema.optionalKey(Schema.Array(OperatorEdgeActivityItemSchema)),
+});
+
+const OperatorInstanceActionSchema = Schema.Literals([
+  "wake",
+  "restart",
+  "suspend",
+  "reactivate",
+  "health",
+]);
+
+const OperatorInstanceActionResponseSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  action: OperatorInstanceActionSchema,
+  status: Schema.optionalKey(Schema.String),
+  routeStatus: Schema.optionalKey(Schema.Literals(["active", "suspended"])),
+  t3Version: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  latencyMs: Schema.Number,
+  message: Schema.String,
+});
+
+const OperatorHealthEventSchema = Schema.Struct({
+  id: Schema.String,
+  eventType: Schema.String,
+  statusCode: Schema.NullOr(Schema.Number),
+  latencyMs: Schema.NullOr(Schema.Number),
+  detail: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+});
+
+const OperatorInstanceEventsResponseSchema = Schema.Struct({
+  events: Schema.Array(OperatorHealthEventSchema),
+});
+
+interface DecodedResponse<A> {
+  readonly data: Option.Option<A>;
+  readonly error: string | undefined;
+}
+
+async function decodeJsonResponse<A>(
+  res: Response,
+  schema: Schema.Decoder<A>,
+): Promise<DecodedResponse<A>> {
+  const raw: unknown = await res.json().catch(() => undefined);
+  const errorPayload = Schema.decodeUnknownOption(ErrorPayloadSchema)(raw);
+  const error = Option.isSome(errorPayload) ? errorPayload.value.error : undefined;
+  const data = res.ok ? Schema.decodeUnknownOption(schema)(raw) : Option.none<A>();
+  return { data, error };
+}
+
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  const raw: unknown = await res.json().catch(() => undefined);
+  const parsed = Schema.decodeUnknownOption(ErrorPayloadSchema)(raw);
+  return Option.isSome(parsed) && parsed.value.error ? parsed.value.error : fallback;
+}
+
 export function getApiBaseUrl(): string {
-  const envUrl = (import.meta as { readonly env?: Record<string, string | undefined> }).env
-    ?.VITE_API_URL;
+  const envUrl = import.meta.env?.VITE_API_URL;
   if (envUrl && envUrl.trim().length > 0) {
     return envUrl.replace(/\/$/, "");
   }
@@ -218,9 +708,9 @@ export function readCachedAccount(): AccountInfo | null {
   try {
     const raw = window.sessionStorage.getItem(accountCacheKey());
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<AccountInfo>;
-    if (!parsed.id || !parsed.email) return null;
-    return parsed as AccountInfo;
+    const parsed = Schema.decodeUnknownOption(AccountInfoSchema)(JSON.parse(raw));
+    if (Option.isNone(parsed) || !parsed.value.id || !parsed.value.email) return null;
+    return parsed.value;
   } catch {
     return null;
   }
@@ -274,11 +764,8 @@ export async function checkHandleAvailability(handle: string): Promise<{
   if (!res.ok) {
     return { available: true, handle };
   }
-  return (await res.json()) as {
-    readonly available: boolean;
-    readonly handle: string;
-    readonly reason?: string;
-  };
+  const { data } = await decodeJsonResponse(res, HandleAvailabilitySchema);
+  return Option.isSome(data) ? data.value : { available: true, handle };
 }
 
 export type SignupResponse =
@@ -316,16 +803,18 @@ export async function startSignup(input: {
       plan: input.plan ?? "personal",
     }),
   });
-  const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
-    readonly error?: string;
-  };
+  const { data, error } = await decodeJsonResponse(res, CheckoutSignupResponseSchema);
   if (!res.ok) {
-    throw new Error(payload.error ?? `Signup failed (${res.status}).`);
+    throw new Error(error ?? `Signup failed (${res.status}).`);
   }
-  if (payload.mode !== "checkout" || !payload.checkoutUrl || !payload.onboardingId) {
+  if (Option.isNone(data) || !data.value.checkoutUrl || !data.value.onboardingId) {
     throw new Error("Couldn’t start checkout. Refresh and try again.");
   }
-  return { mode: "checkout", checkoutUrl: payload.checkoutUrl, onboardingId: payload.onboardingId };
+  return {
+    mode: "checkout",
+    checkoutUrl: data.value.checkoutUrl,
+    onboardingId: data.value.onboardingId,
+  };
 }
 
 export class PendingCheckoutError extends Error {}
@@ -350,14 +839,11 @@ export async function fetchOnboardingStatus(input: {
   );
   if (res.status === 402) throw new PendingCheckoutError();
   if ([400, 401, 403, 404, 410].includes(res.status)) throw new InvalidSetupLinkError();
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly session?: OnboardingView;
-    readonly error?: string;
-  };
-  if (!res.ok || !payload.session) {
-    throw new Error(payload.error ?? `Could not load onboarding status (${res.status}).`);
+  const { data, error } = await decodeJsonResponse(res, OnboardingStatusResponseSchema);
+  if (!res.ok || Option.isNone(data)) {
+    throw new Error(error ?? `Could not load onboarding status (${res.status}).`);
   }
-  return payload.session;
+  return data.value.session;
 }
 
 export async function triggerOnboardingAction(input: {
@@ -379,21 +865,15 @@ export async function triggerOnboardingAction(input: {
       body: JSON.stringify({ token: input.token, action: input.action }),
     },
   );
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly ok?: boolean;
-    readonly message?: string;
-    readonly latencyMs?: number;
-    readonly session?: OnboardingView;
-    readonly error?: string;
-  };
-  if (!res.ok || !payload.session) {
-    throw new Error(payload.error ?? `Action failed (${res.status}).`);
+  const { data, error } = await decodeJsonResponse(res, OnboardingActionResponseSchema);
+  if (!res.ok || Option.isNone(data)) {
+    throw new Error(error ?? `Action failed (${res.status}).`);
   }
   return {
-    ok: payload.ok ?? true,
-    message: payload.message ?? "Done.",
-    latencyMs: payload.latencyMs ?? 0,
-    session: payload.session,
+    ok: data.value.ok ?? true,
+    message: data.value.message ?? "Done.",
+    latencyMs: data.value.latencyMs ?? 0,
+    session: data.value.session,
   };
 }
 
@@ -405,12 +885,9 @@ export async function fetchCurrentAccount(): Promise<{
 }> {
   const res = await fetch(`${getApiBaseUrl()}/api/auth/me`, { credentials: "include" });
   if (!res.ok) throw new Error("Couldn’t check your sign-in.");
-  const data = (await res.json()) as {
-    readonly workosConfigured?: boolean;
-    readonly workosSession?: boolean;
-    readonly account: AccountInfo | null;
-    readonly emailDeliveryConfigured: boolean;
-  };
+  const { data: decoded } = await decodeJsonResponse(res, CurrentAccountResponseSchema);
+  if (Option.isNone(decoded)) throw new Error("Couldn’t check your sign-in.");
+  const data = decoded.value;
   try {
     window.sessionStorage.removeItem(dashboardCacheKey());
     if (data.account) {
@@ -433,14 +910,11 @@ export async function requestEmailLoginCode(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email }),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly expiresAt?: string;
-    readonly error?: string;
-  };
+  const { data, error } = await decodeJsonResponse(res, RequestLoginCodeResponseSchema);
   if (!res.ok) {
-    throw new Error(payload.error ?? `Could not send sign-in code (${res.status}).`);
+    throw new Error(error ?? `Could not send sign-in code (${res.status}).`);
   }
-  return { expiresAt: payload.expiresAt ?? "" };
+  return { expiresAt: Option.isSome(data) ? (data.value.expiresAt ?? "") : "" };
 }
 
 export class InvalidEmailCodeError extends Error {}
@@ -468,17 +942,12 @@ export async function verifyEmailLoginCode(email: string, code: string): Promise
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email, code }),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly account?: AccountInfo;
-    readonly error?: string;
-  };
+  const { data, error } = await decodeJsonResponse(res, VerifyLoginCodeResponseSchema);
   if (res.status === 401) {
-    throw new InvalidEmailCodeError(
-      payload.error ?? "Try again with the latest code in your email.",
-    );
+    throw new InvalidEmailCodeError(error ?? "Try again with the latest code in your email.");
   }
-  if (!res.ok || !payload.account) {
-    throw new Error(payload.error ?? `Could not verify code (${res.status}).`);
+  if (!res.ok || Option.isNone(data)) {
+    throw new Error(error ?? `Could not verify code (${res.status}).`);
   }
   // Only continue once the browser sends the new HTTP-only cookie back to the API.
   return confirmEmailSession(email);
@@ -496,18 +965,15 @@ export async function fetchDashboard(): Promise<DashboardPayload> {
   if (inFlightDashboard) return inFlightDashboard;
   const req = (async () => {
     const res = await fetch(`${getApiBaseUrl()}/api/dashboard`, { credentials: "include" });
-    const payload = (await res.json().catch(() => ({}))) as Partial<DashboardPayload> & {
-      readonly error?: string;
-    };
+    const { data, error } = await decodeJsonResponse(res, DashboardPayloadSchema);
     if (res.status === 401) {
       clearCachedDashboard();
       throw new Error("UNAUTHENTICATED");
     }
-    if (!res.ok || !payload.account || !payload.teams) {
-      throw new Error(payload.error ?? `Could not load dashboard (${res.status}).`);
+    if (!res.ok || Option.isNone(data)) {
+      throw new Error(error ?? `Could not load dashboard (${res.status}).`);
     }
-    const result = payload as DashboardPayload;
-    return result;
+    return data.value;
   })();
 
   inFlightDashboard = req;
@@ -524,25 +990,21 @@ export async function createTeam(
   name: string,
   options?: { readonly membersCanProvision?: boolean },
 ): Promise<Pick<DashboardTeam, "slug">> {
+  const body =
+    options?.membersCanProvision !== undefined
+      ? { name, membersCanProvision: options.membersCanProvision }
+      : { name };
   const res = await fetch(`${getApiBaseUrl()}/api/teams`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      name,
-      ...(options?.membersCanProvision !== undefined
-        ? { membersCanProvision: options.membersCanProvision }
-        : {}),
-    }),
+    body: JSON.stringify(body),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly team?: DashboardTeam;
-    readonly error?: string;
-  };
-  if (!res.ok || !payload.team) {
-    throw new Error(payload.error ?? `Could not create team (${res.status}).`);
+  const { data, error } = await decodeJsonResponse(res, CreateTeamResponseSchema);
+  if (!res.ok || Option.isNone(data)) {
+    throw new Error(error ?? `Could not create team (${res.status}).`);
   }
-  return payload.team;
+  return data.value.team;
 }
 
 export async function updateTeamSettings(
@@ -555,17 +1017,13 @@ export async function updateTeamSettings(
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly name?: string;
-    readonly membersCanProvision?: boolean;
-    readonly error?: string;
-  };
+  const { data, error } = await decodeJsonResponse(res, TeamSettingsResponseSchema);
   if (!res.ok) {
-    throw new Error(payload.error ?? `Could not update team settings (${res.status}).`);
+    throw new Error(error ?? `Could not update team settings (${res.status}).`);
   }
   return {
-    name: payload.name ?? "",
-    membersCanProvision: Boolean(payload.membersCanProvision),
+    name: Option.isSome(data) ? (data.value.name ?? "") : "",
+    membersCanProvision: Option.isSome(data) && Boolean(data.value.membersCanProvision),
   };
 }
 
@@ -585,23 +1043,20 @@ export async function addTeamMember(
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly member?: DashboardMember;
-    readonly emailed?: boolean;
-    readonly messageId?: string;
-    readonly emailError?: string;
-    readonly shareText?: string;
-    readonly error?: string;
-  };
-  if (!res.ok || !payload.member) {
-    throw new Error(payload.error ?? `Could not add member (${res.status}).`);
+  const { data, error } = await decodeJsonResponse(res, AddTeamMemberResponseSchema);
+  if (!res.ok || Option.isNone(data)) {
+    throw new Error(error ?? `Could not add member (${res.status}).`);
   }
   return {
-    member: payload.member,
-    emailed: Boolean(payload.emailed),
-    messageId: payload.messageId,
-    emailError: payload.emailError,
-    shareText: payload.shareText ?? "",
+    member: {
+      ...data.value.member,
+      provisionOverride: data.value.member.provisionOverride ?? null,
+      workosLinked: data.value.member.workosLinked ?? false,
+    },
+    emailed: Boolean(data.value.emailed),
+    messageId: data.value.messageId,
+    emailError: data.value.emailError,
+    shareText: data.value.shareText ?? "",
   };
 }
 
@@ -619,9 +1074,8 @@ export async function updateTeamMember(
       body: JSON.stringify(input),
     },
   );
-  const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
   if (!res.ok) {
-    throw new Error(payload.error ?? `Could not update member role (${res.status}).`);
+    throw new Error(await readErrorMessage(res, `Could not update member role (${res.status}).`));
   }
 }
 
@@ -633,9 +1087,8 @@ export async function removeTeamMember(teamSlug: string, memberId: string): Prom
       credentials: "include",
     },
   );
-  const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
   if (!res.ok) {
-    throw new Error(payload.error ?? `Could not remove member (${res.status}).`);
+    throw new Error(await readErrorMessage(res, `Could not remove member (${res.status}).`));
   }
 }
 
@@ -644,9 +1097,8 @@ export async function deleteTeam(teamSlug: string): Promise<void> {
     method: "DELETE",
     credentials: "include",
   });
-  const payload = (await res.json().catch(() => ({}))) as { readonly error?: string };
   if (!res.ok) {
-    throw new Error(payload.error ?? `Could not delete team (${res.status}).`);
+    throw new Error(await readErrorMessage(res, `Could not delete team (${res.status}).`));
   }
 }
 
@@ -677,15 +1129,23 @@ export async function createTeamServer(
       machineTier: input.machineTier,
     }),
   });
-  const payload = (await res.json().catch(() => ({}))) as Partial<SignupResponse> & {
-    readonly error?: string;
-    readonly requiresVerification?: boolean;
-  };
-  if (res.status === 403 && payload.requiresVerification) return { mode: "verify" };
-  if (!res.ok) {
-    throw new Error(payload.error ?? `Could not start server (${res.status}).`);
+  const raw: unknown = await res.json().catch(() => undefined);
+  if (res.status === 403) {
+    const verification = Schema.decodeUnknownOption(VerificationErrorPayloadSchema)(raw);
+    if (Option.isSome(verification) && verification.value.requiresVerification) {
+      return { mode: "verify" };
+    }
   }
-  return payload as SignupResponse;
+  const errorPayload = Schema.decodeUnknownOption(ErrorPayloadSchema)(raw);
+  const error = Option.isSome(errorPayload) ? errorPayload.value.error : undefined;
+  if (!res.ok) {
+    throw new Error(error ?? `Could not start server (${res.status}).`);
+  }
+  const parsed = Schema.decodeUnknownOption(SignupResponseSchema)(raw);
+  if (Option.isNone(parsed)) {
+    throw new Error(`Could not start server (${res.status}).`);
+  }
+  return parsed.value;
 }
 
 export async function completeCheckout(sessionId: string): Promise<{
@@ -702,22 +1162,26 @@ export async function completeCheckout(sessionId: string): Promise<{
       sessionId,
     }),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly count?: number;
-    readonly handles?: ReadonlyArray<string>;
-    readonly teamSlug?: string;
-    readonly setup?: { readonly id: string; readonly token: string };
-    readonly error?: string;
-  };
+  const { data, error } = await decodeJsonResponse(res, CompleteCheckoutResponseSchema);
   if (!res.ok) {
-    throw new Error(payload.error ?? `Could not finalize checkout (${res.status}).`);
+    throw new Error(error ?? `Could not finalize checkout (${res.status}).`);
   }
+  const payload = Option.isSome(data) ? data.value : undefined;
   return {
-    count: payload.count ?? 1,
-    handles: payload.handles ?? [],
-    teamSlug: payload.teamSlug ?? "",
-    setup: payload.setup,
+    count: payload?.count ?? 1,
+    handles: payload?.handles ?? [],
+    teamSlug: payload?.teamSlug ?? "",
+    setup: payload?.setup,
   };
+}
+
+interface ServerActionBody {
+  action: DashboardServerAction;
+  serverId?: string;
+  targetVersion?: string;
+  recipientEmail?: string;
+  transferOwnership?: true;
+  revokeExistingAccess?: true;
 }
 
 export async function runServerAction(
@@ -749,51 +1213,35 @@ export async function runServerAction(
   readonly metrics?: ServerMetrics;
   readonly t3Version?: string;
 }> {
+  const body: ServerActionBody = {
+    action,
+    serverId: extra?.serverId,
+    targetVersion: extra?.targetVersion,
+  };
+  if (extra?.recipientEmail) body.recipientEmail = extra.recipientEmail;
+  if (extra?.transferOwnership) body.transferOwnership = true;
+  if (extra?.revokeExistingAccess) body.revokeExistingAccess = true;
+
   const res = await fetch(`${getApiBaseUrl()}/api/servers/${encodeURIComponent(handle)}/actions`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      action,
-      serverId: extra?.serverId,
-      targetVersion: extra?.targetVersion,
-      ...(extra?.recipientEmail ? { recipientEmail: extra.recipientEmail } : {}),
-      ...(extra?.transferOwnership ? { transferOwnership: true } : {}),
-      ...(extra?.revokeExistingAccess ? { revokeExistingAccess: true } : {}),
-    }),
+    body: JSON.stringify(body),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly ok?: boolean;
-    readonly message?: string;
-    readonly latencyMs?: number;
-    readonly status?: string;
-    readonly pairing?: PairingLink;
-    readonly invite?: {
-      readonly recipientEmail: string;
-      readonly emailed: boolean;
-      readonly messageId?: string;
-      readonly emailError?: string;
-      readonly transferred?: boolean;
-      readonly accessRevoked?: boolean;
-      readonly connectUrl?: string;
-      readonly shareText: string;
-    };
-    readonly metrics?: ServerMetrics;
-    readonly t3Version?: string;
-    readonly error?: string;
-  };
+  const { data, error } = await decodeJsonResponse(res, ServerActionResponseSchema);
   if (!res.ok) {
-    throw new Error(payload.error ?? `Action failed (${res.status}).`);
+    throw new Error(error ?? `Action failed (${res.status}).`);
   }
+  const payload = Option.isSome(data) ? data.value : undefined;
   return {
-    ok: payload.ok ?? true,
-    message: payload.message ?? "Done.",
-    latencyMs: payload.latencyMs ?? 0,
-    status: payload.status,
-    pairing: payload.pairing,
-    invite: payload.invite,
-    metrics: payload.metrics,
-    t3Version: payload.t3Version,
+    ok: payload?.ok ?? true,
+    message: payload?.message ?? "Done.",
+    latencyMs: payload?.latencyMs ?? 0,
+    status: payload?.status,
+    pairing: payload?.pairing,
+    invite: payload?.invite,
+    metrics: payload?.metrics,
+    t3Version: payload?.t3Version,
   };
 }
 
@@ -808,17 +1256,11 @@ export async function spinDownServer(handle: string): Promise<{
     method: "DELETE",
     credentials: "include",
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly ok?: boolean;
-    readonly deleted?: boolean;
-    readonly handle?: string;
-    readonly remainingServers?: number;
-    readonly proration?: StripeProrationSummary;
-    readonly error?: string;
-  };
-  if (!res.ok || !payload.deleted) {
-    throw new Error(payload.error ?? `Could not spin down server (${res.status}).`);
+  const { data, error } = await decodeJsonResponse(res, SpinDownResponseSchema);
+  if (!res.ok || Option.isNone(data) || !data.value.deleted) {
+    throw new Error(error ?? `Could not spin down server (${res.status}).`);
   }
+  const payload = data.value;
   return {
     ok: payload.ok ?? true,
     deleted: true,
@@ -841,14 +1283,11 @@ export async function openBillingPortal(teamSlug: string): Promise<string> {
       teamSlug,
     }),
   });
-  const payload = (await res.json().catch(() => ({}))) as {
-    readonly url?: string;
-    readonly error?: string;
-  };
-  if (!res.ok || !payload.url) {
-    throw new Error(payload.error ?? `Could not open billing portal (${res.status}).`);
+  const { data, error } = await decodeJsonResponse(res, BillingPortalResponseSchema);
+  if (!res.ok || Option.isNone(data) || !data.value.url) {
+    throw new Error(error ?? `Could not open billing portal (${res.status}).`);
   }
-  return payload.url;
+  return data.value.url;
 }
 
 export type AgentKey = {
@@ -860,18 +1299,57 @@ export type AgentKey = {
   scopes: AgentScope[];
 };
 
-async function workspaceRequest<T>(path: string, method: string, input?: object): Promise<T> {
-  const response = await fetch(getApiBaseUrl() + "/api/" + path, {
+interface ServerConnectionsBody {
+  serverId: string;
+  wake: boolean;
+  revoke?: ConnectionTarget;
+  revokeAll?: { readonly expireSetup?: boolean };
+}
+
+interface IssueAgentKeyBody {
+  readonly name: string;
+  readonly days: number;
+  readonly scopes: AgentScope[];
+}
+
+interface OperatorConnectionsBody {
+  serverId: string;
+  wake: boolean;
+  revoke?: ConnectionTarget;
+}
+
+interface OperatorActionBody {
+  readonly serverId: string;
+  readonly action: OperatorInstanceAction;
+}
+
+type WorkspaceRequestInput =
+  | ServerConnectionsBody
+  | IssueAgentKeyBody
+  | SharedKeyChange
+  | OperatorConnectionsBody
+  | OperatorActionBody;
+
+async function workspaceRequest<A>(
+  path: string,
+  method: string,
+  schema: Schema.Decoder<A>,
+  input?: WorkspaceRequestInput,
+): Promise<A> {
+  const init: RequestInit = {
     method,
     credentials: "include",
-    ...(input
-      ? { headers: { "content-type": "application/json" }, body: JSON.stringify(input) }
-      : {}),
-  });
-  const result = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
-  if (!result || !response.ok)
-    throw new Error(result?.error ?? "Couldn’t complete the request. Try again.");
-  return result;
+  };
+  if (input) {
+    init.headers = { "content-type": "application/json" };
+    init.body = JSON.stringify(input);
+  }
+  const response = await fetch(getApiBaseUrl() + "/api/" + path, init);
+  const { data, error } = await decodeJsonResponse(response, schema);
+  if (!response.ok || Option.isNone(data)) {
+    throw new Error(error ?? "Couldn’t complete the request. Try again.");
+  }
+  return data.value;
 }
 
 export function checkServerConnections(
@@ -879,38 +1357,44 @@ export function checkServerConnections(
   wake: boolean,
   revoke?: ConnectionTarget,
   revokeAll?: { readonly expireSetup?: boolean },
-) {
-  return workspaceRequest<{
-    connections: ServerConnections | null;
-    recentActivity?: EdgeConnectionEvent[];
-  }>("servers/" + encodeURIComponent(server.handle) + "/connections", "POST", {
-    serverId: server.id,
-    wake,
-    ...(revoke ? { revoke } : {}),
-    ...(revokeAll ? { revokeAll } : {}),
-  });
+): Promise<{
+  connections: ServerConnections | null;
+  recentActivity?: EdgeConnectionEvent[];
+}> {
+  const body: ServerConnectionsBody = { serverId: server.id, wake };
+  if (revoke) body.revoke = revoke;
+  if (revokeAll) body.revokeAll = revokeAll;
+  return workspaceRequest(
+    "servers/" + encodeURIComponent(server.handle) + "/connections",
+    "POST",
+    ServerConnectionsResponseSchema,
+    body,
+  );
 }
 
-export function listAgentKeys(slug: string) {
-  return workspaceRequest<{ keys: AgentKey[] }>(
+export function listAgentKeys(slug: string): Promise<{ keys: AgentKey[] }> {
+  return workspaceRequest(
     "teams/" + encodeURIComponent(slug) + "/keys",
     "GET",
+    AgentKeysResponseSchema,
   );
 }
 export function issueAgentKey(
   slug: string,
   input: { name: string; days: number; scopes: AgentScope[] },
-) {
-  return workspaceRequest<{ token: string }>(
+): Promise<{ token: string }> {
+  return workspaceRequest(
     "teams/" + encodeURIComponent(slug) + "/keys",
     "POST",
+    IssueAgentKeyResponseSchema,
     input,
   );
 }
-export function revokeAgentKey(slug: string, id: string) {
-  return workspaceRequest<{ ok: boolean }>(
+export function revokeAgentKey(slug: string, id: string): Promise<{ ok: boolean }> {
+  return workspaceRequest(
     "teams/" + encodeURIComponent(slug) + "/keys/" + encodeURIComponent(id),
     "DELETE",
+    OkResponseSchema,
   );
 }
 export type SharedKeyState = { version: number; names: string[]; total: number; pending: string[] };
@@ -919,20 +1403,21 @@ export type SharedKeyChange = (
   | { action: "remove"; name: string }
   | { action: "retry" }
 ) & { version: number };
-export function sharedKeys(slug: string, change?: SharedKeyChange) {
-  return workspaceRequest<SharedKeyState>(
+export function sharedKeys(slug: string, change?: SharedKeyChange): Promise<SharedKeyState> {
+  return workspaceRequest(
     "teams/" + encodeURIComponent(slug) + "/credentials",
     change ? "POST" : "GET",
+    SharedKeyStateSchema,
     change,
   );
 }
 
-export function fetchOperatorOverview() {
-  return workspaceRequest<OperatorOverviewPayload>("operator/overview", "GET");
+export function fetchOperatorOverview(): Promise<OperatorOverviewPayload> {
+  return workspaceRequest("operator/overview", "GET", OperatorOverviewPayloadSchema);
 }
 
-export function fetchOperatorActivity() {
-  return workspaceRequest<OperatorActivity>("operator/activity", "GET");
+export function fetchOperatorActivity(): Promise<OperatorActivity> {
+  return workspaceRequest("operator/activity", "GET", OperatorActivitySchema);
 }
 
 export function checkOperatorConnections(
@@ -940,39 +1425,47 @@ export function checkOperatorConnections(
   serverId: string,
   wake: boolean,
   revoke?: ConnectionTarget,
-) {
-  return workspaceRequest<{
-    readonly connections: ServerConnections | null;
-    readonly recentActivity?: readonly OperatorEdgeActivityItem[];
-  }>("operator/instances/" + encodeURIComponent(handle) + "/connections", "POST", {
-    serverId,
-    wake,
-    ...(revoke ? { revoke } : {}),
-  });
+): Promise<{
+  readonly connections: ServerConnections | null;
+  readonly recentActivity?: readonly OperatorEdgeActivityItem[];
+}> {
+  const body: OperatorConnectionsBody = { serverId, wake };
+  if (revoke) body.revoke = revoke;
+  return workspaceRequest(
+    "operator/instances/" + encodeURIComponent(handle) + "/connections",
+    "POST",
+    OperatorConnectionsResponseSchema,
+    body,
+  );
 }
 
 export function runOperatorInstanceAction(
   handle: string,
   serverId: string,
   action: OperatorInstanceAction,
-) {
-  return workspaceRequest<{
-    readonly ok: boolean;
-    readonly action: OperatorInstanceAction;
-    readonly status?: string;
-    readonly routeStatus?: "active" | "suspended";
-    readonly t3Version?: string | null;
-    readonly latencyMs: number;
-    readonly message: string;
-  }>("operator/instances/" + encodeURIComponent(handle) + "/action", "POST", {
-    serverId,
-    action,
-  });
+): Promise<{
+  readonly ok: boolean;
+  readonly action: OperatorInstanceAction;
+  readonly status?: string;
+  readonly routeStatus?: "active" | "suspended";
+  readonly t3Version?: string | null;
+  readonly latencyMs: number;
+  readonly message: string;
+}> {
+  return workspaceRequest(
+    "operator/instances/" + encodeURIComponent(handle) + "/action",
+    "POST",
+    OperatorInstanceActionResponseSchema,
+    { serverId, action },
+  );
 }
 
-export function fetchOperatorInstanceEvents(handle: string) {
-  return workspaceRequest<{ readonly events: readonly OperatorHealthEvent[] }>(
+export function fetchOperatorInstanceEvents(
+  handle: string,
+): Promise<{ readonly events: readonly OperatorHealthEvent[] }> {
+  return workspaceRequest(
     "operator/instances/" + encodeURIComponent(handle) + "/events",
     "GET",
+    OperatorInstanceEventsResponseSchema,
   );
 }

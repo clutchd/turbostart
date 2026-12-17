@@ -1,11 +1,20 @@
-import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
+import { Schema } from "effect";
 import { sessionCookieName, sha256Hex } from "./auth.ts";
 import { handleControlRequest, type ControlPlaneDeps } from "./control-api.ts";
+import { mockFetch, testDatabase, testKv } from "./test-database.ts";
 import { identityClient, syncWorkOS, type WorkOSConfig } from "./workos-sync.ts";
+
+const WorkosAuthenticateBody = Schema.Struct({
+  code: Schema.optionalKey(Schema.String),
+  organization_id: Schema.optionalKey(Schema.String),
+  pending_authentication_token: Schema.optionalKey(Schema.String),
+});
+
+const DashboardTeamsResponse = Schema.Struct({
+  teams: Schema.Array(Schema.Struct({ slug: Schema.String })),
+});
 const baseDomain = "turbostart.dev";
 const stage = "staging";
 const dashboard = "https://canary.turbostart.dev/dashboard";
@@ -23,26 +32,7 @@ const membership = {
 };
 
 function fixture() {
-  const sqlite = new Database(":memory:");
-  const dir = resolve(import.meta.dir, "../../../migrations");
-  for (const file of readdirSync(dir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort()) {
-    sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
-  }
-  const db = {
-    batch: async (items: { run: () => unknown }[]) =>
-      sqlite.transaction(() => items.map((item) => item.run()))(),
-    prepare(sql: string) {
-      const query = sqlite.query(sql);
-      const bind = (...args: SQLQueryBindings[]) => ({
-        first: async () => query.get(...args),
-        all: async () => ({ results: query.all(...args) }),
-        run: () => ({ meta: { changes: query.run(...args).changes } }),
-      });
-      return { ...bind(), bind };
-    },
-  } as unknown as cf.D1Database;
+  const { sqlite, db } = testDatabase();
   sqlite.exec(`
     INSERT INTO accounts(id,email,created_at,updated_at) VALUES ('account','owner@example.org','now','now');
     INSERT INTO organizations(id,slug,name,kind,owner_email,created_at,updated_at)
@@ -74,7 +64,7 @@ function fixture() {
       pro: { personal: "price_power", business: "price_team_power" },
     },
     sprites2ApiToken: "test",
-    kv: { get: async () => null } as unknown as cf.KVNamespace,
+    kv: testKv().kv,
     scheduleBackground: (task) => void task.catch(() => undefined),
   };
   const created = new Date().toISOString();
@@ -98,7 +88,7 @@ function fixture() {
     createdMemberships: 0,
   };
   const original = globalThis.fetch;
-  globalThis.fetch = (async (input, init) => {
+  globalThis.fetch = mockFetch(async (input, init) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
     if (url.href === "https://api.stripe.com/v1/checkout/sessions" && req.method === "POST")
@@ -107,7 +97,7 @@ function fixture() {
         url: "https://checkout.stripe.com/c/pay/test",
       });
     if (url.origin !== "https://api.workos.com") throw Error("Unexpected request");
-    const list = (data: unknown[]) =>
+    const list = <T>(data: readonly T[]) =>
       Response.json({ object: "list", data, list_metadata: { after: null, before: null } });
     const route = req.method + " " + url.pathname;
     switch (route) {
@@ -146,11 +136,7 @@ function fixture() {
           user_id: owner.id,
         });
       case "POST /user_management/authenticate": {
-        const data = (await req.json()) as {
-          code?: string;
-          organization_id?: string;
-          pending_authentication_token?: string;
-        };
+        const data = Schema.decodeUnknownSync(WorkosAuthenticateBody)(await req.json());
         if (state.choose && !data.pending_authentication_token)
           return Response.json(
             {
@@ -177,13 +163,13 @@ function fixture() {
       default:
         throw Error("Unmocked WorkOS endpoint " + route);
     }
-  }) as typeof fetch;
-  const request = (path: string, body?: object, cookie = "") =>
+  }, original);
+  const request = (path: string, body?: Schema.Json, cookie = "") =>
     handleControlRequest(
       new Request(api + "/api/" + path, {
-        method: body ? "POST" : "GET",
+        method: body !== undefined ? "POST" : "GET",
         headers: { origin: new URL(dashboard).origin, cookie, "content-type": "application/json" },
-        body: body && JSON.stringify(body),
+        body: body !== undefined ? JSON.stringify(body) : undefined,
       }),
       deps,
     );
@@ -392,8 +378,9 @@ test("sync retries failures, pins identities and only selects a linked WorkOS or
   expect(response.status).toBe(200);
   const cookie = response.headers.getSetCookie()[0]!.split(";")[0]!;
   const teams = async () =>
-    ((await (await f.request("dashboard", undefined, cookie)).json()) as { teams: unknown[] })
-      .teams;
+    Schema.decodeUnknownSync(DashboardTeamsResponse)(
+      await (await f.request("dashboard", undefined, cookie)).json(),
+    ).teams;
   expect(await teams()).toHaveLength(1);
   f.state.active = false;
   expect(await teams()).toEqual([]);

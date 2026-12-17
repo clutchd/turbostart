@@ -1,7 +1,8 @@
 import { parseArgs } from "node:util";
-import type { MachineTier } from "@turbostart/core";
+import { MachineTier } from "@turbostart/core";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import QRCode from "qrcode";
 import {
   deprovisionHandle,
@@ -23,7 +24,7 @@ import {
   teardownInstance,
   updateT3,
 } from "./provisioner.ts";
-import { RouterClientDryRun, makeRouterClientLive } from "./router-client.ts";
+import { RouterClientDryRun, RouterClientLive } from "./router-client.ts";
 import { SpritesClientDryRun, SpritesClientLive } from "./sprites.ts";
 import { checkUsage } from "./usage.ts";
 
@@ -61,16 +62,10 @@ Options:
   --json                  Print raw JSON output
 `;
 
-const makeRuntimeLayer = (dryRun: boolean) => {
-  if (dryRun) {
-    return Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun);
-  }
-  const apiUrl = process.env.TURBOSTART_API_URL;
-  const adminToken = process.env.ROUTER_ADMIN_TOKEN;
-  const routerLayer =
-    apiUrl && adminToken ? makeRouterClientLive({ apiUrl, adminToken }) : RouterClientDryRun;
-  return Layer.mergeAll(SpritesClientLive, routerLayer);
-};
+const makeRuntimeLayer = (dryRun: boolean) =>
+  dryRun
+    ? Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun)
+    : Layer.mergeAll(SpritesClientLive, RouterClientLive);
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
@@ -200,7 +195,11 @@ async function main() {
         console.error("provision requires --handle, --name, and --email");
         process.exit(1);
       }
-      const tier = (values.tier ?? "starter") as MachineTier;
+      const tier = values.tier ?? "starter";
+      if (!Schema.is(MachineTier)(tier)) {
+        console.error(`Invalid --tier "${tier}". Expected: starter | standard | pro`);
+        process.exit(1);
+      }
       const result = await Effect.runPromise(
         provisionInstance({
           handle,

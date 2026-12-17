@@ -155,13 +155,15 @@ export function SharedKeys({ slug }: { slug: string }) {
                           disabled={busy}
                           onChange={(e) => setEditing(e.target.value)}
                         >
-                          {providers
-                            .filter(([, key]) => !state.names.includes(key))
-                            .map(([provider, key]) => (
-                              <option key={key} value={key}>
-                                {provider}
-                              </option>
-                            ))}
+                          {providers.flatMap(([provider, key]) =>
+                            state.names.includes(key)
+                              ? []
+                              : [
+                                  <option key={key} value={key}>
+                                    {provider}
+                                  </option>,
+                                ],
+                          )}
                         </select>
                       </label>
                     )}

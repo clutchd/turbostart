@@ -8,10 +8,14 @@ export interface WorkOSConfig {
 }
 
 export function identityClient(config: WorkOSConfig) {
+  const fetchWithTimeout = Object.assign(
+    (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+      fetch(url, { ...init, signal: AbortSignal.timeout(10000) }),
+    { preconnect: fetch.preconnect },
+  );
   return new WorkOS(config.apiKey, {
     clientId: config.clientId,
-    fetchFn: ((url, init) =>
-      fetch(url, { ...init, signal: AbortSignal.timeout(10000) })) as typeof fetch,
+    fetchFn: fetchWithTimeout,
   });
 }
 
@@ -67,16 +71,23 @@ async function linkOrganization(ctx: SyncContext, id: string) {
   if (!org) return;
   const externalId = `turbostart:${stage}:${id}`;
   const api = client.organizations;
-  const remote = org.workos_org_id
-    ? await api.getOrganization(org.workos_org_id)
-    : await api.getOrganizationByExternalId(externalId).catch((err: unknown) => {
-        if (err instanceof Error && "status" in err && err.status === 404)
-          return api.createOrganization(
-            { name: org.name, externalId },
-            { idempotencyKey: externalId },
-          );
+  let remote;
+  if (org.workos_org_id) {
+    remote = await api.getOrganization(org.workos_org_id);
+  } else {
+    try {
+      remote = await api.getOrganizationByExternalId(externalId);
+    } catch (err) {
+      if (err instanceof Error && "status" in err && err.status === 404) {
+        remote = await api.createOrganization(
+          { name: org.name, externalId },
+          { idempotencyKey: externalId },
+        );
+      } else {
         throw err;
-      });
+      }
+    }
+  }
   if (
     !remote.id ||
     remote.externalId !== externalId ||

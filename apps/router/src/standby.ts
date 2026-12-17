@@ -1,4 +1,7 @@
 import type { TenantRouteRecord } from "@turbostart/core";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import { SESSION_COOKIE_PATTERN } from "./routing.ts";
 
 export function standbyEligible(route: TenantRouteRecord, canary: boolean) {
@@ -38,7 +41,7 @@ interface Message {
 }
 
 export function rpc(data: string | ArrayBuffer): Message {
-  if (typeof data === "string") {
+  if (Predicate.isString(data)) {
     try {
       return JSON.parse(data) ?? {};
     } catch {
@@ -48,30 +51,45 @@ export function rpc(data: string | ArrayBuffer): Message {
   return {};
 }
 
+const RpcRequestFrame = Schema.TaggedStruct("Request", {
+  id: Schema.String,
+  tag: Schema.optionalKey(Schema.String),
+});
+
+const RpcClientActivityRequest = Schema.TaggedStruct("Request", {
+  id: Schema.String,
+  tag: Schema.Literal("server.reportClientActivity"),
+  payload: Schema.Struct({
+    visible: Schema.Literal(false),
+    focused: Schema.Literal(false),
+    clientId: Schema.NonEmptyString,
+    appState: Schema.optional(Schema.Unknown),
+  }),
+});
+
+export const isClientActivityReport = Schema.is(
+  Schema.TaggedStruct("Request", {
+    tag: Schema.Literal("server.reportClientActivity"),
+  }),
+);
+
+export const RpcResponseFrame = Schema.Union([
+  Schema.TaggedStruct("Exit", { requestId: Schema.NonEmptyString }),
+  Schema.TaggedStruct("Chunk", { requestId: Schema.NonEmptyString }),
+]);
+
 // Only an explicit background report can put a client to sleep. A missing
 // report (including an older client) and an unfocused visible window stay live.
 export function backgroundReport(message: Message) {
-  const p = message.payload;
-  return (
-    message._tag === "Request" &&
-    message.tag === "server.reportClientActivity" &&
-    typeof message.id === "string" &&
-    typeof p?.clientId === "string" &&
-    p.clientId.length > 0 &&
-    p.appState !== "active" &&
-    p.visible === false &&
-    p.focused === false
-  );
+  const decoded = Schema.decodeUnknownOption(RpcClientActivityRequest)(message);
+  return Option.isSome(decoded) && decoded.value.payload.appState !== "active";
 }
 
 // Some T3 subscriptions wait indefinitely for the next event. Keeping the
 // local socket open preserves them without counting them as unfinished edits.
 export function pendingRequest(message: Message) {
-  return (
-    message._tag === "Request" &&
-    typeof message.id === "string" &&
-    !/(?:^|\.)subscribe(?:[A-Z]|$)/.test(message.tag ?? "")
-  );
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  return Option.isSome(decoded) && !/(?:^|\.)subscribe(?:[A-Z]|$)/.test(decoded.value.tag ?? "");
 }
 
 export interface StandbyService {

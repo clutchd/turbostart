@@ -1,5 +1,10 @@
 import type * as cf from "@cloudflare/workers-types";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { serverReadyEmail, teamInviteEmail } from "./emails.tsx";
+
+const CloudflareSendResult = Schema.Struct({ messageId: Schema.String });
+const ResendSendResult = Schema.Struct({ id: Schema.String });
 
 export const SESSION_COOKIE_NAME = "turbostart_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
@@ -356,7 +361,7 @@ export async function deliverEmail(
   },
 ): Promise<EmailDeliveryResult> {
   if (transport.sendEmailBinding && transport.sendingDomain) {
-    const rawResult = (await transport.sendEmailBinding.send({
+    const rawResult = await transport.sendEmailBinding.send({
       from: {
         name: "TurboStart",
         email: `${input.fromLocal}@${transport.sendingDomain}`,
@@ -365,13 +370,11 @@ export async function deliverEmail(
       subject: input.subject,
       text: input.text,
       html: input.html,
-    })) as { readonly messageId?: string } | void;
+    });
+    const parsed = Schema.decodeUnknownOption(CloudflareSendResult)(rawResult);
     return {
       provider: "cloudflare",
-      messageId:
-        rawResult && typeof rawResult === "object" && typeof rawResult.messageId === "string"
-          ? rawResult.messageId
-          : undefined,
+      messageId: Option.isSome(parsed) ? parsed.value.messageId : undefined,
     };
   }
 
@@ -397,10 +400,10 @@ export async function deliverEmail(
     const body = await res.text().catch(() => "");
     throw new Error(`Email delivery failed (${res.status}): ${body.slice(0, 200)}`);
   }
-  const data = (await res.json().catch(() => ({}))) as { readonly id?: string };
+  const parsed = Schema.decodeUnknownOption(ResendSendResult)(await res.json().catch(() => ({})));
   return {
     provider: "resend",
-    messageId: typeof data.id === "string" ? data.id : undefined,
+    messageId: Option.isSome(parsed) ? parsed.value.id : undefined,
   };
 }
 

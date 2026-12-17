@@ -1,3 +1,5 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import type { AuthenticatedAccount } from "./auth.ts";
 import { REMOTE_RUN_T3_PATH, T3_SERVICE_NAME, shellQuote } from "./blueprint.ts";
 import type { OnboardingDeps } from "./onboarding.ts";
@@ -7,6 +9,12 @@ import type { TeamRow } from "./team-access.ts";
 
 type Stored = { version: number; sealed: string };
 type Keys = Record<string, string>;
+const KeysSchema = Schema.Record(Schema.String, Schema.String);
+const VersionEnvelope = Schema.Struct({ version: Schema.Number });
+const RetryAction = Schema.Struct({ action: Schema.Literal("retry") });
+const NamedAction = Schema.Struct({ name: Schema.String });
+const RemoveAction = Schema.Struct({ action: Schema.Literal("remove") });
+const SaveAction = Schema.Struct({ action: Schema.Literal("save"), value: Schema.String });
 type Server = {
   id: string;
   handle: string;
@@ -51,11 +59,17 @@ async function load(deps: OnboardingDeps, org: string) {
     .prepare("SELECT version,sealed FROM workspace_credentials WHERE org_id=?")
     .bind(org)
     .first<Stored>();
-  if (!row) return { version: 0, values: {} as Keys };
+  if (!row) {
+    const values: Keys = {};
+    return { version: 0, values };
+  }
   const bytes = Uint8Array.from(atob(row.sealed), (c) => c.charCodeAt(0));
   const { key, params } = await cipher(deps, org, row.version, bytes.slice(0, 12));
   const plaintext = await crypto.subtle.decrypt(params, key, bytes.slice(12));
-  return { version: row.version, values: JSON.parse(new TextDecoder().decode(plaintext)) as Keys };
+  const decoded = Schema.decodeUnknownSync(KeysSchema)(
+    JSON.parse(new TextDecoder().decode(plaintext)),
+  );
+  return { version: row.version, values: { ...decoded } };
 }
 
 // The key file is data, never a shell program. Keep secrets out of exec URLs, logs and command arguments.
@@ -183,31 +197,25 @@ export async function workspaceCredentials(
     const values = current.values;
     let version = current.version;
     if (request.method === "POST") {
-      const input = (await request.json().catch(() => null)) as {
-        version?: unknown;
-        action?: unknown;
-        name?: unknown;
-        value?: unknown;
-      } | null;
+      const rawInput = await request.json().catch(() => null);
       const stale = {
         status: 409,
         body: { error: "These keys have changed. Refresh before editing." },
       };
-      if (!input || input.version !== version) return stale;
-      if (input.action !== "retry") {
-        const name = input.name;
-        if (typeof name !== "string" || !allowedName.test(name))
+      const envelope = Schema.decodeUnknownOption(VersionEnvelope)(rawInput);
+      if (Option.isNone(envelope) || envelope.value.version !== version) return stale;
+      if (!Schema.is(RetryAction)(rawInput)) {
+        const named = Schema.decodeUnknownOption(NamedAction)(rawInput);
+        if (Option.isNone(named) || !allowedName.test(named.value.name))
           return {
             status: 400,
             body: { error: "Use an uppercase environment variable ending in _API_KEY." },
           };
-        if (input.action === "remove" && Object.hasOwn(values, name)) delete values[name];
-        else if (
-          input.action === "save" &&
-          typeof input.value === "string" &&
-          validValue.test(input.value)
-        )
-          values[name] = input.value;
+        const name = named.value.name;
+        const save = Schema.decodeUnknownOption(SaveAction)(rawInput);
+        if (Schema.is(RemoveAction)(rawInput) && Object.hasOwn(values, name)) delete values[name];
+        else if (Option.isSome(save) && validValue.test(save.value.value))
+          values[name] = save.value.value;
         else
           return {
             status: 400,

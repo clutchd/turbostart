@@ -5,6 +5,7 @@ import {
   type ServerConnections,
   type ConnectionOrigin,
 } from "@turbostart/core";
+import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
 import type { ActiveSpritesClient } from "./onboarding.ts";
 import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
@@ -166,12 +167,12 @@ export async function connectionOrigins(
     const id = row.source === "link" ? links.get(row.fingerprint) : row.fingerprint;
     if (!id || (row.source === "confirmed" && !sessions.has(id))) continue;
     const self = row.id === viewer.id;
-    origins[id] = {
+    const origin = {
       source: row.source,
       role: row.role,
       self,
-      ...(self || viewer.canSeeAll ? { email: row.email } : {}),
     };
+    origins[id] = self || viewer.canSeeAll ? { ...origin, email: row.email } : origin;
   }
   return origins;
 }
@@ -203,12 +204,12 @@ export async function checkConnections(
       throw new Error("Unconfirmed revocation");
     }
   } else if (revoke) {
-    const rows =
-      revoke.kind === "session"
-        ? snapshot.sessions
-        : revoke.kind === "pairing"
-          ? snapshot.pairings
-          : snapshot.devices;
+    const rows = Match.value(revoke.kind).pipe(
+      Match.when("session", () => snapshot.sessions),
+      Match.when("pairing", () => snapshot.pairings),
+      Match.when("device", () => snapshot.devices),
+      Match.exhaustive,
+    );
     if (!snapshot.revocation || rows.some((row) => row.id === revoke.id))
       throw new Error("Unconfirmed revocation");
   }
