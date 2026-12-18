@@ -8,6 +8,7 @@ import {
   deprovisionHandle,
   getPoolStatus,
   hardenOriginHandle,
+  isDestructiveStage,
   launchDrizzleStudio,
   requestLoginEmail,
   signupFunnel,
@@ -40,8 +41,8 @@ Usage:
   bun run turbostart snapshots  --handle <slug>
   bun run turbostart rollback   --handle <slug> --checkpoint <id>
   bun run turbostart teardown    --handle <slug>
-  bun run turbostart deprovision --handle <slug> [--stage prod]
-  bun run turbostart harden-origin --handle <slug> [--stage prod]
+  bun run turbostart deprovision --handle <slug> --stage <canary|prod>
+  bun run turbostart harden-origin --handle <slug> --stage <canary|prod>
   bun run turbostart pool        <status|warm> [--count 2] [--stage prod]
   bun run turbostart funnel      [--stage prod]
   bun run turbostart usage       (read-only Fly and D1 audit across production and Canary)
@@ -52,7 +53,7 @@ Options:
   --org <slug>            Organization slug (defaults to handle; use a business org for multi-VM)
   --tier <tier>           Machine tier: starter | standard | pro (default: starter)
   --domain <domain>       Base domain (default: TURBOSTART_DOMAIN or turbostart.dev)
-  --stage <stage>         Target stage for admin commands (default: prod)
+  --stage <stage>         Target stage for admin commands (default: prod; required for deprovision & harden-origin)
   --skills-repo <url>     Optional Git URL with organization AGENTS.md and .agents/skills/
   --install-executor      Install Bun + Executor CLI on the Sprite
   --connect               Also request a T3 Connect code for --email
@@ -62,20 +63,42 @@ Options:
   --json                  Print raw JSON output
 `;
 
+const DRY_RUN_COMMANDS = new Set([
+  "provision",
+  "pair",
+  "health",
+  "restart",
+  "update",
+  "checkpoint",
+  "snapshots",
+  "rollback",
+  "teardown",
+]);
+
+const SUBCOMMAND_GROUPS = new Set(["pool", "auth", "db"]);
+
 const makeRuntimeLayer = (dryRun: boolean) =>
   dryRun
     ? Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun)
     : Layer.mergeAll(SpritesClientLive, RouterClientLive);
 
-async function main() {
-  const [command, ...rest] = process.argv.slice(2);
+export interface CliIo {
+  readonly stdout?: (line: string) => void;
+  readonly stderr?: (line: string) => void;
+}
+
+export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<number> {
+  const stdout = io?.stdout ?? ((line: string) => console.log(line));
+  const stderr = io?.stderr ?? ((line: string) => console.error(line));
+
+  const [command, ...rest] = argv;
   if (!command || command === "--help" || command === "-h") {
-    console.log(USAGE);
-    return;
+    stdout(USAGE);
+    return 0;
   }
 
   const { values, positionals } = parseArgs({
-    args: rest,
+    args: [...rest],
     allowPositionals: true,
     options: {
       handle: { type: "string" },
@@ -84,7 +107,7 @@ async function main() {
       org: { type: "string" },
       tier: { type: "string" },
       domain: { type: "string" },
-      stage: { type: "string", default: "prod" },
+      stage: { type: "string" },
       count: { type: "string" },
       port: { type: "string" },
       "skills-repo": { type: "string" },
@@ -101,89 +124,111 @@ async function main() {
     strict: true,
   });
 
+  if (values["dry-run"] && !DRY_RUN_COMMANDS.has(command)) {
+    const sub = SUBCOMMAND_GROUPS.has(command) && positionals[0] ? ` ${positionals[0]}` : "";
+    stderr(`--dry-run is not supported for "${command}${sub}".`);
+    return 1;
+  }
+
+  const adminStage = values.stage ?? "prod";
+
   if (command === "usage") {
     const report = await checkUsage();
-    console.log(JSON.stringify(report, null, 2));
-    if (report.alerts.length) process.exitCode = 2;
-    return;
+    stdout(JSON.stringify(report, null, 2));
+    return report.alerts.length ? 2 : 0;
   }
 
   if (command === "funnel") {
-    console.log(JSON.stringify(await signupFunnel(values.stage), null, 2));
-    return;
+    stdout(JSON.stringify(await signupFunnel(adminStage), null, 2));
+    return 0;
   }
 
   if (command === "pool") {
     const sub = positionals[0] ?? "status";
     if (sub === "status") {
-      console.log(JSON.stringify(await getPoolStatus(values.stage), null, 2));
-      return;
+      stdout(JSON.stringify(await getPoolStatus(adminStage), null, 2));
+      return 0;
     }
     if (sub === "warm") {
       const count = Math.max(1, Math.min(5, Number.parseInt(values.count ?? "2", 10) || 2));
-      const created = await warmPoolSprites({ stage: values.stage, count });
-      console.log(JSON.stringify({ stage: values.stage, created }, null, 2));
-      return;
+      const created = await warmPoolSprites({ stage: adminStage, count });
+      stdout(JSON.stringify({ stage: adminStage, created }, null, 2));
+      return 0;
     }
-    console.error(`Unknown pool subcommand: ${sub}`);
-    process.exit(1);
+    stderr(`Unknown pool subcommand: ${sub}`);
+    return 1;
   }
 
   if (command === "auth") {
     const sub = positionals[0] ?? "code";
     if (sub === "code") {
       if (!values.email) {
-        console.error("auth code requires --email <addr>");
-        process.exit(1);
+        stderr("auth code requires --email <addr>");
+        return 1;
       }
-      console.log(
+      stdout(
         JSON.stringify(
-          await requestLoginEmail({ email: values.email, stage: values.stage }),
+          await requestLoginEmail({ email: values.email, stage: adminStage }),
           null,
           2,
         ),
       );
-      return;
+      return 0;
     }
-    console.error(`Unknown auth subcommand: ${sub}`);
-    process.exit(1);
+    stderr(`Unknown auth subcommand: ${sub}`);
+    return 1;
   }
 
   if (command === "db") {
     const sub = positionals[0] ?? "studio";
     if (sub === "studio") {
       const port = values.port ? Number.parseInt(values.port, 10) : 4983;
-      const exitCode = await launchDrizzleStudio({ stage: values.stage, port });
-      process.exit(exitCode);
+      return launchDrizzleStudio({ stage: adminStage, port });
     }
-    console.error(`Unknown db subcommand: ${sub}`);
-    process.exit(1);
+    stderr(`Unknown db subcommand: ${sub}`);
+    return 1;
   }
 
   if (command === "deprovision") {
     if (!values.handle) {
-      console.error("deprovision requires --handle <slug>");
-      process.exit(1);
+      stderr("deprovision requires --handle <slug>");
+      return 1;
+    }
+    if (!isDestructiveStage(values.stage)) {
+      stderr(
+        values.stage
+          ? `Invalid --stage "${values.stage}" for deprovision. Expected: canary | prod`
+          : "deprovision requires an explicit --stage <canary|prod>",
+      );
+      return 1;
     }
     const report = await deprovisionHandle({ handle: values.handle, stage: values.stage });
-    console.log(JSON.stringify(report, null, 2));
-    return;
+    stdout(JSON.stringify(report, null, 2));
+    return 0;
   }
 
   if (command === "harden-origin") {
     if (!values.handle) {
-      console.error("harden-origin requires --handle <slug>");
-      process.exit(1);
+      stderr("harden-origin requires --handle <slug>");
+      return 1;
+    }
+    if (!isDestructiveStage(values.stage)) {
+      stderr(
+        values.stage
+          ? `Invalid --stage "${values.stage}" for harden-origin. Expected: canary | prod`
+          : "harden-origin requires an explicit --stage <canary|prod>",
+      );
+      return 1;
     }
     const report = await hardenOriginHandle({ handle: values.handle, stage: values.stage });
-    console.log(JSON.stringify(report, null, 2));
-    return;
+    stdout(JSON.stringify(report, null, 2));
+    return 0;
   }
 
   const handle = values.handle;
   if (!handle) {
-    console.error("Missing required --handle <slug>");
-    process.exit(1);
+    stderr("Missing required --handle <slug>");
+    return 1;
   }
 
   const baseDomain = values.domain ?? process.env.TURBOSTART_DOMAIN ?? "turbostart.dev";
@@ -192,13 +237,13 @@ async function main() {
   switch (command) {
     case "provision": {
       if (!values.name || !values.email) {
-        console.error("provision requires --handle, --name, and --email");
-        process.exit(1);
+        stderr("provision requires --handle, --name, and --email");
+        return 1;
       }
       const tier = values.tier ?? "starter";
       if (!Schema.is(MachineTier)(tier)) {
-        console.error(`Invalid --tier "${tier}". Expected: starter | standard | pro`);
-        process.exit(1);
+        stderr(`Invalid --tier "${tier}". Expected: starter | standard | pro`);
+        return 1;
       }
       const result = await Effect.runPromise(
         provisionInstance({
@@ -218,8 +263,8 @@ async function main() {
       );
 
       if (values.json) {
-        console.log(JSON.stringify(result, null, 2));
-        return;
+        stdout(JSON.stringify(result, null, 2));
+        return 0;
       }
 
       const qr = await QRCode.toString(result.pairing.pairUrl, {
@@ -227,25 +272,23 @@ async function main() {
         small: true,
       });
 
-      console.log(`\nturbostart instance ready${values["dry-run"] ? " (dry-run)" : ""}`);
-      console.log(`  URL:          ${result.publicUrl}`);
-      console.log(`  Organization: ${result.orgSlug}`);
-      console.log(`  Fly Sprite:   ${result.spriteName} (${result.spriteUrl})`);
-      console.log(`  Checkpoint:   ${result.baselineCheckpointId} (baseline rollback)`);
-      console.log(`  T3 Version:   ${result.t3Version}`);
-      console.log(`  Pair Link:    ${result.pairing.pairUrl}`);
-      console.log(
-        `  Open ${result.pairing.mobileAppLink} and paste the private link into Address.`,
-      );
-      console.log(`  Expires:      ${result.pairing.expiresAt}`);
+      stdout(`\nturbostart instance ready${values["dry-run"] ? " (dry-run)" : ""}`);
+      stdout(`  URL:          ${result.publicUrl}`);
+      stdout(`  Organization: ${result.orgSlug}`);
+      stdout(`  Fly Sprite:   ${result.spriteName} (${result.spriteUrl})`);
+      stdout(`  Checkpoint:   ${result.baselineCheckpointId} (baseline rollback)`);
+      stdout(`  T3 Version:   ${result.t3Version}`);
+      stdout(`  Pair Link:    ${result.pairing.pairUrl}`);
+      stdout(`  Open ${result.pairing.mobileAppLink} and paste the private link into Address.`);
+      stdout(`  Expires:      ${result.pairing.expiresAt}`);
       if (result.t3Connect?.code) {
-        console.log(`  T3 Connect:   ${result.t3Connect.code} (for ${values.email})`);
+        stdout(`  T3 Connect:   ${result.t3Connect.code} (for ${values.email})`);
       }
-      console.log("\nScan with the official T3 Code mobile app:\n");
-      console.log(qr);
-      console.log(`  iOS:     ${result.apps.ios}`);
-      console.log(`  Android: ${result.apps.android}\n`);
-      return;
+      stdout("\nScan with the official T3 Code mobile app:\n");
+      stdout(qr);
+      stdout(`  iOS:     ${result.apps.ios}`);
+      stdout(`  Android: ${result.apps.android}\n`);
+      return 0;
     }
 
     case "pair": {
@@ -258,77 +301,78 @@ async function main() {
         }).pipe(Effect.provide(layer)),
       );
       if (values.json) {
-        console.log(JSON.stringify(result, null, 2));
-        return;
+        stdout(JSON.stringify(result, null, 2));
+        return 0;
       }
       const qr = await QRCode.toString(result.pairing.pairUrl, {
         type: "terminal",
         small: true,
       });
-      console.log(`\nPairing link for ${result.publicUrl}`);
-      console.log(`  Pair link:   ${result.pairing.pairUrl}`);
-      console.log(
-        `  Open ${result.pairing.mobileAppLink} and paste the private link into Address.`,
-      );
-      console.log(`  Expires:     ${result.pairing.expiresAt}\n`);
-      console.log(qr);
-      return;
+      stdout(`\nPairing link for ${result.publicUrl}`);
+      stdout(`  Pair link:   ${result.pairing.pairUrl}`);
+      stdout(`  Open ${result.pairing.mobileAppLink} and paste the private link into Address.`);
+      stdout(`  Expires:     ${result.pairing.expiresAt}\n`);
+      stdout(qr);
+      return 0;
     }
 
     case "health": {
       const report = await Effect.runPromise(healthCheck(handle).pipe(Effect.provide(layer)));
-      console.log(JSON.stringify(report, null, 2));
-      return;
+      stdout(JSON.stringify(report, null, 2));
+      return 0;
     }
 
     case "restart": {
       const report = await Effect.runPromise(restartT3(handle).pipe(Effect.provide(layer)));
-      console.log(JSON.stringify(report, null, 2));
-      return;
+      stdout(JSON.stringify(report, null, 2));
+      return 0;
     }
 
     case "update": {
       const result = await Effect.runPromise(updateT3(handle).pipe(Effect.provide(layer)));
-      console.log(JSON.stringify(result, null, 2));
-      return;
+      stdout(JSON.stringify(result, null, 2));
+      return 0;
     }
 
     case "checkpoint": {
       const result = await Effect.runPromise(
         createSnapshot({ handle, comment: values.comment }).pipe(Effect.provide(layer)),
       );
-      console.log(JSON.stringify(result, null, 2));
-      return;
+      stdout(JSON.stringify(result, null, 2));
+      return 0;
     }
 
     case "snapshots": {
       const result = await Effect.runPromise(listSnapshots(handle).pipe(Effect.provide(layer)));
-      console.log(JSON.stringify(result, null, 2));
-      return;
+      stdout(JSON.stringify(result, null, 2));
+      return 0;
     }
 
     case "rollback": {
       if (!values.checkpoint) {
-        console.error("rollback requires --checkpoint <id>");
-        process.exit(1);
+        stderr("rollback requires --checkpoint <id>");
+        return 1;
       }
       const result = await Effect.runPromise(
         rollbackSnapshot({ handle, checkpointId: values.checkpoint }).pipe(Effect.provide(layer)),
       );
-      console.log(JSON.stringify(result, null, 2));
-      return;
+      stdout(JSON.stringify(result, null, 2));
+      return 0;
     }
 
     case "teardown": {
       const result = await Effect.runPromise(teardownInstance(handle).pipe(Effect.provide(layer)));
-      console.log(JSON.stringify(result, null, 2));
-      return;
+      stdout(JSON.stringify(result, null, 2));
+      return 0;
     }
 
     default:
-      console.error(`Unknown command: ${command}\n\n${USAGE}`);
-      process.exit(1);
+      stderr(`Unknown command: ${command}\n\n${USAGE}`);
+      return 1;
   }
 }
 
-await main();
+if (import.meta.main) {
+  const exitCode = await runCli(process.argv.slice(2));
+  if (exitCode !== 0) process.exit(exitCode);
+}

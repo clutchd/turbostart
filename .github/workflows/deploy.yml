@@ -71,6 +71,8 @@ jobs:
           WORKOS_ENTERPRISE_ORGS: ${{ vars.WORKOS_ENTERPRISE_ORGS }}
           CANARY_ACCESS_AUD: ${{ vars.CANARY_ACCESS_AUD }}
           CANARY_ACCESS_ISSUER: ${{ vars.CANARY_ACCESS_ISSUER }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           CANARY_GOOGLE_CLIENT_ID: ${{ vars.CANARY_GOOGLE_CLIENT_ID }}
           VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
         run: bun run deploy -- --stage "$STAGE" --no-input --yes
