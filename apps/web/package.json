@@ -15,7 +15,7 @@
     "@turbostart/core": "workspace:*",
     "fflate": "0.8.4",
     "lucide-react": "1.91.0",
-    "posthog-js": "1.447.3",
+    "posthog-js": "1.460.0",
     "react": "catalog:",
     "react-dom": "catalog:",
     "uqr": "^0.1.3"
