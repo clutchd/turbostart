@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { routeKeyForHandle, spriteNameForHandle } from "@turbostart/core";
+import { routeKeyForHandle, spriteNameForStageHandle } from "@turbostart/core";
 import { databaseFields } from "@turbostart/core/fields";
 import {
   healthEvents,
@@ -332,9 +332,23 @@ export async function warmPoolSprites(input: {
   return Promise.all(Array.from({ length: input.count }, () => warmOne()));
 }
 
+export type DestructiveStage = "canary" | "prod";
+
+const WARM_POOL_SPRITE_PATTERN = /^ts-pool-[0-9a-f]{8}$/;
+
+export function isDestructiveStage(stage: string | undefined): stage is DestructiveStage {
+  return stage === "canary" || stage === "prod";
+}
+
+function spriteBelongsToStage(spriteName: string, stage: DestructiveStage): boolean {
+  if (spriteName === "ts-studio" || spriteName.startsWith("ts-golden-")) return false;
+  if (stage === "prod") return !spriteName.startsWith("ts-canary-");
+  return spriteName.startsWith("ts-canary-") || WARM_POOL_SPRITE_PATTERN.test(spriteName);
+}
+
 export async function hardenOriginHandle(input: {
   readonly handle: string;
-  readonly stage: string;
+  readonly stage: DestructiveStage;
 }) {
   const { apiBaseUrl } = resolveCfEnv(input.stage);
   const adminToken = process.env.ROUTER_ADMIN_TOKEN?.trim();
@@ -403,7 +417,7 @@ async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {
  */
 export async function deprovisionHandle(input: {
   readonly handle: string;
-  readonly stage: string;
+  readonly stage: DestructiveStage;
 }) {
   const env = resolveCfEnv(input.stage);
   const handle = input.handle.trim().toLowerCase();
@@ -425,13 +439,17 @@ export async function deprovisionHandle(input: {
         .from(warmSprites)
         .where(eq(warmSprites.claimedByHandle, handle)),
     );
-  const spriteNames = [
-    ...new Set(
-      [spriteNameForHandle(handle), ...records.map((row) => row.name)].filter(
-        (name): name is string => !!name,
-      ),
-    ),
-  ];
+  const spriteSet = new Set<string>();
+  const fallbackSprite = spriteNameForStageHandle(handle, input.stage);
+  if (spriteBelongsToStage(fallbackSprite, input.stage)) {
+    spriteSet.add(fallbackSprite);
+  }
+  for (const row of records) {
+    if (row.name && spriteBelongsToStage(row.name, input.stage)) {
+      spriteSet.add(row.name);
+    }
+  }
+  const spriteNames = [...spriteSet];
 
   for (const spriteName of spriteNames) {
     await deleteSpriteAnyBackend(spriteName);

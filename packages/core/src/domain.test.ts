@@ -3,6 +3,7 @@ import {
   canOrgProvisionAnotherInstance,
   normalizeHandle,
   spriteNameForHandle,
+  spriteNameForStageHandle,
   slugFromLabel,
   teamSlugError,
   validateHandle,
@@ -37,6 +38,8 @@ describe("handles", () => {
     expect(validateHandle("ab").ok).toBe(false);
     expect(validateHandle("abc").ok).toBe(true);
     expect(spriteNameForHandle("jake-ops")).toBe("ts-jake-ops");
+    expect(spriteNameForStageHandle("jake-ops", "prod")).toBe("ts-jake-ops");
+    expect(spriteNameForStageHandle("jake-ops", "canary")).toBe("ts-canary-jake-ops");
   });
 
   test("protects owner names at registration without claiming unrelated addresses", () => {

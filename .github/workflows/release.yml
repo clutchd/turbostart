@@ -8,6 +8,9 @@ on:
       version:
         description: Optional tag override (e.g. v2026.12.13)
         type: string
+      expected_sha:
+        description: Optional 40-char commit SHA that must match the resolved canary commit
+        type: string
 
 concurrency:
   group: release
@@ -34,9 +37,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
-          prev=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null || echo '{}')
+          if [ -n "$EXPECTED_SHA" ] && ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::expected_sha must be a 40-character lowercase hex SHA, got: $EXPECTED_SHA"
+            exit 1
+          fi
+
+          api_err=$(mktemp)
+          trap 'rm -f "$api_err"' EXIT
+
+          if prev=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>"$api_err"); then
+            :
+          elif grep -Eq '\(HTTP 404\)$' "$api_err"; then
+            prev='{}'
+          else
+            cat "$api_err" >&2
+            exit 1
+          fi
           prev_tag=$(jq -r '.tag_name // empty' <<< "$prev")
           prev_at=$(jq -r '.published_at // empty' <<< "$prev")
 
@@ -58,6 +77,10 @@ jobs:
             fi
           done
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if [ -n "$EXPECTED_SHA" ] && [ "$sha" != "$EXPECTED_SHA" ]; then
+            echo "::error::Resolved canary commit ($sha) does not match expected_sha ($EXPECTED_SHA)."
+            exit 1
+          fi
           main_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${sha}...main" --jq .status)
           [[ "$main_status" = "identical" || "$main_status" = "ahead" ]]
 
@@ -71,8 +94,11 @@ jobs:
 
           if [ -n "$VERSION" ]; then
             [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>&1; then
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>"$api_err"; then
               echo "::error::Tag $VERSION already exists."
+              exit 1
+            elif ! grep -Eq '\(HTTP 404\)$' "$api_err"; then
+              cat "$api_err" >&2
               exit 1
             fi
             tag="$VERSION"
@@ -109,6 +135,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

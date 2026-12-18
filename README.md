@@ -11,7 +11,7 @@ bun run check
 bun run dev
 ```
 
-Deploy through Alchemy (`bun run deploy -- --stage canary` or tag a verified canary commit `v*.*.*` for prod). CLI entrypoints: `bun run turbostart`, `bun run turboctl`, `bun run mcp`, `bun run fleet`.
+Deploy to Canary on push to `main` (or locally with `bun run deploy -- --stage canary`); `.github/workflows/release.yml` automatically promotes verified Canary commits to production every 6 hours (or on manual dispatch). CLI entrypoints: `bun run turbostart`, `bun run turboctl`, `bun run mcp`, `bun run fleet`.
 
 ## Database changes
 

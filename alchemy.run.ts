@@ -23,7 +23,8 @@ import { StageSettings } from "./apps/router/src/infra/stage.ts";
 import * as RouterWorker from "./apps/router/src/worker.ts";
 import { prepareHostedWeb } from "./scripts/prepare-hosted-web.ts";
 
-const get = (url: string) => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(15000) });
+const get = (url: string, headers?: HeadersInit) =>
+  fetch(url, { redirect: "manual", headers, signal: AbortSignal.timeout(15000) });
 
 async function checkHealth(stage: string, domain: string, revision?: string) {
   if (stage === "prod") {
@@ -46,6 +47,31 @@ async function checkHealth(stage: string, domain: string, revision?: string) {
         `Expected Access on ${url}`,
       );
     }
+
+    const accessClientId = process.env.CF_ACCESS_CLIENT_ID?.trim();
+    const accessClientSecret = process.env.CF_ACCESS_CLIENT_SECRET?.trim();
+    if (!accessClientId && !accessClientSecret) {
+      console.warn(
+        "Skipping authenticated Canary health check: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are not set.",
+      );
+      return;
+    }
+    assert(
+      accessClientId && accessClientSecret,
+      "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set for Canary health checks.",
+    );
+
+    const api = await get(`https://api.canary.${domain}/api/health`, {
+      "CF-Access-Client-Id": accessClientId,
+      "CF-Access-Client-Secret": accessClientSecret,
+    });
+    assert(api.ok, `Authenticated Canary router health failed (${api.status})`);
+    assert.partialDeepStrictEqual(
+      await api.json(),
+      revision
+        ? { ok: true, service: "turbostart-router", revision, domain }
+        : { ok: true, service: "turbostart-router", domain },
+    );
   }
 }
 
@@ -59,9 +85,9 @@ const VerifyDeployment = Alchemy.Action(
     domain: string;
     router?: string;
   }) {
-    yield* Effect.tryPromise(() => checkHealth(input.stage, input.domain, input.revision)).pipe(
-      Effect.retry({ times: 5, schedule: Schedule.spaced("3 seconds") }),
-    );
+    yield* Effect.tryPromise(() =>
+      checkHealth(input.stage, input.domain, input.router ? input.revision : undefined),
+    ).pipe(Effect.retry({ times: 5, schedule: Schedule.spaced("3 seconds") }));
     return input.router ? input.revision : null;
   }),
 );
@@ -77,7 +103,7 @@ const verifyCanary = Effect.fn(function* (revision: string, domain: string) {
     isActionState(verified) && verified.status === "ran" && verified.output === revision,
     "Release the revision that passed canary health checks.",
   );
-  yield* Effect.tryPromise(() => checkHealth("canary", domain)).pipe(Effect.orDie);
+  yield* Effect.tryPromise(() => checkHealth("canary", domain, revision)).pipe(Effect.orDie);
 });
 
 export default Alchemy.Stack(

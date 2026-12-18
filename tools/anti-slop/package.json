@@ -2,5 +2,8 @@
   "$schema": "https://json.schemastore.org/package.json",
   "name": "anti-slop",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
 }

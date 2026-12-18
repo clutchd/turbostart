@@ -143,5 +143,11 @@ export function validateHandle(
   return validateManagedHandle(raw);
 }
 
+export const spritePrefixForStage = (stage: string): "ts" | "ts-canary" =>
+  stage === "prod" || stage === "production" ? "ts" : "ts-canary";
+
 export const spriteNameForHandle = (handle: string, prefix = "ts"): string =>
   `${prefix}-${normalizeHandle(handle)}`.slice(0, 48).replace(/-+$/g, "");
+
+export const spriteNameForStageHandle = (handle: string, stage: string): string =>
+  spriteNameForHandle(handle, spritePrefixForStage(stage));
