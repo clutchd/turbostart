@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type * as cf from "@cloudflare/workers-types";
 import { drizzle } from "drizzle-orm/d1";
+import * as Predicate from "effect/Predicate";
 
 function d1Result<T>(results: T[], changes: number): cf.D1Result<T> {
   return {
@@ -66,15 +67,22 @@ export interface TestKvOptions {
 export function testKv(options?: TestKvOptions) {
   const store = options?.store ?? new Map<string, string>();
   function get(key: string): Promise<string | null>;
-  function get(key: string, type: "text"): Promise<string | null>;
-  function get<ExpectedValue>(key: string, type: "json"): Promise<ExpectedValue | null>;
+  function get(
+    key: string,
+    type: "text" | { type: "text"; cacheTtl?: number },
+  ): Promise<string | null>;
+  function get<ExpectedValue>(
+    key: string,
+    type: "json" | { type: "json"; cacheTtl?: number },
+  ): Promise<ExpectedValue | null>;
   async function get<ExpectedValue>(
     key: string,
-    type?: "text" | "json",
+    type?: "text" | "json" | { type?: "text" | "json"; cacheTtl?: number },
   ): Promise<string | ExpectedValue | null> {
     const value = store.get(key) ?? null;
     if (value === null) return null;
-    if (type === "json") {
+    const resolved = Predicate.isObject(type) ? type.type : type;
+    if (resolved === "json") {
       // SAFETY: callers supply the ExpectedValue type matching the JSON serialized into the test KV store.
       return JSON.parse(value) as ExpectedValue;
     }

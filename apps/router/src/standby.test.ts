@@ -1,12 +1,16 @@
 import { test, expect } from "bun:test";
 import { Schema } from "effect";
 import {
-  interactionWindow,
-  standbyEligible,
   backgroundReport,
-  pendingRequest,
-  rpc,
+  cacheableReadDomain,
+  interactionWindow,
+  invalidatedCacheDomain,
   isT3Socket,
+  pendingRequest,
+  resolveLocationHint,
+  rpc,
+  standbyEligible,
+  subscriptionDomain,
 } from "./standby.ts";
 
 const RpcActivityRequest = Schema.TaggedStruct("Request", {
@@ -120,4 +124,19 @@ test("only an actively used foreground client earns a bounded return window", ()
     expect(interactionWindow({ ...message, payload: { ...payload, ...patch } })).toBe(0);
   }
   expect(interactionWindow({ ...message, tag: "server.getConfig" })).toBe(0);
+});
+
+test("edge cache classification and DO location hint parsing stay strict", () => {
+  const req = (id: string, tag: string) => RpcActivityRequest.make({ id, tag, payload: {} });
+  expect(cacheableReadDomain(req("1", "server.getConfig"))).toBe("config");
+  expect(cacheableReadDomain(req("2", "orchestration.loadShellSnapshot"))).toBe("shell");
+  expect(cacheableReadDomain(req("3", "server.updateSettings"))).toBe(undefined);
+  expect(subscriptionDomain(req("4", "subscribeServerConfig"))).toBe("config");
+  expect(subscriptionDomain(req("5", "orchestration.subscribeShell"))).toBe("shell");
+  expect(invalidatedCacheDomain(req("6", "server.updateSettings"))).toBe("config");
+  expect(invalidatedCacheDomain(req("7", "orchestration.dispatchCommand"))).toBe("shell");
+  expect(invalidatedCacheDomain(req("8", "server.getConfig"))).toBe(undefined);
+  expect(resolveLocationHint(undefined)).toBe("enam");
+  expect(resolveLocationHint("WNAM")).toBe("wnam");
+  expect(resolveLocationHint("invalid-region")).toBe("enam");
 });

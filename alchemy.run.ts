@@ -177,6 +177,9 @@ export default Alchemy.Stack(
           RELAY_TOKEN: relayToken.value,
           RELAY_HOST: yield* Config.String("CANARY_STANDBY_HOST"),
           TENANT_HOST: "clutchd." + webDomain,
+          RELAY_LOCATION_HINT: yield* Config.String("CANARY_STANDBY_LOCATION_HINT").pipe(
+            Config.withDefault("enam"),
+          ),
         },
       });
       yield* router.bind("StandbyService", {

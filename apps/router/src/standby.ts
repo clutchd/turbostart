@@ -121,6 +121,100 @@ export function pendingRequest(message: Message) {
   return Option.isSome(decoded) && !/(?:^|\.)subscribe(?:[A-Z]|$)/.test(decoded.value.tag ?? "");
 }
 
+export type CacheDomain = "config" | "shell";
+
+// Only pure, push-invalidated read RPCs with empty/deterministic inputs are edge-cacheable.
+export function cacheableReadDomain(message: Message): CacheDomain | undefined {
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  if (Option.isNone(decoded) || !decoded.value.id) return undefined;
+  if (decoded.value.tag === "server.getConfig") return "config";
+  if (decoded.value.tag === "orchestration.loadShellSnapshot") return "shell";
+  return undefined;
+}
+
+export function subscriptionDomain(message: Message): CacheDomain | undefined {
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  if (Option.isNone(decoded) || !decoded.value.id) return undefined;
+  if (decoded.value.tag === "subscribeServerConfig") return "config";
+  if (decoded.value.tag === "orchestration.subscribeShell") return "shell";
+  return undefined;
+}
+
+// Conservative invalidation: any non-read server.* or orchestration.* request clears its cache domain.
+const READ_ONLY_SERVER_TAGS = new Set([
+  "server.getConfig",
+  "server.getSettings",
+  "server.reportClientActivity",
+  "server.probe",
+  "server.getHostResources",
+  "server.getUsageSummary",
+  "server.getDatabaseStorage",
+  "server.getProcessDiagnostics",
+  "server.getResourceTelemetryHistory",
+  "server.getTraceDiagnostics",
+  "server.getNpmRelease",
+  "server.getProviderRuntimeModeLimits",
+]);
+
+const READ_ONLY_ORCHESTRATION_TAGS = new Set([
+  "orchestration.loadShellSnapshot",
+  "orchestration.loadThreadSnapshot",
+  "orchestration.loadThreadSnapshotWindow",
+  "orchestration.getThreadProjection",
+  "orchestration.getThreadTitles",
+  "orchestration.getThreadFamily",
+  "orchestration.getThreadLinkMetadata",
+  "orchestration.getTurnDiff",
+  "orchestration.getTurnItem",
+  "orchestration.getFullThreadDiff",
+  "orchestration.getArchivedShellSnapshot",
+  "orchestration.getOlderSettledThreads",
+  "orchestration.getWorktreeThreadIds",
+  "orchestration.getNativeChildWork",
+  "orchestration.searchThread",
+  "orchestration.searchThreads",
+  "orchestration.subscribeShell",
+  "orchestration.subscribeThread",
+  "orchestration.subscribeCommandOutput",
+  "orchestration.subscribePromptSuggestion",
+]);
+
+export function invalidatedCacheDomain(message: Message): CacheDomain | "all" | undefined {
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  if (Option.isNone(decoded) || !decoded.value.tag) return undefined;
+  const tag = decoded.value.tag;
+  if (tag.startsWith("server.") && !READ_ONLY_SERVER_TAGS.has(tag)) {
+    return "config";
+  }
+  if (tag.startsWith("orchestration.") && !READ_ONLY_ORCHESTRATION_TAGS.has(tag)) {
+    return "shell";
+  }
+  if (tag.startsWith("project.") || tag.startsWith("provider.")) {
+    return "all";
+  }
+  return undefined;
+}
+
+const VALID_LOCATION_HINTS = new Set<DurableObjectLocationHint>([
+  "wnam",
+  "enam",
+  "sam",
+  "weur",
+  "eeur",
+  "apac",
+  "oc",
+  "afr",
+  "me",
+]);
+
+export function resolveLocationHint(raw?: string): DurableObjectLocationHint {
+  const normalized = raw?.trim().toLowerCase() ?? "";
+  for (const hint of VALID_LOCATION_HINTS) {
+    if (hint === normalized) return hint;
+  }
+  return "enam";
+}
+
 export interface StandbyService {
   fetch(request: Request): Promise<Response>;
 }
