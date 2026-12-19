@@ -19,11 +19,19 @@ const AvailabilityResponse = Schema.Struct({
 });
 
 type Env = { HISTORY: KVNamespace; DOMAIN: string };
-type Sample = { at: number; times: Record<string, number | null> };
+export type Sample = { at: number; times: Record<string, number | null> };
 type Incident = { service: string; start: number; end?: number };
+interface ServiceCheck {
+  readonly id: string;
+  readonly name: string;
+  readonly detail: string;
+  readonly intervalMs?: number;
+  readonly check: (signal: AbortSignal) => Promise<boolean>;
+}
 const minute = 60_000;
 const day = 1440 * minute;
 const bucket = 30 * minute;
+const defaultCheckInterval = 5 * minute;
 const historyKey = "v1:samples";
 const summaryKey = "v1:summary";
 
@@ -48,7 +56,7 @@ async function getJson<S extends Schema.Constraint>(
   return Schema.is(schema)(data) ? data : null;
 }
 
-function services(domain: string) {
+function services(domain: string): readonly ServiceCheck[] {
   const api = `https://api.${domain}/api`;
   return [
     {
@@ -91,10 +99,31 @@ function services(domain: string) {
     {
       id: "workspace",
       name: "Hosted workspace",
-      detail: "The public Studio workspace and its T3 Code bundle load through the tenant router.",
+      detail:
+        "The public Studio workspace wakes on demand and loads its T3 Code bundle every 30 minutes.",
+      intervalMs: bucket,
       check: (signal: AbortSignal) => checkApp(`https://studio.${domain}`, "T3 Code", signal),
     },
   ];
+}
+
+export function shouldCheckService(
+  samples: readonly Sample[],
+  id: string,
+  intervalMs: number | undefined,
+  now: number,
+) {
+  if (!intervalMs) return true;
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const sample = samples[i];
+    if (!sample) continue;
+    const ms = sample.times[id];
+    if (ms === undefined) continue;
+    // Retry on the next 5-minute tick while recovering from a failed check.
+    if (ms === null) return true;
+    return now - sample.at >= intervalMs - 30_000;
+  }
+  return true;
 }
 
 async function measure(check: (signal: AbortSignal) => Promise<boolean>) {
@@ -113,14 +142,18 @@ async function measure(check: (signal: AbortSignal) => Promise<boolean>) {
 export function summarize(samples: Sample[], domain: string) {
   const checkedAt = samples.at(-1)!.at;
   const incidents: Incident[] = [];
-  const components = services(domain).map(({ id, name, detail }) => {
+  const components = services(domain).map(({ id, name, detail, intervalMs }) => {
     const bars: (boolean | null)[] = Array(48).fill(null);
     let checks = 0;
     let passed = 0;
     let incident: Incident | undefined;
+    let latestAt: number | undefined;
+    let latestMs: number | null = null;
     for (const sample of samples) {
       const ms = sample.times[id];
       if (ms === undefined) continue;
+      latestAt = sample.at;
+      latestMs = ms;
       checks++;
       if (ms === null && !incident) {
         incident = { service: name, start: sample.at };
@@ -134,7 +167,9 @@ export function summarize(samples: Sample[], domain: string) {
       const index = 47 - Math.floor((checkedAt - sample.at) / bucket);
       if (index >= 0 && bars[index] !== false) bars[index] = ms !== null;
     }
-    return { name, detail, ms: samples.at(-1)!.times[id] ?? null, checks, passed, bars };
+    const maxAge = (intervalMs ?? defaultCheckInterval) + 15 * minute;
+    const currentMs = latestAt !== undefined && checkedAt - latestAt <= maxAge ? latestMs : null;
+    return { name, detail, ms: currentMs, checks, passed, bars };
   });
   return {
     checkedAt,
@@ -146,14 +181,15 @@ export function summarize(samples: Sample[], domain: string) {
 
 export default {
   async scheduled(_event: ScheduledController, { HISTORY, DOMAIN }: Env) {
-    const [previous, results] = await Promise.all([
-      HISTORY.get<Sample[]>(historyKey, "json"),
-      Promise.all(
-        services(DOMAIN).map(async ({ id, check }) => [id, await measure(check)] as const),
-      ),
-    ]);
+    const previous = await HISTORY.get<Sample[]>(historyKey, "json");
     const at = Date.now();
     const samples = (previous ?? []).filter((item) => item.at > at - 30 * day);
+    const due = services(DOMAIN).filter(({ id, intervalMs }) =>
+      shouldCheckService(samples, id, intervalMs, at),
+    );
+    const results = await Promise.all(
+      due.map(async ({ id, check }) => [id, await measure(check)] as const),
+    );
     samples.push({ at, times: Object.fromEntries(results) });
     await HISTORY.put(historyKey, JSON.stringify(samples));
     await HISTORY.put(summaryKey, JSON.stringify(summarize(samples, DOMAIN)));

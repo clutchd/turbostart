@@ -281,21 +281,37 @@ main:has(.hero, .login) {
   width: 100%;
   min-height: 540px;
   background: var(--glass);
+  overflow: hidden;
 }
 .live-frame-shell[hidden] {
   display: none;
 }
+.live-frame-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  min-height: 100%;
+}
+.live-frame-fallback.is-hidden {
+  visibility: hidden;
+  pointer-events: none;
+  transition: visibility 0s linear 0.2s;
+}
 .live-frame {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 540px;
   border: 0;
   background: var(--glass);
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.2s ease-out;
 }
 .live-frame.is-ready {
   opacity: 1;
+  pointer-events: auto;
 }
 .sidebar {
   width: 23%;
