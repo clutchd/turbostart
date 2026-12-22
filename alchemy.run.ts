@@ -163,10 +163,16 @@ export default Alchemy.Stack(
     const adminToken = yield* RouterAdminSecret;
     const router = yield* RouterWorker.Router;
 
-    const relayToken = yield* Config.option(Config.Redacted("CANARY_STANDBY_TOKEN"));
-    if (canary && !dev && Option.isSome(relayToken)) {
-      const relay = yield* Cloudflare.Worker("CanaryRelay", {
-        name: "turbostart-standby-canary",
+    const relayToken = yield* Config.option(Config.Redacted("STANDBY_RELAY_TOKEN"));
+    if (production && !dev && Option.isNone(relayToken)) {
+      throw new Error(
+        "Missing production STANDBY_RELAY_TOKEN. Deploy via `bun run deploy -- --stage prod`.",
+      );
+    }
+    if ((production || canary) && !dev && Option.isSome(relayToken) && webDomain) {
+      // Preserve the existing staging Alchemy logical ID ("CanaryRelay") so the Canary DO upgrades in place.
+      const relay = yield* Cloudflare.Worker(production ? "StandbyRelay" : "CanaryRelay", {
+        name: production ? "turbostart-standby" : "turbostart-standby-canary",
         main: "./apps/router/src/standby-worker.ts",
         compatibility: { date: "2026-05-22", flags: ["nodejs_compat"] },
         workersDev: false,
@@ -175,8 +181,8 @@ export default Alchemy.Stack(
           ROUTES: routesKv,
           HEALTH: controlDb,
           RELAY_TOKEN: relayToken.value,
-          RELAY_HOST: yield* Config.String("CANARY_STANDBY_HOST"),
-          TENANT_HOST: "clutchd." + webDomain,
+          TENANT_DOMAIN: webDomain,
+          PRODUCTION: production ? "true" : "false",
         },
       });
       yield* router.bind("StandbyService", {

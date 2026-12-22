@@ -61,7 +61,6 @@ jobs:
           STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
           STRIPE_TEST_EMAILS: ${{ vars.STRIPE_TEST_EMAILS }}
           CANARY_SERVER_HANDLES: ${{ vars.CANARY_SERVER_HANDLES }}
-          CANARY_STANDBY_HOST: ${{ vars.CANARY_STANDBY_HOST }}
           PLATFORM_OPERATOR_EMAILS: ${{ vars.PLATFORM_OPERATOR_EMAILS }}
           T3_WEB_UPDATES: ${{ vars.T3_WEB_UPDATES || 'notes' }}
           WORKOS_CANARY_CLIENT_ID: ${{ vars.WORKOS_CANARY_CLIENT_ID }}

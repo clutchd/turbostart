@@ -41,7 +41,13 @@ import {
 import { WAKE_PATH, registerWake, wakeScheduledServers } from "./scheduled-wakes.ts";
 import { managedServerVersion, observeServerVersion } from "./server-updates.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
-import { standbyEligible, isT3Socket, notifyStandby, type StandbyService } from "./standby.ts";
+import {
+  isT3Socket,
+  notifyStandby,
+  readStandbyRelayHost,
+  standbyRouteEligible,
+  type StandbyService,
+} from "./standby.ts";
 import { identityClient, syncWorkOS } from "./workos-sync.ts";
 
 const workosConfig = Effect.gen(function* () {
@@ -128,16 +134,8 @@ export const layer = Router.make(
     ),
   ),
   Effect.gen(function* () {
-    const {
-      stage,
-      baseDomain,
-      production,
-      canary,
-      apiDomain,
-      legacyApiDomain,
-      webDomain,
-      hostedWeb,
-    } = yield* StageSettings;
+    const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain, hostedWeb } =
+      yield* StageSettings;
     const tenantDomain = webDomain ?? baseDomain;
     const testEmails = production
       ? undefined
@@ -178,7 +176,7 @@ export const layer = Router.make(
         const kv = yield* routesKv.raw;
         const sprites = new Sprites2Client(Redacted.value(sprites2ApiTokenConfig.value));
         const runtime = yield* RuntimeContext;
-        const standby = canary ? yield* runtime.get<StandbyService>("STANDBY") : undefined;
+        const standby = yield* runtime.get<StandbyService>("STANDBY");
         yield* Effect.promise(() =>
           wakeScheduledServers({
             db,
@@ -186,7 +184,7 @@ export const layer = Router.make(
             sprites,
             production,
             onWake: async (route) => {
-              if (standby && standbyEligible(route, canary))
+              if (standby && (await readStandbyRelayHost(kv, route, production)))
                 await notifyStandby(standby, route.handle + "." + tenantDomain);
             },
           }),
@@ -456,10 +454,22 @@ export const layer = Router.make(
               )
             : buildUpstreamRequest(request, route.spriteUrl, upstreamOptions);
 
-        const standby = standbyEligible(route, canary)
-          ? yield* runtime.get<StandbyService>("STANDBY")
-          : undefined;
         const isSocket = isT3Socket(request);
+        const wantsStandbyWake =
+          (hasTenantCredential(request) &&
+            (incomingUrl.pathname === "/" ||
+              incomingUrl.pathname === "/api/auth/session" ||
+              incomingUrl.pathname.startsWith("/api/auth/websocket-ticket"))) ||
+          (incomingUrl.pathname.startsWith("/api/") && incomingUrl.pathname !== T3_HEALTH_PATH);
+        const standbyBinding =
+          standbyRouteEligible(route, production) && (isSocket || wantsStandbyWake)
+            ? yield* runtime.get<StandbyService>("STANDBY")
+            : undefined;
+        const standby =
+          standbyBinding &&
+          (yield* Effect.promise(() => readStandbyRelayHost(kv, route, production)))
+            ? standbyBinding
+            : undefined;
         if (
           standby &&
           !isSocket &&

@@ -10,6 +10,7 @@ import {
   releaseDigest,
   serverUpdate,
   sleepPolicy,
+  standbyRelay,
   type Release,
 } from "./server-updates.ts";
 import { testDatabase } from "./test-database.ts";
@@ -42,19 +43,48 @@ async function fixture(count = 3, release: Release = serverUpdate) {
   const busy = new Set<string>();
   const sleeping = new Set<string>();
   const offline = new Set<string>();
+  const routes = new Map<string, Record<string, string | boolean>>();
+  for (const handle of machines) {
+    routes.set("route:" + handle, {
+      handle,
+      orgSlug: "team",
+      spriteName: "ts-" + handle,
+      spriteUrl: `https://ts-${handle}.sprites.app`,
+      originSecret: "secret-" + handle,
+      status: "active",
+      updatedAt: "now",
+    });
+  }
   const kvStub = {
-    get: async (key: string, _type?: "json") => {
-      const handle = key.slice(6);
-      return { handle, orgSlug: "team", spriteName: "ts-" + handle, status: "active" };
+    get: async (key: string, _type?: "json") => routes.get(key) ?? null,
+    put: async (key: string, value: string) => {
+      routes.set(key, JSON.parse(value));
     },
   };
-  // SAFETY: fleet rollout tests only call kv.get(key, "json") to read tenant route records.
+  // SAFETY: fleet rollout tests only call kv.get(key, "json") and kv.put(key, value).
   const kv = kvStub as KVNamespace;
   const sleepInstalls: string[][] = [];
+  const standbyInstalls: Array<{
+    name: string;
+    handle: string;
+    domain: string;
+    verify: boolean;
+  }> = [];
+  let badRelayHostFor: string | undefined;
   const sprites = {
     configureSleep: async (name: string, handle: string, domain: string, verify: boolean) => {
       if (!verify || offline.has(name)) throw Error("Registration failed");
       sleepInstalls.push([name, handle, domain]);
+    },
+    configureStandby: async (name: string, handle: string, domain: string, verify: boolean) => {
+      if (offline.has(name)) throw Error("Standby setup failed");
+      standbyInstalls.push({ name, handle, domain, verify });
+      return {
+        relayHost:
+          badRelayHostFor === name
+            ? "idle--ts-wrong--default--org.sprites.app"
+            : `idle--${name}--default--org.sprites.app`,
+      };
     },
     listSprites: async () =>
       machines.map((handle) => ({
@@ -101,9 +131,14 @@ async function fixture(count = 3, release: Release = serverUpdate) {
   return {
     sqlite,
     db,
+    routes,
     managed,
     versions,
     sleepInstalls,
+    standbyInstalls,
+    setBadRelayHost(name: string) {
+      badRelayHostFor = name;
+    },
     installs,
     busy,
     sleeping,
@@ -349,6 +384,47 @@ test("the sleep patch waits for work, verifies the target, and never restarts T3
     f.offline.add("ts-host101");
     await f.tick();
     expect(f.state()).toEqual({ state: "paused" });
+    expect(f.versions.size).toBe(0);
+    expect(f.installs).toEqual([]);
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("the standby rollout writes sprite-scoped standby KV without touching route:<handle> or restarting T3", async () => {
+  const f = await fixture(2, standbyRelay);
+  try {
+    f.busy.add("ts-host100");
+    await f.tick();
+    expect(f.standbyInstalls).toEqual([]);
+    f.busy.clear();
+    f.sqlite.exec("UPDATE fleet_targets SET updated_at=0");
+    // Simulate a concurrent billing suspension arriving while configureStandby runs.
+    const origStandby = f.sprites.configureStandby;
+    f.sprites.configureStandby = async (name, handle, domain, verify) => {
+      const res = await origStandby(name, handle, domain, verify);
+      if (handle === "host100") {
+        f.routes.set("route:host100", {
+          ...f.routes.get("route:host100")!,
+          status: "suspended",
+        });
+      }
+      return res;
+    };
+    await f.tick();
+    expect(f.standbyInstalls).toEqual([
+      { name: "ts-host100", handle: "host100", domain: "example.test", verify: true },
+    ]);
+    expect(f.routes.get("standby:ts-host100")?.relayHost).toBe(
+      "idle--ts-host100--default--org.sprites.app",
+    );
+    // Billing suspension on route:host100 must NEVER be overwritten by the rollout.
+    expect(f.routes.get("route:host100")?.status).toBe("suspended");
+    // Reject a mismatched relayHost on host101 without writing it to KV.
+    f.setBadRelayHost("ts-host101");
+    await f.tick();
+    expect(f.state()).toEqual({ state: "paused" });
+    expect(f.routes.get("standby:ts-host101")).toBeUndefined();
     expect(f.versions.size).toBe(0);
     expect(f.installs).toEqual([]);
   } finally {

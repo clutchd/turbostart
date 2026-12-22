@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Predicate, Schema } from "effect";
-import { MachineRelay } from "./standby-worker.ts";
+import standbyWorker, { MachineRelay } from "./standby-worker.ts";
 import { mockFetch, testKv } from "./test-database.ts";
 
 const RpcPayload = Schema.Struct({
@@ -29,12 +29,20 @@ interface FakeClientSocket {
   closed: number[];
 }
 
-function makeClientSocket(id: string, sprite: string): FakeClientSocket {
+function makeClientSocket(
+  id: string,
+  sprite: string,
+  options?: { handle?: string; host?: string; relayHost?: string; legacyAttachment?: boolean },
+): FakeClientSocket {
   const sent: Array<string | ArrayBuffer> = [];
   const closed: number[] = [];
+  const handle = options?.handle ?? "clutchd";
+  const host = options?.host ?? `${handle}.canary.turbostart.dev`;
+  const relayHost = options?.relayHost ?? `idle--${sprite}--default--test.sprites.app`;
   const stub = {
     readyState: 1,
-    deserializeAttachment: () => ({ id, sprite }),
+    deserializeAttachment: () =>
+      options?.legacyAttachment ? { id, sprite } : { id, sprite, handle, host, relayHost },
     send(data: string | ArrayBuffer) {
       sent.push(data);
     },
@@ -106,7 +114,15 @@ function makeMuxSocket(
   return api;
 }
 
-function makeRelayEnv(sprite: string, clients: FakeClientSocket[]) {
+function makeRelayEnv(
+  sprite: string,
+  clients: FakeClientSocket[],
+  options?: { handle?: string; tenantDomain?: string; production?: boolean },
+) {
+  const handle = options?.handle ?? "clutchd";
+  const tenantDomain = options?.tenantDomain ?? "canary.turbostart.dev";
+  const production = options?.production ?? false;
+  const relayHost = "idle--" + sprite + "--default--test.sprites.app";
   const work: Promise<unknown>[] = [];
   const storeMap = new Map<
     string,
@@ -130,22 +146,33 @@ function makeRelayEnv(sprite: string, clients: FakeClientSocket[]) {
   };
   const { kv, store } = testKv();
   store.set(
-    "route:clutchd",
+    "route:" + handle,
     JSON.stringify({
-      handle: "clutchd",
+      handle,
+      orgSlug: "test",
       status: "active",
       spriteName: sprite,
+      spriteUrl: "https://" + sprite + ".sprites.app",
       originSecret: "origin-secret-0123456789abcdef0123456789abcdef",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "standby:" + sprite,
+    JSON.stringify({
+      spriteName: sprite,
+      relayHost,
+      updatedAt: "2026-12-22T00:00:00.000Z",
     }),
   );
   // SAFETY: Relay tests exercise routing/mux/caching without D1 audit writes.
   const env = {
     ROUTES: kv,
     RELAY_TOKEN: "test",
-    RELAY_HOST: "idle--" + sprite + "--default--test.sprites.app",
-    TENANT_HOST: "clutchd.canary.turbostart.dev",
+    TENANT_DOMAIN: tenantDomain,
+    PRODUCTION: production ? "true" : "false",
   } as ConstructorParameters<typeof MachineRelay>[1];
-  return { ctx, env, work, storeMap, kvStore: store };
+  return { ctx, env, work, storeMap, kvStore: store, relayHost };
 }
 
 function withWsPairStub<T>(fn: () => Promise<T>): Promise<T> {
@@ -582,5 +609,244 @@ test("closing a recently active peer clears its stale future alarm so the next n
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+test("multi-tenant standby entrypoint isolates DO names by handle and relayHost and enforces stage", async () => {
+  const { kv, store } = testKv();
+  store.set(
+    "route:alpha",
+    JSON.stringify({
+      handle: "alpha",
+      orgSlug: "acme",
+      status: "active",
+      spriteName: "ts-alpha-111",
+      spriteUrl: "https://ts-alpha-111.sprites.app",
+      originSecret: "secret-alpha-0123456789abcdef0123456789abcdef",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "standby:ts-alpha-111",
+    JSON.stringify({
+      spriteName: "ts-alpha-111",
+      relayHost: "idle--ts-alpha-111--default--org.sprites.app",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "route:beta",
+    JSON.stringify({
+      handle: "beta",
+      orgSlug: "beta",
+      status: "active",
+      spriteName: "ts-beta-222",
+      spriteUrl: "https://ts-beta-222.sprites.app",
+      originSecret: "secret-beta-0123456789abcdef0123456789abcdef",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "standby:ts-beta-222",
+    JSON.stringify({
+      spriteName: "ts-beta-222",
+      relayHost: "idle--ts-beta-222--default--org.sprites.app",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "route:legacy",
+    JSON.stringify({
+      handle: "legacy",
+      orgSlug: "acme",
+      status: "active",
+      spriteName: "ts-legacy-333",
+      spriteUrl: "https://ts-legacy-333.sprites.app",
+      originSecret: "secret-legacy-0123456789abcdef0123456789abcdef",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "route:canarybox",
+    JSON.stringify({
+      handle: "canarybox",
+      orgSlug: "acme",
+      status: "active",
+      spriteName: "ts-canary-canarybox-444",
+      spriteUrl: "https://ts-canary-canarybox-444.sprites.app",
+      originSecret: "secret-canary-0123456789abcdef0123456789abcdef",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+  store.set(
+    "standby:ts-canary-canarybox-444",
+    JSON.stringify({
+      spriteName: "ts-canary-canarybox-444",
+      relayHost: "idle--ts-canary-canarybox-444--default--org.sprites.app",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    }),
+  );
+
+  const routed: Array<{ id: string; relayHost: string | null }> = [];
+  const machines = {
+    idFromName(name: string) {
+      return {
+        name,
+        toString: () => name,
+        equals: (other: { toString(): string }) => other.toString() === name,
+      };
+    },
+    get(id: { toString(): string }) {
+      return {
+        async fetch(request: Request) {
+          routed.push({
+            id: id.toString(),
+            relayHost: request.headers.get("x-turbostart-relay-host"),
+          });
+          return new Response(null, { status: 204 });
+        },
+      };
+    },
+  };
+  const env = {
+    MACHINES: machines,
+    ROUTES: kv,
+    TENANT_DOMAIN: "turbostart.dev",
+    PRODUCTION: "true",
+  };
+
+  const req = (host: string) =>
+    new Request("https://standby.internal/wake", {
+      method: "POST",
+      headers: { "x-turbostart-host": host },
+    });
+
+  expect((await standbyWorker.fetch(req("alpha.turbostart.dev"), env)).status).toBe(204);
+  expect((await standbyWorker.fetch(req("beta.turbostart.dev"), env)).status).toBe(204);
+  expect((await standbyWorker.fetch(req("legacy.turbostart.dev"), env)).status).toBe(503);
+  expect((await standbyWorker.fetch(req("canarybox.turbostart.dev"), env)).status).toBe(503);
+  expect((await standbyWorker.fetch(req("studio.turbostart.dev"), env)).status).toBe(503);
+  expect((await standbyWorker.fetch(req("alpha.canary.turbostart.dev"), env)).status).toBe(503);
+  expect(routed).toEqual([
+    {
+      id: "alpha:idle--ts-alpha-111--default--org.sprites.app:enam:mux-v2",
+      relayHost: "idle--ts-alpha-111--default--org.sprites.app",
+    },
+    {
+      id: "beta:idle--ts-beta-222--default--org.sprites.app:enam:mux-v2",
+      relayHost: "idle--ts-beta-222--default--org.sprites.app",
+    },
+  ]);
+});
+
+test("bound MachineRelay rejects cross-tenant requests, refuses stale KV rebinding, and closes legacy attachments", async () => {
+  await withWsPairStub(async () => {
+    const sprite = "ts-alpha-111";
+    const idA = "1".repeat(64);
+    const legacy = makeClientSocket("9".repeat(64), sprite, { legacyAttachment: true });
+    const valid = makeClientSocket(idA, sprite, {
+      handle: "alpha",
+      host: "alpha.turbostart.dev",
+    });
+    const { ctx, env, kvStore, work } = makeRelayEnv(sprite, [legacy, valid], {
+      handle: "alpha",
+      tenantDomain: "turbostart.dev",
+      production: true,
+    });
+    kvStore.set(
+      "route:beta",
+      JSON.stringify({
+        handle: "beta",
+        orgSlug: "beta",
+        status: "active",
+        spriteName: "ts-beta-222",
+        spriteUrl: "https://ts-beta-222.sprites.app",
+        originSecret: "secret-beta-0123456789abcdef0123456789abcdef",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      }),
+    );
+    kvStore.set(
+      "standby:ts-beta-222",
+      JSON.stringify({
+        spriteName: "ts-beta-222",
+        relayHost: "idle--ts-beta-222--default--test.sprites.app",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      }),
+    );
+
+    const relay = new MachineRelay(ctx, env);
+    expect(legacy.closed).toEqual([1012]);
+    expect(valid.closed).toEqual([]);
+
+    // Request for another tenant hitting alpha's DO must be declined.
+    const crossTenant = new Request("https://standby.internal/wake", {
+      method: "POST",
+      headers: {
+        "x-turbostart-host": "beta.turbostart.dev",
+        "x-turbostart-relay-host": "idle--ts-beta-222--default--test.sprites.app",
+      },
+    });
+    expect((await relay.fetch(crossTenant)).status).toBe(503);
+
+    // An unbound DO routed for ts-sample-aaa refuses to bind if KV already moved to ts-sample-bbb.
+    const freshEnv = makeRelayEnv("ts-sample-bbb", [], {
+      handle: "sample",
+      tenantDomain: "turbostart.dev",
+      production: true,
+    });
+    const freshDo = new MachineRelay(freshEnv.ctx, freshEnv.env);
+    const staleDispatch = new Request("https://standby.internal/wake", {
+      method: "POST",
+      headers: {
+        "x-turbostart-host": "sample.turbostart.dev",
+        "x-turbostart-relay-host": "idle--ts-sample-aaa--default--test.sprites.app",
+      },
+    });
+    expect((await freshDo.fetch(staleDispatch)).status).toBe(503);
+    expect(freshEnv.storeMap.get("meta")).toBeUndefined();
+
+    // Removing standby:<spriteName> from KV prevents a warm DO from opening a new /mux tunnel.
+    const revokeEnv = makeRelayEnv("ts-gamma-333", [], {
+      handle: "gamma",
+      tenantDomain: "turbostart.dev",
+      production: true,
+    });
+    const revokeDo = new MachineRelay(revokeEnv.ctx, revokeEnv.env);
+    const origFetch = globalThis.fetch;
+    let muxDials = 0;
+    try {
+      globalThis.fetch = mockFetch(async () => {
+        muxDials++;
+        const sock = makeMuxSocket((s) => {
+          queueMicrotask(() => {
+            s.emitMessage('C{"t":"attached","ids":[],"gone":[]}');
+          });
+        });
+        return Object.assign(new Response(), { webSocket: sock.ws });
+      });
+      const wakeReq = () =>
+        new Request("https://standby.internal/wake", {
+          method: "POST",
+          headers: {
+            "x-turbostart-host": "gamma.turbostart.dev",
+            "x-turbostart-relay-host": revokeEnv.relayHost,
+          },
+        });
+      expect((await revokeDo.fetch(wakeReq())).status).toBe(204);
+      expect(muxDials).toBe(1);
+      // Park / close idle tunnel via alarm, then delete standby:ts-gamma-333 from KV.
+      const realNow = Date.now;
+      Date.now = () => realNow() + 60_000;
+      try {
+        await revokeDo.alarm();
+      } finally {
+        Date.now = realNow;
+      }
+      revokeEnv.kvStore.delete("standby:ts-gamma-333");
+      expect((await revokeDo.fetch(wakeReq())).status).toBe(503);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    await Promise.all(work);
   });
 });

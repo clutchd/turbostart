@@ -151,3 +151,24 @@ export const spriteNameForHandle = (handle: string, prefix = "ts"): string =>
 
 export const spriteNameForStageHandle = (handle: string, stage: string): string =>
   spriteNameForHandle(handle, spritePrefixForStage(stage));
+
+// Fly Sprites 2 service URLs take the form `idle--<sprite>--default--<org>.sprites.app`.
+// Cap the sprite name to 30 chars so the first DNS label stays <= 63 octets for all handles.
+export const MAX_STANDBY_SPRITE_NAME_LENGTH = 30;
+
+export const sprites2NameForSession = (
+  handle: string,
+  sessionId: string,
+  canary: boolean,
+): string => {
+  const prefix = canary ? "ts-canary" : "ts";
+  const suffix = sessionId
+    .replaceAll(/[^a-z0-9]/gi, "")
+    .toLowerCase()
+    .slice(0, 8);
+  const maxHandleLen =
+    MAX_STANDBY_SPRITE_NAME_LENGTH - prefix.length - 1 - (suffix ? suffix.length + 1 : 0);
+  const clipped =
+    normalizeHandle(handle).slice(0, Math.max(1, maxHandleLen)).replace(/-+$/g, "") || "box";
+  return suffix ? `${prefix}-${clipped}-${suffix}` : `${prefix}-${clipped}`;
+};

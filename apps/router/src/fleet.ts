@@ -1,11 +1,17 @@
 import type { KVNamespace } from "@cloudflare/workers-types";
-import { routeKeyForHandle, type TenantRouteRecord } from "@turbostart/core";
+import {
+  routeKeyForHandle,
+  standbyKeyForSprite,
+  type StandbyRelayRecord,
+  type TenantRouteRecord,
+} from "@turbostart/core";
 import { fleetRollouts, fleetTargets, instances, organizations } from "@turbostart/core/schema";
 import { and, asc, eq, exists, inArray, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
 import type { Database } from "./database.ts";
 import { isPublicDemoHandle } from "./routing.ts";
 import { releaseDigest, releases, updateInstance, type UpdateResult } from "./server-updates.ts";
 import type { Sprites2Client } from "./sprites2-worker.ts";
+import { isValidRelayHost } from "./standby.ts";
 
 interface Target {
   instance: string;
@@ -15,11 +21,12 @@ interface Target {
 }
 interface Fleet {
   db: Database;
-  kv: Pick<KVNamespace, "get">;
+  kv: Pick<KVNamespace, "get" | "put">;
   sprites: Pick<
     Sprites2Client,
     "listSprites" | "exec" | "restartService" | "createCheckpoint" | "configureSleep"
-  >;
+  > &
+    Partial<Pick<Sprites2Client, "configureStandby">>;
   production: boolean;
   tenantDomain: string;
 }
@@ -205,8 +212,25 @@ export async function runFleetBatch(fleet: Fleet) {
           { id: instance, org_id: org, sprite_name: sprite },
           release,
           run.id,
-          { handle: target.handle, domain: fleet.tenantDomain },
+          {
+            handle: target.handle,
+            domain: fleet.tenantDomain,
+            verifyRegistration: release.kind === "standby" ? fleet.production : true,
+          },
         );
+        if (outcome.status === "verified" && outcome.relayHost) {
+          if (!isValidRelayHost(outcome.relayHost, sprite)) {
+            outcome = { status: "failed", reason: "Could not save standby route." };
+          } else {
+            // Store standby metadata under its own sprite-scoped key so rollouts never race billing updates on route:<handle>.
+            const standbyRecord: StandbyRelayRecord = {
+              spriteName: sprite,
+              relayHost: outcome.relayHost,
+              updatedAt: new Date().toISOString(),
+            };
+            await fleet.kv.put(standbyKeyForSprite(sprite), JSON.stringify(standbyRecord));
+          }
+        }
       }
     } catch {
       outcome = { status: "failed", reason: "Server check failed." };
