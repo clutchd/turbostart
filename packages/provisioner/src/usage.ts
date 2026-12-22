@@ -4,6 +4,7 @@ import {
   MACHINE_TIER_SPECS,
   MachineTier,
   hostingBudget,
+  normalizeSpriteStatus,
   readSpriteInventory,
   readSpriteUsage,
 } from "@turbostart/core";
@@ -100,7 +101,8 @@ export function auditUsage(
     const spent = month.get(vm.name)?.costUsd ?? 0;
     const flag = (issue: string) => alerts.push(vm.name + ": " + issue);
     if (kind === "demo") {
-      if (vm.status !== "running" && vm.status !== "suspended") {
+      const state = normalizeSpriteStatus(vm.status);
+      if (state !== "running" && state !== "suspended") {
         flag("the public demo is " + vm.status);
       }
       if (today > 0.75) flag("demo cost exceeded $0.75 over 24 hours");

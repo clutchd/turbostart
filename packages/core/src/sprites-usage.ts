@@ -5,6 +5,12 @@ export const SPRITES2_BETA_HEADER = "2026-12-01";
 export const DEFAULT_SPRITE_IDLE_TIMEOUT_MS = 60_000;
 const GiB = 1024 ** 3;
 
+export function normalizeSpriteStatus(status: string): "running" | "suspended" | "cold" {
+  if (status === "running") return "running";
+  if (status === "suspended" || status === "warm" || status === "warm_stopped") return "suspended";
+  return "cold";
+}
+
 export function hostingBudget(tier: MachineTier) {
   const cents = MACHINE_TIER_SPECS[tier].monthlyPriceUsdCents;
   const fees = (Math.round(cents * 0.029) + Math.round(cents * 0.007) + 30) / 100;

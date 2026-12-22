@@ -357,7 +357,8 @@ main:has(.hero, .login) {
   border-radius: 50%;
   box-shadow: 0 0 0 3px var(--signal-bg);
 }
-.sidebar button {
+.sidebar button,
+.sidebar .sidebar-item {
   text-align: left;
   border-radius: 7px;
   padding: 7px 8px 7px 30px;
@@ -365,7 +366,8 @@ main:has(.hero, .login) {
   letter-spacing: -0.015em;
 }
 .sidebar button:hover,
-.sidebar button[aria-pressed="true"] {
+.sidebar button[aria-pressed="true"],
+.sidebar .sidebar-item {
   background: var(--surface-hover);
   color: var(--ink-primary);
 }

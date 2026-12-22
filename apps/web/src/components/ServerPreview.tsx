@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { countSignupStep, STUDIO_DEMO_ORIGIN, STUDIO_DEMO_URL } from "../api.ts";
 import { flashPressed, isEditableTarget } from "../keyboard.ts";
@@ -229,6 +230,9 @@ function Phone({ host, ...thread }: ThreadProps & { readonly host: string }) {
 
 const AWAY_UNMOUNT_MS = 20_000;
 const IDLE_UNMOUNT_MS = 180_000;
+const isDemoActivityMessage = Schema.is(
+  Schema.Struct({ type: Schema.Literal("turbostart:activity") }),
+);
 
 export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreviewProps) {
   const [activeTab, setActiveTab] = useState(0);
@@ -281,25 +285,28 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
 
   useEffect(() => {
     if (!pageVisible || !inView || activeTab !== 0) return;
-    let timer = window.setTimeout(checkIdle, IDLE_UNMOUNT_MS);
-    function checkIdle() {
-      // Keep the live demo awake while focus is inside the cross-origin iframe.
-      if (document.activeElement === iframeRef.current) {
-        timer = window.setTimeout(checkIdle, IDLE_UNMOUNT_MS);
-        return;
-      }
-      setIdleAway(true);
-    }
+    let timer = window.setTimeout(() => setIdleAway(true), IDLE_UNMOUNT_MS);
     function bump() {
       setIdleAway(false);
       window.clearTimeout(timer);
-      timer = window.setTimeout(checkIdle, IDLE_UNMOUNT_MS);
+      timer = window.setTimeout(() => setIdleAway(true), IDLE_UNMOUNT_MS);
+    }
+    function onMessage(ev: MessageEvent) {
+      if (
+        ev.origin === STUDIO_DEMO_ORIGIN &&
+        ev.source === iframeRef.current?.contentWindow &&
+        isDemoActivityMessage(ev.data)
+      ) {
+        bump();
+      }
     }
     const events = ["pointerdown", "pointermove", "keydown", "scroll", "focus"] as const;
     for (const name of events) window.addEventListener(name, bump, { passive: true });
+    window.addEventListener("message", onMessage);
     return () => {
       window.clearTimeout(timer);
       for (const name of events) window.removeEventListener(name, bump);
+      window.removeEventListener("message", onMessage);
     };
   }, [activeTab, inView, pageVisible]);
 
@@ -468,9 +475,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
                     <T3CodeWordmark />
                   </div>
                   <div className="project">studio</div>
-                  <button type="button" aria-pressed="true" tabIndex={iframeReady ? -1 : 0}>
-                    {report.title}
-                  </button>
+                  <div className="sidebar-item">{report.title}</div>
                   <div className="online">
                     <i aria-hidden="true" />
                     <span>{demoMounted ? "Waking studio..." : "Studio asleep"}</span>

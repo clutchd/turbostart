@@ -1,6 +1,7 @@
 import {
   DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
   MACHINE_TIER_SPECS,
+  normalizeSpriteStatus,
   readSpriteInventory,
   readSpriteUsage,
   SPRITES2_BETA_HEADER,
@@ -250,14 +251,7 @@ export class Sprites2Client {
     return sprites.map((item) => {
       const entry: Sprites2ListItem = {
         name: item.name,
-        status:
-          item.status === "running"
-            ? "running"
-            : item.status === "suspended" ||
-                item.status === "warm" ||
-                item.status === "warm_stopped"
-              ? "suspended"
-              : "cold",
+        status: normalizeSpriteStatus(item.status),
         maxCpus: item.config?.max_cpus ?? DEFAULT_SPRITE_MAX_CPUS,
         maxRamGb: item.config?.max_ram_gb ?? DEFAULT_SPRITE_MAX_RAM_GB,
       };

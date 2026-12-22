@@ -27,6 +27,12 @@ test("treats a sleeping demo as healthy, accounts for deleted VMs and flags runa
     alerts: [],
     cost24hUsd: 0.09,
   });
+  for (const sleepingStatus of ["warm", "warm_stopped"]) {
+    expect(
+      auditUsage(now, [{ ...studio, status: sleepingStatus }, server], registered, costs, costs)
+        .alerts,
+    ).toEqual([]);
+  }
   const stuck = {
     ...server,
     status: "running",

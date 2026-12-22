@@ -31,7 +31,6 @@ interface ServiceCheck {
 const minute = 60_000;
 const day = 1440 * minute;
 const bucket = 30 * minute;
-const defaultCheckInterval = 5 * minute;
 const historyKey = "v1:samples";
 const summaryKey = "v1:summary";
 
@@ -147,29 +146,41 @@ export function summarize(samples: Sample[], domain: string) {
     let checks = 0;
     let passed = 0;
     let incident: Incident | undefined;
-    let latestAt: number | undefined;
     let latestMs: number | null = null;
+    const recorded: Array<{ at: number; ok: boolean }> = [];
     for (const sample of samples) {
       const ms = sample.times[id];
       if (ms === undefined) continue;
-      latestAt = sample.at;
       latestMs = ms;
+      const ok = ms !== null;
+      recorded.push({ at: sample.at, ok });
       checks++;
-      if (ms === null && !incident) {
+      if (!ok && !incident) {
         incident = { service: name, start: sample.at };
         incidents.push(incident);
       }
-      if (ms !== null) {
+      if (ok) {
         passed++;
         if (incident) incident.end = sample.at;
         incident = undefined;
       }
       const index = 47 - Math.floor((checkedAt - sample.at) / bucket);
-      if (index >= 0 && bars[index] !== false) bars[index] = ms !== null;
+      if (index >= 0 && bars[index] !== false) bars[index] = ok;
     }
-    const maxAge = (intervalMs ?? defaultCheckInterval) + 15 * minute;
-    const currentMs = latestAt !== undefined && checkedAt - latestAt <= maxAge ? latestMs : null;
-    return { name, detail, ms: currentMs, checks, passed, bars };
+    if (intervalMs && recorded.length) {
+      // Carry throttled probes across jitter-shifted empty bars without masking real missed intervals.
+      let cursor = 0;
+      for (let i = 0; i < bars.length; i++) {
+        if (bars[i] !== null) continue;
+        const barEnd = checkedAt - (47 - i) * bucket;
+        while (cursor + 1 < recorded.length && recorded[cursor + 1]!.at <= barEnd) cursor++;
+        const prev = recorded[cursor]!;
+        if (prev.at <= barEnd && barEnd - prev.at <= intervalMs + 5 * minute) {
+          bars[i] = prev.ok;
+        }
+      }
+    }
+    return { name, detail, ms: latestMs, checks, passed, bars };
   });
   return {
     checkedAt,
