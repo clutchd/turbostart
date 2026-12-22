@@ -1239,6 +1239,28 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (h *relayHub) t3Reachable() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+h.t3Addr+"/.well-known/t3/environment", nil)
+	if err != nil {
+		return false
+	}
+	client := &http.Client{
+		Timeout: 1500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 func (h *relayHub) snapshotStatus() map[string]any {
 	h.mu.Lock()
 	openCount := len(h.sessions)
@@ -1252,6 +1274,7 @@ func (h *relayHub) snapshotStatus() map[string]any {
 	h.mu.Unlock()
 	return map[string]any{
 		"running":      true,
+		"t3Ready":      h.t3Reachable(),
 		"busy":         h.wc.isBusy(),
 		"open":         openCount,
 		"detached":     detachedCount,
@@ -1298,11 +1321,37 @@ func newRelayHandler(hub *relayHub, secrets *secretStore) http.Handler {
 	})
 }
 
+func runSelfCheck(
+	wc *workChecker,
+	secrets *secretStore,
+	wakeHandle, wakeDomain string,
+	verifyWake bool,
+	publishFn func(*secretStore, string, string, *int64, int64) bool,
+) error {
+	if len(secrets.load(true)) < 32 {
+		return errors.New("missing or short origin-secret")
+	}
+	now := time.Now().Unix()
+	_, due, err := wc.readState(now)
+	if err != nil {
+		return fmt.Errorf("could not read T3 state: %w", err)
+	}
+	if verifyWake {
+		if wakeHandle == "" || wakeDomain == "" {
+			return errors.New("missing wake handle or domain")
+		}
+		if !publishFn(secrets, wakeHandle, wakeDomain, due, now) {
+			return errors.New("wake registration verification failed")
+		}
+	}
+	return nil
+}
+
 func main() {
 	home := envOr("HOME", "/home/sprite")
 	listenPort := envOr("RELAY_PORT", "3792")
 	t3Port := envOr("RELAY_T3_PORT", "3774")
-	baseDomain := envOr("TURBOSTART_BASE_DOMAIN", "canary.turbostart.dev")
+	baseDomain := envOr("TURBOSTART_BASE_DOMAIN", "turbostart.dev")
 	secretPath := envOr("TURBOSTART_ORIGIN_SECRET_FILE", filepath.Join(home, ".turbostart", "origin-secret"))
 	dbPath := envOr("RELAY_DB", filepath.Join(home, ".t3", "userdata", "statev2.sqlite"))
 	wakeHandle := strings.TrimSpace(os.Getenv("TURBOSTART_WAKE_HANDLE"))
@@ -1312,6 +1361,13 @@ func main() {
 	_ = secrets.load(true)
 
 	wc := &workChecker{dbPath: dbPath}
+	if len(os.Args) > 1 && (os.Args[1] == "--check" || os.Args[1] == "--verify") {
+		if err := runSelfCheck(wc, secrets, wakeHandle, wakeDomain, os.Args[1] == "--verify", publishWake); err != nil {
+			fmt.Fprintf(os.Stderr, "idle-relay: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	hub := &relayHub{
 		sessions:   make(map[string]*tenantSession),
 		t3Addr:     "127.0.0.1:" + t3Port,

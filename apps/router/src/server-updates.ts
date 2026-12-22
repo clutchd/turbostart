@@ -28,6 +28,8 @@ import {
 import { excluded, type Database } from "./database.ts";
 import type { ActiveSpritesClient } from "./onboarding.ts";
 import { readSmallResponse } from "./response-text.ts";
+import { STANDBY_INSTALL_SPEC } from "./sprites2-worker.ts";
+import { STANDBY_RELAY_GO } from "./standby-relay-source.ts";
 import { T3_LOCAL_RPC } from "./t3-local-rpc.ts";
 import { T3_BUSY_SQL } from "./work-status.ts";
 
@@ -119,7 +121,14 @@ export const sleepPolicy = {
   script: TURBOSTART_KEEPALIVE_SCRIPT,
   idleTimeout: DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
 } as const;
-export const releases = [serverUpdate, providerUpdate, nativeUpdates, sleepPolicy];
+export const standbyRelay = {
+  id: "standby-relay-v1",
+  kind: "standby",
+  source: STANDBY_RELAY_GO,
+  installer: STANDBY_INSTALL_SPEC,
+  idleTimeout: DEFAULT_SPRITE_IDLE_TIMEOUT_MS,
+} as const;
+export const releases = [serverUpdate, providerUpdate, nativeUpdates, sleepPolicy, standbyRelay];
 export type Release = (typeof releases)[number];
 
 const inspect = `import json, os, shutil, sqlite3, subprocess, sys, time, urllib.request
@@ -214,9 +223,11 @@ export function releaseDigest(release: Release) {
 }
 
 type Host = Pick<ActiveSpritesClient, "exec" | "restartService" | "createCheckpoint"> &
-  Partial<Pick<import("./sprites2-worker.ts").Sprites2Client, "configureSleep">>;
+  Partial<
+    Pick<import("./sprites2-worker.ts").Sprites2Client, "configureSleep" | "configureStandby">
+  >;
 export type UpdateResult =
-  | { status: "verified"; version: string }
+  | { status: "verified"; version: string; relayHost?: string }
   | { status: "busy" | "failed"; reason: string };
 
 const managedDescriptor = Schema.is(
@@ -289,7 +300,7 @@ export async function applyUpdate(
   name: string,
   release: Release,
   recordCheckpoint: (id: string) => Promise<void>,
-  wakeTarget?: { handle: string; domain: string },
+  wakeTarget?: { handle: string; domain: string; verifyRegistration?: boolean },
 ): Promise<UpdateResult> {
   const probe = async (expected = "") => {
     const result = await sprites.exec({
@@ -323,6 +334,9 @@ export async function applyUpdate(
     } else if (release.kind === "sleep") {
       if (!wakeTarget || !sprites.configureSleep)
         return { status: "failed", reason: "Missing sleep policy target." };
+    } else if (release.kind === "standby") {
+      if (!wakeTarget || !sprites.configureStandby)
+        return { status: "failed", reason: "Missing standby relay target." };
     } else if (relative >= 0) return { status: "verified", version };
     if (before.busy) return { status: "busy", reason: "An agent is working." };
     step = "checkpoint";
@@ -336,10 +350,26 @@ export async function applyUpdate(
     const fresh = await probe();
     if (fresh.busy) return { status: "busy", reason: "An agent started working." };
     if (JSON.stringify(fresh) !== JSON.stringify(before)) throw new Error(step);
-    if (release.kind === "sleep" && wakeTarget && sprites.configureSleep) {
+    if (release.kind === "sleep") {
+      if (!wakeTarget || !sprites.configureSleep) {
+        return { status: "failed", reason: "Missing sleep policy target." };
+      }
       step = "schedule registration";
       await sprites.configureSleep(name, wakeTarget.handle, wakeTarget.domain, true);
       return { status: "verified", version };
+    }
+    if (release.kind === "standby") {
+      if (!wakeTarget || !sprites.configureStandby) {
+        return { status: "failed", reason: "Missing standby relay target." };
+      }
+      step = "standby relay";
+      const { relayHost } = await sprites.configureStandby(
+        name,
+        wakeTarget.handle,
+        wakeTarget.domain,
+        wakeTarget.verifyRegistration ?? true,
+      );
+      return { status: "verified", version, relayHost };
     }
     step = "installation";
     if (!staged && !(await install(sprites, name, native?.prepare ?? release.script)))
@@ -384,7 +414,7 @@ export async function updateInstance(
   instance: { id: string; org_id: string; sprite_name: string },
   release: Release,
   rollout?: string,
-  wakeTarget?: { handle: string; domain: string },
+  wakeTarget?: { handle: string; domain: string; verifyRegistration?: boolean },
 ): Promise<UpdateResult> {
   const name = instance.sprite_name;
   const token = crypto.randomUUID();

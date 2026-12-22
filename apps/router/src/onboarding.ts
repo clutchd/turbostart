@@ -1,12 +1,16 @@
 import type * as cf from "@cloudflare/workers-types";
 import {
   MACHINE_TIER_SPECS,
+  MAX_STANDBY_SPRITE_NAME_LENGTH,
   T3_ADD_ENVIRONMENT_URL,
   buildDirectPairUrl,
+  type StandbyRelayRecord,
   type TenantRouteRecord,
   isSubscriptionEntitled,
   routeKeyForHandle,
   spriteNameForHandle,
+  sprites2NameForSession,
+  standbyKeyForSprite,
 } from "@turbostart/core";
 import { type DatabaseRow, databaseFields } from "@turbostart/core/fields";
 import {
@@ -437,6 +441,7 @@ async function persistReadyInstance(
     readonly publicUrl: string;
     readonly provider?: "fly-sprite" | "fly-sprite-v2";
     readonly originSecret?: string;
+    readonly relayHost?: string;
     readonly checkpointId: string;
     readonly t3Version: string;
     readonly pairing: {
@@ -551,6 +556,14 @@ async function persistReadyInstance(
     ? { ...baseRoute, originSecret: ready.originSecret }
     : baseRoute;
   await deps.kv.put(routeKeyForHandle(initial.handle), JSON.stringify(routeRecord));
+  if (ready.relayHost) {
+    const standbyRecord: StandbyRelayRecord = {
+      spriteName: ready.spriteName,
+      relayHost: ready.relayHost,
+      updatedAt: now,
+    };
+    await deps.kv.put(standbyKeyForSprite(ready.spriteName), JSON.stringify(standbyRecord));
+  }
 
   const transition = await deps.db
     .update(onboardingSessions)
@@ -636,8 +649,7 @@ export async function runFullProvisioning(
         (await publishedGoldenCheckpoint(deps.db, "t3code")) ??
         (await ensureGoldenSprites2Checkpoint(deps.db, sprites));
       const targetName =
-        initial.sprite_name ??
-        `${spriteNameForHandle(initial.handle, canary ? "ts-canary" : "ts")}-${initial.id.slice(0, 8)}`;
+        initial.sprite_name ?? sprites2NameForSession(initial.handle, initial.id, canary);
 
       const labels = [
         "turbostart",
@@ -701,8 +713,15 @@ export async function runFullProvisioning(
         writeOriginSecretFile(sprites, forked.name, originSecret),
       ]);
 
-      // Published checkpoints may predate the current sleep policy.
-      await sprites.configureSleep(forked.name, initial.handle, tenantDomain, false);
+      // Install the unified Go standby relay + 60s idle policy; legacy oversized retry names fall back to legacy sleep.
+      let relayHost: string | undefined;
+      if (forked.name.length <= MAX_STANDBY_SPRITE_NAME_LENGTH) {
+        relayHost = (
+          await sprites.configureStandby(forked.name, initial.handle, tenantDomain, false)
+        ).relayHost;
+      } else {
+        await sprites.configureSleep(forked.name, initial.handle, tenantDomain, false);
+      }
 
       const readySession = await persistReadyInstance(deps, initial, {
         spriteName: forked.name,
@@ -710,6 +729,7 @@ export async function runFullProvisioning(
         publicUrl,
         provider: "fly-sprite-v2",
         originSecret,
+        relayHost,
         checkpointId: "v1",
         t3Version: golden.version,
         pairing,

@@ -228,3 +228,181 @@ test("Fly must confirm a running machine before a scheduled wake is cleared", as
     globalThis.fetch = original;
   }
 });
+
+test("configureStandby handles exec errors, custom services, fallback port 3773, and configureSleep checks live idle runtime", async () => {
+  const original = globalThis.fetch;
+  const sprites = new Sprites2Client("test");
+  const servicePuts: Array<{ name: string; body: string }> = [];
+  const deletedServices: string[] = [];
+  const mutations: string[] = [];
+  let probeExit = 0;
+  let probeStdout = "3773\n";
+  let readyResponseMode: "ok" | "error" | "missing_exit" | "malformed_trailing_exit" = "ok";
+  let keepaliveStatus = 404;
+  let idleExposure = "authenticated";
+  let idleRuntime = { running: true, ready: true, circuit_open: false };
+  let existingCustomServices:
+    | Record<
+        string,
+        {
+          exposure?: string;
+          grants?: unknown[];
+          endpoint?: { port: number };
+          process?: { argv: string[] };
+        }
+      >
+    | undefined;
+  try {
+    globalThis.fetch = Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const tail = url.pathname.split("/").at(-1)!;
+        if (method !== "GET") mutations.push(`${method} ${url.pathname}`);
+        if (method === "PUT" && url.pathname.endsWith("/fs/write")) {
+          return new Response(null, { status: 204 });
+        }
+        if (method === "POST" && tail === "exec") {
+          const cmd = url.searchParams.getAll("cmd").join(" ");
+          if (cmd.includes("host-proxy")) {
+            return Response.json({ type: "exec", stdout: probeStdout, exit_status: probeExit });
+          }
+          if (cmd.includes("READY_OK")) {
+            if (readyResponseMode === "error") {
+              return new Response('{"type":"error","error":"exec_timeout"}\n', { status: 200 });
+            }
+            if (readyResponseMode === "missing_exit") {
+              return new Response('{"type":"exec","stdout":"READY_OK\\n"}\n', { status: 200 });
+            }
+            if (readyResponseMode === "malformed_trailing_exit") {
+              return new Response(
+                '{"type":"exec","stdout":"READY_OK\\n","exit_status":0}\n{"type":"exec","exit_status":"1"}\n',
+                { status: 200 },
+              );
+            }
+            return Response.json({ type: "exec", stdout: "READY_OK\n", exit_status: 0 });
+          }
+          return Response.json({ type: "exec", stdout: "", exit_status: 0 });
+        }
+        if (method === "PUT" && url.pathname.includes("/services/")) {
+          servicePuts.push({ name: tail, body: String(init?.body ?? "") });
+          return Response.json({});
+        }
+        if (method === "POST" && tail === "restart") {
+          return Response.json({});
+        }
+        if (method === "DELETE" && url.pathname.includes("/services/")) {
+          deletedServices.push(tail);
+          return new Response(null, { status: 204 });
+        }
+        if (method === "GET" && tail === "turbostart-keepalive") {
+          return new Response(null, { status: keepaliveStatus });
+        }
+        if (method === "GET" && url.pathname.endsWith("/services/idle")) {
+          return Response.json({ data: { runtime: idleRuntime } });
+        }
+        if (method === "PUT" && tail === "ts-alpha-111") {
+          return Response.json({});
+        }
+        if (method === "GET" && tail === "ts-alpha-111") {
+          return Response.json({
+            name: "ts-alpha-111",
+            config: { auto_idle: "suspend", idle_timeout_ms: 60_000 },
+            services: existingCustomServices ?? {
+              idle: {
+                exposure: idleExposure,
+                grants: [],
+                endpoint: { port: 3792, protocol: "http" },
+                public_url: "https://idle--ts-alpha-111--default--org.sprites.app",
+                process: {
+                  argv: [
+                    "env",
+                    "HOME=/home/sprite",
+                    "RELAY_PORT=3792",
+                    "RELAY_T3_PORT=3773",
+                    "TURBOSTART_BASE_DOMAIN=turbostart.dev",
+                    "TURBOSTART_WAKE_HANDLE=alpha",
+                    "TURBOSTART_WAKE_DOMAIN=turbostart.dev",
+                    "/home/sprite/.turbostart/idle-relay",
+                  ],
+                },
+              },
+            },
+          });
+        }
+        return Response.json({});
+      },
+      { preconnect: original.preconnect },
+    );
+
+    // Custom customer idle (even wrapping our binary on port 3792) or keepalive services must abort with zero mutations.
+    existingCustomServices = {
+      idle: {
+        exposure: "authenticated",
+        grants: [],
+        endpoint: { port: 3792 },
+        process: { argv: ["/opt/customer/bin/supervise", "/home/sprite/.turbostart/idle-relay"] },
+      },
+    };
+    await expect(
+      sprites.configureStandby("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("custom idle service");
+    await expect(
+      sprites.configureSleep("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("custom sleep service");
+    expect(mutations).toEqual([]);
+
+    existingCustomServices = {
+      "turbostart-keepalive": { process: { argv: ["bash", "custom.sh"] } },
+    };
+    await expect(
+      sprites.configureStandby("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("custom sleep service");
+    expect(mutations).toEqual([]);
+    existingCustomServices = undefined;
+
+    // Fly NDJSON exec_timeout, missing exit_status, or malformed trailing exit_status during /ready must fail BEFORE deleting keepalive.
+    for (const mode of ["error", "missing_exit", "malformed_trailing_exit"] as const) {
+      readyResponseMode = mode;
+      await expect(
+        sprites.configureStandby("ts-alpha-111", "alpha", "turbostart.dev", true),
+      ).rejects.toThrow("did not become ready");
+      expect(deletedServices).toHaveLength(0);
+    }
+    readyResponseMode = "ok";
+    servicePuts.length = 0;
+
+    // Happy path with fallback port 3773.
+    const standby = await sprites.configureStandby("ts-alpha-111", "alpha", "turbostart.dev", true);
+    expect(standby.relayHost).toBe("idle--ts-alpha-111--default--org.sprites.app");
+    expect(servicePuts).toHaveLength(1);
+    expect(servicePuts[0]?.body).toContain("RELAY_T3_PORT=3773");
+    expect(deletedServices).toEqual(["turbostart-keepalive"]);
+
+    // Legacy scheduled-sleep-v1 sees 404 on turbostart-keepalive and succeeds when live idle runtime is healthy.
+    await sprites.configureSleep("ts-alpha-111", "alpha", "turbostart.dev", true);
+    expect(servicePuts).toHaveLength(1);
+
+    // Stopped / circuit-broken unified relay must fail scheduled-sleep-v1 verification.
+    idleRuntime = { running: false, ready: false, circuit_open: true };
+    await expect(
+      sprites.configureSleep("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("custom sleep service");
+    idleRuntime = { running: true, ready: true, circuit_open: false };
+
+    // Wrong exposure also fails closed.
+    idleExposure = "public";
+    await expect(
+      sprites.configureSleep("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("custom sleep service");
+
+    // If T3 upstream is unreachable on both 3774 and 3773, configureStandby fails before changing services.
+    probeExit = 1;
+    probeStdout = "";
+    await expect(
+      sprites.configureStandby("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("T3 upstream port");
+  } finally {
+    globalThis.fetch = original;
+  }
+});

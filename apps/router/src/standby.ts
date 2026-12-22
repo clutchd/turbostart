@@ -1,18 +1,82 @@
-import type { TenantRouteRecord } from "@turbostart/core";
+import type { KVNamespace } from "@cloudflare/workers-types";
+import { StandbyRelayRecord, standbyKeyForSprite, type TenantRouteRecord } from "@turbostart/core";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
-import { SESSION_COOKIE_PATTERN } from "./routing.ts";
+import { SESSION_COOKIE_PATTERN, isPublicDemoHandle } from "./routing.ts";
 
-export function standbyEligible(route: TenantRouteRecord, canary: boolean) {
+const RELAY_HOST_PATTERN = /^idle--[a-z0-9-]+--default--[a-z0-9-]+\.sprites\.app$/;
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const STANDBY_HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidRelayHost(
+  relayHost: string | undefined,
+  spriteName: string,
+): relayHost is string {
+  if (
+    !Predicate.isString(relayHost) ||
+    relayHost.length > 253 ||
+    !RELAY_HOST_PATTERN.test(relayHost) ||
+    !relayHost.startsWith(`idle--${spriteName}--default--`)
+  ) {
+    return false;
+  }
+  return relayHost.split(".").every((label) => DNS_LABEL_PATTERN.test(label));
+}
+
+export function parseStandbyHost(
+  rawHost: string | null,
+  tenantDomain: string,
+): { readonly handle: string; readonly host: string } | undefined {
+  if (!rawHost) return undefined;
+  const host = rawHost.trim().toLowerCase();
+  const domain = tenantDomain.trim().toLowerCase();
+  const suffix = `.${domain}`;
+  if (!domain || !host.endsWith(suffix)) return undefined;
+  const handle = host.slice(0, -suffix.length);
+  if (!STANDBY_HANDLE_PATTERN.test(handle) || isPublicDemoHandle(handle)) {
+    return undefined;
+  }
+  return { handle, host };
+}
+
+export function standbyRouteEligible(route: TenantRouteRecord, production: boolean) {
+  const name = route.spriteName;
   return (
-    canary &&
     route.status === "active" &&
-    !!route.originSecret &&
+    Boolean(route.originSecret) &&
     !route.publicDemo &&
-    route.handle === "clutchd" &&
-    /^ts-canary-clutchd-[a-z0-9]+$/.test(route.spriteName)
+    !isPublicDemoHandle(route.handle) &&
+    name.startsWith("ts-") &&
+    name !== "ts-studio" &&
+    !name.startsWith("ts-golden-") &&
+    name.startsWith("ts-canary-") !== production
   );
+}
+
+export function standbyEligible(route: TenantRouteRecord, production: boolean, relayHost?: string) {
+  return standbyRouteEligible(route, production) && isValidRelayHost(relayHost, route.spriteName);
+}
+
+export async function readStandbyRelayHost(
+  kv: Pick<KVNamespace, "get">,
+  route: TenantRouteRecord,
+  production: boolean,
+): Promise<string | undefined> {
+  if (!standbyRouteEligible(route, production)) return undefined;
+  let raw: unknown;
+  try {
+    raw = await kv.get(standbyKeyForSprite(route.spriteName), "json");
+  } catch {
+    return undefined;
+  }
+  const decoded = Schema.decodeUnknownOption(StandbyRelayRecord)(raw);
+  if (Option.isNone(decoded) || decoded.value.spriteName !== route.spriteName) {
+    return undefined;
+  }
+  return isValidRelayHost(decoded.value.relayHost, route.spriteName)
+    ? decoded.value.relayHost
+    : undefined;
 }
 
 export function isT3Socket(request: Request) {

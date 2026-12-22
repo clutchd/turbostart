@@ -923,9 +923,10 @@ describe("control API auth & routes", () => {
         VALUES ('paid','token','devbox','Dev','owner@example.org','acme','standard','cs_paid',NULL,'creating_sprite','now','now'),
                ('gift','token','giftbox','Gift','owner@example.org','acme','starter',NULL,'INVITE','creating_sprite','now','now');
     `);
+    const { kv, store: kvStore } = testKv();
     const deps = {
       db: d1,
-      kv: testKv().kv,
+      kv,
       adminToken: "test",
       stage: "test",
       baseDomain: "turbostart.dev",
@@ -954,11 +955,14 @@ describe("control API auth & routes", () => {
     const forks: string[] = [];
     const sprite = (name: string) => ({ id: name, name, url: `https://${name}.sprites.app` });
     let configurations = 0;
-    const sleepServices: Schema.JsonObject[] = [];
+    const standbyServices: Schema.JsonObject[] = [];
+    const standbyBySprite = new Map<string, Schema.JsonObject>();
+    const deletedServices: string[] = [];
     const sleepPolicies: Schema.JsonObject[] = [];
     globalThis.fetch = mockFetch(async (input, init) => {
       const url = new URL(String(input));
-      const name = url.pathname.split("/").at(-1)!;
+      const parts = url.pathname.split("/");
+      const name = parts.at(-1)!;
       if (url.hostname === "api.resend.com") emails.push(String(init?.body));
       if (name === "fork") {
         const { new_sprite_name } = Schema.decodeUnknownSync(Schema.fromJsonString(ForkSpriteBody))(
@@ -967,24 +971,36 @@ describe("control API auth & routes", () => {
         forks.push(new_sprite_name);
         return Response.json({ sprite: sprite(new_sprite_name) });
       }
+      if (init?.method === "DELETE" && url.pathname.includes("/services/")) {
+        deletedServices.push(name);
+        return new Response(null, { status: 204 });
+      }
       if (init?.method === "PUT" && !url.pathname.endsWith("/fs/write")) {
         const body = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.JsonObject))(
           String(init.body),
         );
-        if (name === "turbostart-keepalive") sleepServices.push(body);
-        else if ("labels" in body) {
+        if (name === "idle") {
+          standbyServices.push(body);
+          const spriteKey = parts[parts.indexOf("sprites") + 1]!;
+          standbyBySprite.set(spriteKey, body);
+        } else if ("labels" in body) {
           if (++configurations === 1) return new Response(null, { status: 503 });
         } else sleepPolicies.push(body);
       }
-      if (name === "turbostart-keepalive" && init?.method !== "PUT")
-        return Response.json({
-          data: { ...sleepServices.at(-1), runtime: { running: true, ready: true } },
-        });
-      if (name === "exec")
+      if (name === "exec") {
+        const script = url.searchParams.getAll("cmd").join(" ");
+        if (script.includes("host-proxy")) {
+          return Response.json({ type: "exec", stdout: "3774\n", exit_status: 0 });
+        }
+        if (script.includes("READY_OK")) {
+          return Response.json({ type: "exec", stdout: "READY_OK\n", exit_status: 0 });
+        }
         return Response.json({
           type: "exec",
           stdout: JSON.stringify({ credential: "fake", expiresAt: "2030-01-01" }),
+          exit_status: 0,
         });
+      }
       if (name === "checkpoint") return Response.json({ type: "complete" });
       if (name === "checkpoints") {
         const comment = "baseline (t3 v0.1.15)";
@@ -995,10 +1011,21 @@ describe("control API auth & routes", () => {
         ]);
       }
       if (!init?.method || init.method === "GET") {
+        const installedIdle = standbyBySprite.get(name);
         return forks.includes(name)
           ? Response.json({
               ...sprite(name),
               config: { auto_idle: "suspend", idle_timeout_ms: 60_000 },
+              services: installedIdle
+                ? {
+                    idle: {
+                      ...installedIdle,
+                      exposure: "authenticated",
+                      grants: [],
+                      public_url: `https://idle--${name}--default--test.sprites.app`,
+                    },
+                  }
+                : {},
             })
           : new Response(null, { status: 404 });
       }
@@ -1021,20 +1048,56 @@ describe("control API auth & routes", () => {
       expect((await retry(ownerCookie)).status).toBe(409);
       expect(forks).toHaveLength(1);
       expect(configurations).toBe(2);
-      expect(sleepServices).toMatchObject([
+      expect(standbyServices).toMatchObject([
         {
+          endpoint: { port: 3792, protocol: "http" },
           process: {
             argv: [
-              "python3",
-              "-I",
-              "-B",
-              "/home/sprite/.turbostart/scheduled-sleep.py",
-              "devbox",
-              "turbostart.dev",
+              "env",
+              "HOME=/home/sprite",
+              "RELAY_PORT=3792",
+              "RELAY_T3_PORT=3774",
+              "TURBOSTART_BASE_DOMAIN=turbostart.dev",
+              "TURBOSTART_WAKE_HANDLE=devbox",
+              "TURBOSTART_WAKE_DOMAIN=turbostart.dev",
+              "/home/sprite/.turbostart/idle-relay",
             ],
           },
         },
       ]);
+      expect(deletedServices).toEqual(["turbostart-keepalive"]);
+      expect(JSON.parse(kvStore.get(`standby:${forks[0]}`) ?? "{}").relayHost).toBe(
+        `idle--${forks[0]}--default--test.sprites.app`,
+      );
+      // Re-registering the same Sprite via admin instances endpoint preserves originSecret and standby KV.
+      const beforeOriginSecret = JSON.parse(kvStore.get("route:devbox") ?? "{}").originSecret;
+      expect(beforeOriginSecret).toBeTruthy();
+      const reReg = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/orgs/acme/instances", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer test",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            handle: "devbox",
+            displayName: "Dev",
+            ownerEmail: "owner@example.org",
+            spriteName: forks[0],
+            spriteUrl: `https://${forks[0]}.sprites.app`,
+          }),
+        }),
+        deps,
+      );
+      expect(reReg.status).toBe(201);
+      const reRegBody = JSON.stringify(await reReg.json());
+      expect(reRegBody).not.toContain("originSecret");
+      expect(reRegBody).not.toContain("demoBearerToken");
+      expect(reRegBody).not.toContain(beforeOriginSecret);
+      expect(JSON.parse(kvStore.get("route:devbox") ?? "{}").originSecret).toBe(beforeOriginSecret);
+      expect(JSON.parse(kvStore.get(`standby:${forks[0]}`) ?? "{}").relayHost).toBe(
+        `idle--${forks[0]}--default--test.sprites.app`,
+      );
       expect(sleepPolicies).toEqual([
         { config: { auto_idle: "suspend", idle_timeout_ms: 60_000 } },
       ]);
@@ -1048,7 +1111,7 @@ describe("control API auth & routes", () => {
 
       sqlite.exec("UPDATE organizations SET subscription_status = 'canceled'");
       expect((await runFullProvisioning("gift", deps)).status).toBe("ready");
-      expect(sleepServices).toHaveLength(2);
+      expect(standbyServices).toHaveLength(2);
       expect(sleepPolicies).toHaveLength(2);
       expect(sqlite.query("SELECT subscription_status FROM organizations").get()).toEqual({
         subscription_status: "canceled",

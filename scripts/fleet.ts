@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { MAX_STANDBY_SPRITE_NAME_LENGTH } from "@turbostart/core";
 import { databaseFields } from "@turbostart/core/fields";
 import { fleetRollouts, fleetTargets, instances } from "@turbostart/core/schema";
 import { and, desc, eq, exists, inArray, ne, not, notExists, sql, like } from "drizzle-orm";
@@ -49,6 +50,9 @@ async function schedule() {
     ne(instances.handle, "studio"),
     ne(instances.spriteName, "ts-studio"),
     not(like(instances.spriteName, "ts-golden-%")),
+    ...(release.kind === "standby"
+      ? [sql`length(${instances.spriteName}) <= ${MAX_STANDBY_SPRITE_NAME_LENGTH}`]
+      : []),
   );
   const targets = await db
     .select({
@@ -64,7 +68,12 @@ async function schedule() {
   if (!targets.some((t) => t.handle === pilot))
     throw new Error("Choose a registered private pilot server.");
   const excluded = await db
-    .select({ handle: instances.handle, provider: instances.provider, status: instances.status })
+    .select({
+      handle: instances.handle,
+      sprite: instances.spriteName,
+      provider: instances.provider,
+      status: instances.status,
+    })
     .from(instances)
     .where(and(ne(instances.status, "deleted"), not(eligible!)))
     .orderBy(instances.handle);

@@ -170,6 +170,19 @@ export const TenantRouteRecord = Schema.Struct({
   updatedAt: Schema.String,
 });
 
+/** Standby relay metadata stored in Cloudflare KV under `standby:<spriteName>`. */
+export interface StandbyRelayRecord {
+  readonly spriteName: string;
+  readonly relayHost: string;
+  readonly updatedAt: string;
+}
+
+export const StandbyRelayRecord = Schema.Struct({
+  spriteName: Schema.String,
+  relayHost: Schema.String,
+  updatedAt: Schema.String,
+});
+
 export interface HealthEventInput {
   readonly eventType: HealthEventType;
   readonly statusCode?: number;
@@ -185,6 +198,8 @@ export const HealthEventInput = Schema.Struct({
 });
 
 export const routeKeyForHandle = (handle: string): string => `route:${handle}`;
+
+export const standbyKeyForSprite = (spriteName: string): string => `standby:${spriteName}`;
 
 export const isSubscriptionEntitled = (status: SubscriptionStatus): boolean =>
   status === "active" || status === "trialing";

@@ -1,5 +1,5 @@
 import type * as CF from "@cloudflare/workers-types";
-import type { TenantRouteRecord } from "@turbostart/core";
+import { routeKeyForHandle, type TenantRouteRecord } from "@turbostart/core";
 import { drizzle } from "drizzle-orm/d1";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -14,26 +14,51 @@ import {
   isCacheableConfigRead,
   isClientActivityReport,
   isConfigSubscription,
+  isValidRelayHost,
+  parseStandbyHost,
   pendingRequest,
   ping,
   pong,
+  readStandbyRelayHost,
   rpc,
-  standbyEligible,
 } from "./standby.ts";
 
+interface MachinesNamespace {
+  idFromName(name: string): CF.DurableObjectId;
+  get(
+    id: CF.DurableObjectId,
+    options?: { locationHint?: DurableObjectLocationHint },
+  ): { fetch(request: Request): Promise<Response> };
+}
+
 interface Env {
-  MACHINES: CF.DurableObjectNamespace;
+  MACHINES: MachinesNamespace;
   ROUTES: CF.KVNamespace;
   HEALTH: CF.D1Database;
   RELAY_TOKEN: string;
-  RELAY_HOST: string;
-  TENANT_HOST: string;
+  TENANT_DOMAIN: string;
+  PRODUCTION: string;
 }
+
+interface RelayMeta {
+  handle: string;
+  host: string;
+  relayHost: string;
+}
+
+interface CachedRoute {
+  sprite: string;
+  origin: string;
+  relayHost: string;
+  checkedAt: number;
+}
+
+type StorageValue = CachedRoute | RelayMeta;
 
 interface StorageSubset {
   setAlarm(scheduledTime: number | Date): Promise<void>;
-  get?(key: string): Promise<CachedRoute | undefined>;
-  put?(key: string, value: CachedRoute): Promise<void>;
+  get?(key: string): Promise<StorageValue | undefined>;
+  put?(key: string, value: StorageValue): Promise<void>;
   delete?(key: string): Promise<boolean>;
 }
 
@@ -49,12 +74,9 @@ type Socket = WebSocket;
 interface Attachment {
   id: string;
   sprite: string;
-}
-
-interface CachedRoute {
-  sprite: string;
-  origin: string;
-  checkedAt: number;
+  handle: string;
+  host: string;
+  relayHost: string;
 }
 
 interface CachedReadEntry {
@@ -137,21 +159,51 @@ const GuestControlFrame = Schema.Union([
   Schema.Struct({ t: Schema.Literal("busy") }),
 ]);
 
+const RelayMetaSchema = Schema.Struct({
+  handle: Schema.NonEmptyString,
+  host: Schema.NonEmptyString,
+  relayHost: Schema.NonEmptyString,
+});
+
+const AttachmentSchema = Schema.Struct({
+  id: Schema.NonEmptyString,
+  sprite: Schema.NonEmptyString,
+  handle: Schema.NonEmptyString,
+  host: Schema.NonEmptyString,
+  relayHost: Schema.NonEmptyString,
+});
+
 const CachedRouteSchema = Schema.Struct({
   sprite: Schema.NonEmptyString,
   origin: Schema.NonEmptyString,
+  relayHost: Schema.NonEmptyString,
   checkedAt: Schema.Number,
 });
 
 const decline = () => new Response(null, { status: 503, headers: { "x-standby": "unavailable" } });
 
-// This Worker has no public routes. Only the Canary router can supply a request.
-// Pin the Durable Object next to Fly Sprites (Virginia iad) with a region-qualified name.
+// This Worker has no public routes. Only the stage Router can supply a request.
+// Pin each server's Durable Object next to Fly Sprites (Virginia iad) with a region-qualified name.
 export default {
-  async fetch(request: CF.Request, env: Env) {
-    if (request.headers.get("x-turbostart-host") !== env.TENANT_HOST) return decline();
-    const id = env.MACHINES.idFromName(`${env.RELAY_HOST}:${RELAY_LOCATION_HINT}:mux-v2`);
-    return env.MACHINES.get(id, { locationHint: RELAY_LOCATION_HINT }).fetch(request);
+  async fetch(
+    request: Request,
+    env: Pick<Env, "MACHINES" | "ROUTES" | "TENANT_DOMAIN" | "PRODUCTION">,
+  ) {
+    const parsed = parseStandbyHost(request.headers.get("x-turbostart-host"), env.TENANT_DOMAIN);
+    if (!parsed) return decline();
+    const production = env.PRODUCTION === "true";
+    const route = await env.ROUTES.get<TenantRouteRecord>(routeKeyForHandle(parsed.handle), "json");
+    if (!route || route.handle !== parsed.handle) return decline();
+    const relayHost = await readStandbyRelayHost(env.ROUTES, route, production);
+    if (!relayHost) return decline();
+    const id = env.MACHINES.idFromName(
+      `${route.handle}:${relayHost}:${RELAY_LOCATION_HINT}:mux-v2`,
+    );
+    const headers = new Headers(request.headers);
+    headers.set("x-turbostart-relay-host", relayHost);
+    return env.MACHINES.get(id, { locationHint: RELAY_LOCATION_HINT }).fetch(
+      new Request(request.url, { method: request.method, headers }),
+    );
   },
 };
 
@@ -164,6 +216,7 @@ export class MachineRelay {
   private parking?: Promise<void>;
   private parkResolve?: (ok: boolean) => void;
   private openingPeers = new Map<string, (ok: boolean) => void>();
+  private meta?: RelayMeta;
   private cachedRoute?: CachedRoute;
   private activeMutations = 0;
   private configGen = 0;
@@ -177,7 +230,22 @@ export class MachineRelay {
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(ping, pong));
     for (const ws of ctx.getWebSockets()) {
       // Hibernation is possible only after the single outbound mux tunnel has closed.
-      const key: Attachment = ws.deserializeAttachment();
+      const decoded = Schema.decodeUnknownOption(AttachmentSchema)(ws.deserializeAttachment());
+      if (Option.isNone(decoded)) {
+        end(ws, 1012);
+        continue;
+      }
+      const key = decoded.value;
+      if (
+        this.meta &&
+        (this.meta.handle !== key.handle ||
+          this.meta.host !== key.host ||
+          this.meta.relayHost !== key.relayHost)
+      ) {
+        end(ws, 1012);
+        continue;
+      }
+      this.meta ??= { handle: key.handle, host: key.host, relayHost: key.relayHost };
       const peer: Peer = {
         key,
         attached: false,
@@ -194,18 +262,33 @@ export class MachineRelay {
     }
   }
 
-  private async fetchFreshRoute(): Promise<CachedRoute | undefined> {
-    const route = await this.env.ROUTES.get<TenantRouteRecord>("route:clutchd", "json");
-    if (
-      route &&
-      standbyEligible(route, true) &&
-      route.originSecret &&
-      this.env.RELAY_HOST.startsWith("idle--" + route.spriteName + "--default--") &&
-      /^idle--[a-z0-9-]+\.sprites\.app$/.test(this.env.RELAY_HOST)
-    ) {
+  private async readMeta(): Promise<RelayMeta | undefined> {
+    if (this.meta) return this.meta;
+    if (!this.ctx.storage.get) return undefined;
+    const stored = await this.ctx.storage.get("meta").catch(() => undefined);
+    const decoded = Schema.decodeUnknownOption(RelayMetaSchema)(stored);
+    if (Option.isSome(decoded)) {
+      this.meta = decoded.value;
+      return decoded.value;
+    }
+    return undefined;
+  }
+
+  private async fetchFreshRoute(meta: RelayMeta): Promise<CachedRoute | undefined> {
+    const route = await this.env.ROUTES.get<TenantRouteRecord>(
+      routeKeyForHandle(meta.handle),
+      "json",
+    );
+    const production = this.env.PRODUCTION === "true";
+    const relayHost =
+      route && route.handle === meta.handle
+        ? await readStandbyRelayHost(this.env.ROUTES, route, production)
+        : undefined;
+    if (route && route.originSecret && relayHost === meta.relayHost) {
       const fresh: CachedRoute = {
         sprite: route.spriteName,
         origin: route.originSecret,
+        relayHost,
         checkedAt: Date.now(),
       };
       this.cachedRoute = fresh;
@@ -221,24 +304,84 @@ export class MachineRelay {
     return undefined;
   }
 
-  private async readCachedRoute(): Promise<CachedRoute | undefined> {
-    if (this.cachedRoute) return this.cachedRoute;
+  private async readCachedRoute(meta: RelayMeta): Promise<CachedRoute | undefined> {
+    if (this.cachedRoute && this.cachedRoute.relayHost === meta.relayHost) {
+      return this.cachedRoute;
+    }
     if (!this.ctx.storage.get) return undefined;
     const stored = await this.ctx.storage.get("route").catch(() => undefined);
     const decoded = Schema.decodeUnknownOption(CachedRouteSchema)(stored);
-    if (Option.isSome(decoded)) {
+    if (Option.isSome(decoded) && decoded.value.relayHost === meta.relayHost) {
       this.cachedRoute = decoded.value;
       return decoded.value;
     }
     return undefined;
   }
 
-  private async route(): Promise<CachedRoute | undefined> {
-    const cached = await this.readCachedRoute();
-    if (cached && Date.now() - cached.checkedAt < ROUTE_CACHE_TTL_MS) {
-      return cached;
+  private async resolveRequestRoute(
+    handle: string,
+    host: string,
+    expectedRelayHost: string,
+  ): Promise<{ readonly meta: RelayMeta; readonly route: CachedRoute } | undefined> {
+    if (!expectedRelayHost) return undefined;
+    const existing = await this.readMeta();
+    if (existing) {
+      if (
+        existing.handle !== handle ||
+        existing.host !== host ||
+        existing.relayHost !== expectedRelayHost
+      ) {
+        return undefined;
+      }
+      const cached = await this.readCachedRoute(existing);
+      if (cached && Date.now() - cached.checkedAt < ROUTE_CACHE_TTL_MS) {
+        return { meta: existing, route: cached };
+      }
+      const fresh = await this.fetchFreshRoute(existing);
+      return fresh ? { meta: existing, route: fresh } : undefined;
     }
-    return this.fetchFreshRoute();
+
+    const raw = await this.env.ROUTES.get<TenantRouteRecord>(routeKeyForHandle(handle), "json");
+    const production = this.env.PRODUCTION === "true";
+    const relayHost =
+      raw && raw.handle === handle
+        ? await readStandbyRelayHost(this.env.ROUTES, raw, production)
+        : undefined;
+    if (
+      !raw ||
+      !raw.originSecret ||
+      !relayHost ||
+      relayHost !== expectedRelayHost ||
+      !isValidRelayHost(relayHost, raw.spriteName)
+    ) {
+      return undefined;
+    }
+    const candidate: RelayMeta = { handle, host, relayHost };
+    if (this.meta) {
+      if (
+        this.meta.handle !== candidate.handle ||
+        this.meta.host !== candidate.host ||
+        this.meta.relayHost !== candidate.relayHost
+      ) {
+        return undefined;
+      }
+    } else {
+      this.meta = candidate;
+      if (this.ctx.storage.put) {
+        await this.ctx.storage.put("meta", candidate);
+      }
+    }
+    const fresh: CachedRoute = {
+      sprite: raw.spriteName,
+      origin: raw.originSecret,
+      relayHost,
+      checkedAt: Date.now(),
+    };
+    this.cachedRoute = fresh;
+    if (this.ctx.storage.put) {
+      this.ctx.waitUntil(this.ctx.storage.put("route", fresh).catch(() => undefined));
+    }
+    return { meta: this.meta, route: fresh };
   }
 
   private invalidateConfigCache() {
@@ -257,12 +400,12 @@ export class MachineRelay {
     peer.configCache = { exitJson, storedAt: Date.now() };
   }
 
-  private async dialMux(origin: string): Promise<Socket | undefined> {
+  private async dialMux(route: CachedRoute, meta: RelayMeta): Promise<Socket | undefined> {
     const liveIds = [...this.peers.values()].map((p) => p.key.id).join(",");
     const headers = new Headers({
       authorization: "Bearer " + this.env.RELAY_TOKEN,
-      "x-turbostart-origin-secret": origin,
-      "x-turbostart-host": this.env.TENANT_HOST,
+      "x-turbostart-origin-secret": route.origin,
+      "x-turbostart-host": meta.host,
       "x-turbostart-live": liveIds,
       upgrade: "websocket",
     });
@@ -270,7 +413,7 @@ export class MachineRelay {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 16_000);
     try {
-      const result = await fetch("https://" + this.env.RELAY_HOST + "/mux", {
+      const result = await fetch("https://" + route.relayHost + "/mux", {
         headers,
         redirect: "manual",
         signal: controller.signal,
@@ -481,11 +624,12 @@ export class MachineRelay {
     if (this.openingTunnel) return this.openingTunnel;
 
     const task = (async () => {
-      const cached = await this.readCachedRoute();
-      const needsFresh = !cached || Date.now() - cached.checkedAt >= ROUTE_CACHE_TTL_MS;
-      const freshPromise = needsFresh
-        ? this.fetchFreshRoute().catch(() => undefined)
-        : Promise.resolve(cached);
+      const meta = await this.readMeta();
+      if (!meta) return false;
+      const cached = await this.readCachedRoute(meta);
+      // Always confirm live route + standby KV before opening a new /mux tunnel so removed
+      // standby records or suspended routes never re-open a tunnel from a warm cache.
+      const freshPromise = this.fetchFreshRoute(meta).catch(() => undefined);
 
       // Start dialing immediately with cached credentials when available, verifying live KV in parallel.
       const dialRoute = cached ?? (await freshPromise);
@@ -494,13 +638,14 @@ export class MachineRelay {
       this.lastUse = Date.now();
       const [liveRoute, socket] = await Promise.all([
         freshPromise,
-        this.dialMux(dialRoute.origin).catch(() => undefined),
+        this.dialMux(dialRoute, meta).catch(() => undefined),
       ]);
 
       if (
         !liveRoute ||
         liveRoute.sprite !== dialRoute.sprite ||
-        liveRoute.origin !== dialRoute.origin
+        liveRoute.origin !== dialRoute.origin ||
+        liveRoute.relayHost !== dialRoute.relayHost
       ) {
         end(socket);
         for (const [ws, peer] of Array.from(this.peers)) this.drop(ws, peer, false);
@@ -534,7 +679,7 @@ export class MachineRelay {
     return task;
   }
 
-  private openPeerOnTunnel(key: Attachment, request: CF.Request): Promise<boolean> {
+  private openPeerOnTunnel(key: Attachment, request: Request): Promise<boolean> {
     if (!this.tunnel || !this.tunnelReady) return Promise.resolve(false);
     const headers: Record<string, string> = {};
     const cookies = request.headers
@@ -567,18 +712,29 @@ export class MachineRelay {
     });
   }
 
-  async fetch(request: CF.Request) {
+  async fetch(request: Request) {
+    const parsed = parseStandbyHost(
+      request.headers.get("x-turbostart-host"),
+      this.env.TENANT_DOMAIN,
+    );
+    const expectedRelayHost = request.headers.get("x-turbostart-relay-host")?.trim() ?? "";
+    if (!parsed || !expectedRelayHost) return decline();
+    const resolved = await this.resolveRequestRoute(parsed.handle, parsed.host, expectedRelayHost);
+    if (!resolved) return decline();
     if (request.method === "POST" && new URL(request.url).pathname === "/wake") {
-      await this.resume();
-      return new Response(null, { status: 204 });
+      const ok = await this.resume();
+      return ok ? new Response(null, { status: 204 }) : decline();
     }
-    const route = await this.route();
-    if (!route || request.headers.get("x-turbostart-origin-secret") !== route.origin) {
+    const { meta, route } = resolved;
+    if (request.headers.get("x-turbostart-origin-secret") !== route.origin) {
       return decline();
     }
     const key: Attachment = {
       id: crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", ""),
       sprite: route.sprite,
+      handle: meta.handle,
+      host: meta.host,
+      relayHost: meta.relayHost,
     };
     this.lastUse = Date.now();
     const okTunnel = await this.resume();
@@ -615,7 +771,7 @@ export class MachineRelay {
     this.ctx.waitUntil(
       recordAuditEvent(
         drizzle(this.env.HEALTH),
-        "clutchd",
+        peer.key.handle,
         "wake",
         answered ? 200 : 503,
         elapsed,

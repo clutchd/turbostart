@@ -407,3 +407,69 @@ func TestOutboundByteBudgetDisposesStalledPeerWithoutBlockingOthers(t *testing.T
 		t.Fatalf("expected peer B to stay alive after peer A overflow, got %q", msg)
 	}
 }
+
+func TestRunSelfCheck(t *testing.T) {
+	dir := t.TempDir()
+	missingSecret := &secretStore{path: filepath.Join(dir, "missing")}
+	wc := &workChecker{dbPath: filepath.Join(dir, "missing.sqlite")}
+	noopPublish := func(*secretStore, string, string, *int64, int64) bool { return true }
+
+	if err := runSelfCheck(wc, missingSecret, "alpha", "turbostart.dev", false, noopPublish); err == nil {
+		t.Fatal("expected missing secret to fail self-check")
+	}
+
+	secretPath := filepath.Join(dir, "origin-secret")
+	if err := os.WriteFile(secretPath, []byte(strings.Repeat("a", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secrets := &secretStore{path: secretPath}
+	if err := runSelfCheck(wc, secrets, "alpha", "turbostart.dev", false, noopPublish); err != nil {
+		t.Fatalf("expected --check with valid secret to pass: %v", err)
+	}
+
+	called := false
+	failPublish := func(*secretStore, string, string, *int64, int64) bool {
+		called = true
+		return false
+	}
+	if err := runSelfCheck(wc, secrets, "alpha", "turbostart.dev", true, failPublish); err == nil || !called {
+		t.Fatalf("expected --verify to invoke publish and fail when unacknowledged (err=%v called=%v)", err, called)
+	}
+
+	var gotHandle, gotDomain string
+	okPublish := func(_ *secretStore, handle, domain string, _ *int64, _ int64) bool {
+		gotHandle = handle
+		gotDomain = domain
+		return true
+	}
+	if err := runSelfCheck(wc, secrets, "alpha", "turbostart.dev", true, okPublish); err != nil {
+		t.Fatalf("expected --verify to pass when acknowledged: %v", err)
+	}
+	if gotHandle != "alpha" || gotDomain != "turbostart.dev" {
+		t.Fatalf("unexpected publish target: %q %q", gotHandle, gotDomain)
+	}
+}
+
+func TestReadyReportsT3Reachability(t *testing.T) {
+	dir := t.TempDir()
+	t3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/t3/environment" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"serverVersion":"0.1.16"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	hub := &relayHub{
+		sessions: make(map[string]*tenantSession),
+		t3Addr:   strings.TrimPrefix(t3Srv.URL, "http://"),
+		wc:       &workChecker{dbPath: filepath.Join(dir, "missing.sqlite")},
+	}
+	if ready, _ := hub.snapshotStatus()["t3Ready"].(bool); !ready {
+		t.Fatal("expected t3Ready=true while T3 health endpoint responds 200")
+	}
+	t3Srv.Close()
+	if ready, _ := hub.snapshotStatus()["t3Ready"].(bool); ready {
+		t.Fatal("expected t3Ready=false once T3 health endpoint is unreachable")
+	}
+}

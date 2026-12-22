@@ -1278,7 +1278,15 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       })
       .run();
 
-    const routeRecord: TenantRouteRecord = {
+    const existingRoute = await deps.kv.get<TenantRouteRecord>(
+      routeKeyForHandle(handleCheck.handle),
+      "json",
+    );
+    const sameSprite =
+      existingRoute &&
+      existingRoute.orgSlug === org.slug &&
+      existingRoute.spriteName === spriteName;
+    let routeRecord: TenantRouteRecord = {
       handle: handleCheck.handle,
       orgSlug: org.slug,
       spriteName,
@@ -1286,6 +1294,15 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       status: "active",
       updatedAt: now,
     };
+    if (sameSprite && existingRoute.originSecret) {
+      routeRecord = { ...routeRecord, originSecret: existingRoute.originSecret };
+    }
+    if (sameSprite && existingRoute.publicDemo) {
+      routeRecord = { ...routeRecord, publicDemo: existingRoute.publicDemo };
+    }
+    if (sameSprite && existingRoute.demoBearerToken) {
+      routeRecord = { ...routeRecord, demoBearerToken: existingRoute.demoBearerToken };
+    }
     await deps.kv.put(routeKeyForHandle(handleCheck.handle), JSON.stringify(routeRecord));
     await syncPrivateServer(billingDeps, handleCheck.handle, spriteName).catch(() => undefined);
 
@@ -1296,7 +1313,8 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       .limit(1)
       .get();
 
-    return json({ instance, route: routeRecord }, 201);
+    const { demoBearerToken: _redacted, originSecret: _originSecret, ...safeRoute } = routeRecord;
+    return json({ instance, route: safeRoute }, 201);
   }
 
   const orgInstanceDeleteMatch = /^\/api\/orgs\/([a-z0-9-]+)\/instances\/([a-z0-9-]+)$/.exec(
