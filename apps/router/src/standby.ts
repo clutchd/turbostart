@@ -121,26 +121,23 @@ export function pendingRequest(message: Message) {
   return Option.isSome(decoded) && !/(?:^|\.)subscribe(?:[A-Z]|$)/.test(decoded.value.tag ?? "");
 }
 
-export type CacheDomain = "config" | "shell";
-
-// Only pure, push-invalidated read RPCs with empty/deterministic inputs are edge-cacheable.
-export function cacheableReadDomain(message: Message): CacheDomain | undefined {
+export function isCacheableConfigRead(message: Message): boolean {
   const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
-  if (Option.isNone(decoded) || !decoded.value.id) return undefined;
-  if (decoded.value.tag === "server.getConfig") return "config";
-  if (decoded.value.tag === "orchestration.loadShellSnapshot") return "shell";
-  return undefined;
+  return (
+    Option.isSome(decoded) && Boolean(decoded.value.id) && decoded.value.tag === "server.getConfig"
+  );
 }
 
-export function subscriptionDomain(message: Message): CacheDomain | undefined {
+export function isConfigSubscription(message: Message): boolean {
   const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
-  if (Option.isNone(decoded) || !decoded.value.id) return undefined;
-  if (decoded.value.tag === "subscribeServerConfig") return "config";
-  if (decoded.value.tag === "orchestration.subscribeShell") return "shell";
-  return undefined;
+  return (
+    Option.isSome(decoded) &&
+    Boolean(decoded.value.id) &&
+    decoded.value.tag === "subscribeServerConfig"
+  );
 }
 
-// Conservative invalidation: any non-read server.* or orchestration.* request clears its cache domain.
+// Conservative invalidation: any non-read server.*, project.*, or provider.* request clears cached config.
 const READ_ONLY_SERVER_TAGS = new Set([
   "server.getConfig",
   "server.getSettings",
@@ -156,63 +153,12 @@ const READ_ONLY_SERVER_TAGS = new Set([
   "server.getProviderRuntimeModeLimits",
 ]);
 
-const READ_ONLY_ORCHESTRATION_TAGS = new Set([
-  "orchestration.loadShellSnapshot",
-  "orchestration.loadThreadSnapshot",
-  "orchestration.loadThreadSnapshotWindow",
-  "orchestration.getThreadProjection",
-  "orchestration.getThreadTitles",
-  "orchestration.getThreadFamily",
-  "orchestration.getThreadLinkMetadata",
-  "orchestration.getTurnDiff",
-  "orchestration.getTurnItem",
-  "orchestration.getFullThreadDiff",
-  "orchestration.getArchivedShellSnapshot",
-  "orchestration.getOlderSettledThreads",
-  "orchestration.getWorktreeThreadIds",
-  "orchestration.getNativeChildWork",
-  "orchestration.searchThread",
-  "orchestration.searchThreads",
-  "orchestration.subscribeShell",
-  "orchestration.subscribeThread",
-  "orchestration.subscribeCommandOutput",
-  "orchestration.subscribePromptSuggestion",
-]);
-
-export function invalidatedCacheDomain(message: Message): CacheDomain | "all" | undefined {
+export function invalidatesConfigCache(message: Message): boolean {
   const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
-  if (Option.isNone(decoded) || !decoded.value.tag) return undefined;
+  if (Option.isNone(decoded) || !decoded.value.tag) return false;
   const tag = decoded.value.tag;
-  if (tag.startsWith("server.") && !READ_ONLY_SERVER_TAGS.has(tag)) {
-    return "config";
-  }
-  if (tag.startsWith("orchestration.") && !READ_ONLY_ORCHESTRATION_TAGS.has(tag)) {
-    return "shell";
-  }
-  if (tag.startsWith("project.") || tag.startsWith("provider.")) {
-    return "all";
-  }
-  return undefined;
-}
-
-const VALID_LOCATION_HINTS = new Set<DurableObjectLocationHint>([
-  "wnam",
-  "enam",
-  "sam",
-  "weur",
-  "eeur",
-  "apac",
-  "oc",
-  "afr",
-  "me",
-]);
-
-export function resolveLocationHint(raw?: string): DurableObjectLocationHint {
-  const normalized = raw?.trim().toLowerCase() ?? "";
-  for (const hint of VALID_LOCATION_HINTS) {
-    if (hint === normalized) return hint;
-  }
-  return "enam";
+  if (tag.startsWith("server.") && !READ_ONLY_SERVER_TAGS.has(tag)) return true;
+  return tag.startsWith("project.") || tag.startsWith("provider.");
 }
 
 export interface StandbyService {

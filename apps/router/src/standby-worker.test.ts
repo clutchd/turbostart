@@ -25,17 +25,17 @@ function makeRpc(id: string, tag: string, payload: typeof RpcPayload.Type = {}) 
 
 interface FakeClientSocket {
   ws: WebSocket;
-  sent: string[];
+  sent: Array<string | ArrayBuffer>;
   closed: number[];
 }
 
 function makeClientSocket(id: string, sprite: string): FakeClientSocket {
-  const sent: string[] = [];
+  const sent: Array<string | ArrayBuffer> = [];
   const closed: number[] = [];
   const stub = {
     readyState: 1,
     deserializeAttachment: () => ({ id, sprite }),
-    send(data: string) {
+    send(data: string | ArrayBuffer) {
       sent.push(data);
     },
     close(code = 1000) {
@@ -49,30 +49,39 @@ function makeClientSocket(id: string, sprite: string): FakeClientSocket {
 
 interface FakeMuxSocket {
   ws: WebSocket;
-  sent: string[];
+  sent: Array<string | ArrayBuffer>;
   closed: number[];
-  emitMessage(data: string): void;
+  binaryTypeAtAccept?: string;
+  emitMessage(data: string | ArrayBuffer): void;
   emitClose(): void;
 }
 
 function makeMuxSocket(
   onAccept?: (sock: FakeMuxSocket) => void,
-  onSend?: (raw: string, sock: FakeMuxSocket) => void,
+  onSend?: (raw: string | ArrayBuffer, sock: FakeMuxSocket) => void,
 ): FakeMuxSocket {
-  const listeners = new Map<string, Array<(event: { data: string | undefined }) => void>>();
-  const sent: string[] = [];
+  const listeners = new Map<
+    string,
+    Array<(event: { data: string | ArrayBuffer | undefined }) => void>
+  >();
+  const sent: Array<string | ArrayBuffer> = [];
   const closed: number[] = [];
   const stub = {
     readyState: 1,
+    binaryType: "blob",
     accept() {
+      api.binaryTypeAtAccept = stub.binaryType;
       onAccept?.(api);
     },
-    addEventListener(type: string, fn: (event: { data: string | undefined }) => void) {
+    addEventListener(
+      type: string,
+      fn: (event: { data: string | ArrayBuffer | undefined }) => void,
+    ) {
       const list = listeners.get(type) ?? [];
       list.push(fn);
       listeners.set(type, list);
     },
-    send(raw: string) {
+    send(raw: string | ArrayBuffer) {
       sent.push(raw);
       onSend?.(raw, api);
     },
@@ -82,11 +91,11 @@ function makeMuxSocket(
     },
   };
   const api: FakeMuxSocket = {
-    // SAFETY: MachineRelay tests only use accept, addEventListener, send, close, and readyState on mux sockets.
+    // SAFETY: MachineRelay tests only use accept, binaryType, addEventListener, send, close, and readyState on mux sockets.
     ws: stub as WebSocket,
     sent,
     closed,
-    emitMessage(data: string) {
+    emitMessage(data: string | ArrayBuffer) {
       for (const fn of listeners.get("message") ?? []) fn({ data });
     },
     emitClose() {
@@ -282,7 +291,7 @@ test("duplicate background report during in-flight parking is answered locally w
   });
 });
 
-test("per-peer shadow cache serves server.getConfig instantly while waking, isolates peers, and invalidates on push or write", async () => {
+test("warm per-peer config cache isolates peers, invalidates on push, and clears on park so revoked sessions never see stale config", async () => {
   await withWsPairStub(async () => {
     const sprite = "ts-canary-clutchd-test";
     const idA = "a".repeat(64);
@@ -297,10 +306,16 @@ test("per-peer shadow cache serves server.getConfig instantly while waking, isol
     try {
       globalThis.fetch = mockFetch(async () => {
         muxDials++;
+        const dialNum = muxDials;
         const sock = makeMuxSocket(
           (s) => {
             queueMicrotask(() => {
-              s.emitMessage(`C{"t":"attached","ids":["${idA}","${idB}"],"gone":[]}`);
+              if (dialNum === 1) {
+                s.emitMessage(`C{"t":"attached","ids":["${idA}","${idB}"],"gone":[]}`);
+              } else {
+                // On reattach after park, simulate peerA revoked ("gone").
+                s.emitMessage(`C{"t":"attached","ids":["${idB}"],"gone":["${idA}"]}`);
+              }
             });
           },
           (raw, s) => {
@@ -321,7 +336,7 @@ test("per-peer shadow cache serves server.getConfig instantly while waking, isol
       );
       expect(peerA.sent.length).toBe(1);
 
-      // Warm cache hit on peerA (does not forward another getConfig over /mux).
+      // Warm cache hit on peerA while attached.
       const sentCountBefore = activeMux!.sent.length;
       await relay.webSocketMessage(peerA.ws, makeRpc("cfg2", "server.getConfig"));
       expect(activeMux!.sent.length).toBe(sentCountBefore);
@@ -348,8 +363,31 @@ test("per-peer shadow cache serves server.getConfig instantly while waking, isol
         `D${idA}:{"_tag":"Exit","requestId":"cfg3","exit":{"_tag":"Success","value":{"version":"0.1.17"}}}`,
       );
 
-      // Park the tunnel, then request server.getConfig on peerA:
-      // should reply immediately from cache AND kick off wake dial in background!
+      // Park the tunnel: cached config is cleared so a revoked peerA is closed instead of receiving stale config.
+      await relay.webSocketMessage(
+        peerA.ws,
+        makeRpc("bgA", "server.reportClientActivity", {
+          clientId: "desktop",
+          visible: false,
+          focused: false,
+          appState: "background",
+        }),
+      );
+      activeMux!.emitMessage(
+        `D${idA}:{"_tag":"Exit","requestId":"bgA","exit":{"_tag":"Success","value":null}}`,
+      );
+      await relay.webSocketMessage(
+        peerB.ws,
+        makeRpc("bgB", "server.reportClientActivity", {
+          clientId: "mobile",
+          visible: false,
+          focused: false,
+          appState: "background",
+        }),
+      );
+      activeMux!.emitMessage(
+        `D${idB}:{"_tag":"Exit","requestId":"bgB","exit":{"_tag":"Success","value":null}}`,
+      );
       const realNow = Date.now;
       Date.now = () => realNow() + 60_000;
       try {
@@ -359,12 +397,63 @@ test("per-peer shadow cache serves server.getConfig instantly while waking, isol
       }
       expect(muxDials).toBe(1);
 
+      const sentBeforeWake = peerA.sent.length;
       await relay.webSocketMessage(peerA.ws, makeRpc("cfg4", "server.getConfig"));
-      expect(peerA.sent.at(-1)).toBe(
-        '{"_tag":"Exit","requestId":"cfg4","exit":{"_tag":"Success","value":{"version":"0.1.17"}}}',
-      );
       await Promise.all(work);
       expect(muxDials).toBe(2);
+      // Revoked peerA must NOT receive a cached response and must be closed with 1012.
+      expect(peerA.sent.length).toBe(sentBeforeWake);
+      expect(peerA.closed).toContain(1012);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("mux sets binaryType=arraybuffer before accept and forwards binary frames bidirectionally", async () => {
+  await withWsPairStub(async () => {
+    const sprite = "ts-canary-clutchd-test";
+    const idA = "e".repeat(64);
+    const peerA = makeClientSocket(idA, sprite);
+    const { ctx, env, work } = makeRelayEnv(sprite, [peerA]);
+
+    const origFetch = globalThis.fetch;
+    let activeMux: FakeMuxSocket | undefined;
+    try {
+      globalThis.fetch = mockFetch(async () => {
+        const sock = makeMuxSocket((s) => {
+          queueMicrotask(() => {
+            s.emitMessage(`C{"t":"attached","ids":["${idA}"],"gone":[]}`);
+          });
+        });
+        activeMux = sock;
+        return Object.assign(new Response(), { webSocket: sock.ws });
+      });
+
+      const relay = new MachineRelay(ctx, env);
+      const clientPayload = new Uint8Array([1, 2, 3, 4]).buffer;
+      await relay.webSocketMessage(peerA.ws, clientPayload);
+      expect(activeMux!.binaryTypeAtAccept).toBe("arraybuffer");
+
+      const sentToMux = activeMux!.sent.at(-1);
+      if (!(sentToMux instanceof ArrayBuffer)) {
+        throw new Error("Expected ArrayBuffer forwarded to mux");
+      }
+      const muxBytes = new Uint8Array(sentToMux);
+      expect(new TextDecoder().decode(muxBytes.slice(0, 64))).toBe(idA);
+      expect(Array.from(muxBytes.slice(64))).toEqual([1, 2, 3, 4]);
+
+      const guestFrame = new Uint8Array(64 + 3);
+      guestFrame.set(new TextEncoder().encode(idA), 0);
+      guestFrame.set([9, 8, 7], 64);
+      activeMux!.emitMessage(guestFrame.buffer);
+
+      const delivered = peerA.sent.at(-1);
+      if (!(delivered instanceof ArrayBuffer)) {
+        throw new Error("Expected ArrayBuffer delivered to client");
+      }
+      expect(Array.from(new Uint8Array(delivered))).toEqual([9, 8, 7]);
+      await Promise.all(work);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -436,85 +525,6 @@ test("closing a recently active peer clears its stale future alarm so the next n
       relay.webSocketClose(peer1.ws, 1000);
       await Promise.all(work);
       expect(alarms.at(-1)!).toBeLessThan(farAlarm - 60_000);
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
-});
-
-test("persisted server.getConfig (~60 KB) survives DO hibernation and serves immediately while waking in parallel", async () => {
-  await withWsPairStub(async () => {
-    const sprite = "ts-canary-clutchd-test";
-    const idA = "e".repeat(64);
-    const peerA = makeClientSocket(idA, sprite);
-    const { ctx, env, work } = makeRelayEnv(sprite, [peerA]);
-    const bigPadding = "x".repeat(60_000);
-    const configPayload = `{"_tag":"Exit","requestId":"cfg-seed","exit":{"_tag":"Success","value":{"version":"0.1.16","blob":"${bigPadding}"}}}`;
-
-    const origFetch = globalThis.fetch;
-    let muxDials = 0;
-    let activeMux: FakeMuxSocket | undefined;
-    try {
-      globalThis.fetch = mockFetch(async () => {
-        muxDials++;
-        const sock = makeMuxSocket(
-          (s) => {
-            queueMicrotask(() => {
-              s.emitMessage(`C{"t":"attached","ids":["${idA}"],"gone":[]}`);
-            });
-          },
-          (raw, s) => {
-            if (raw === 'C{"t":"park"}') {
-              queueMicrotask(() => s.emitMessage('C{"t":"parked"}'));
-            }
-          },
-        );
-        activeMux = sock;
-        return Object.assign(new Response(), { webSocket: sock.ws });
-      });
-
-      const relay1 = new MachineRelay(ctx, env);
-      await relay1.webSocketMessage(peerA.ws, makeRpc("cfg-seed", "server.getConfig"));
-      activeMux!.emitMessage(`D${idA}:${configPayload}`);
-      await Promise.all(work);
-
-      // Hide and park so the DO can hibernate.
-      await relay1.webSocketMessage(
-        peerA.ws,
-        makeRpc("bg", "server.reportClientActivity", {
-          clientId: "desktop",
-          visible: false,
-          focused: false,
-          appState: "background",
-        }),
-      );
-      activeMux!.emitMessage(
-        `D${idA}:{"_tag":"Exit","requestId":"bg","exit":{"_tag":"Success","value":null}}`,
-      );
-      const realNow = Date.now;
-      Date.now = () => realNow() + 60_000;
-      try {
-        await relay1.alarm();
-      } finally {
-        Date.now = realNow;
-      }
-      expect(muxDials).toBe(1);
-
-      // Simulate DO hibernation by instantiating a brand-new MachineRelay over the same storage & accepted socket.
-      const relay2 = new MachineRelay(ctx, env);
-      await relay2.webSocketMessage(peerA.ws, makeRpc("cfg-wake", "server.getConfig"));
-      expect(peerA.sent.at(-1)).toBe(
-        `{"_tag":"Exit","requestId":"cfg-wake","exit":{"_tag":"Success","value":{"version":"0.1.16","blob":"${bigPadding}"}}}`,
-      );
-      // Background wake dial must have fired in parallel.
-      await Promise.all(work);
-      expect(muxDials).toBe(2);
-
-      // An incoming Chunk after hibernation (empty subDomains map) conservatively invalidates the cache.
-      activeMux!.emitMessage(`D${idA}:{"_tag":"Chunk","requestId":"old-sub","values":[]}`);
-      const beforeFrames = activeMux!.sent.length;
-      await relay2.webSocketMessage(peerA.ws, makeRpc("cfg-after-push", "server.getConfig"));
-      expect(activeMux!.sent.length).toBe(beforeFrames + 1);
     } finally {
       globalThis.fetch = origFetch;
     }

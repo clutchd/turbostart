@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -146,5 +149,176 @@ func TestMuxOpenParkReattachAndStaleReap(t *testing.T) {
 	_, raw, err = mux2.readMessage()
 	if err != nil || string(raw) != "D"+id1+":echo:after-wake" {
 		t.Fatalf("expected post-wake echo, got %q err=%v", string(raw), err)
+	}
+}
+
+func TestMuxReattachPreservesFIFOAndStalledPeerDoesNotBlockOthers(t *testing.T) {
+	// Mock T3 server that can hold peer A's reader stalled while echoing peer B immediately,
+	// and can push frames during detach/reattach to verify strict FIFO delivery.
+	pushA := make(chan string, 16)
+	stallA := make(chan struct{})
+	t3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgradeWS(w, r)
+		if err != nil {
+			return
+		}
+		defer ws.closeWith(1000, "")
+		ticket := r.URL.Query().Get("wsTicket")
+		if ticket == "peerA" {
+			go func() {
+				for msg := range pushA {
+					_ = ws.writeFrame(opText, []byte(msg))
+				}
+			}()
+			// Stall reading until released so peer A's TCP buffer fills if flooded.
+			<-stallA
+			for {
+				op, data, err := ws.readMessage()
+				if err != nil {
+					return
+				}
+				_ = ws.writeFrame(op, data)
+			}
+		}
+		for {
+			op, data, err := ws.readMessage()
+			if err != nil {
+				return
+			}
+			_ = ws.writeFrame(op, append([]byte("b:"), data...))
+		}
+	}))
+	defer t3Srv.Close()
+	defer close(stallA)
+	defer close(pushA)
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "origin-secret")
+	secret := strings.Repeat("b", 48)
+	if err := os.WriteFile(secretPath, []byte(secret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hub := &relayHub{
+		sessions:   make(map[string]*tenantSession),
+		t3Addr:     strings.TrimPrefix(t3Srv.URL, "http://"),
+		baseDomain: "canary.turbostart.dev",
+		wc:         &workChecker{dbPath: filepath.Join(dir, "missing.sqlite")},
+	}
+	relaySrv := httptest.NewServer(newRelayHandler(hub, &secretStore{path: secretPath}))
+	defer relaySrv.Close()
+	relayAddr := strings.TrimPrefix(relaySrv.URL, "http://")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mux1, _, err := dialWS(ctx, relayAddr, "/mux", relayAddr, map[string]string{
+		"X-Turbostart-Origin-Secret": secret,
+		"X-Turbostart-Host":          "clutchd.canary.turbostart.dev",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = mux1.readMessage() // attached
+
+	idA := strings.Repeat("a", 64)
+	idB := strings.Repeat("b", 64)
+	for _, item := range []struct{ id, ticket string }{{idA, "peerA"}, {idB, "peerB"}} {
+		p, _ := json.Marshal(controlIn{T: "open", ID: item.id, Q: "?orchestrationProtocol=2&wsTicket=" + item.ticket})
+		if err := mux1.writeFrame(opText, append([]byte("C"), p...)); err != nil {
+			t.Fatal(err)
+		}
+		if _, raw, err := mux1.readMessage(); err != nil || !strings.Contains(string(raw), `"opened"`) {
+			t.Fatalf("open %s failed: %q %v", item.ticket, string(raw), err)
+		}
+	}
+
+	// Send several frames to stalled peerA, then verify peerB still echoes immediately (non-blocking).
+	for i := 0; i < 4; i++ {
+		if err := mux1.writeFrame(opText, []byte("D"+idA+":queued")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mux1.writeFrame(opText, []byte("D"+idB+":fast")); err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err := mux1.readMessage()
+	if err != nil || string(raw) != "D"+idB+":b:fast" {
+		t.Fatalf("expected peerB immediate echo despite stalled peerA, got %q err=%v", string(raw), err)
+	}
+
+	// Park, push ordered updates while detached, then reattach and push another update concurrently.
+	if err := mux1.writeFrame(opText, []byte(`C{"t":"park"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, raw, err := mux1.readMessage(); err != nil || string(raw) != `C{"t":"parked"}` {
+		t.Fatalf("expected parked, got %q %v", string(raw), err)
+	}
+	mux1.closeWith(1000, "")
+
+	pushA <- "upd-1"
+	pushA <- "upd-2"
+	time.Sleep(40 * time.Millisecond)
+
+	mux2, _, err := dialWS(ctx, relayAddr, "/mux", relayAddr, map[string]string{
+		"X-Turbostart-Origin-Secret": secret,
+		"X-Turbostart-Host":          "clutchd.canary.turbostart.dev",
+		"X-Turbostart-Live":          idA + "," + idB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux2.closeWith(1000, "")
+	pushA <- "upd-3"
+
+	_, _, _ = mux2.readMessage() // attached
+	var got []string
+	for i := 0; i < 3; i++ {
+		_, msg, err := mux2.readMessage()
+		if err != nil {
+			t.Fatalf("read %d failed: %v", i, err)
+		}
+		got = append(got, string(msg))
+	}
+	want := []string{"D" + idA + ":upd-1", "D" + idA + ":upd-2", "D" + idA + ":upd-3"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("out-of-order delivery across reattach: got=%v want=%v", got, want)
+		}
+	}
+}
+
+func TestWSRejectsProtocolViolationsWith1002(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame []byte
+	}{
+		{"unmasked client text", []byte{0x81, 0x02, 'h', 'i'}},
+		{"rsv1 set", []byte{0xC1, 0x80, 1, 2, 3, 4}},
+		{"fragmented ping", []byte{0x09, 0x80, 1, 2, 3, 4}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srvConn, cliConn := net.Pipe()
+			defer srvConn.Close()
+			defer cliConn.Close()
+			ws := &wsConn{conn: srvConn, br: bufio.NewReader(srvConn), client: false, writeTimeout: time.Second}
+			gotClose := make(chan []byte, 1)
+			go func() {
+				buf := make([]byte, 4)
+				_ = cliConn.SetReadDeadline(time.Now().Add(time.Second))
+				_, _ = io.ReadFull(cliConn, buf)
+				gotClose <- buf
+			}()
+			go func() {
+				_ = cliConn.SetWriteDeadline(time.Now().Add(time.Second))
+				_, _ = cliConn.Write(tc.frame)
+			}()
+			if _, _, err := ws.readMessage(); err == nil {
+				t.Fatalf("expected protocol error for %s", tc.name)
+			}
+			buf := <-gotClose
+			if len(buf) < 4 || (buf[0]&0x0F) != opClose || (uint16(buf[2])<<8|uint16(buf[3])) != 1002 {
+				t.Fatalf("expected close 1002 frame for %s, got %x", tc.name, buf)
+			}
+		})
 	}
 }

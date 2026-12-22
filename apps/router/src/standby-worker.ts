@@ -6,21 +6,19 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { recordAuditEvent } from "./operator-activity.ts";
 import {
-  type CacheDomain,
   RpcResponseFrame,
   backgroundReport,
-  cacheableReadDomain,
   graceMs,
   interactionWindow,
-  invalidatedCacheDomain,
+  invalidatesConfigCache,
+  isCacheableConfigRead,
   isClientActivityReport,
+  isConfigSubscription,
   pendingRequest,
   ping,
   pong,
-  resolveLocationHint,
   rpc,
   standbyEligible,
-  subscriptionDomain,
 } from "./standby.ts";
 
 interface Env {
@@ -30,15 +28,12 @@ interface Env {
   RELAY_TOKEN: string;
   RELAY_HOST: string;
   TENANT_HOST: string;
-  RELAY_LOCATION_HINT?: string;
 }
-
-type StoredRelayValue = CachedRoute | CachedReadEntry;
 
 interface StorageSubset {
   setAlarm(scheduledTime: number | Date): Promise<void>;
-  get?(key: string): Promise<StoredRelayValue | undefined>;
-  put?(key: string, value: StoredRelayValue): Promise<void>;
+  get?(key: string): Promise<CachedRoute | undefined>;
+  put?(key: string, value: CachedRoute): Promise<void>;
   delete?(key: string): Promise<boolean>;
 }
 
@@ -83,20 +78,19 @@ interface Peer {
   hiddenSince?: number;
   recentUntil?: number;
   pending: Set<string>;
-  pendingCacheable: Map<string, CacheDomain>;
+  pendingConfigReads: Set<string>;
   pendingMutations: Set<string>;
-  subDomains: Map<string, CacheDomain>;
-  cache: Map<CacheDomain, CachedReadEntry>;
+  configSubIds: Set<string>;
+  configCache?: CachedReadEntry;
   first?: { id: string; start: number; reused: boolean };
   queued: number;
   tail?: Promise<void>;
 }
 
+const RELAY_LOCATION_HINT: DurableObjectLocationHint = "enam";
 const ROUTE_CACHE_TTL_MS = 30_000;
 const EDGE_READ_CACHE_TTL_MS = 60_000;
 const MAX_CACHE_ENTRY_BYTES = 256 * 1024;
-// Safely below Cloudflare Durable Object storage's 128 KiB value limit; fits T3 server.getConfig (~57 KB).
-const MAX_PERSISTED_CACHE_BYTES = 120 * 1024;
 const FORWARDED_OPEN_HEADERS = [
   "origin",
   "user-agent",
@@ -148,22 +142,15 @@ const CachedRouteSchema = Schema.Struct({
   checkedAt: Schema.Number,
 });
 
-const CachedReadSchema = Schema.Struct({
-  exitJson: Schema.NonEmptyString,
-  storedAt: Schema.Number,
-});
-
 const decline = () => new Response(null, { status: 503, headers: { "x-standby": "unavailable" } });
 
 // This Worker has no public routes. Only the Canary router can supply a request.
-// Pin the Durable Object next to the VM region (default `enam` for Fly Sprites `iad`)
-// using a region-qualified name so existing WNAM objects migrate cleanly on rollout.
+// Pin the Durable Object next to Fly Sprites (Virginia iad) with a region-qualified name.
 export default {
   async fetch(request: CF.Request, env: Env) {
     if (request.headers.get("x-turbostart-host") !== env.TENANT_HOST) return decline();
-    const locationHint = resolveLocationHint(env.RELAY_LOCATION_HINT);
-    const id = env.MACHINES.idFromName(`${env.RELAY_HOST}:${locationHint}:mux-v2`);
-    return env.MACHINES.get(id, { locationHint }).fetch(request);
+    const id = env.MACHINES.idFromName(`${env.RELAY_HOST}:${RELAY_LOCATION_HINT}:mux-v2`);
+    return env.MACHINES.get(id, { locationHint: RELAY_LOCATION_HINT }).fetch(request);
   },
 };
 
@@ -194,10 +181,9 @@ export class MachineRelay {
         attached: false,
         hiddenSince: Date.now(),
         pending: new Set(),
-        pendingCacheable: new Map(),
+        pendingConfigReads: new Set(),
         pendingMutations: new Set(),
-        subDomains: new Map(),
-        cache: new Map(),
+        configSubIds: new Set(),
         queued: 0,
       };
       this.peers.set(ws, peer);
@@ -252,55 +238,19 @@ export class MachineRelay {
     return this.fetchFreshRoute();
   }
 
-  private invalidateCache(domain: CacheDomain | "all") {
+  private invalidateConfigCache() {
     for (const peer of this.peers.values()) {
-      if (domain === "all" || domain === "config") {
-        peer.cache.delete("config");
-        if (this.ctx.storage.delete) {
-          this.ctx.waitUntil(
-            this.ctx.storage.delete("cache:config:" + peer.key.id).catch(() => undefined),
-          );
-        }
-      }
-      if (domain === "all" || domain === "shell") {
-        peer.cache.delete("shell");
-      }
+      peer.configCache = undefined;
     }
   }
 
-  private async readCachedResponse(
-    peer: Peer,
-    domain: CacheDomain,
-  ): Promise<CachedReadEntry | undefined> {
-    const inMem = peer.cache.get(domain);
-    if (inMem) return inMem;
-    if (domain !== "config" || !this.ctx.storage.get) return undefined;
-    const stored = await this.ctx.storage.get("cache:config:" + peer.key.id).catch(() => undefined);
-    const decoded = Schema.decodeUnknownOption(CachedReadSchema)(stored);
-    if (Option.isSome(decoded)) {
-      peer.cache.set("config", decoded.value);
-      return decoded.value;
-    }
-    return undefined;
-  }
-
-  private storeCachedResponse(peer: Peer, domain: CacheDomain, rawPayload: string) {
+  private storeCachedConfig(peer: Peer, rawPayload: string) {
     if (this.activeMutations > 0 || rawPayload.length > MAX_CACHE_ENTRY_BYTES) return;
     const decoded = Schema.decodeUnknownOption(RpcCacheableExit)(rpc(rawPayload));
     if (Option.isNone(decoded)) return;
     const exitJson = JSON.stringify(decoded.value.exit);
-    if (exitJson.length > MAX_CACHE_ENTRY_BYTES) return;
-    const entry: CachedReadEntry = { exitJson, storedAt: Date.now() };
-    peer.cache.set(domain, entry);
-    if (
-      domain === "config" &&
-      exitJson.length <= MAX_PERSISTED_CACHE_BYTES &&
-      this.ctx.storage.put
-    ) {
-      this.ctx.waitUntil(
-        this.ctx.storage.put("cache:config:" + peer.key.id, entry).catch(() => undefined),
-      );
-    }
+    if (new TextEncoder().encode(exitJson).byteLength > MAX_CACHE_ENTRY_BYTES) return;
+    peer.configCache = { exitJson, storedAt: Date.now() };
   }
 
   private async dialMux(origin: string): Promise<Socket | undefined> {
@@ -380,18 +330,13 @@ export class MachineRelay {
       if (Option.isSome(response)) {
         const reqId = response.value.requestId;
         if (Predicate.isTagged(response.value, "Chunk")) {
-          const subDomain = peer.subDomains.get(reqId);
-          if (subDomain) {
-            this.invalidateCache(subDomain);
-          } else if (peer.subDomains.size === 0) {
-            this.invalidateCache("all");
+          if (peer.configSubIds.has(reqId)) {
+            this.invalidateConfigCache();
           }
         }
         if (Predicate.isTagged(response.value, "Exit")) {
-          const readDomain = peer.pendingCacheable.get(reqId);
-          if (readDomain) {
-            peer.pendingCacheable.delete(reqId);
-            this.storeCachedResponse(peer, readDomain, data);
+          if (peer.pendingConfigReads.delete(reqId)) {
+            this.storeCachedConfig(peer, data);
           }
           if (peer.pendingMutations.delete(reqId)) {
             this.activeMutations = Math.max(0, this.activeMutations - 1);
@@ -496,7 +441,10 @@ export class MachineRelay {
           this.tunnel = undefined;
           this.tunnelReady = false;
           this.alarmAt = 0;
-          for (const peer of this.peers.values()) peer.attached = false;
+          for (const peer of this.peers.values()) {
+            peer.attached = false;
+            peer.configCache = undefined;
+          }
           end(socket, 1000);
           const park = this.parkResolve;
           this.parkResolve = undefined;
@@ -514,6 +462,8 @@ export class MachineRelay {
 
     this.tunnel = socket;
     this.tunnelReady = false;
+    // Compatibility dates >= 2026-04-21 default outbound WebSocket binary messages to Blob.
+    socket.binaryType = "arraybuffer";
     socket.accept();
   }
 
@@ -637,10 +587,9 @@ export class MachineRelay {
       key,
       attached: true,
       pending: new Set(),
-      pendingCacheable: new Map(),
+      pendingConfigReads: new Set(),
       pendingMutations: new Set(),
-      subDomains: new Map(),
-      cache: new Map(),
+      configSubIds: new Set(),
       queued: 0,
     };
     this.peers.set(ws, peer);
@@ -677,12 +626,7 @@ export class MachineRelay {
       this.activeMutations = Math.max(0, this.activeMutations - peer.pendingMutations.size);
       peer.pendingMutations.clear();
     }
-    peer.cache.clear();
-    if (this.ctx.storage.delete) {
-      this.ctx.waitUntil(
-        this.ctx.storage.delete("cache:config:" + peer.key.id).catch(() => undefined),
-      );
-    }
+    peer.configCache = undefined;
     if (notifyGuest && peer.attached && this.tunnel && this.tunnelReady) {
       this.sendMuxControl({ t: "close", id: peer.key.id });
     }
@@ -837,36 +781,35 @@ export class MachineRelay {
         if (windowMs) peer.recentUntil = now + windowMs;
       }
 
-      const subDomain = subscriptionDomain(msg);
-      if (subDomain && msg.id) {
-        peer.subDomains.set(msg.id, subDomain);
+      if (isConfigSubscription(msg) && msg.id) {
+        peer.configSubIds.add(msg.id);
       }
 
-      const invalidated = invalidatedCacheDomain(msg);
-      if (invalidated && msg.id) {
-        this.invalidateCache(invalidated);
+      if (invalidatesConfigCache(msg) && msg.id) {
+        this.invalidateConfigCache();
         if (!peer.pendingMutations.has(msg.id)) {
           peer.pendingMutations.add(msg.id);
           this.activeMutations++;
         }
       }
 
-      // Per-peer push-invalidated edge shadow cache for pure read RPCs (server.getConfig, loadShellSnapshot).
-      // Strictly isolated per session; wakes the VM in parallel when parked and never hides real wake metrics.
-      const readDomain = cacheableReadDomain(msg);
-      if (readDomain && msg.id && this.activeMutations === 0) {
-        const cached = await this.readCachedResponse(peer, readDomain);
-        const isTunnelOpen = Boolean(this.tunnel && this.tunnelReady && !this.parking);
-        if (cached && (!isTunnelOpen || now - cached.storedAt < EDGE_READ_CACHE_TTL_MS)) {
-          if (!isTunnelOpen) {
-            this.ctx.waitUntil(this.resume());
-          }
+      // Warm per-peer push-invalidated shadow cache for server.getConfig while attached.
+      // Never serves across park/hibernation so revoked sessions and buffered pushes are verified first.
+      if (isCacheableConfigRead(msg) && msg.id && this.activeMutations === 0) {
+        const isTunnelOpen = Boolean(
+          this.tunnel && this.tunnelReady && !this.parking && peer.attached,
+        );
+        if (
+          isTunnelOpen &&
+          peer.configCache &&
+          now - peer.configCache.storedAt < EDGE_READ_CACHE_TTL_MS
+        ) {
           ws.send(
-            `{"_tag":"Exit","requestId":${JSON.stringify(msg.id)},"exit":${cached.exitJson}}`,
+            `{"_tag":"Exit","requestId":${JSON.stringify(msg.id)},"exit":${peer.configCache.exitJson}}`,
           );
           return;
         }
-        peer.pendingCacheable.set(msg.id, readDomain);
+        peer.pendingConfigReads.add(msg.id);
       }
 
       if (pendingRequest(msg) && msg.id) {

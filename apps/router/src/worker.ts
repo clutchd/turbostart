@@ -347,7 +347,7 @@ export const layer = Router.make(
 
         // Tenant edge reverse proxy: https://<handle>.turbostart.dev/* -> Fly Sprite
         const rawRoute = yield* Effect.promise(() =>
-          kv.get(routeKeyForHandle(target.handle), { type: "json", cacheTtl: 60 }),
+          kv.get(routeKeyForHandle(target.handle), "json"),
         );
         const parsedRoute = decodeRoute(rawRoute);
 

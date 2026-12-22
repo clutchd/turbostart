@@ -39,6 +39,8 @@ const (
 	maxFrameBytes     = 16 * 1024 * 1024
 	maxPendingFrames  = 256
 	maxPendingBytes   = 4 * 1024 * 1024
+	maxOutQueue       = 128
+	wsWriteTimeout    = 5 * time.Second
 	maxSessions       = 64
 	maxDetachedAge    = 12 * time.Hour
 	keepaliveInterval = 15 * time.Second
@@ -201,11 +203,12 @@ const (
 )
 
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	client bool
-	wmu    sync.Mutex
-	closed bool
+	conn         net.Conn
+	br           *bufio.Reader
+	client       bool
+	writeTimeout time.Duration
+	wmu          sync.Mutex
+	closed       bool
 }
 
 func wsAccept(key string) string {
@@ -257,7 +260,7 @@ func upgradeWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &wsConn{conn: conn, br: rw.Reader, client: false}, nil
+	return &wsConn{conn: conn, br: rw.Reader, client: false, writeTimeout: wsWriteTimeout}, nil
 }
 
 func dialWS(ctx context.Context, addr, pathWithQuery, hostHeader string, headers map[string]string) (*wsConn, int, error) {
@@ -320,7 +323,7 @@ func dialWS(ctx context.Context, addr, pathWithQuery, hostHeader string, headers
 		return nil, 502, errors.New("invalid Sec-WebSocket-Accept")
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return &wsConn{conn: conn, br: br, client: true}, 101, nil
+	return &wsConn{conn: conn, br: br, client: true, writeTimeout: wsWriteTimeout}, 101, nil
 }
 
 func (ws *wsConn) writeFrame(opcode byte, payload []byte) error {
@@ -328,6 +331,9 @@ func (ws *wsConn) writeFrame(opcode byte, payload []byte) error {
 	defer ws.wmu.Unlock()
 	if ws.closed {
 		return net.ErrClosed
+	}
+	if ws.writeTimeout > 0 {
+		_ = ws.conn.SetWriteDeadline(time.Now().Add(ws.writeTimeout))
 	}
 	n := len(payload)
 	var hdr [14]byte
@@ -410,9 +416,24 @@ func (ws *wsConn) readMessage() (byte, []byte, error) {
 			return 0, nil, err
 		}
 		fin := (hdr[0] & 0x80) != 0
+		rsv := hdr[0] & 0x70
 		opcode := hdr[0] & 0x0F
 		masked := (hdr[1] & 0x80) != 0
 		length := int64(hdr[1] & 0x7F)
+		if rsv != 0 || (!ws.client && !masked) || (ws.client && masked) {
+			ws.closeWith(1002, "protocol error")
+			return 0, nil, errors.New("websocket protocol error")
+		}
+		if opcode >= 0x8 && (!fin || length > 125) {
+			ws.closeWith(1002, "protocol error")
+			return 0, nil, errors.New("invalid websocket control frame")
+		}
+		switch opcode {
+		case opCont, opText, opBinary, opClose, opPing, opPong:
+		default:
+			ws.closeWith(1002, "protocol error")
+			return 0, nil, fmt.Errorf("unsupported opcode %d", opcode)
+		}
 		switch length {
 		case 126:
 			var ext [2]byte
@@ -748,6 +769,7 @@ type pendingFrame struct {
 type tenantSession struct {
 	id       string
 	t3       *wsConn
+	out      chan pendingFrame
 	detached time.Time
 	pending  []pendingFrame
 	bytes    int
@@ -770,6 +792,7 @@ type controlOut struct {
 }
 
 type relayHub struct {
+	outMu      sync.Mutex // Lock ordering: always acquire outMu before mu.
 	mu         sync.Mutex
 	sessions   map[string]*tenantSession
 	mux        *wsConn
@@ -813,6 +836,9 @@ func (h *relayHub) disposeSessionLocked(s *tenantSession, notifyMux bool, code i
 	delete(h.sessions, s.id)
 	s.pending = nil
 	s.bytes = 0
+	if s.out != nil {
+		close(s.out)
+	}
 	t3 := s.t3
 	mux := h.mux
 	go func() {
@@ -820,9 +846,59 @@ func (h *relayHub) disposeSessionLocked(s *tenantSession, notifyMux bool, code i
 			t3.closeWith(1000, "")
 		}
 		if notifyMux && mux != nil {
-			_ = h.sendControl(mux, controlOut{T: "closed", ID: s.id, Code: code})
+			h.outMu.Lock()
+			h.mu.Lock()
+			stillCurrent := h.mux == mux
+			h.mu.Unlock()
+			if stillCurrent {
+				_ = h.sendControl(mux, controlOut{T: "closed", ID: s.id, Code: code})
+			}
+			h.outMu.Unlock()
 		}
 	}()
+}
+
+func (h *relayHub) writeToT3(s *tenantSession) {
+	for f := range s.out {
+		if err := s.t3.writeFrame(f.op, f.data); err != nil {
+			h.mu.Lock()
+			h.disposeSessionLocked(s, true, 1012)
+			h.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (h *relayHub) deliverFromT3(s *tenantSession, op byte, data []byte) {
+	h.outMu.Lock()
+	defer h.outMu.Unlock()
+
+	h.mu.Lock()
+	if s.closed {
+		h.mu.Unlock()
+		return
+	}
+	mux := h.mux
+	if mux == nil {
+		if op == opText && string(data) == `{"_tag":"Pong"}` {
+			h.mu.Unlock()
+			return
+		}
+		s.bytes += len(data)
+		if len(s.pending) >= maxPendingFrames || s.bytes > maxPendingBytes {
+			h.disposeSessionLocked(s, false, 1012)
+			h.mu.Unlock()
+			return
+		}
+		s.pending = append(s.pending, pendingFrame{op: op, data: data})
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+
+	if sendErr := h.sendData(mux, s.id, op, data); sendErr != nil {
+		mux.closeWith(1012, "mux write failed")
+	}
 }
 
 func (h *relayHub) readFromT3(s *tenantSession) {
@@ -834,42 +910,30 @@ func (h *relayHub) readFromT3(s *tenantSession) {
 			h.mu.Unlock()
 			return
 		}
-		h.mu.Lock()
-		if s.closed {
-			h.mu.Unlock()
-			return
-		}
-		mux := h.mux
-		if mux == nil {
-			if op == opText && string(data) == `{"_tag":"Pong"}` {
-				h.mu.Unlock()
-				continue
-			}
-			s.bytes += len(data)
-			if len(s.pending) >= maxPendingFrames || s.bytes > maxPendingBytes {
-				h.disposeSessionLocked(s, false, 1012)
-				h.mu.Unlock()
-				return
-			}
-			s.pending = append(s.pending, pendingFrame{op: op, data: data})
-			h.mu.Unlock()
-			continue
-		}
-		h.mu.Unlock()
-		if sendErr := h.sendData(mux, s.id, op, data); sendErr != nil {
-			mux.closeWith(1012, "mux write failed")
-		}
+		h.deliverFromT3(s, op, data)
 	}
+}
+
+func (h *relayHub) sendMuxControlLocked(mux *wsConn, msg controlOut) error {
+	h.outMu.Lock()
+	defer h.outMu.Unlock()
+	h.mu.Lock()
+	stillCurrent := h.mux == mux
+	h.mu.Unlock()
+	if !stillCurrent {
+		return net.ErrClosed
+	}
+	return h.sendControl(mux, msg)
 }
 
 func (h *relayHub) openSession(mux *wsConn, host string, msg controlIn) {
 	if !isHex64(msg.ID) {
-		_ = h.sendControl(mux, controlOut{T: "closed", ID: msg.ID, Code: 400})
+		_ = h.sendMuxControlLocked(mux, controlOut{T: "closed", ID: msg.ID, Code: 400})
 		return
 	}
 	parsedQ, err := url.Parse("/ws" + msg.Q)
 	if err != nil || parsedQ.Path != "/ws" {
-		_ = h.sendControl(mux, controlOut{T: "closed", ID: msg.ID, Code: 400})
+		_ = h.sendMuxControlLocked(mux, controlOut{T: "closed", ID: msg.ID, Code: 400})
 		return
 	}
 	q := parsedQ.Query()
@@ -877,14 +941,14 @@ func (h *relayHub) openSession(mux *wsConn, host string, msg controlIn) {
 	hasTicket := len(q.Get("wsTicket")) > 0
 	hasCookie := sameOrigin && len(msg.H["cookie"]) > 0
 	if q.Get("orchestrationProtocol") != "2" || (!hasTicket && !hasCookie) {
-		_ = h.sendControl(mux, controlOut{T: "closed", ID: msg.ID, Code: 400})
+		_ = h.sendMuxControlLocked(mux, controlOut{T: "closed", ID: msg.ID, Code: 400})
 		return
 	}
 
 	h.mu.Lock()
 	if _, exists := h.sessions[msg.ID]; exists || len(h.sessions) >= maxSessions {
 		h.mu.Unlock()
-		_ = h.sendControl(mux, controlOut{T: "closed", ID: msg.ID, Code: 409})
+		_ = h.sendMuxControlLocked(mux, controlOut{T: "closed", ID: msg.ID, Code: 409})
 		return
 	}
 	h.mu.Unlock()
@@ -923,21 +987,24 @@ func (h *relayHub) openSession(mux *wsConn, host string, msg controlIn) {
 		if status == 0 {
 			status = 401
 		}
-		_ = h.sendControl(mux, controlOut{T: "closed", ID: msg.ID, Code: status})
+		_ = h.sendMuxControlLocked(mux, controlOut{T: "closed", ID: msg.ID, Code: status})
 		return
 	}
 
-	sess := &tenantSession{id: msg.ID, t3: t3Conn}
+	sess := &tenantSession{id: msg.ID, t3: t3Conn, out: make(chan pendingFrame, maxOutQueue)}
+	h.outMu.Lock()
 	h.mu.Lock()
 	if h.mux != mux || len(h.sessions) >= maxSessions {
 		h.mu.Unlock()
+		h.outMu.Unlock()
 		t3Conn.closeWith(1000, "")
 		return
 	}
 	if _, exists := h.sessions[msg.ID]; exists {
 		h.mu.Unlock()
-		t3Conn.closeWith(1000, "")
 		_ = h.sendControl(mux, controlOut{T: "closed", ID: msg.ID, Code: 409})
+		h.outMu.Unlock()
+		t3Conn.closeWith(1000, "")
 		return
 	}
 	h.sessions[msg.ID] = sess
@@ -947,8 +1014,12 @@ func (h *relayHub) openSession(mux *wsConn, host string, msg controlIn) {
 		h.mu.Lock()
 		h.disposeSessionLocked(sess, false, 1012)
 		h.mu.Unlock()
+		h.outMu.Unlock()
 		return
 	}
+	h.outMu.Unlock()
+
+	go h.writeToT3(sess)
 	go h.readFromT3(sess)
 }
 
@@ -983,6 +1054,7 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 	}
 	var toFlush []flushItem
 
+	h.outMu.Lock()
 	h.mu.Lock()
 	oldMux = h.mux
 	h.mux = mux
@@ -1016,17 +1088,34 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 		oldMux.closeWith(1000, "replaced")
 	}
 
-	if err := h.sendControl(mux, controlOut{T: "attached", IDs: attachedIDs, Gone: goneIDs}); err != nil {
-		mux.closeWith(1012, "")
-		return
-	}
-	for _, item := range toFlush {
-		for _, f := range item.frames {
-			if err := h.sendData(mux, item.id, f.op, f.data); err != nil {
-				mux.closeWith(1012, "")
-				return
+	// Hold outMu across attached + buffered flush so live T3 frames never overtake buffered frames.
+	attachErr := h.sendControl(mux, controlOut{T: "attached", IDs: attachedIDs, Gone: goneIDs})
+	if attachErr == nil {
+		for _, item := range toFlush {
+			for _, f := range item.frames {
+				if attachErr = h.sendData(mux, item.id, f.op, f.data); attachErr != nil {
+					break
+				}
+			}
+			if attachErr != nil {
+				break
 			}
 		}
+	}
+	h.outMu.Unlock()
+	if attachErr != nil {
+		h.mu.Lock()
+		if h.mux == mux {
+			h.mux = nil
+			for _, s := range h.sessions {
+				if s.detached.IsZero() {
+					h.disposeSessionLocked(s, false, 1012)
+				}
+			}
+		}
+		h.mu.Unlock()
+		mux.closeWith(1012, "")
+		return
 	}
 
 	defer func() {
@@ -1056,15 +1145,14 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 			}
 			id := string(data[:64])
 			h.mu.Lock()
-			s := h.sessions[id]
-			h.mu.Unlock()
-			if s != nil && !s.closed {
-				if err := s.t3.writeFrame(opBinary, data[64:]); err != nil {
-					h.mu.Lock()
+			if s := h.sessions[id]; s != nil && !s.closed {
+				select {
+				case s.out <- pendingFrame{op: opBinary, data: data[64:]}:
+				default:
 					h.disposeSessionLocked(s, true, 1012)
-					h.mu.Unlock()
 				}
 			}
+			h.mu.Unlock()
 			continue
 		}
 		if len(data) == 0 {
@@ -1077,15 +1165,14 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 			}
 			id := string(data[1:65])
 			h.mu.Lock()
-			s := h.sessions[id]
-			h.mu.Unlock()
-			if s != nil && !s.closed {
-				if err := s.t3.writeFrame(opText, data[66:]); err != nil {
-					h.mu.Lock()
+			if s := h.sessions[id]; s != nil && !s.closed {
+				select {
+				case s.out <- pendingFrame{op: opText, data: data[66:]}:
+				default:
 					h.disposeSessionLocked(s, true, 1012)
-					h.mu.Unlock()
 				}
 			}
+			h.mu.Unlock()
 		case 'C':
 			var msg controlIn
 			if err := json.Unmarshal(data[1:], &msg); err != nil {
@@ -1104,12 +1191,15 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 				}
 			case "park":
 				if h.wc.isBusy() {
-					_ = h.sendControl(mux, controlOut{T: "busy"})
+					_ = h.sendMuxControlLocked(mux, controlOut{T: "busy"})
 					continue
 				}
 				parkTime := time.Now()
+				// Hold outMu across detach + parked close so in-flight T3 frames never write to a closing mux.
+				h.outMu.Lock()
 				h.mu.Lock()
-				if h.mux == mux {
+				wasCurrent := h.mux == mux
+				if wasCurrent {
 					h.mux = nil
 					for _, s := range h.sessions {
 						if !s.closed {
@@ -1118,8 +1208,11 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				h.mu.Unlock()
-				_ = h.sendControl(mux, controlOut{T: "parked"})
+				if wasCurrent {
+					_ = h.sendControl(mux, controlOut{T: "parked"})
+				}
 				mux.closeWith(1000, "parked")
+				h.outMu.Unlock()
 				return
 			default:
 				return
