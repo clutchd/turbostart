@@ -992,6 +992,12 @@ describe("control API auth & routes", () => {
         if (script.includes("host-proxy")) {
           return Response.json({ type: "exec", stdout: "3774\n", exit_status: 0 });
         }
+        if (script.includes("echo started")) {
+          return Response.json({ type: "exec", stdout: "started\n", exit_status: 0 });
+        }
+        if (script.includes("echo pending")) {
+          return Response.json({ type: "exec", stdout: "0\n", exit_status: 0 });
+        }
         if (script.includes("READY_OK")) {
           return Response.json({ type: "exec", stdout: "READY_OK\n", exit_status: 0 });
         }

@@ -65,10 +65,32 @@ export const STANDBY_INSTALL_SPEC = {
     "command -v go >/dev/null 2>&1",
     "tmp=$(mktemp -d /home/sprite/.turbostart/relay-build.XXXXXXXX)",
     "trap 'rm -rf \"$tmp\"' EXIT",
-    `GOCACHE="$tmp/cache" go build -trimpath -ldflags="-s -w" -o "$tmp/idle-relay" ${REMOTE_STANDBY_SRC}`,
+    `go build -trimpath -ldflags="-s -w" -o "$tmp/idle-relay" ${REMOTE_STANDBY_SRC}`,
     'chmod 755 "$tmp/idle-relay"',
     `mv -fT "$tmp/idle-relay" ${REMOTE_STANDBY_BIN}`,
   ].join("; "),
+  // Cold Go stdlib builds can exceed Fly's per-exec stream window. Run detached on the VM and poll completion.
+  buildLaunch: `set -eu
+umask 077
+mkdir "$1"
+nohup setsid bash -c '
+  flock -n /home/sprite/.turbostart/relay-build.lock timeout -k 10 240 bash -c "$2"
+  echo "$?" > "$1/status"
+  mv "$1/status" "$1/done"
+' relay-build "$1" "$2" </dev/null >/dev/null 2>&1 &
+echo started`,
+  buildWait: `set -eu
+test -d "$1"
+for _ in {1..12}; do
+  if test -f "$1/done"; then
+    cat "$1/done"
+    rm "$1/done"
+    rmdir "$1"
+    exit
+  fi
+  sleep 1
+done
+echo pending`,
   readyCheckScript: [
     "set -euo pipefail",
     `secret=$(tr -d '\\r\\n' < ${REMOTE_ORIGIN_SECRET_PATH})`,
@@ -627,6 +649,26 @@ export class Sprites2Client {
     await this.#applyIdlePolicy(name);
   }
 
+  async #runDetachedBuild(name: string, script: string): Promise<boolean> {
+    const job = "/tmp/turbostart-relay-build-" + crypto.randomUUID();
+    const started = await this.exec({
+      name,
+      cmd: ["bash", "-c", STANDBY_INSTALL_SPEC.buildLaunch, "relay-build", job, script],
+    });
+    if (started.exitCode !== 0 || started.stdout.trim() !== "started") return false;
+    for (let i = 0; i < 24; i++) {
+      const check = await this.exec({
+        name,
+        cmd: ["bash", "-c", STANDBY_INSTALL_SPEC.buildWait, "relay-build", job],
+      });
+      if (check.exitCode !== 0 && check.stderr.includes("exec_stream_lost")) continue;
+      if (check.exitCode !== 0) return false;
+      const status = check.stdout.trim();
+      if (status !== "pending") return status === "0";
+    }
+    return false;
+  }
+
   async configureStandby(
     name: string,
     handle: string,
@@ -689,14 +731,8 @@ export class Sprites2Client {
       content: STANDBY_RELAY_GO,
       mode: "0644",
     });
-    const build = await this.exec({
-      name,
-      cmd: ["bash", "-c", STANDBY_INSTALL_SPEC.buildScript],
-    });
-    if (build.exitCode !== 0) {
-      throw Error(
-        `Standby relay build failed (${build.exitCode}): ${(build.stderr || build.stdout).slice(-200)}`,
-      );
+    if (!(await this.#runDetachedBuild(name, STANDBY_INSTALL_SPEC.buildScript))) {
+      throw Error("Standby relay build failed");
     }
 
     const check = await this.exec({
