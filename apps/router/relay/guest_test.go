@@ -324,35 +324,86 @@ func TestWSRejectsProtocolViolationsWith1002(t *testing.T) {
 }
 
 func TestOutboundByteBudgetDisposesStalledPeerWithoutBlockingOthers(t *testing.T) {
-	// Peer A's upstream connection uses net.Pipe (zero kernel buffer, blocks immediately on write),
-	// verifying that exceeding maxOutBytes disposes peer A cleanly while peer B continues unimpeded.
 	hub := &relayHub{
 		sessions: make(map[string]*tenantSession),
 	}
 	srvA, cliA := net.Pipe()
 	defer srvA.Close()
 	defer cliA.Close()
+	srvB, cliB := net.Pipe()
+	defer srvB.Close()
+	defer cliB.Close()
+
 	sessA := &tenantSession{
 		id:  strings.Repeat("9", 64),
 		t3:  &wsConn{conn: srvA, br: bufio.NewReader(srvA), client: true, writeTimeout: 2 * time.Second},
 		out: make(chan pendingFrame, maxOutQueue),
 	}
+	sessB := &tenantSession{
+		id:  strings.Repeat("8", 64),
+		t3:  &wsConn{conn: srvB, br: bufio.NewReader(srvB), client: true, writeTimeout: 2 * time.Second},
+		out: make(chan pendingFrame, maxOutQueue),
+	}
 	hub.sessions[sessA.id] = sessA
+	hub.sessions[sessB.id] = sessB
 	go hub.writeToT3(sessA)
+	go hub.writeToT3(sessB)
 
-	// Send 5 x 1 MiB frames -> exceeds 4 MiB byte budget even with writeToT3 blocked on frame 1!
+	// 1. A single >4 MiB payload is accepted when peer B's outbound queue is empty.
+	big := make([]byte, 5*1024*1024)
+	readB := make(chan error, 1)
+	go func() {
+		peerBWs := &wsConn{conn: cliB, br: bufio.NewReader(cliB), client: false, writeTimeout: 2 * time.Second}
+		op, got, err := peerBWs.readMessage()
+		if err == nil && (op != opBinary || len(got) != len(big)) {
+			err = io.ErrUnexpectedEOF
+		}
+		readB <- err
+	}()
+	hub.mu.Lock()
+	hub.enqueueToT3Locked(sessB, opBinary, big)
+	hub.mu.Unlock()
+	if err := <-readB; err != nil {
+		t.Fatalf("expected single 5 MiB frame to succeed when queue is empty: %v", err)
+	}
+
+	// 2. Start an in-flight 1 MiB write on peer A and read only 2 bytes so writeToT3 stays blocked mid-write.
 	chunk := make([]byte, 1024*1024)
 	hub.mu.Lock()
-	for i := 0; i < 5; i++ {
+	hub.enqueueToT3Locked(sessA, opBinary, chunk)
+	hub.mu.Unlock()
+	hdr := make([]byte, 2)
+	_ = cliA.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(cliA, hdr); err != nil {
+		t.Fatalf("expected peer A writer to start in-flight write: %v", err)
+	}
+
+	// Accumulate backlog past 4 MiB (1 MiB in-flight + 4 x 1 MiB) -> peer A must be disposed.
+	hub.mu.Lock()
+	for i := 0; i < 4; i++ {
 		if sessA.closed {
 			break
 		}
 		hub.enqueueToT3Locked(sessA, opBinary, chunk)
 	}
-	closed := sessA.closed
-	_, stillPresent := hub.sessions[sessA.id]
+	closedA := sessA.closed
+	_, presentA := hub.sessions[sessA.id]
 	hub.mu.Unlock()
-	if !closed || stillPresent {
-		t.Fatalf("expected stalled peer exceeding maxOutBytes to be disposed (closed=%v present=%v)", closed, stillPresent)
+	if !closedA || presentA {
+		t.Fatalf("expected stalled peer A exceeding maxOutBytes to be disposed (closed=%v present=%v)", closedA, presentA)
+	}
+
+	// 3. Peer B remains healthy and receives its next frame immediately.
+	gotB := make(chan string, 1)
+	go func() {
+		peerBWs := &wsConn{conn: cliB, br: bufio.NewReader(cliB), client: false, writeTimeout: 2 * time.Second}
+		_, data, _ := peerBWs.readMessage()
+		gotB <- string(data)
+	}()
+	hub.mu.Lock()
+	hub.enqueueToT3Locked(sessB, opText, []byte("still-alive"))
+	hub.mu.Unlock()
+	if msg := <-gotB; msg != "still-alive" {
+		t.Fatalf("expected peer B to stay alive after peer A overflow, got %q", msg)
 	}
 }

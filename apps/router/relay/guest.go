@@ -861,7 +861,8 @@ func (h *relayHub) disposeSessionLocked(s *tenantSession, notifyMux bool, code i
 }
 
 func (h *relayHub) enqueueToT3Locked(s *tenantSession, op byte, data []byte) {
-	if s.outBytes+len(data) > maxOutBytes {
+	// Always allow a single protocol-sized payload when idle; enforce byte cap on queued backlog.
+	if s.outBytes > 0 && s.outBytes+len(data) > maxOutBytes {
 		h.disposeSessionLocked(s, true, 1012)
 		return
 	}
