@@ -1,12 +1,15 @@
 import { test, expect } from "bun:test";
 import { Schema } from "effect";
 import {
-  interactionWindow,
-  standbyEligible,
   backgroundReport,
+  interactionWindow,
+  invalidatesConfigCache,
+  isCacheableConfigRead,
+  isConfigSubscription,
+  isT3Socket,
   pendingRequest,
   rpc,
-  isT3Socket,
+  standbyEligible,
 } from "./standby.ts";
 
 const RpcActivityRequest = Schema.TaggedStruct("Request", {
@@ -120,4 +123,17 @@ test("only an actively used foreground client earns a bounded return window", ()
     expect(interactionWindow({ ...message, payload: { ...payload, ...patch } })).toBe(0);
   }
   expect(interactionWindow({ ...message, tag: "server.getConfig" })).toBe(0);
+});
+
+test("warm server.getConfig cache classification stays strict", () => {
+  const req = (id: string, tag: string) => RpcActivityRequest.make({ id, tag, payload: {} });
+  expect(isCacheableConfigRead(req("1", "server.getConfig"))).toBe(true);
+  expect(isCacheableConfigRead(req("2", "orchestration.loadShellSnapshot"))).toBe(false);
+  expect(isCacheableConfigRead(req("3", "server.updateSettings"))).toBe(false);
+  expect(isConfigSubscription(req("4", "subscribeServerConfig"))).toBe(true);
+  expect(isConfigSubscription(req("5", "orchestration.subscribeShell"))).toBe(false);
+  expect(invalidatesConfigCache(req("6", "server.updateSettings"))).toBe(true);
+  expect(invalidatesConfigCache(req("7", "provider.update"))).toBe(true);
+  expect(invalidatesConfigCache(req("8", "server.getConfig"))).toBe(false);
+  expect(invalidatesConfigCache(req("9", "orchestration.dispatchCommand"))).toBe(false);
 });

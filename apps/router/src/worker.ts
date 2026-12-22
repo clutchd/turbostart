@@ -459,9 +459,21 @@ export const layer = Router.make(
         const standby = standbyEligible(route, canary)
           ? yield* runtime.get<StandbyService>("STANDBY")
           : undefined;
+        const isSocket = isT3Socket(request);
+        if (
+          standby &&
+          !isSocket &&
+          hasTenantCredential(request) &&
+          (incomingUrl.pathname === "/" ||
+            incomingUrl.pathname === "/api/auth/session" ||
+            incomingUrl.pathname.startsWith("/api/auth/websocket-ticket"))
+        ) {
+          // Speculatively wake and pre-open the shared /mux tunnel while the HTTP handshake runs.
+          execCtx.raw.waitUntil(notifyStandby(standby, incomingUrl.host));
+        }
         const upstreamResponse = yield* Effect.tryPromise({
           try: async () => {
-            if (standby && isT3Socket(request)) {
+            if (standby && isSocket) {
               const relay = await standby.fetch(upstreamRequest).catch(() => undefined);
               // Fallback is restricted to the WebSocket handshake. Never retry an RPC.
               if (relay?.status === 101) return relay;

@@ -121,6 +121,46 @@ export function pendingRequest(message: Message) {
   return Option.isSome(decoded) && !/(?:^|\.)subscribe(?:[A-Z]|$)/.test(decoded.value.tag ?? "");
 }
 
+export function isCacheableConfigRead(message: Message): boolean {
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  return (
+    Option.isSome(decoded) && Boolean(decoded.value.id) && decoded.value.tag === "server.getConfig"
+  );
+}
+
+export function isConfigSubscription(message: Message): boolean {
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  return (
+    Option.isSome(decoded) &&
+    Boolean(decoded.value.id) &&
+    decoded.value.tag === "subscribeServerConfig"
+  );
+}
+
+// Conservative invalidation: any non-read server.*, project.*, or provider.* request clears cached config.
+const READ_ONLY_SERVER_TAGS = new Set([
+  "server.getConfig",
+  "server.getSettings",
+  "server.reportClientActivity",
+  "server.probe",
+  "server.getHostResources",
+  "server.getUsageSummary",
+  "server.getDatabaseStorage",
+  "server.getProcessDiagnostics",
+  "server.getResourceTelemetryHistory",
+  "server.getTraceDiagnostics",
+  "server.getNpmRelease",
+  "server.getProviderRuntimeModeLimits",
+]);
+
+export function invalidatesConfigCache(message: Message): boolean {
+  const decoded = Schema.decodeUnknownOption(RpcRequestFrame)(message);
+  if (Option.isNone(decoded) || !decoded.value.tag) return false;
+  const tag = decoded.value.tag;
+  if (tag.startsWith("server.") && !READ_ONLY_SERVER_TAGS.has(tag)) return true;
+  return tag.startsWith("project.") || tag.startsWith("provider.");
+}
+
 export interface StandbyService {
   fetch(request: Request): Promise<Response>;
 }
