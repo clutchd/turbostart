@@ -289,6 +289,7 @@ describe("edge host classification & proxying", () => {
     const body = await htmlRes.text();
     expect(body).toContain(".chat-banner-lane{display:none!important}");
     expect(body).toContain("turbostart:theme");
+    expect(body).toContain("turbostart:activity");
     expect(body).toContain("https://turbostart.dev/?start=1");
     expect(body).toContain("window.self === window.top");
     expect(body).toContain("HTMLElement.prototype.focus");

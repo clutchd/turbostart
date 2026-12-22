@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { countSignupStep, STUDIO_DEMO_ORIGIN, STUDIO_DEMO_URL } from "../api.ts";
 import { flashPressed, isEditableTarget } from "../keyboard.ts";
@@ -227,28 +228,113 @@ function Phone({ host, ...thread }: ThreadProps & { readonly host: string }) {
   );
 }
 
+const AWAY_UNMOUNT_MS = 20_000;
+const IDLE_UNMOUNT_MS = 180_000;
+const isDemoActivityMessage = Schema.is(
+  Schema.Struct({ type: Schema.Literal("turbostart:activity") }),
+);
+
 export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreviewProps) {
   const [activeTab, setActiveTab] = useState(0);
   const [provider, setProvider] = useState<Provider>("Codex");
   const [report] = useState<Report>(reports[0]);
   const [day, setDay] = useState<number | null>(null);
-  const [initialIframeTheme] = useState<"light" | "dark">(theme);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState === "visible",
+  );
+  const [idleAway, setIdleAway] = useState(false);
+  const [demoMounted, setDemoMounted] = useState(false);
+  const [mountTheme, setMountTheme] = useState<"light" | "dark">(theme);
   const [iframeReady, setIframeReady] = useState(false);
+  const showcaseRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
   const thread = { report, provider, onSelect: setProvider, day, onDay: setDay };
   const [copied, setCopied] = useState(false);
   const [action, setAction] = useState<(typeof actions)[number]>();
   const copyButtonRef = useRef<HTMLButtonElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const host = `${handle}.turbostart.dev`;
-  const iframeSrc = `${STUDIO_DEMO_URL}?theme=${initialIframeTheme}`;
+  const iframeSrc = `${STUDIO_DEMO_URL}?theme=${mountTheme}`;
+  const wantsDemo = activeTab === 0 && inView && pageVisible && !idleAway;
 
   useEffect(() => {
+    const node = showcaseRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setInView(entries.some((entry) => entry.isIntersecting));
+      },
+      { rootMargin: "160px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      const visible = document.visibilityState === "visible";
+      setPageVisible(visible);
+      if (visible) setIdleAway(false);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!pageVisible || !inView || activeTab !== 0) return;
+    let timer = window.setTimeout(() => setIdleAway(true), IDLE_UNMOUNT_MS);
+    function bump() {
+      setIdleAway(false);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setIdleAway(true), IDLE_UNMOUNT_MS);
+    }
+    function onMessage(ev: MessageEvent) {
+      if (
+        ev.origin === STUDIO_DEMO_ORIGIN &&
+        ev.source === iframeRef.current?.contentWindow &&
+        isDemoActivityMessage(ev.data)
+      ) {
+        bump();
+      }
+    }
+    const events = ["pointerdown", "pointermove", "keydown", "scroll", "focus"] as const;
+    for (const name of events) window.addEventListener(name, bump, { passive: true });
+    window.addEventListener("message", onMessage);
+    return () => {
+      window.clearTimeout(timer);
+      for (const name of events) window.removeEventListener(name, bump);
+      window.removeEventListener("message", onMessage);
+    };
+  }, [activeTab, inView, pageVisible]);
+
+  useEffect(() => {
+    if (wantsDemo) {
+      if (!demoMounted) {
+        setMountTheme(themeRef.current);
+        setIframeReady(false);
+        setDemoMounted(true);
+      }
+      return;
+    }
+    if (!demoMounted) return;
+    const delay = idleAway ? 0 : AWAY_UNMOUNT_MS;
+    const timer = window.setTimeout(() => {
+      setDemoMounted(false);
+      setIframeReady(false);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [demoMounted, idleAway, wantsDemo]);
+
+  useEffect(() => {
+    if (!demoMounted) return;
     iframeRef.current?.contentWindow?.postMessage(
       { type: "turbostart:theme", theme },
       STUDIO_DEMO_ORIGIN,
     );
-  }, [theme]);
+  }, [demoMounted, theme]);
 
   useEffect(() => {
     if (!copied) return;
@@ -301,7 +387,12 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
   }
 
   return (
-    <div className="showcase" role="region" aria-label="Interactive T3 Code preview">
+    <div
+      ref={showcaseRef}
+      className="showcase"
+      role="region"
+      aria-label="Interactive T3 Code preview"
+    >
       <div role="tablist" aria-label="Server views" className="view-tabs" onKeyDown={navigateTabs}>
         {views.map(({ label, short, icon: Icon }, i) => (
           <button
@@ -375,19 +466,40 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
           </div>
           <div className={`preview-content ${activeTab === 0 ? "preview-content-live" : ""}`}>
             <div className="live-frame-shell" hidden={activeTab !== 0}>
-              <iframe
-                ref={iframeRef}
-                src={iframeSrc}
-                title="Live T3 Code workspace at studio.turbostart.dev"
-                className={`live-frame ${iframeReady ? "is-ready" : ""}`}
-                onLoad={() => {
-                  setIframeReady(true);
-                  iframeRef.current?.contentWindow?.postMessage(
-                    { type: "turbostart:theme", theme },
-                    STUDIO_DEMO_ORIGIN,
-                  );
-                }}
-              />
+              <div
+                className={`live-frame-fallback ${iframeReady ? "is-hidden" : ""}`}
+                aria-hidden={iframeReady}
+              >
+                <aside className="sidebar">
+                  <div className="demo-brand">
+                    <T3CodeWordmark />
+                  </div>
+                  <div className="project">studio</div>
+                  <div className="sidebar-item">{report.title}</div>
+                  <div className="online">
+                    <i aria-hidden="true" />
+                    <span>{demoMounted ? "Waking studio..." : "Studio asleep"}</span>
+                  </div>
+                </aside>
+                <div className="workspace">
+                  <Thread {...thread} />
+                </div>
+              </div>
+              {demoMounted && (
+                <iframe
+                  ref={iframeRef}
+                  src={iframeSrc}
+                  title="Live T3 Code workspace at studio.turbostart.dev"
+                  className={`live-frame ${iframeReady ? "is-ready" : ""}`}
+                  onLoad={() => {
+                    setIframeReady(true);
+                    iframeRef.current?.contentWindow?.postMessage(
+                      { type: "turbostart:theme", theme: themeRef.current },
+                      STUDIO_DEMO_ORIGIN,
+                    );
+                  }}
+                />
+              )}
             </div>
             {activeTab === 1 && (
               <div className="pair-demo">

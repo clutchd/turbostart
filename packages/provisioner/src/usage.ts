@@ -4,6 +4,7 @@ import {
   MACHINE_TIER_SPECS,
   MachineTier,
   hostingBudget,
+  normalizeSpriteStatus,
   readSpriteInventory,
   readSpriteUsage,
 } from "@turbostart/core";
@@ -100,34 +101,36 @@ export function auditUsage(
     const spent = month.get(vm.name)?.costUsd ?? 0;
     const flag = (issue: string) => alerts.push(vm.name + ": " + issue);
     if (kind === "demo") {
-      if (!running) flag("the public demo is offline");
-      if (today > 1.5) flag("demo cost exceeded $1.50 over 24 hours");
+      const state = normalizeSpriteStatus(vm.status);
+      if (state !== "running" && state !== "suspended") {
+        flag("the public demo is " + vm.status);
+      }
+      if (today > 0.75) flag("demo cost exceeded $0.75 over 24 hours");
     } else {
       if (kind === "untracked") flag("no registration in production or canary");
       if (kind === "unpaid" && running) flag("running without a subscription or billing exemption");
       if (kind === "failed" || kind === "deleting") flag("incomplete server cleanup");
-      if (auto_idle !== "suspend" || !idle_timeout_ms) {
-        flag("idle suspension is disabled or missing");
-      } else if (idle_timeout_ms > DEFAULT_SPRITE_IDLE_TIMEOUT_MS) {
-        flag(
-          "idle suspension set to " +
-            idle_timeout_ms / 1000 +
-            "s, target " +
-            DEFAULT_SPRITE_IDLE_TIMEOUT_MS / 1000 +
-            "s",
-        );
-      }
-      if (hours >= (kind === "setup" || kind === "template" ? 0.5 : 6)) {
-        flag("continuously running for " + hours.toFixed(1) + " hours");
-      }
-      if (row?.tier) {
-        const spec = MACHINE_TIER_SPECS[row.tier];
-        if (max_cpus !== spec.maxCpus || max_ram_gb !== spec.maxRamGb)
-          flag("size differs from plan");
-        const { targetCost } = hostingBudget(row.tier);
-        if (spent >= targetCost) flag("monthly hosting budget reached");
-        else if (today * 30 > targetCost) flag("24-hour spend is above the plan's daily budget");
-      }
+    }
+    if (auto_idle !== "suspend" || !idle_timeout_ms) {
+      flag("idle suspension is disabled or missing");
+    } else if (idle_timeout_ms > DEFAULT_SPRITE_IDLE_TIMEOUT_MS) {
+      flag(
+        "idle suspension set to " +
+          idle_timeout_ms / 1000 +
+          "s, target " +
+          DEFAULT_SPRITE_IDLE_TIMEOUT_MS / 1000 +
+          "s",
+      );
+    }
+    if (hours >= (kind === "setup" || kind === "template" ? 0.5 : 6)) {
+      flag("continuously running for " + hours.toFixed(1) + " hours");
+    }
+    if (kind !== "demo" && row?.tier) {
+      const spec = MACHINE_TIER_SPECS[row.tier];
+      if (max_cpus !== spec.maxCpus || max_ram_gb !== spec.maxRamGb) flag("size differs from plan");
+      const { targetCost } = hostingBudget(row.tier);
+      if (spent >= targetCost) flag("monthly hosting budget reached");
+      else if (today * 30 > targetCost) flag("24-hour spend is above the plan's daily budget");
     }
     return {
       name: vm.name,

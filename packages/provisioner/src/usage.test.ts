@@ -5,8 +5,8 @@ import { auditUsage } from "./usage.ts";
 const now = new Date("2026-12-12T12:00:00Z");
 const studio: InventorySprite = {
   name: "ts-studio",
-  status: "running",
-  config: { auto_idle: false },
+  status: "suspended",
+  config: { auto_idle: "suspend", idle_timeout_ms: 60_000 },
 };
 const server: InventorySprite = {
   name: "ts-clutchd",
@@ -14,32 +14,49 @@ const server: InventorySprite = {
   config: { auto_idle: "suspend", idle_timeout_ms: 60_000, max_cpus: 4, max_ram_gb: 4 },
 };
 
-test("ignores the always-on demo, accounts for deleted VMs and flags runaway compute", () => {
+test("treats a sleeping demo as healthy, accounts for deleted VMs and flags runaway compute", () => {
   const registered = [{ name: server.name, kind: "nonbillable", tier: "starter" }] as const;
   const costs = new Map([
-    [studio.name, { costUsd: 0.634 }],
+    [studio.name, { costUsd: 0.084 }],
     [server.name, { costUsd: 0.003 }],
     ["removed", { costUsd: 0.004 }],
   ]);
   expect(auditUsage(now, [studio, server], registered, costs, costs)).toMatchObject({
-    running: 1,
+    running: 0,
     total: 2,
     alerts: [],
-    cost24hUsd: 0.64,
+    cost24hUsd: 0.09,
   });
+  for (const sleepingStatus of ["warm", "warm_stopped"]) {
+    expect(
+      auditUsage(now, [{ ...studio, status: sleepingStatus }, server], registered, costs, costs)
+        .alerts,
+    ).toEqual([]);
+  }
   const stuck = {
     ...server,
     status: "running",
     last_start: { at_ms: now.getTime() - 7 * 3600_000 },
     config: { ...server.config, auto_idle: false },
   };
+  const alwaysOnDemo: InventorySprite = {
+    ...studio,
+    status: "running",
+    last_start: { at_ms: now.getTime() - 8 * 3600_000 },
+    config: { auto_idle: false },
+  };
   const report = auditUsage(
     now,
-    [studio, stuck, { ...server, name: "ts-orphan" }],
+    [alwaysOnDemo, stuck, { ...server, name: "ts-orphan" }],
     registered,
-    new Map([[server.name, { costUsd: 0.35 }]]),
+    new Map([
+      [studio.name, { costUsd: 0.85 }],
+      [server.name, { costUsd: 0.35 }],
+    ]),
     costs,
   );
+  expect(report.alerts.join("\n")).toContain("ts-studio: demo cost exceeded");
+  expect(report.alerts.join("\n")).toContain("ts-studio: idle suspension");
   expect(report.alerts.join("\n")).toContain("no registration");
   expect(report.alerts.join("\n")).toContain("idle suspension");
   expect(report.alerts.join("\n")).toContain("continuously running");
