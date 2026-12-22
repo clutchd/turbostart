@@ -40,6 +40,7 @@ const (
 	maxPendingFrames  = 256
 	maxPendingBytes   = 4 * 1024 * 1024
 	maxOutQueue       = 128
+	maxOutBytes       = 4 * 1024 * 1024
 	wsWriteTimeout    = 5 * time.Second
 	maxSessions       = 64
 	maxDetachedAge    = 12 * time.Hour
@@ -770,6 +771,7 @@ type tenantSession struct {
 	id       string
 	t3       *wsConn
 	out      chan pendingFrame
+	outBytes int
 	detached time.Time
 	pending  []pendingFrame
 	bytes    int
@@ -858,14 +860,33 @@ func (h *relayHub) disposeSessionLocked(s *tenantSession, notifyMux bool, code i
 	}()
 }
 
+func (h *relayHub) enqueueToT3Locked(s *tenantSession, op byte, data []byte) {
+	if s.outBytes+len(data) > maxOutBytes {
+		h.disposeSessionLocked(s, true, 1012)
+		return
+	}
+	select {
+	case s.out <- pendingFrame{op: op, data: data}:
+		s.outBytes += len(data)
+	default:
+		h.disposeSessionLocked(s, true, 1012)
+	}
+}
+
 func (h *relayHub) writeToT3(s *tenantSession) {
 	for f := range s.out {
-		if err := s.t3.writeFrame(f.op, f.data); err != nil {
-			h.mu.Lock()
+		err := s.t3.writeFrame(f.op, f.data)
+		h.mu.Lock()
+		s.outBytes -= len(f.data)
+		if s.outBytes < 0 {
+			s.outBytes = 0
+		}
+		if err != nil {
 			h.disposeSessionLocked(s, true, 1012)
 			h.mu.Unlock()
 			return
 		}
+		h.mu.Unlock()
 	}
 }
 
@@ -1102,8 +1123,8 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	h.outMu.Unlock()
 	if attachErr != nil {
+		// Dispose sessions before releasing outMu so a replacement mux cannot attach them missing flushed frames.
 		h.mu.Lock()
 		if h.mux == mux {
 			h.mux = nil
@@ -1114,9 +1135,11 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		h.mu.Unlock()
+		h.outMu.Unlock()
 		mux.closeWith(1012, "")
 		return
 	}
+	h.outMu.Unlock()
 
 	defer func() {
 		h.mu.Lock()
@@ -1146,11 +1169,7 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 			id := string(data[:64])
 			h.mu.Lock()
 			if s := h.sessions[id]; s != nil && !s.closed {
-				select {
-				case s.out <- pendingFrame{op: opBinary, data: data[64:]}:
-				default:
-					h.disposeSessionLocked(s, true, 1012)
-				}
+				h.enqueueToT3Locked(s, opBinary, data[64:])
 			}
 			h.mu.Unlock()
 			continue
@@ -1166,11 +1185,7 @@ func (h *relayHub) handleMux(w http.ResponseWriter, r *http.Request) {
 			id := string(data[1:65])
 			h.mu.Lock()
 			if s := h.sessions[id]; s != nil && !s.closed {
-				select {
-				case s.out <- pendingFrame{op: opText, data: data[66:]}:
-				default:
-					h.disposeSessionLocked(s, true, 1012)
-				}
+				h.enqueueToT3Locked(s, opText, data[66:])
 			}
 			h.mu.Unlock()
 		case 'C':

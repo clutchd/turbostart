@@ -460,6 +460,60 @@ test("mux sets binaryType=arraybuffer before accept and forwards binary frames b
   });
 });
 
+test("hibernated peer invalidates cache on retained subscription Chunk and never caches stale in-flight reads", async () => {
+  await withWsPairStub(async () => {
+    const sprite = "ts-canary-clutchd-test";
+    const idA = "f".repeat(64);
+    const peerA = makeClientSocket(idA, sprite);
+    const { ctx, env, work } = makeRelayEnv(sprite, [peerA]);
+
+    const origFetch = globalThis.fetch;
+    let activeMux: FakeMuxSocket | undefined;
+    try {
+      globalThis.fetch = mockFetch(async () => {
+        const sock = makeMuxSocket((s) => {
+          queueMicrotask(() => {
+            s.emitMessage(`C{"t":"attached","ids":["${idA}"],"gone":[]}`);
+          });
+        });
+        activeMux = sock;
+        return Object.assign(new Response(), { webSocket: sock.ws });
+      });
+
+      // Constructor simulates rehydration after hibernation (peerA.hibernated = true).
+      const relay = new MachineRelay(ctx, env);
+      // Register a non-config subscription so peerA is active on a new sub too.
+      await relay.webSocketMessage(peerA.ws, makeRpc("shell-sub", "orchestration.subscribeShell"));
+      await relay.webSocketMessage(peerA.ws, makeRpc("cfg1", "server.getConfig"));
+      activeMux!.emitMessage(
+        `D${idA}:{"_tag":"Exit","requestId":"cfg1","exit":{"_tag":"Success","value":{"v":1}}}`,
+      );
+
+      // Retained pre-hibernation config subscription pushes a Chunk -> must invalidate cache even though sub ID was lost.
+      activeMux!.emitMessage(
+        `D${idA}:{"_tag":"Chunk","requestId":"pre-hibernation-cfg-sub","values":[{"type":"configUpdated"}]}`,
+      );
+      const sentBeforeReadB = activeMux!.sent.length;
+      await relay.webSocketMessage(peerA.ws, makeRpc("cfg2", "server.getConfig"));
+      expect(activeMux!.sent.length).toBe(sentBeforeReadB + 1);
+
+      // While cfg2 is still in flight, another config Chunk arrives -> cfg2's stale Exit must NOT populate cache.
+      activeMux!.emitMessage(
+        `D${idA}:{"_tag":"Chunk","requestId":"pre-hibernation-cfg-sub","values":[{"type":"configUpdated"}]}`,
+      );
+      activeMux!.emitMessage(
+        `D${idA}:{"_tag":"Exit","requestId":"cfg2","exit":{"_tag":"Success","value":{"v":1}}}`,
+      );
+      const sentBeforeReadC = activeMux!.sent.length;
+      await relay.webSocketMessage(peerA.ws, makeRpc("cfg3", "server.getConfig"));
+      expect(activeMux!.sent.length).toBe(sentBeforeReadC + 1);
+      await Promise.all(work);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
 test("closing a recently active peer clears its stale future alarm so the next non-recent peer parks on time", async () => {
   await withWsPairStub(async () => {
     const sprite = "ts-canary-clutchd-test";

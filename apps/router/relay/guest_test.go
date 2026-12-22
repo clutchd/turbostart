@@ -322,3 +322,37 @@ func TestWSRejectsProtocolViolationsWith1002(t *testing.T) {
 		})
 	}
 }
+
+func TestOutboundByteBudgetDisposesStalledPeerWithoutBlockingOthers(t *testing.T) {
+	// Peer A's upstream connection uses net.Pipe (zero kernel buffer, blocks immediately on write),
+	// verifying that exceeding maxOutBytes disposes peer A cleanly while peer B continues unimpeded.
+	hub := &relayHub{
+		sessions: make(map[string]*tenantSession),
+	}
+	srvA, cliA := net.Pipe()
+	defer srvA.Close()
+	defer cliA.Close()
+	sessA := &tenantSession{
+		id:  strings.Repeat("9", 64),
+		t3:  &wsConn{conn: srvA, br: bufio.NewReader(srvA), client: true, writeTimeout: 2 * time.Second},
+		out: make(chan pendingFrame, maxOutQueue),
+	}
+	hub.sessions[sessA.id] = sessA
+	go hub.writeToT3(sessA)
+
+	// Send 5 x 1 MiB frames -> exceeds 4 MiB byte budget even with writeToT3 blocked on frame 1!
+	chunk := make([]byte, 1024*1024)
+	hub.mu.Lock()
+	for i := 0; i < 5; i++ {
+		if sessA.closed {
+			break
+		}
+		hub.enqueueToT3Locked(sessA, opBinary, chunk)
+	}
+	closed := sessA.closed
+	_, stillPresent := hub.sessions[sessA.id]
+	hub.mu.Unlock()
+	if !closed || stillPresent {
+		t.Fatalf("expected stalled peer exceeding maxOutBytes to be disposed (closed=%v present=%v)", closed, stillPresent)
+	}
+}

@@ -75,10 +75,11 @@ type MuxControlOut =
 interface Peer {
   key: Attachment;
   attached: boolean;
+  hibernated: boolean;
   hiddenSince?: number;
   recentUntil?: number;
   pending: Set<string>;
-  pendingConfigReads: Set<string>;
+  pendingConfigReads: Map<string, number>;
   pendingMutations: Set<string>;
   configSubIds: Set<string>;
   configCache?: CachedReadEntry;
@@ -165,6 +166,7 @@ export class MachineRelay {
   private openingPeers = new Map<string, (ok: boolean) => void>();
   private cachedRoute?: CachedRoute;
   private activeMutations = 0;
+  private configGen = 0;
   private lastUse = Date.now();
   private alarmAt = 0;
 
@@ -179,9 +181,10 @@ export class MachineRelay {
       const peer: Peer = {
         key,
         attached: false,
+        hibernated: true,
         hiddenSince: Date.now(),
         pending: new Set(),
-        pendingConfigReads: new Set(),
+        pendingConfigReads: new Map(),
         pendingMutations: new Set(),
         configSubIds: new Set(),
         queued: 0,
@@ -239,6 +242,7 @@ export class MachineRelay {
   }
 
   private invalidateConfigCache() {
+    this.configGen++;
     for (const peer of this.peers.values()) {
       peer.configCache = undefined;
     }
@@ -330,13 +334,18 @@ export class MachineRelay {
       if (Option.isSome(response)) {
         const reqId = response.value.requestId;
         if (Predicate.isTagged(response.value, "Chunk")) {
-          if (peer.configSubIds.has(reqId)) {
+          // A hibernated peer lost its pre-hibernation subscription IDs, so treat any Chunk as invalidating.
+          if (peer.configSubIds.has(reqId) || peer.hibernated) {
             this.invalidateConfigCache();
           }
         }
         if (Predicate.isTagged(response.value, "Exit")) {
-          if (peer.pendingConfigReads.delete(reqId)) {
-            this.storeCachedConfig(peer, data);
+          const sentGen = peer.pendingConfigReads.get(reqId);
+          if (sentGen !== undefined) {
+            peer.pendingConfigReads.delete(reqId);
+            if (sentGen === this.configGen) {
+              this.storeCachedConfig(peer, data);
+            }
           }
           if (peer.pendingMutations.delete(reqId)) {
             this.activeMutations = Math.max(0, this.activeMutations - 1);
@@ -462,7 +471,7 @@ export class MachineRelay {
 
     this.tunnel = socket;
     this.tunnelReady = false;
-    // Compatibility dates >= 2026-04-21 default outbound WebSocket binary messages to Blob.
+    // Compatibility dates >= 2026-03-17 default outbound WebSocket binary messages to Blob.
     socket.binaryType = "arraybuffer";
     socket.accept();
   }
@@ -586,8 +595,9 @@ export class MachineRelay {
     const peer: Peer = {
       key,
       attached: true,
+      hibernated: false,
       pending: new Set(),
-      pendingConfigReads: new Set(),
+      pendingConfigReads: new Map(),
       pendingMutations: new Set(),
       configSubIds: new Set(),
       queued: 0,
@@ -809,7 +819,7 @@ export class MachineRelay {
           );
           return;
         }
-        peer.pendingConfigReads.add(msg.id);
+        peer.pendingConfigReads.set(msg.id, this.configGen);
       }
 
       if (pendingRequest(msg) && msg.id) {
