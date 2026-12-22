@@ -237,6 +237,7 @@ test("configureStandby handles exec errors, custom services, fallback port 3773,
   const mutations: string[] = [];
   let probeExit = 0;
   let probeStdout = "3773\n";
+  let buildPollsRemaining = 1;
   let readyResponseMode: "ok" | "error" | "missing_exit" | "malformed_trailing_exit" = "ok";
   let keepaliveStatus = 404;
   let idleExposure = "authenticated";
@@ -266,6 +267,16 @@ test("configureStandby handles exec errors, custom services, fallback port 3773,
           const cmd = url.searchParams.getAll("cmd").join(" ");
           if (cmd.includes("host-proxy")) {
             return Response.json({ type: "exec", stdout: probeStdout, exit_status: probeExit });
+          }
+          if (cmd.includes("echo started")) {
+            return Response.json({ type: "exec", stdout: "started\n", exit_status: 0 });
+          }
+          if (cmd.includes("echo pending")) {
+            if (buildPollsRemaining > 0) {
+              buildPollsRemaining--;
+              return Response.json({ type: "exec", stdout: "pending\n", exit_status: 0 });
+            }
+            return Response.json({ type: "exec", stdout: "0\n", exit_status: 0 });
           }
           if (cmd.includes("READY_OK")) {
             if (readyResponseMode === "error") {
