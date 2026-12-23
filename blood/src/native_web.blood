@@ -1,0 +1,54 @@
+namespace turbostart
+
+// Only the stock, version-matched release can be served before a guest wakes.
+// The directory is installed privately beside the binary, never by a tenant.
+priv const STOCK_T3_HTML:str="3a391f2ed19a3661b8813a950f12fe1d08369dd0c2876099ef37c080f7a25f75"
+
+priv fn stock_target(method:str,path:str,query:str,dest:str) -> bool {
+    if method!="GET" || !query.is_empty() {return false}
+    if path=="/" {return dest=="document"}
+    path.starts_with("/assets/") && is_safe_static_rel_path(path) && path.split("/").len()==3u64 &&
+        (path.ends_with(".js") || path.ends_with(".css"))
+}
+
+priv fn stock_client(fd:std.os.Fd,req:IncomingHttp,route:RouteRecord,tenant:str,root:str,mu:std.sync.Mutex<KvRouteStore>)
+    -> bool needs {std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    if !root.starts_with("/") || !stock_target(req.method,req.path,req.query,req.header("sec-fetch-dest")) ||
+        !req.header("range").is_empty() || !req.header("authorization").is_empty() {return false}
+    let doc=req.path=="/"
+    if doc && !has_t3_session_cookie(req.header("cookie")) {return false}
+    let stock=mu.with {mut store=>store.stock_clients.get(route.handle) ?? ""}
+    if stock!=route.sprite_name {return false}
+    let path=if doc {"/index.html"} else {req.path.clone()}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow("${root}${path}",4194304u64) ?? return false
+    if doc && hex_encode(std.crypto.sha256(bytes.view_of()))!=STOCK_T3_HTML {return false}
+    let headers:Vec<HttpHeader> = [
+        HttpHeader{name:"Cache-Control",value:if doc {"no-cache"} else {"public, max-age=31536000, immutable"}},
+        HttpHeader{name:"X-Content-Type-Options",value:"nosniff"},
+        HttpHeader{name:"X-Turbostart-Source",value:"native-stock"},
+    ]
+    if (try write_http_response_for(fd,req.method,200u16,mime_type_for_path(path),headers.view_of(),bytes.view_of(),!doc && req.keep_alive)) is .Err(_) {return true}
+    if doc {
+        // The browser already has the full document. Start the actual guest
+        // now while it loads static chunks, without replaying credentials.
+        let probe=IncomingHttp{method:"GET",path:"/.well-known/t3/environment",target:"/.well-known/t3/environment",
+            query:"",headers:[],body:[],keep_alive:false}
+        let origin:Vec<HttpHeader> = [
+            HttpHeader{name:"X-Turbostart-Host",value:tenant.clone()},
+            HttpHeader{name:"X-Turbostart-Origin-Secret",value:route.origin_secret.clone()},
+        ]
+        let _=proxy_https_origin(probe,route.sprite_url,origin.view_of())
+    }
+    true
+}
+
+test "Stock client only serves dashboard navigations and release assets" {
+    assert stock_target("GET","/","","document")
+    assert stock_target("GET","/assets/index-f771730b.js","","script")
+    assert !stock_target("POST","/","","document")
+    assert !stock_target("GET","/","token=private","document")
+    assert !stock_target("GET","/","","")
+    for path in ["/api/auth/session","/pair","/assets/../config.js","/assets/%2f.js","/assets/sub/key.js","/assets/a.html"] {
+        assert !stock_target("GET",path,"","document")
+    }
+}

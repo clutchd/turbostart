@@ -1,0 +1,219 @@
+namespace turbostart
+
+pub struct WorkosLogin {
+    pub status:u16 = 401u16,
+    pub uid:str = "",
+    pub sid:str = "",
+    pub external:str = "",
+    pub expires:u64 = 0u64,
+}
+
+pub fn workos_json(body:str) -> std.json.Value {
+    std.json.decode_value_bytes(body, 32u64) ?? std.json.Value.Null
+}
+
+priv fn field(row:std.json.Value,key:str) -> std.json.Value {
+    row.get(key) ?? std.json.Value.Null
+}
+
+priv fn expiry(data:std.json.Value) -> u64 {
+    if (try std.time.parse_rfc3339(managed_str(data,"expires_at"))) is .Ok(stamp) {
+        if stamp.ns > 0i64 { return stamp.ns.to_u64() / 1000000000u64 }
+    }
+    0u64
+}
+
+priv fn details(req:ManagedRequest) -> str {
+    let text = ""
+    if !req.ip.is_empty() { text.push(",\"ip_address\":${std.json.encode<str>(req.ip)}") }
+    if !req.agent.is_empty() { text.push(",\"user_agent\":${std.json.encode<str>(req.agent)}") }
+    text
+}
+
+pub fn valid_user_id(uid:str) -> bool {
+    if !uid.starts_with("user_") || uid.len() < 6u64 || uid.len() > 128u64 { return false }
+    let i = 0u64
+    while i < uid.len() {
+        let c = uid.byte(i)
+        i += 1u64
+        if !is_ascii_lower_alnum(ascii_lower_byte(c)) && c != 95u8 && c != 45u8 { return false }
+    }
+    true
+}
+
+priv fn valid_user(user:std.json.Value,email:str,verified:bool) -> bool {
+    valid_user_id(managed_str(user,"id")) &&
+    ascii_lower(managed_str(user,"email").trim()) == email &&
+    (!verified || (field(user,"email_verified").as_bool() ?? false))
+}
+
+pub fn workos_get_user(mut io:ManagedIO, uid:str, email:str, verified:bool) -> bool fails { ManagedError } {
+    if !valid_user_id(uid) { return false }
+    let result = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json", method:"GET", path:"/user_management/users/${uid}" })?
+    if result.status != 200u16 { return false }
+    let user = workos_json(result.body)
+    managed_str(user,"id") == uid && valid_user(user,email,verified)
+}
+
+pub fn workos_pin_user(mut io:ManagedIO, login:WorkosLogin, email:str, external:str) -> bool fails { ManagedError } {
+    if !login.external.is_empty() { return login.external == external }
+    let body = "{\"external_id\":${std.json.encode<str>(external)}}"
+    let result = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json", method:"PUT", path:"/user_management/users/${login.uid}", body })?
+    if result.status != 200u16 { return false }
+    let user = workos_json(result.body)
+    valid_user(user,email,true) && managed_str(user,"id")==login.uid && managed_str(user,"external_id")==external
+}
+
+// Decode only the provider's response. WorkOS must separately confirm the
+// session before an opaque Turbostart session can be created.
+priv fn session_id(token:str, uid:str) -> str {
+    let parts = token.split(".")
+    if parts.len()!=3u64 || parts[1].is_empty() { return "" }
+    let alphabet = if parts[1].ends_with("=") { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }
+    let bytes = std.enc.base64_decode_vec(parts[1],alphabet) ?? []
+    let claims = std.json.decode_value_bytes(bytes.view_of(), 16u64) ?? std.json.Value.Null
+    if managed_str(claims,"sub")!=uid { return "" }
+    managed_str(claims,"sid")
+}
+
+
+priv fn page_cursor(page:std.json.Value) -> str {
+    let after = managed_str(field(page,"list_metadata"),"after")
+    if after.is_empty() { return "" }
+    let cursor = "&after="
+    std.enc.push_percent(mut cursor,after,.Component)
+    cursor
+}
+
+pub fn workos_session(mut io:ManagedIO, uid:str, sid:str, now:u64) -> u64 fails { ManagedError } {
+    if sid.is_empty() || !valid_user_id(uid) { return 0u64 }
+    let cursor = ""
+    let pages = 0u64
+    while pages < 10u64 {
+        let path = "/user_management/users/${uid}/sessions?limit=100${cursor}"
+        let result = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json", method:"GET", path })?
+        if result.status!=200u16 { return 0u64 }
+        let page = workos_json(result.body)
+        let data = field(page,"data")
+        if !data.is_array() { return 0u64 }
+        let i = 0u64
+        while i < data.len() {
+            let item = data.at(i) ?? std.json.Value.Null
+            if managed_str(item,"id")==sid {
+                let until = expiry(item)
+                if managed_str(item,"user_id")==uid && managed_str(item,"status")=="active" &&
+                   managed_str(item,"auth_method")=="magic_code" && field(item,"impersonator").is_null() &&
+                   until>now { return until }
+                return 0u64
+            }
+            i += 1u64
+        }
+        cursor = page_cursor(page)
+        if cursor.is_empty() { break }
+        pages += 1u64
+    }
+    0u64
+}
+
+pub fn workos_memberships(mut io:ManagedIO, uid:str, org:str, mut active:Vec<str>) -> bool fails { ManagedError } {
+    let cursor = ""
+    let filter = ""
+    if !org.is_empty() {
+        filter.push("&organization_id=")
+        std.enc.push_percent(mut filter,org,.Component)
+    }
+    let pages = 0u64
+    while pages < 10u64 {
+        let path = "/user_management/organization_memberships?user_id=${uid}&statuses=active&limit=100${filter}${cursor}"
+        let result = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json", method:"GET", path })?
+        if result.status!=200u16 { return false }
+        let page = workos_json(result.body)
+        let data = field(page,"data")
+        if !data.is_array() { return false }
+        let i = 0u64
+        while i < data.len() {
+            let item = data.at(i) ?? std.json.Value.Null
+            let id = managed_str(item,"organization_id")
+            if !id.is_empty() && (org.is_empty() || org == id) &&
+               managed_str(item,"user_id")==uid && managed_str(item,"status")=="active" {
+                active.push(id)
+            }
+            i += 1u64
+        }
+        cursor = page_cursor(page)
+        if cursor.is_empty() { return org.is_empty() || active.contains(org) }
+        pages += 1u64
+    }
+    false
+}
+
+priv fn select_org(mut io:ManagedIO, email:str, uid:str, options:std.json.Value) -> str fails { ManagedError } {
+    if !options.is_array() { return "" }
+    let found = io.query("SELECT o.workos_org_id FROM organizations o JOIN members m ON m.org_id=o.id
+        WHERE LOWER(m.email)=? AND m.workos_user_id=? AND o.workos_org_id IS NOT NULL ORDER BY o.created_at,o.id",
+        [email.clone(),uid.clone()])?
+    for row in found.rows {
+        let org = managed_str(row,"workos_org_id")
+        let i = 0u64
+        while i < options.len() {
+            let opt = options.at(i) ?? std.json.Value.Null
+            if !org.is_empty() && managed_str(opt,"id")==org { return org }
+            i += 1u64
+        }
+    }
+    ""
+}
+
+pub fn workos_login(mut io:ManagedIO, req:ManagedRequest, email:str, code:str) -> WorkosLogin fails { ManagedError } {
+    let context = "\"client_id\":${std.json.encode<str>(io.env.client_id)}${details(req)}"
+    let body = "{\"grant_type\":\"urn:workos:oauth:grant-type:magic-auth:code\",${context},\"email\":${std.json.encode<str>(email)},\"code\":${std.json.encode<str>(code)}}"
+    let result = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json", method:"POST", path:"/user_management/authenticate",secret_field:"client_secret", body })?
+    let data = workos_json(result.body)
+    let uid = managed_str(field(data,"user"),"id")
+    if result.status>=400u16 && managed_str(data,"code")=="organization_selection_required" {
+        let pending = managed_str(data,"pending_authentication_token")
+        if pending.is_empty() || !valid_user(field(data,"user"),email,true) { return WorkosLogin {} }
+        let org = select_org(mut io,email,uid,field(data,"organizations"))?
+        if org.is_empty() { return WorkosLogin {} }
+        let next = "{\"grant_type\":\"urn:workos:oauth:grant-type:organization-selection\",${context},\"organization_id\":${std.json.encode<str>(org)},\"pending_authentication_token\":${std.json.encode<str>(pending)}}"
+        result = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json", method:"POST", path:"/user_management/authenticate",secret_field:"client_secret", body:next })?
+        data = workos_json(result.body)
+        if result.status==200u16 && (managed_str(data,"organization_id")!=org || managed_str(field(data,"user"),"id")!=uid) {
+            return WorkosLogin {}
+        }
+    }
+    if result.status != 200u16 { return WorkosLogin { status:result.status } }
+    let user = field(data,"user")
+    if !valid_user(user,email,true) || !field(data,"impersonator").is_null() ||
+       managed_str(data,"authentication_method")!="MagicAuth" { return WorkosLogin {} }
+    let sid = session_id(managed_str(data,"access_token"),uid)
+    let expires = workos_session(mut io,uid,sid,req.now)?
+    if expires==0u64 { return WorkosLogin {} }
+    WorkosLogin { status:200u16, uid, sid, expires, external:managed_str(user,"external_id") }
+}
+
+pub fn workos_send_code(mut io:ManagedIO, req:ManagedRequest, email:str) -> ManagedReply fails { ManagedError } {
+    let encoded = std.json.encode<str>(email)
+    let request = "{\"email\":${encoded}${details(req)}}"
+    let response = io.fetch(ManagedFetch { provider:"workos",content_type:"application/json",method:"POST",path:"/user_management/magic_auth",body:request })?
+    if response.status<200u16 || response.status>=300u16 { return auth_problem(response.status,false) }
+    let challenge = workos_json(response.body)
+    let code = managed_str(challenge,"code")
+    let until = expiry(challenge)
+    if ascii_lower(managed_str(challenge,"email").trim())!=email || code.len()!=6u64 || !is_all_ascii_digits(code) || until<=req.now {
+        return auth_problem(503u16,false)
+    }
+    let minutes = (until-req.now+59u64)/60u64
+    let unit = if minutes==1u64 { "minute" } else { "minutes" }
+    let duration = "This code expires in ${minutes} ${unit}."
+    let safety = "Never share this code. Didn’t request it? Ignore this email."
+    let text = "Your Turbostart sign-in code is ${code}.\n\n${duration}\n\n${safety}"
+    let html = "<!doctype html><html><body style='margin:32px auto;max-width:460px;font:16px/1.5 system-ui;color:#18181b'>
+        <img src='https://turbostart.dev/turbostart.png' width='36' alt='Turbostart'>
+        <h1>Your sign-in code</h1><p>Enter this code in Turbostart to continue.</p>
+        <p style='text-align:center;background:#f3efff;color:#5b21b6;font:bold 38px monospace;letter-spacing:6px;padding:20px;border-radius:10px'>${code}</p>
+        <p>${duration}</p><p style='color:#52525b'>${safety}</p></body></html>"
+    if !io.email(email,"Your Turbostart sign-in code",html,text)? { return auth_problem(503u16,false) }
+    let expires = std.json.encode<str>(managed_str(challenge,"expires_at"))
+    ManagedReply { body:"{\"ok\":true,\"email\":${encoded},\"expiresAt\":${expires}}" }
+}

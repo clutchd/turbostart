@@ -1,0 +1,247 @@
+namespace turbostart
+
+// Linux /proc/[pid]/stat fields 14, 15 and 22. The process name can contain ')' and spaces.
+priv fn process_ticks(pid: str, stat: str) -> Option<(str, u64)> {
+    let prefix: str = "${pid} ("
+    if !stat.starts_with(prefix) { return .None }
+    let end: u64 = stat.len()
+    while end > prefix.len() && stat.byte(end - 1u64) != 41u8 { end -= 1u64 }
+    if end <= prefix.len() || end + 1u64 >= stat.len() { return .None }
+    let name: str = stat[prefix.len()..(end - 1u64)].clone()
+    if name == "systemd" || name == "systemd-journal" || name == "systemd-logind" ||
+       name == "dbus-daemon" || name == "t3-resource-mon" || name == "keepalive.py" ||
+       name == "host-proxy" || name == "idle-relay" || name == "sqlite3" { return .None }
+    let fields: Vec<str> = stat[(end + 1u64)..stat.len()].clone().split(" ")
+    if fields.len() < 20u64 || !is_all_ascii_digits(fields[19]) { return .None }
+    let user_time: Option<u64> = try std.num.parse_u64(fields[11])
+    let sys_time: Option<u64> = try std.num.parse_u64(fields[12])
+    let user: u64 = user_time ?? return .None
+    let system: u64 = sys_time ?? return .None
+    if user > 18_446_744_073_709_551_615u64 - system { return .None }
+    .Some(("${pid}:${fields[19]}", user + system))
+}
+
+priv fn process_uid(status: str) -> str {
+    let parts: Vec<str> = status.split("\nUid:\t")
+    if parts.len() != 2u64 { return "" }
+    let uid: str = parts[1].split("\t")[0].clone()
+    if is_all_ascii_digits(uid) { uid } else { "" }
+}
+
+priv fn read_proc(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "",
+    }
+}
+
+priv fn sample_builds(mut previous: Map<str, u64>, proc: str, self_pid: str, uid: str) -> bool needs { std.sys.Fs } {
+    if uid.is_empty() { return false }
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(proc)) {
+        .Ok(list) => move list,
+        .Err(_) => return false,
+    }
+    let current: Map<str, u64> = Map.new<str, u64>()
+    let building: bool = false
+    for entry in entries {
+        let pid: str = entry.name
+        if pid == self_pid || !is_all_ascii_digits(pid) { continue }
+        if process_uid(read_proc("${proc}/${pid}/status")) != uid { continue }
+        match process_ticks(pid, read_proc("${proc}/${pid}/stat")) {
+            .Some((key, ticks)) => {
+                // 5% of one CPU over 15 seconds at Linux USER_HZ=100. Match on PID and start time.
+                match (try previous.get(key)) {
+                    .Ok(old) if ticks >= old && ticks - old >= 75u64 => { building = true },
+                    _ => {},
+                }
+                current.insert(key, ticks)
+            },
+            .None => {},
+        }
+    }
+    previous = move current
+    building
+}
+
+priv fn sprite_env_path() -> str needs { std.sys.Fs } {
+    for path in ["/.sprite/bin/sprite-env", "/usr/local/bin/sprite-env", "/usr/bin/sprite-env"] {
+        if (try std.sys.Fs.exists(path)) is .Ok(true) { return path.clone() }
+    }
+    "/.sprite/bin/sprite-env"
+}
+
+priv fn keep_guest_awake(sprite_env: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: sprite_env.clone(),
+        args: ["keep-awake", "--for", "45s"],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 5_000_000_000u64,
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => !out.timed_out && out.status is .Code { code: 0u8 },
+        .Err(_) => false,
+    }
+}
+
+// A failed request can still have reached the edge. Invalidate the old acknowledgement
+// before trying so a quick change back to the prior schedule gets republished too.
+priv struct WakeReport {
+    confirmed: Option<u64> = .None,
+    attempted: Option<u64> = .None,
+    retry_at: u64 = 0u64,
+    backoff: u64 = 15u64,
+}
+
+priv fn WakeReport.begin(mut state: WakeReport, due: u64, now: u64) -> bool {
+    if state.confirmed == .Some(due) { return false }
+    if state.attempted == .Some(due) {
+        if now < state.retry_at { return false }
+    } else {
+        state.backoff = 15u64
+    }
+    state.confirmed = .None
+    state.attempted = .Some(due)
+    state.retry_at = now + state.backoff
+    state.backoff = std.num.min(state.backoff * 2u64, 300u64)
+    true
+}
+
+priv fn WakeReport.hold(state: WakeReport, busy: bool, building: bool, due: u64) -> bool {
+    busy || building || (due != 0u64 && state.confirmed != .Some(due))
+}
+
+priv fn publish_guest_wake(
+    cfg: GuestConfig, secret_mu: std.sync.Mutex<SecretCache>, now: u64, due: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let secret: str = secret_mu.with { mut sc => sc.current(now_ns) }
+    if secret.len() < 32u64 { return false }
+    let wake_hdr: str = sign_wake_header(cfg.handle, now, due, secret)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        total_ms: 5000u64, connect_ms: 5000u64, headers_ms: 5000u64, idle_ms: 5000u64,
+    }
+    let url: str = "${cfg.edge_url}/api/hosting/next-wake"
+    let req: http.ClientRequest = match (try http.ClientRequest.post(url).with_timeout(timeout).with_header("X-Turbostart-Wake", wake_hdr)) {
+        .Ok(r) => move r,
+        .Err(_) => return false,
+    }
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.ClientFetch(fetch_cfg) } {
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => resp.status == 204u16,
+            .Err(_) => false,
+        }
+    }
+}
+
+// Wall time keeps a snapshot restore from resurrecting an old lease.
+priv fn resident_valid(now:u64,until:u64) -> bool {
+    until>now && until-now<=RESIDENT_WINDOW_SEC
+}
+
+pub fn run_guest_wake_keeper(
+    cfg: GuestConfig,
+    secret_mu: std.sync.Mutex<SecretCache>,
+    resident_until: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Process, std.sys.Stdio } {
+    if cfg.sqlite_path.is_empty() { return }
+    let report: WakeReport = WakeReport {}
+    let enabled: bool = !cfg.edge_url.is_empty() && !cfg.handle.is_empty()
+    let self_pid: str = std.text.show(std.sys.Process.pid())
+    let uid: str = process_uid(read_proc("/proc/self/status"))
+    let previous: Map<str, u64> = Map.new<str, u64>()
+    let sprite_env: str = sprite_env_path()
+    let warn_after: u64 = 0u64
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let start: u64 = std.sys.Clock.now()
+        let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let building: bool = sample_builds(mut previous, "/proc", self_pid, uid)
+        let warning: str = ""
+        let hold: bool = match (try guest_inspect_busy(cfg.sqlite_path)) {
+            .Ok(snap) => {
+                let due: u64 = snap.next_wake_epoch
+                if enabled && report.begin(due, now) {
+                    if publish_guest_wake(cfg, secret_mu, now, due) {
+                        report.confirmed = .Some(due)
+                    } else {
+                        warning = "guest: scheduled wake not acknowledged"
+                    }
+                }
+                report.hold(snap.busy, building, due)
+            },
+            .Err(_) => {
+                // Preserve the prior wake on an unreadable database, and protect possible active work.
+                warning = "guest: could not verify agent activity"
+                true
+            },
+        }
+        let until=resident_until.load(std.sync.Ordering.Acquire)
+        let resident=resident_valid(now,until) && until-now>30u64
+        if (hold || resident) && !keep_guest_awake(sprite_env) { warning = "guest: could not renew keep-awake lease" }
+        if !warning.is_empty() && now >= warn_after {
+            std.sys.Stdio.eprintln(warning)
+            warn_after = now + 300u64
+        }
+        while !stop.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < start + 15_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    }
+}
+
+test "Resident leases expire through suspend and reject arbitrary deadlines" {
+    assert !resident_valid(100u64,0u64)
+    assert !resident_valid(100u64,100u64)
+    assert resident_valid(100u64,400u64)
+    assert !resident_valid(100u64,401u64)
+    assert !resident_valid(1_000u64,400u64)
+}
+
+test "guest keeper protects active work and retries unconfirmed schedules" {
+    let wake: WakeReport = WakeReport {}
+    assert wake.hold(true, false, 0u64)
+    assert wake.hold(false, true, 0u64)
+    assert !wake.hold(false, false, 0u64)
+    assert wake.begin(900u64, 1u64)
+    assert !wake.begin(900u64, 15u64)
+    assert wake.hold(false, false, 900u64)
+    assert wake.begin(900u64, 16u64)
+    assert !wake.begin(900u64, 31u64)
+    assert wake.begin(900u64, 46u64)
+    wake.confirmed = .Some(900u64)
+    assert !wake.begin(900u64, 61u64)
+    assert !wake.hold(false, false, 900u64)
+    assert wake.hold(true, false, 900u64)
+    assert wake.begin(0u64, 61u64)
+    assert wake.begin(900u64, 62u64)
+    assert wake.hold(false, false, 900u64)
+}
+
+test "guest keeper samples same-user builds, excludes infrastructure and detects recycled PIDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("turbostart-proc-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let previous = Map.new<str, u64>()
+        std.sys.Fs.make_dir_all("${dir}/42")?
+        std.sys.write_text("${dir}/42/status", "Name:\tcompile\nUid:\t1001\t1001\t1001\t1001\n")?
+        let stat = "${dir}/42/stat"
+        let prefix = "42 (compile ) one) R 1 2 3 4 5 6 7 8 9 10"
+        std.sys.write_text(stat, "${prefix} 10 1 0 0 0 0 0 0 990 0\n")?
+        assert !sample_builds(mut previous, dir, "1", "1001")
+        std.sys.write_text(stat, "${prefix} 80 5 0 0 0 0 0 0 990 0\n")?
+        assert !sample_builds(mut previous, dir, "1", "1001")
+        std.sys.write_text(stat, "${prefix} 150 10 0 0 0 0 0 0 990 0\n")?
+        assert sample_builds(mut previous, dir, "1", "1001")
+        std.sys.write_text(stat, "${prefix} 300 10 0 0 0 0 0 0 991 0\n")?
+        assert !sample_builds(mut previous, dir, "1", "1001")
+        std.sys.write_text(stat, "${prefix} 500 10 0 0 0 0 0 0 991 0\n")?
+        assert !sample_builds(mut previous, dir, "1", "2002")
+        assert previous.is_empty()
+        assert !sample_builds(mut previous, dir, "42", "1001")
+        assert previous.is_empty()
+        assert process_ticks("42", "42 (sqlite3) R 1 2 3 4 5 6 7 8 9 10 11 12 0 0 0 0 0 0 999 0") is .None
+        assert process_ticks("42", "42 (truncated) R") is .None
+    }
+}

@@ -1,0 +1,325 @@
+namespace turbostart
+
+priv const STANDBY_GRACE_NS:u64=15_000_000_000u64
+priv const RESIDENT_WINDOW_SEC:u64=300u64
+priv const RESIDENT_WINDOW_NS:u64=RESIDENT_WINDOW_SEC*1_000_000_000u64
+
+priv struct StandbySession {
+    peer:str,
+    client_asm:WsFragmentAssembler,
+    cache:PeerStandbyState,
+    pending:Set<str>,
+    generation:u64,
+    queued:Option<WsMessage> = .None,
+    hidden:bool=false,
+    last_client:u64=0u64,
+    last_ping:u64=0u64,
+    quiet_after:u64=0u64,
+    recent_until:u64=0u64,
+    resident_enabled:bool=false,
+    interaction_id:str="",
+    interaction_at:u64=0u64,
+    resident_until:u64=0u64,
+}
+
+priv fn standby_session(peer:str,generation:u64,now:u64) -> StandbySession {
+    StandbySession{peer:peer.clone(),client_asm:WsFragmentAssembler.new(),cache:PeerStandbyState.new(),
+        pending:Set.new<str>(),generation,last_client:now,last_ping:now,quiet_after:now}
+}
+
+priv fn standby_subscription(tag:str) -> bool {
+    for part in tag.split(".") {
+        if part=="subscribe" {return true}
+        if part.starts_with("subscribe") && part.len()>9u64 {
+            let b=part.byte(9u64)
+            if b>=65u8 && b<=90u8 {return true}
+        }
+    }
+    false
+}
+
+priv fn standby_interaction(text:str) -> u64 {
+    let msg=std.json.Cursor.new(text)
+    let payload=msg.opt_field("payload") ?? return 0u64
+    if payload is .Some(p) {
+        let app=(p.opt_str("appState") ?? .None) ?? ""
+        if app!="background" && app!="inactive" && ((p.opt_str("clientId") ?? .None) ?? "")!="" &&
+            (p.bool_or("visible",false) ?? false) && (p.bool_or("focused",false) ?? false) &&
+            (p.bool_or("recentlyInteracted",false) ?? false) {
+            return std.num.min<u64>(120000u64,p.u64_or("ttlMs",0u64) ?? 0u64)*1000000u64
+        }
+    }
+    0u64
+}
+
+// An invisible, unfocused client is eligible only after its pending work
+// settles. Subscriptions can remain open indefinitely across a suspension.
+priv fn standby_request(mut s:StandbySession,text:str,now:u64) -> bool {
+    let method=extract_json_str_field(text,"tag")
+    if extract_json_str_field(text,"_tag")=="Request" {
+        let id=extract_json_str_field(text,"id")
+        if !id.is_empty() && !standby_subscription(method) {
+            if s.pending.len()>=1024u64 || id.len()>1024u64 || s.pending.contains(id) {return false}
+            let _=s.pending.insert(id.clone())
+        }
+        if method=="server.reportClientActivity" {
+            let hidden=!id.is_empty() && classify_client_rpc(text) is .BackgroundReport {..}
+            let repeat=hidden && s.hidden
+            s.hidden=hidden
+            if repeat {return true}
+            let recent=standby_interaction(text)
+            if recent!=0u64 && !id.is_empty() {
+                s.recent_until=now+recent
+                if s.resident_enabled {
+                    s.interaction_id=id.clone()
+                    s.interaction_at=now
+                }
+            }
+        }
+    }
+    s.quiet_after=now
+    true
+}
+
+priv fn standby_quiet(s:StandbySession,now:u64) -> bool {
+    s.hidden && s.pending.is_empty() && s.client_asm.frag_op==0u8 && now>=s.quiet_after+STANDBY_GRACE_NS
+}
+
+priv fn standby_can_park(s:StandbySession,now:u64) -> bool {
+    standby_quiet(s,now) && now>=s.recent_until+STANDBY_GRACE_NS && now>=s.resident_until
+}
+
+priv fn standby_response(mut s:StandbySession,payload:str,now:u64) {
+    s.cache.on_guest_text(payload,now/1000000u64)
+    match classify_t3_server_frame(payload) {
+        .SuccessExit{request_id}=>{
+            // Only an acknowledged foreground interaction buys time on this
+            // exact tunnel. Slow replies and background traffic cannot renew it.
+            if s.pending.remove(request_id) && request_id==s.interaction_id {
+                s.resident_until=s.interaction_at+RESIDENT_WINDOW_NS
+                s.interaction_id=""
+            }
+        },
+        .NonSuccessExit{request_id}=>{
+            let _=s.pending.remove(request_id)
+            if request_id==s.interaction_id {s.interaction_id=""}
+        },
+        _=>{},
+    }
+}
+
+priv fn standby_open(req:IncomingHttp,tenant:str,peer:str) -> str {
+    let fields:Vec<HttpHeader> = []
+    if req.header("origin")=="https://${tenant}" {
+        fields.push(HttpHeader{name:"x-turbostart-origin-same",value:"1"})
+    }
+    let cookies:Vec<str> = []
+    for item in req.header("cookie").split(";") {
+        if has_t3_session_cookie(item) {cookies.push(item.trim())}
+    }
+    if !cookies.is_empty() {fields.push(HttpHeader{name:"cookie",value:std.text.join(cookies,"; ")})}
+    let names:Vec<str> = ["origin","user-agent","dpop"]
+    for name in names {
+        let value=req.header(name)
+        if !value.is_empty() {fields.push(HttpHeader{name:name.clone(),value})}
+    }
+    let ip=req.header("cf-connecting-ip").trim()
+    if is_valid_client_ip(ip) {fields.push(HttpHeader{name:"x-turbostart-client-ip",value:ip})}
+    let ray=req.header("cf-ray").trim()
+    if is_valid_cf_ray(ray) {fields.push(HttpHeader{name:"x-turbostart-cf-ray",value:ray})}
+    build_mux_ctrl_open(peer,"?${req.query}",fields.view_of())
+}
+
+priv fn standby_current(mut store:KvRouteStore,route:RouteRecord) -> bool needs {std.sys.Fs} {
+    let fresh=store.get_route(route.handle) ?? return false
+    if fresh!=.Some(route.clone()) {return false}
+    let relay=store.routes.get(standby_kv_key(route.sprite_name)) ?? return false
+    relay is .Some(bytes) && std.bytes.eq(bytes.view_of(),route.relay_host)
+}
+
+priv fn standby_forward(link:StandbyLink,peer:str,msg:WsMessage) -> bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls} {
+    if msg.opcode==http.WS_OPCODE_BINARY {
+        let outgoing=encode_mux_binary_data(peer,msg.payload.view_of()) ?? return false
+        return standby_write(link,http.WS_OPCODE_BINARY,outgoing.view_of())
+    }
+    if msg.opcode!=http.WS_OPCODE_TEXT {return false}
+    let text=std.text.from_utf8_slice(msg.payload.view_of()) ?? return false
+    let outgoing=encode_mux_text_data(peer,text) ?? return false
+    standby_write(link,http.WS_OPCODE_TEXT,outgoing)
+}
+
+priv enum StandbyAction { Proceed, End, Parked, Busy, Resume }
+
+priv fn standby_from_guest(client:std.os.Fd,link:StandbyLink,mut state:StandbySession,msg:WsMessage,now:u64)
+    -> StandbyAction needs {std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls} {
+    if msg.opcode==http.WS_OPCODE_PING {
+        if !standby_write(link,http.WS_OPCODE_PONG,msg.payload.view_of()) {return .End}
+    } else if msg.opcode==http.WS_OPCODE_PONG {return .Proceed}
+    else if msg.opcode==http.WS_OPCODE_BINARY {
+        let data=decode_mux_binary_frame(msg.payload.view_of()) ?? return .End
+        if data.peer_id!=state.peer || (try ws_write_frame(client,http.WS_OPCODE_BINARY,data.payload.view_of(),false)) is .Err(_) {return .End}
+    } else if msg.opcode==http.WS_OPCODE_TEXT {
+        let raw=std.text.from_utf8_slice(msg.payload.view_of()) ?? return .End
+        match (decode_mux_text_frame(raw) ?? return .End) {
+            .Control{json}=>{
+                let kind=extract_json_str_field(json,"t")
+                if kind=="parked" {return .Parked}
+                if kind=="busy" {return .Busy}
+                return .End
+            },
+            .Data{peer_id,payload}=>{
+                if peer_id!=state.peer {return .End}
+                let previous=state.resident_until
+                standby_response(mut state,payload,now)
+                if (try ws_write_frame(client,http.WS_OPCODE_TEXT,payload,false)) is .Err(_) {return .End}
+                // A closed app loses the tunnel. Give the guest only the time
+                // remaining on this grant, never an identity or reusable ticket.
+                if state.resident_until>previous && state.resident_until>now {
+                    let wall=(std.sys.Clock.wall().ns/1_000_000_000i64).to_u64()
+                    let until=wall+(state.resident_until-now)/1_000_000_000u64
+                    if !standby_write(link,http.WS_OPCODE_TEXT,"C{\"t\":\"resident\",\"until\":${until}}") {return .End}
+                }
+            },
+        }
+    } else {return .End}
+    .Proceed
+}
+
+priv fn standby_from_client(client:std.os.Fd,link:StandbyLink,mut state:StandbySession,move msg:WsMessage,
+    metrics:EdgeMetrics,now:u64) -> StandbyAction
+    needs {std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls} {
+    state.last_client=now
+    if msg.opcode==http.WS_OPCODE_PING {
+        if (try ws_write_frame(client,http.WS_OPCODE_PONG,msg.payload.view_of(),false)) is .Err(_) {return .End}
+        return .Proceed
+    }
+    if msg.opcode==http.WS_OPCODE_PONG {return .Proceed}
+    if msg.opcode==http.WS_OPCODE_CLOSE {
+        if !(link is .Parked) {let _=standby_write(link,http.WS_OPCODE_TEXT,build_mux_ctrl_close(state.peer))}
+        return .End
+    }
+    if msg.opcode==http.WS_OPCODE_TEXT {
+        let text=std.text.from_utf8_slice(msg.payload.view_of()) ?? return .End
+        // During light standby the client and its private TLS link stay bound.
+        // Absorb duplicate hidden reports, but forward actual RPCs to live T3.
+        let idle=link is .Parked || (now<state.resident_until && standby_quiet(state,now))
+        if idle {state.cache.last_hidden_report=state.hidden}
+        if state.cache.on_client_text(text,now/1000000u64,!idle) is .ReplyLocal{text:reply} {
+            let _=metrics.cache_hits.fetch_add(1u64,std.sync.Ordering.Relaxed)
+            if (try ws_write_frame(client,http.WS_OPCODE_TEXT,reply,false)) is .Err(_) {return .End}
+            return .Proceed
+        }
+        if !standby_request(mut state,text,now) {return .End}
+    } else {state.quiet_after=now}
+    if link is .Parked {
+        state.queued=.Some(move msg)
+        return .Resume
+    }
+    if !standby_forward(link,state.peer,msg) {return .End}
+    .Proceed
+}
+
+// Stop draining the client during the atomic park handshake. A simultaneous
+// foreground request stays ordered in its TCP receive buffer until the guest
+// either declines the park or confirms that it saved the T3 session.
+priv fn standby_cycle(client:std.os.Fd,mut rx:std.bytes.Bytes,link:StandbyLink,mut incoming:std.bytes.Bytes,
+    mut state:StandbySession,metrics:EdgeMetrics,stop:std.sync.Atomic<bool>,kv_mu:std.sync.Mutex<KvRouteStore>,route:RouteRecord)
+    -> StandbyAction needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls} {
+    let poll=std.sys.Poll.open() ?? return .End
+    defer {let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,client.borrow(),std.sys.Token{raw:1u64},std.sys.Interest.of(.Readable))) is .Err(_) {return .End}
+    let parked=link is .Parked
+    if !parked {
+        if (try std.sys.Poll.register(mut poll,standby_raw(link),std.sys.Token{raw:2u64},std.sys.Interest.of(.Readable))) is .Err(_) {return .End}
+        let queued=std.mem.replace<Option<WsMessage>>(mut state.queued,.None)
+        if queued is .Some(msg) && !standby_forward(link,state.peer,msg) {return .End}
+    }
+    let mux_asm=WsFragmentAssembler.new()
+    let events:Vec<std.sys.PollEvent> = []
+    let last_guest=std.sys.Clock.now()
+    let park_deadline=0u64
+    let last_guest_ping=last_guest
+    let last_check=last_guest
+    let checked_route=last_guest
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let now=std.sys.Clock.now()
+        if now>=state.last_client+WS_IDLE_TIMEOUT_NS || (!parked && now>=last_guest+WS_IDLE_TIMEOUT_NS) ||
+            (park_deadline!=0u64 && now>=park_deadline) {return .End}
+        if now>=state.last_ping+MUX_KEEPALIVE_PING_NS {
+            if (try ws_write_frame(client,http.WS_OPCODE_PING,[],false)) is .Err(_) {return .End}
+            state.last_ping=now
+        }
+        if !parked && now>=last_guest_ping+MUX_KEEPALIVE_PING_NS {
+            if !standby_write(link,http.WS_OPCODE_PING,[]) {return .End}
+            last_guest_ping=now
+        }
+        // Close both active and sleeping clients on local removal, suspension,
+        // rotation or transfer without touching the guest or waking a VM.
+        if now>=checked_route+3_000_000_000u64 {
+            checked_route=now
+            if !(kv_mu.with {mut store=>standby_current(mut store,route)}) {return .End}
+        }
+        if parked && now>=last_check+STOP_POLL_SLICE_NS {
+            last_check=now
+            let generation=kv_mu.with {mut store=>store.wake_generation.get(route.handle) ?? 0u64}
+            if generation!=state.generation {return .Resume}
+        }
+        let progress=false
+        if park_deadline==0u64 {
+            let frame=ws_try_pop_frame(mut rx,true) ?? return .End
+            if move frame is .Some(f) {
+                progress=true
+                let msg=state.client_asm.push(move f) ?? return .End
+                if move msg is .Some(m) {
+                    match standby_from_client(client,link,mut state,move m,metrics,now) {
+                        .Proceed=>{},
+                        other=>return other,
+                    }
+                }
+            }
+        }
+        if !parked {
+            let frame=ws_try_pop_frame(mut incoming,false) ?? return .End
+            if move frame is .Some(f) {
+                last_guest=now
+                progress=true
+                let msg=mux_asm.push(move f) ?? return .End
+                if msg is .Some(m) {
+                    match standby_from_guest(client,link,mut state,m,now) {
+                        .Proceed=>{},
+                        .Busy if park_deadline!=0u64=>{
+                            state.quiet_after=now
+                            park_deadline=0u64
+                            if (try std.sys.Poll.register_fd(mut poll,client.borrow(),std.sys.Token{raw:1u64},std.sys.Interest.of(.Readable))) is .Err(_) {return .End}
+                        },
+                        .Parked if park_deadline!=0u64=>return .Parked,
+                        _=>return .End,
+                    }
+                }
+            } else {
+                let before=incoming.len()
+                if !standby_read(link,mut incoming,0u64) {return .End}
+                if incoming.len()!=before {progress=true;last_guest=now}
+            }
+        }
+        if progress {continue}
+        if !parked && park_deadline==0u64 && rx.len()==0u64 && incoming.len()==0u64 && standby_can_park(state,now) {
+            if (try std.sys.Poll.deregister(mut poll,client.borrow().raw_fd())) is .Err(_) {return .End}
+            if !standby_write(link,http.WS_OPCODE_TEXT,"C{\"t\":\"park\"}") {return .End}
+            park_deadline=now+HTTP_HEAD_TIMEOUT_NS
+        }
+        let _=std.sys.Poll.wait(mut poll,mut events,.Some(STOP_POLL_SLICE_NS)) ?? return .End
+        for event in events {
+            if event.error {return .End}
+            if event.token.raw==1u64 && park_deadline==0u64 {
+                match (try std.sys.Net.recv_upto(client,mut rx,16384u64)) {
+                    .Ok(0u64)=>return .End,
+                    .Err(e)=>{if !(e.kind is .WouldBlock) {return .End}},
+                    .Ok(_)=>{},
+                }
+            }
+        }
+    }
+    .End
+}

@@ -102,6 +102,16 @@ export async function hardenSpriteOrigin(
     return { ok: false, status: 503, error: "Sprites API is not configured on this worker." };
   }
 
+  // Reinstalling the old launcher would start a second listener on the Blood proxy port.
+  if (sprites instanceof Sprites2Client && (await sprites.hasBloodGuest(spriteName))) {
+    return {
+      ok: false,
+      status: 409,
+      error:
+        "Blood already enforces origin authentication. The legacy proxy installer is unavailable.",
+    };
+  }
+
   // 1. Upload and compile the updated host-proxy before enforcing an origin secret.
   // Preserve an existing run-t3.sh so shared provider-keys loaders stay intact.
   const runnerMissing = await sprites.exec({

@@ -1,0 +1,167 @@
+namespace turbostart
+
+priv const AUTH_RANDOM:str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+priv const AUTH_LIMITS:str = "[{\"rows\":[{\"attempts\":1}]},{\"rows\":[{\"attempts\":1}]}]"
+priv const AUTH_USER:str = "{\"id\":\"user_owner\",\"email\":\"owner@example.org\",\"email_verified\":true,\"external_id\":\"turbostart:staging:account:acct\"}"
+priv const AUTH_SESSIONS:str = "{\"data\":[{\"id\":\"session_a\",\"user_id\":\"user_owner\",\"status\":\"active\",\"auth_method\":\"magic_code\",\"expires_at\":\"2026-12-24T00:00:00.000Z\"}]}"
+
+priv fn auth_test_io() -> ManagedIO {
+    ManagedIO { env:ManagedEnv { client_id:"client_fixture", test_emails:"owner@example.org",operators:"owner@example.org" } }
+}
+
+test "managed email delivery requires an allowed address, rate limit and matched WorkOS recipient" {
+    let io = auth_test_io()
+    let req = ManagedRequest { method:"POST", path:"/api/auth/request-code", now:1798022827u64, random:AUTH_RANDOM,
+        body:"{\"email\":\"not-allowed@example.org\"}" }
+    assert managed_auth(mut io,req)?.status==403u16 && io.cursor==0u64
+    req.body = "{\"email\":\" Owner@example.org \"}"
+    io.responses = [ManagedResponse {status:200u16,body:"[{\"rows\":[]},{\"rows\":[{\"attempts\":3}]}]"}]
+    assert managed_auth(mut io,req)?.status==429u16
+    io = auth_test_io()
+    io.responses = [ManagedResponse {status:200u16,body:AUTH_LIMITS},
+        ManagedResponse {status:201u16,body:"{\"email\":\"other@example.org\",\"code\":\"054321\",\"expires_at\":\"2026-12-23T10:50:00Z\"}"}]
+    assert managed_auth(mut io,req)?.status==503u16
+    io.cursor = 0u64
+    io.responses[1].body = "{\"email\":\"owner@example.org\",\"code\":\"054321\",\"expires_at\":\"2026-12-23T10:55:00Z\"}"
+    assert (try managed_auth(mut io,req)) is .Err(ManagedError.Pending)
+    assert io.next.kind=="email" && io.next.to=="owner@example.org" && io.next.text.contains("054321")
+    io.responses.push(ManagedResponse {status:200u16})
+    io.responses.push(ManagedResponse {status:200u16,body:"[{}]"})
+    io.cursor = 0u64
+    let sent = managed_auth(mut io,req)?
+    assert sent.status==200u16 && sent.body.contains("expiresAt") && !sent.body.contains("054321") && sent.cookie.is_empty()
+}
+
+test "managed MagicAuth confirms the linked organization and active WorkOS session before persisting only a hashed handle" {
+    let io = auth_test_io()
+    let req = ManagedRequest { method:"POST",path:"/api/auth/verify-code",now:1798022827u64,random:AUTH_RANDOM,
+        body:"{\"email\":\"owner@example.org\",\"code\":\"054321\"}" }
+    io.responses = [
+        ManagedResponse {status:200u16,body:AUTH_LIMITS},
+        ManagedResponse {status:403u16,body:"{\"code\":\"organization_selection_required\",\"pending_authentication_token\":\"pending\",\"user\":${AUTH_USER},\"organizations\":[{\"id\":\"foreign\"},{\"id\":\"org_acme\"}]}"},
+        ManagedResponse {status:200u16,body:"[{\"rows\":[{\"workos_org_id\":\"org_acme\"}]}]"},
+    ]
+    assert (try managed_auth(mut io,req)) is .Err(ManagedError.Pending)
+    assert io.next.request.provider=="workos" && panel_field(io.next.request.body,"organization_id")=="org_acme"
+    let auth = "{\"user\":${AUTH_USER},\"authentication_method\":\"MagicAuth\",\"organization_id\":\"org_acme\",\"access_token\":\"header.eyJzaWQiOiJzZXNzaW9uX2EiLCJzdWIiOiJ1c2VyX293bmVyIn0.sig\"}"
+    io.responses.push(ManagedResponse {status:200u16,body:auth})
+    io.responses.push(ManagedResponse {status:200u16,body:AUTH_SESSIONS})
+    io.responses.push(ManagedResponse {status:200u16,body:"[{\"rows\":[{\"id\":\"acct\",\"workos_user_id\":\"user_owner\"}]}]"})
+    io.cursor=0u64
+    assert (try managed_auth(mut io,req)) is .Err(ManagedError.Pending)
+    assert io.next.kind=="sql" && io.next.statements[1].params[1]==panel_hash(AUTH_RANDOM)
+    assert !std.json.encode<ManagedEffect>(io.next).contains(AUTH_RANDOM)
+    let id = io.next.statements[1].params[0]
+    io.responses.push(ManagedResponse {status:200u16,body:"[{},{\"rows\":[{\"id\":\"${id}\"}]},{},{},{}]"})
+    io.cursor=0u64
+    let reply=managed_auth(mut io,req)?
+    assert reply.status==200u16 && reply.cookie.starts_with("__Host-turbostart_session_staging=${AUTH_RANDOM};")
+    assert reply.cookie.contains("HttpOnly") && reply.cookie.contains("Secure") && !reply.cookie.contains("Domain=")
+    assert !reply.body.contains(AUTH_RANDOM) && !reply.body.contains("header.") && !reply.body.contains("session_a")
+    io.responses[4].body="{\"data\":[]}"
+    io.cursor=0u64
+    assert managed_auth(mut io,req)?.status==401u16 && io.cursor==5u64
+}
+
+test "managed sessions recheck membership, reject duplicate cookies, and revoke upstream on logout" {
+    let io = auth_test_io()
+    let header = "__Host-turbostart_session_staging=${AUTH_RANDOM}"
+    let req = ManagedRequest {path:"/api/auth/me",now:1798022827u64,cookie:"${header}; ${header}"}
+    assert managed_auth(mut io,req)?.body.contains("\"account\":null") && io.cursor==0u64
+    req.cookie=header
+    io.responses=[
+        ManagedResponse {status:200u16,body:"[{\"rows\":[{\"id\":\"acct\",\"email\":\"owner@example.org\",\"can_use_reserved_handles\":1,\"workos_org_id\":\"org_acme\",\"uid\":\"user_owner\",\"workos_session_id\":\"session_a\",\"workos_method\":\"MagicAuth\"}]}]"},
+        ManagedResponse {status:200u16,body:AUTH_SESSIONS},
+        ManagedResponse {status:200u16,body:AUTH_USER},
+        ManagedResponse {status:200u16,body:"{\"data\":[],\"list_metadata\":{\"after\":\"next\"}}"},
+        ManagedResponse {status:200u16,body:"{\"data\":[{\"organization_id\":\"org_acme\",\"user_id\":\"user_owner\",\"status\":\"active\"}]}"},
+    ]
+    let me = managed_auth(mut io,req)?
+    assert me.body.contains("\"isPlatformOperator\":true") && me.body.contains("\"canUseReservedHandles\":true")
+    io.responses[4].body="{\"data\":[]}"
+    io.cursor=0u64
+    assert managed_auth(mut io,req)?.body.contains("\"account\":null")
+    req.path="/api/auth/logout"
+    req.method="POST"
+    io.cursor=0u64
+    io.responses=[ManagedResponse {status:200u16,body:"[{\"rows\":[{\"workos_session_id\":\"session_a\"}]}]"}]
+    assert (try managed_auth(mut io,req)) is .Err(ManagedError.Pending)
+    assert io.next.request.path=="/user_management/sessions/revoke" && io.next.request.body.contains("session_a")
+    io.responses.push(ManagedResponse {status:204u16})
+    io.cursor=0u64
+    assert managed_auth(mut io,req)?.cookie.contains("Max-Age=0")
+}
+
+test "managed agent credentials never inherit an operator cookie or a broader scope" {
+    let req=ManagedRequest {path:"/api/dashboard",cookie:"__Host-turbostart_session_staging=${AUTH_RANDOM}",
+        authorization:"Bearer ts_agent_${AUTH_RANDOM}",now:1798022827u64}
+    let io=auth_test_io()
+    io.responses=[
+        ManagedResponse {status:200u16,body:"[{\"rows\":[{\"id\":\"key\",\"org_id\":\"team\",\"account_id\":\"acct\",\"email\":\"owner@example.org\",\"scopes\":\"[\\\"read\\\"]\"}]}]"},
+        ManagedResponse {status:200u16,body:"[{}]"},
+    ]
+    let agent=managed_identity(mut io,req)?
+    assert agent.key_id=="key" && agent.key_team_id=="team" && !agent.operator && !agent.reserved
+    io.cursor=0u64
+    req.path="/api/servers/demo/actions"
+    req.method="POST"
+    assert managed_identity(mut io,req)?.id.is_empty() && io.cursor==1u64
+    req.path="/api/auth/me"
+    req.method="GET"
+    assert managed_auth(mut io,req)?.status==403u16
+}
+
+test "team mutations preserve role boundaries and agent keys persist only a digest" {
+    let io=auth_test_io()
+    let user=ManagedUser{id:"acct",email:"owner@example.org",workos_user_id:"user_owner",active_org_ids:["org_acme"]}
+    let req=ManagedRequest{method:"POST",path:"/api/teams/acme/keys",random:AUTH_RANDOM,now:1798022827u64,
+        body:"{\"name\":\"Example\",\"days\":7,\"scopes\":[\"read\",\"operate\",\"read\"]}"}
+    let team="[{\"rows\":[{\"id\":\"team\",\"slug\":\"acme\",\"owner_email\":\"owner@example.org\",\"role\":\"owner\",\"workos_org_id\":\"org_acme\",\"linked_user_id\":\"user_owner\"}]}]"
+    io.responses=[ManagedResponse{status:200u16,body:team}]
+    assert (try managed_teams(mut io,req,user)) is .Err(ManagedError.Pending)
+    let key="ts_agent_${AUTH_RANDOM}"
+    assert io.next.statements[0].params[4]==panel_hash(key) && io.next.statements[0].params[6]=="[\"read\",\"operate\"]"
+    assert !std.json.encode<ManagedEffect>(io.next).contains(AUTH_RANDOM)
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"changes\":1}]"})
+    io.cursor=0u64
+    let issued=managed_teams(mut io,req,user)?
+    assert issued.status==201u16 && panel_field(issued.body,"token")==key
+    io.cursor=0u64
+    req.path="/api/teams/acme"
+    req.method="DELETE"
+    assert managed_teams(mut io,req,user)?.status==400u16 && io.cursor==1u64
+    req.path="/api/teams/acme/settings"
+    req.method="PATCH"
+    req.body="{\"membersSeeAll\":true}"
+    io.cursor=0u64
+    io.responses[0].body="[{\"rows\":[{\"id\":\"team\",\"slug\":\"acme\",\"owner_email\":\"other@example.org\",\"role\":\"admin\",\"workos_org_id\":\"org_acme\",\"linked_user_id\":\"user_owner\",\"login_policy\":\"optional\"}]}]"
+    assert managed_teams(mut io,req,user)?.status==403u16
+    io.cursor=0u64
+    user.active_org_ids=[]
+    assert managed_teams(mut io,req,user)?.status==404u16
+}
+
+test "WorkOS organization sync confirms the owner before linking and leaves inactive memberships alone" {
+    let io=auth_test_io()
+    io.now=1798022827u64
+    io.random=AUTH_RANDOM
+    io.responses=[
+        ManagedResponse{status:200u16,body:"[{\"rows\":[{\"id\":2,\"action\":\"org\",\"record_id\":\"team\",\"attempts\":1}]}]"},
+        ManagedResponse{status:200u16,body:"[{\"rows\":[{\"name\":\"Acme\",\"owner_email\":\"owner@example.org\"}]}]"},
+        ManagedResponse{status:200u16,body:"{\"name\":\"Acme\",\"external_id\":\"turbostart:staging:team\",\"id\":\"org_acme\"}"},
+        ManagedResponse{status:200u16,body:"[{},{\"rows\":[{\"id\":\"member\"}]}]"},
+        ManagedResponse{status:200u16,body:"[{\"rows\":[{\"email\":\"owner@example.org\",\"acct\":\"acct\",\"uid\":\"user_owner\"}]}]"},
+        ManagedResponse{status:200u16,body:"{\"data\":[{\"id\":\"om_old\",\"user_id\":\"user_owner\",\"organization_id\":\"org_acme\",\"status\":\"inactive\"}]}"},
+    ]
+    assert (try managed_sync(mut io)) is .Err(ManagedError.Pending)
+    assert io.next.kind=="sql" && io.next.statements[0].sql.starts_with("UPDATE members SET workos_user_id")
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"rows\":[{\"id\":\"member\"}]}]"})
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"rows\":[{\"id\":\"team\"}]}]"})
+    io.responses.push(ManagedResponse{status:200u16,body:"[{}]"})
+    io.cursor=0u64
+    assert managed_sync(mut io)?.body=="{\"processed\":1,\"failed\":0}"
+    io.responses[2].body="{\"name\":\"Acme\",\"external_id\":\"foreign\",\"id\":\"org_acme\"}"
+    io.responses[3].body="[{}]"
+    io.cursor=0u64
+    assert managed_sync(mut io)?.body=="{\"processed\":1,\"failed\":1}" && io.cursor==4u64
+}

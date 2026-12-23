@@ -1,0 +1,1205 @@
+namespace turbostart
+
+pub struct GuestConfig {
+    pub bind_addr: str = "127.0.0.1",
+    pub proxy_port: u16 = 3773u16,
+    pub relay_port: u16 = 3792u16,
+    pub upstream_port: u16 = 3774u16,
+    pub base_domain: str = "turbostart.dev",
+    pub origin_secret: str = "",
+    pub secret_file: str = "",
+    pub sqlite_path: str = "",
+    pub edge_url: str = "",
+    pub handle: str = "",
+    pub workers: u64 = 16u64,
+}
+
+// Persistent per-peer upstream T3 WebSocket session held in the guest hub across park/reattach.
+pub linear struct PeerSession {
+    pub peer_id: str,
+    pub token_id: u64,
+    pub fd: std.os.Fd,
+    pub rx: std.bytes.Bytes,
+    pub asm: WsFragmentAssembler,
+    pub detached_buf: DetachedBuffer,
+    pub detached_since_ns: u64,
+    pub scoped: bool = false,
+}
+
+pub fn PeerSession.close(move s: PeerSession) needs { std.sys.Net } {
+    let PeerSession { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn PeerSession.recv_more(mut s: PeerSession) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    try std.sys.Net.recv_upto(s.fd, mut s.rx, 16384u64)
+}
+
+pub struct GuestHubStats {
+    pub open_peers: std.sync.Atomic<u64>,
+    pub detached_peers: std.sync.Atomic<u64>,
+    pub mux_connected: std.sync.Atomic<bool>,
+    pub scoped_tunnels: std.sync.Atomic<u64>,
+    pub resident_until: std.sync.Atomic<u64>,
+    pub mux_claiming: std.sync.Atomic<bool>,
+    pub mux_replace: std.sync.Atomic<bool>,
+}
+
+pub fn GuestHubStats.new() -> GuestHubStats {
+    GuestHubStats {
+        open_peers: std.sync.Atomic.new<u64>(0u64),
+        detached_peers: std.sync.Atomic.new<u64>(0u64),
+        mux_connected: std.sync.Atomic.new<bool>(false),
+        scoped_tunnels: std.sync.Atomic.new<u64>(0u64),
+        resident_until: std.sync.Atomic.new<u64>(0u64),
+        mux_claiming: std.sync.Atomic.new<bool>(false),
+        mux_replace: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+pub linear struct GuestHub {
+    pub sessions: Vec<PeerSession>,
+    pub next_token: u64,
+}
+
+pub fn GuestHub.new() -> GuestHub {
+    GuestHub { sessions: [], next_token: 10u64 }
+}
+
+pub fn GuestHub.close_all(move h: GuestHub) needs { std.sys.Net } {
+    let GuestHub { sessions, .. } = move h
+    for s in move sessions {
+        PeerSession.close(move s)
+    }
+}
+
+// Strict T3 SQLite inspection returning Result so wake-keeper NEVER cancels wakes on DB error.
+pub fn guest_inspect_busy(sqlite_path: str) -> T3BusySnapshot needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if sqlite_path.is_empty() {
+        return T3BusySnapshot {
+            busy: false,
+            active_runs: 0u64,
+            watching_prs: 0u64,
+            active_workflows: 0u64,
+            running_schedules: 0u64,
+            pending_webhooks: 0u64,
+            next_wake_epoch: 0u64,
+            near_due_busy: false,
+        }
+    }
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(sqlite_path)
+    match exists_res {
+        .Ok(false) => T3BusySnapshot {
+            busy: false,
+            active_runs: 0u64,
+            watching_prs: 0u64,
+            active_workflows: 0u64,
+            running_schedules: 0u64,
+            pending_webhooks: 0u64,
+            next_wake_epoch: 0u64,
+            near_due_busy: false,
+        },
+        .Err(err) => fail StoreError.Io { message: std.text.show(err) },
+        .Ok(true) => inspect_t3_sqlite_path(sqlite_path)?,
+    }
+}
+
+// Fail-closed T3 busy check for /ready and park: any DB open/read error returns busy = true.
+pub fn guest_check_busy(sqlite_path: str) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    match (try guest_inspect_busy(sqlite_path)) {
+        .Ok(snap) => (snap.busy, snap.active_runs, snap.watching_prs, snap.next_wake_epoch),
+        .Err(_) => (true, 0u64, 0u64, 0u64),
+    }
+}
+
+priv fn build_ready_json(
+    cfg: GuestConfig,
+    t3_ready: bool,
+    stats: GuestHubStats,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (busy, active_runs, watching_prs, next_wake): (bool, u64, u64, u64) = guest_check_busy(cfg.sqlite_path)
+    let open_cnt: u64 = stats.open_peers.load(std.sync.Ordering.Acquire)
+    let det_cnt: u64 = stats.detached_peers.load(std.sync.Ordering.Acquire)
+    let mux_on = stats.mux_connected.load(std.sync.Ordering.Acquire) || stats.scoped_tunnels.load(std.sync.Ordering.Acquire) != 0u64
+    let ready_s: str = if t3_ready { "true" } else { "false" }
+    let busy_s: str = if busy { "true" } else { "false" }
+    let mux_s: str = if mux_on { "true" } else { "false" }
+    "{\"ok\":true,\"running\":true,\"t3Ready\":${ready_s},\"busy\":${busy_s},\"open\":${open_cnt},\"detached\":${det_cnt},\"muxConnected\":${mux_s},\"activeRuns\":${active_runs},\"watchingPrs\":${watching_prs},\"nextWakeEpoch\":${next_wake},\"runtime\":\"blood\",\"binary\":\"turbostart\"}"
+}
+
+pub fn guest_self_check(cfg: GuestConfig) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let t3_ready: bool = http_probe_t3_ready(cfg.upstream_port)
+    let stats: GuestHubStats = GuestHubStats.new()
+    build_ready_json(cfg, t3_ready, stats)
+}
+
+priv fn check_guest_secret(
+    cfg: GuestConfig,
+    secret_mu: std.sync.Mutex<SecretCache>,
+    offered: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let _ = cfg
+    let now: u64 = std.sys.Clock.now()
+    let expected: str = secret_mu.with { mut sc => sc.current(now) }
+    if expected.len() < 32u64 {
+        return false
+    }
+    verify_origin_secret(expected, offered)
+}
+
+priv fn guest_public_host(req: IncomingHttp, cfg: GuestConfig) -> str {
+    let raw_pub_host: str = ascii_lower(req.header("x-turbostart-host").trim())
+    let domain_suffix: str = ".${ascii_lower(cfg.base_domain)}"
+    if raw_pub_host.ends_with(domain_suffix) {
+        let lbl: str = raw_pub_host[0u64..(raw_pub_host.len() - domain_suffix.len())].clone()
+        if is_valid_dns_label(lbl) { raw_pub_host } else { "" }
+    } else {
+        ""
+    }
+}
+
+priv fn build_host_proxy_fwd_headers(req: IncomingHttp, cfg: GuestConfig) -> Vec<HttpHeader> {
+    let public_host: str = guest_public_host(req, cfg)
+    let raw_ip: str = req.header("x-turbostart-client-ip").trim()
+    let client_ip: str = if is_valid_client_ip(raw_ip) { raw_ip } else { "" }
+    let raw_ray: str = req.header("x-turbostart-cf-ray").trim()
+    let cf_ray: str = if is_valid_cf_ray(raw_ray) { raw_ray } else { "" }
+    let origin_same: bool = req.header("x-turbostart-origin-same") == "1"
+
+    let fwd_headers: Vec<HttpHeader> = []
+    let i: u64 = 0u64
+    while i < req.headers.len() {
+        let low: str = ascii_lower(req.headers[i].name)
+        let drop: bool = low.starts_with("x-turbostart-") || low.starts_with("cf-access-") ||
+            low == "host" || low == "x-forwarded-host" || low == "x-forwarded-for" ||
+            low == "cf-ray" || low == "forwarded" || low == "x-forwarded-proto" ||
+            (low == "origin" && origin_same && !public_host.is_empty())
+        if !drop {
+            fwd_headers.push(HttpHeader {
+                name: req.headers[i].name.clone(),
+                value: req.headers[i].value.clone(),
+            })
+        }
+        i += 1u64
+    }
+    if !public_host.is_empty() {
+        fwd_headers.push(HttpHeader { name: "Host", value: public_host.clone() })
+        fwd_headers.push(HttpHeader { name: "X-Forwarded-Host", value: public_host.clone() })
+        fwd_headers.push(HttpHeader { name: "X-Forwarded-Proto", value: "https" })
+        if origin_same {
+            fwd_headers.push(HttpHeader { name: "Origin", value: "https://${public_host}" })
+        }
+    } else {
+        fwd_headers.push(HttpHeader { name: "Host", value: "127.0.0.1:${cfg.upstream_port}" })
+    }
+    if !client_ip.is_empty() {
+        fwd_headers.push(HttpHeader { name: "X-Forwarded-For", value: client_ip })
+    }
+    if !cf_ray.is_empty() {
+        fwd_headers.push(HttpHeader { name: "CF-Ray", value: cf_ray })
+    }
+    fwd_headers
+}
+
+// Handle HTTP or WebSocket upgrade request on host-proxy (:3773 -> :3774).
+// Returns true iff connection may remain keep-alive.
+priv fn handle_host_proxy_req(
+    mut slot: GuestConnection,
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    req: IncomingHttp,
+    deferred_len: u64,
+    cfg: GuestConfig,
+    secret_mu: std.sync.Mutex<SecretCache>,
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let offered: str = req.header("x-turbostart-origin-secret")
+    if !check_guest_secret(cfg, secret_mu, offered) {
+        let _ = try write_http_text(fd, req.method, 403u16, "forbidden", false)
+        return false
+    }
+
+    let fwd_headers: Vec<HttpHeader> = build_host_proxy_fwd_headers(req, cfg)
+
+    // Real WebSocket upgrade proxy on :3773!
+    if req.is_ws_upgrade() {
+        proxy_ws_upgrade_raw(fd, mut rx, req, std.sys.Ipv4Addr.LOCALHOST, cfg.upstream_port, fwd_headers.view_of(), stop)
+        return false
+    }
+
+    match (try proxy_local(mut slot, fd, mut rx, req, deferred_len, cfg.upstream_port, fwd_headers.view_of(), stop)) {
+        .Ok(keep) => keep,
+        .Err(WireError.TimedOut) => {
+            let _ = try write_http_text(fd, req.method, 504u16, "upstream timeout", false)
+            false
+        },
+        .Err(_) => {
+            let _ = try write_http_text(fd, req.method, 502u16, "upstream unavailable", false)
+            false
+        },
+    }
+}
+
+pub fn handle_host_proxy_conn(
+    move fd: std.os.Fd,
+    cfg: GuestConfig,
+    secret_mu: std.sync.Mutex<SecretCache>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let slot = GuestConnection { idle: Option.None, until: 0u64, host: "" }
+    defer GuestConnection.close(move slot)
+    let req_idx: u64 = 0u64
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { break }
+        let timeout: u64 = if req_idx == 0u64 { HTTP_HEAD_TIMEOUT_NS } else { HTTP_KEEPALIVE_TIMEOUT_NS }
+        let (req, deferred_len): (IncomingHttp, u64) = try {
+            read_guest_request(fd, mut rx, timeout, stop)?
+        } catch {
+            WireError.Malformed => {
+                let _ = try write_http_text(fd, "GET", 400u16, "bad request", false)
+                break
+            },
+            WireError.UnsupportedTransferEncoding => {
+                let _ = try write_http_text(fd, "GET", 501u16, "unsupported transfer-encoding", false)
+                break
+            },
+            WireError.TooLarge => {
+                let _ = try write_http_text(fd, "GET", 413u16, "payload too large", false)
+                break
+            },
+            _ => break,
+        }
+        req_idx += 1u64
+        let keep: bool = handle_host_proxy_req(mut slot, fd, mut rx, req, deferred_len, cfg, secret_mu, stop)
+        if !keep || req_idx >= 1000u64 { break }
+    }
+}
+
+priv fn is_safe_ws_query(q: str) -> bool {
+    if !q.starts_with("?") || q.contains("#") { return false }
+    if q.len() > 2048u64 { return false }
+    let i: u64 = 0u64
+    while i < q.len() {
+        let b: u8 = q.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+        i += 1u64
+    }
+    let query = q[1u64..q.len()].clone()
+    first_query_param(query, "orchestrationProtocol") == .Some("2")
+}
+
+// Parse optional forwarded headers map `h` from a /mux open control frame.
+priv fn parse_open_headers(text: str, public_host: str, q: str) -> Option<Vec<HttpHeader>> {
+    if !is_safe_ws_query(q) { return .None }
+    let out: Vec<HttpHeader> = [HttpHeader { name: "X-Forwarded-Proto", value: "https" }]
+    if !public_host.is_empty() {
+        out.push(HttpHeader { name: "X-Forwarded-Host", value: public_host.clone() })
+    }
+    let authorized = query_param_min_len(q[1u64..q.len()].clone(), "wsTicket", 1u64)
+    let res: Result<(), std.json.Bad> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(text)
+        match root.opt_field("h")? {
+            .Some(h) => {
+                if h.kind()? is std.json.Kind.Object {
+                    let same_origin = h.opt_str("x-turbostart-origin-same")? == .Some("1") && !public_host.is_empty()
+                    if same_origin { out.push(HttpHeader { name: "Origin", value: "https://${public_host}" }) }
+                    let keys: Vec<str> = ["cookie", "origin", "user-agent", "dpop", "x-turbostart-client-ip", "x-turbostart-cf-ray"]
+                    let ki: u64 = 0u64
+                    while ki < keys.len() {
+                        let k: str = keys[ki]
+                        match h.opt_str(k)? {
+                            .Some(v) if !v.is_empty() && header_value_is_safe(v) => {
+                                if k == "x-turbostart-client-ip" {
+                                    if is_valid_client_ip(v) {
+                                        out.push(HttpHeader { name: "X-Forwarded-For", value: v })
+                                    }
+                                } else if k == "x-turbostart-cf-ray" {
+                                    if is_valid_cf_ray(v) {
+                                        out.push(HttpHeader { name: "CF-Ray", value: v })
+                                    }
+                                } else if k == "cookie" {
+                                    if same_origin { authorized = true }
+                                    out.push(HttpHeader { name: "Cookie", value: v })
+                                } else if k == "origin" && !same_origin {
+                                    out.push(HttpHeader { name: "Origin", value: v })
+                                } else if k == "user-agent" {
+                                    out.push(HttpHeader { name: "User-Agent", value: v })
+                                } else if k == "dpop" {
+                                    out.push(HttpHeader { name: "DPoP", value: v })
+                                }
+                            },
+                            _ => {},
+                        }
+                        ki += 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if authorized && res is .Ok(()) { .Some(move out) } else { .None }
+}
+
+priv fn extract_json_str_field(text: str, key: str) -> str {
+    let res: Result<str, std.json.Bad> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(text)
+        c.opt_str(key)? ?? ""
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn find_peer_by_id(sessions: [PeerSession], peer_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].peer_id == peer_id { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn find_peer_by_token(sessions: [PeerSession], tok: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].token_id == tok { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+// Remove one linear PeerSession from `hub` and close its socket cleanly.
+priv fn hub_drop_peer(
+    move hub: GuestHub,
+    mut poller: std.sys.Poller,
+    idx: u64,
+) -> GuestHub needs { std.sys.Net, std.sys.Poll } {
+    let GuestHub { sessions, next_token } = move hub
+    if idx >= sessions.len() {
+        return GuestHub { sessions: move sessions, next_token }
+    }
+    let _ = try std.sys.Poll.deregister(mut poller, sessions[idx].fd.borrow().raw_fd())
+    let kept: Vec<PeerSession> = Vec.with_capacity<PeerSession>(sessions.len() - 1u64)
+    let cur: u64 = 0u64
+    for s in move sessions {
+        if cur == idx {
+            PeerSession.close(move s)
+        } else {
+            kept.push(move s)
+        }
+        cur += 1u64
+    }
+    GuestHub { sessions: move kept, next_token }
+}
+
+// Reconcile X-Turbostart-Live peer IDs on attach: retain matching parked sessions,
+// report missing ones in `gone`, close orphaned sessions not in `live_header`.
+priv fn reconcile_hub_on_attach(
+    move hub: GuestHub,
+    live_header: str,
+) -> (GuestHub, Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let wanted: Set<str> = Set.new<str>()
+    if !live_header.trim().is_empty() {
+        let parts: Vec<str> = live_header.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let id: str = parts[i].trim()
+            if is_hex64(id) {
+                let _ = wanted.insert(id)
+            }
+            i += 1u64
+        }
+    }
+    let GuestHub { sessions: old_list, next_token } = move hub
+    let kept: Vec<PeerSession> = []
+    let present_ids: Vec<str> = []
+    let present_set: Set<str> = Set.new<str>()
+    for s in move old_list {
+        let expired = now >= s.detached_since_ns && now - s.detached_since_ns >= 43_200_000_000_000u64
+        if wanted.contains(s.peer_id) && !expired {
+            let pid: str = s.peer_id.clone()
+            present_ids.push(pid.clone())
+            let _ = present_set.insert(pid)
+            kept.push(move s)
+        } else {
+            PeerSession.close(move s)
+        }
+    }
+
+    let gone: Vec<str> = []
+    if !live_header.trim().is_empty() {
+        let parts: Vec<str> = live_header.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let id: str = parts[i].trim()
+            if is_hex64(id) && !present_set.contains(id) {
+                let _ = present_set.insert(id.clone())
+                gone.push(id)
+            }
+            i += 1u64
+        }
+    }
+    (GuestHub { sessions: move kept, next_token }, present_ids, gone)
+}
+
+// A native tunnel owns one random peer ID. A legacy roster owns the other
+// sessions. Neither may take or discard the other owner's parked sockets.
+priv fn take_parked(mut hub:GuestHub,owner:str,stats:GuestHubStats) -> GuestHub {
+    let chosen=GuestHub.new()
+    chosen.next_token=hub.next_token
+    let all=std.mem.replace<Vec<PeerSession>>(mut hub.sessions,[])
+    for peer in move all {
+        if (owner.is_empty() && !peer.scoped) || (peer.scoped && peer.peer_id==owner) {
+            chosen.sessions.push(move peer)
+        } else { hub.sessions.push(move peer) }
+    }
+    stats.detached_peers.store(hub.sessions.len(),std.sync.Ordering.Release)
+    move chosen
+}
+
+priv fn finish_mux_hub(
+    move local_hub: GuestHub,
+    parked_cleanly: bool,
+    hub_mu: std.sync.Mutex<GuestHub>,
+    stats: GuestHubStats,
+) needs { std.sys.Net, std.sys.Clock } {
+    if parked_cleanly {
+        let now=std.sys.Clock.wall().ns.to_u64()
+        let GuestHub {sessions,next_token}=move local_hub
+        hub_mu.with { mut h =>
+            h.next_token=std.num.max(h.next_token,next_token)
+            for peer in move sessions {
+                peer.detached_since_ns=now
+                h.sessions.push(move peer)
+            }
+            stats.detached_peers.store(h.sessions.len(),std.sync.Ordering.Release)
+        }
+    } else {
+        let _=stats.open_peers.fetch_sub(local_hub.sessions.len(),std.sync.Ordering.AcqRel)
+        GuestHub.close_all(move local_hub)
+    }
+}
+
+// Drain only already-available bytes while parked. Keep a bounded FIFO for the
+// next attach, so pushes cannot overtake older frames or fill T3's TCP window.
+priv fn service_parked_peer(mut peer: PeerSession, now: u64) -> bool
+  needs { std.sys.Net, std.sys.Random } {
+    if now >= peer.detached_since_ns && now - peer.detached_since_ns >= 43_200_000_000_000u64 { return false }
+    let reads = 0u64
+    loop {
+        match (try ws_try_pop_frame(mut peer.rx, false)) {
+            .Err(_) => return false,
+            .Ok(.None) => {
+                if reads >= 4u64 { return true }
+                reads += 1u64
+                match peer.recv_more() {
+                    .Ok(0u64) => return false,
+                    .Ok(_) => continue,
+                    .Err(e) => return e.kind is std.sys.IoKind.WouldBlock,
+                }
+            },
+            .Ok(.Some(frame)) => {
+                let msg = match (try peer.asm.push(move frame)) {
+                    .Ok(.Some(m)) => move m,
+                    .Ok(.None) => continue,
+                    .Err(_) => return false,
+                }
+                if msg.opcode == http.WS_OPCODE_CLOSE { return false }
+                if msg.opcode == http.WS_OPCODE_PONG { continue }
+                if msg.opcode == http.WS_OPCODE_PING {
+                    // Never wait for writes with the hub locked.
+                    let mask = match (try random_ws_mask()) {
+                        .Ok(m) => m,
+                        .Err(_) => return false,
+                    }
+                    let out = std.bytes.Bytes.new()
+                    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_PONG, msg.payload.view_of(), .Some(mask))
+                    if !((try std.sys.Net.send_from(peer.fd, out, 0u64)) is .Ok(n) && n == out.len()) { return false }
+                    continue
+                }
+                if msg.opcode == http.WS_OPCODE_TEXT && std.bytes.eq(msg.payload.view_of(), "{\"_tag\":\"Pong\"}") { continue }
+                if msg.payload.len() > MUX_MAX_BUFFERED_BYTES { return false }
+                if !peer.detached_buf.push(MuxDataFrame {
+                    peer_id: peer.peer_id.clone(), opcode: msg.opcode, payload: move msg.payload,
+                }) { return false }
+            },
+        }
+    }
+}
+
+priv fn service_parked_hub(hub_mu: std.sync.Mutex<GuestHub>, stats: GuestHubStats)
+  needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if stats.detached_peers.load(std.sync.Ordering.Acquire) == 0u64 { return }
+    let now = std.sys.Clock.wall().ns.to_u64()
+    hub_mu.with { mut h =>
+        if !h.sessions.is_empty() {
+            let old = std.mem.replace<Vec<PeerSession>>(mut h.sessions, [])
+            for peer in move old {
+                if service_parked_peer(mut peer, now) {
+                    h.sessions.push(move peer)
+                } else {
+                    let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                    PeerSession.close(move peer)
+                }
+            }
+            stats.detached_peers.store(h.sessions.len(), std.sync.Ordering.Release)
+        }
+    }
+}
+
+// Concurrent, multi-peer, non-blocking std.sys.Poll event loop for guest /mux!
+// Handles up to 64 simultaneous peers, unsolicited bidirectional server pushes,
+// exact production C/D/64-byte framing, and real park -> DetachedBuffer -> reattach.
+priv fn handle_mux_ws_session(
+    mux_fd: std.os.Fd,
+    mut mux_rx: std.bytes.Bytes,
+    live_header: str,
+    owner: str,
+    public_host: str,
+    cfg: GuestConfig,
+    hub_mu: std.sync.Mutex<GuestHub>,
+    stats: GuestHubStats,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let taken_hub=hub_mu.with { mut h => take_parked(mut h,owner,stats) }
+    let before=taken_hub.sessions.len()
+    let (local_hub,attached_ids,gone_ids)=reconcile_hub_on_attach(move taken_hub,live_header)
+    let _=stats.open_peers.fetch_sub(before-local_hub.sessions.len(),std.sync.Ordering.AcqRel)
+    let parked_cleanly=false
+    let park_ack=false
+    let mux_closed: bool = false
+
+    // 1. Send C{"t":"attached","ids":[...],"gone":[...]} BEFORE flushing parked buffers.
+    if (try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, mux_attachment(attached_ids.view_of(), gone_ids.view_of(), owner.is_empty()), false)) is .Err(_) {
+        finish_mux_hub(move local_hub, false, hub_mu, stats)
+        return
+    }
+
+    // 2. Flush every surviving peer's detached FIFO buffer in order!
+    let fi: u64 = 0u64
+    while fi < local_hub.sessions.len() && !mux_closed {
+        let queued: Vec<MuxDataFrame> = local_hub.sessions[fi].detached_buf.drain()
+        for qf in move queued {
+            if mux_closed { continue }
+            if qf.opcode == MUX_OP_BINARY {
+                match (try encode_mux_binary_data(qf.peer_id, qf.payload.view_of())) {
+                    .Ok(b) => {
+                        if (try ws_write_frame(mux_fd, http.WS_OPCODE_BINARY, b.view_of(), false)) is .Err(_) { mux_closed = true }
+                    },
+                    .Err(_) => {},
+                }
+            } else {
+                match (try std.text.from_utf8(qf.payload)) {
+                    .Ok(ts) => {
+                        match (try encode_mux_text_data(qf.peer_id, ts)) {
+                            .Ok(d) => {
+                                if (try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, d, false)) is .Err(_) { mux_closed = true }
+                            },
+                            .Err(_) => {},
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        fi += 1u64
+    }
+    if mux_closed {
+        finish_mux_hub(move local_hub, false, hub_mu, stats)
+        return
+    }
+
+    let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(_) => {
+            finish_mux_hub(move local_hub, false, hub_mu, stats)
+            return
+        },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    if (try std.sys.Poll.register_fd(mut poller, mux_fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        finish_mux_hub(move local_hub, false, hub_mu, stats)
+        return
+    }
+    // Register all surviving attached peer sockets!
+    let ri: u64 = 0u64
+    while ri < local_hub.sessions.len() {
+        let tok: u64 = local_hub.sessions[ri].token_id
+        let _ = try std.sys.Poll.register_fd(mut poller, local_hub.sessions[ri].fd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))
+        ri += 1u64
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let mux_asm: WsFragmentAssembler = WsFragmentAssembler.new()
+    let last_activity: u64 = std.sys.Clock.now()
+
+    loop {
+        if mux_closed { break }
+        if stop.load(std.sync.Ordering.Acquire) {
+            let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_CLOSE, [], false)
+            break
+        }
+        if owner.is_empty() && stats.mux_replace.load(std.sync.Ordering.Acquire) {
+            // Return the live sockets through the same hub as park, without a "parked"
+            // acknowledgement. Close code 1000 and reason match the production relay.
+            let close = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut close, true, http.WS_OPCODE_CLOSE, b"\x03\xe8replaced", .None)
+            let _ = try std.sys.Net.send_from(mux_fd, close, 0u64)
+            parked_cleanly = true
+            break
+        }
+        // Process any already-buffered frames on mux_rx first (with full RFC 6455 fragmentation reassembly).
+        let did_work: bool = false
+        loop {
+            match (try ws_try_pop_frame(mut mux_rx, true)) {
+                .Ok(.Some(raw_frame)) => {
+                    did_work = true
+                    last_activity = std.sys.Clock.now()
+                    let msg_opt: Option<WsMessage> = match (try mux_asm.push(move raw_frame)) {
+                        .Ok(m) => move m,
+                        .Err(_) => { mux_closed = true; break },
+                    }
+                    let frame: WsMessage = match move msg_opt {
+                        .Some(m) => move m,
+                        .None => continue,
+                    }
+                    if frame.opcode == http.WS_OPCODE_PING {
+                        if (try ws_write_frame(mux_fd, http.WS_OPCODE_PONG, frame.payload.view_of(), false)) is .Err(_) {
+                            mux_closed = true
+                            break
+                        }
+                    } else if frame.opcode == http.WS_OPCODE_PONG {
+                        // ignore
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_CLOSE, [], false)
+                        mux_closed = true
+                        break
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        let raw_s: str = try { std.text.from_utf8(frame.payload)? } catch { std.Malformed { .. } => "" }
+                        match (try decode_mux_text_frame(raw_s)) {
+                            .Ok(MuxTextDecoded.Control { json }) => {
+                                let kind: str = extract_json_str_field(json, "t")
+                                if kind == "open" {
+                                    let pid: str = extract_json_str_field(json, "id")
+                                    let q: str = extract_json_str_field(json, "q")
+                                    let headers = parse_open_headers(json, public_host, q)
+                                    if !is_hex64(pid) || (!owner.is_empty() && owner!=pid) || headers is .None {
+                                        let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 400u16), false)
+                                    } else if local_hub.sessions.len() >= MUX_MAX_SESSIONS ||
+                                       (find_peer_by_id(local_hub.sessions.view_of(), pid) is .Some(_)) {
+                                        let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 409u16), false)
+                                    } else if move headers is .Some(extra_h) {
+                                        if stats.open_peers.fetch_add(1u64,std.sync.Ordering.AcqRel)>=MUX_MAX_SESSIONS {
+                                            let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                            let _=try ws_write_frame(mux_fd,http.WS_OPCODE_TEXT,build_mux_ctrl_closed(pid,409u16),false)
+                                            continue
+                                        }
+                                        let target = "/ws${q}"
+                                        let host = if public_host.is_empty() { "127.0.0.1:${cfg.upstream_port}" } else { public_host.clone() }
+                                        let peer_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                                        match (try ws_dial_loopback(cfg.upstream_port, target, host, extra_h.view_of(), mut peer_rx)) {
+                                            .Ok(ufd) => {
+                                                let tok: u64 = local_hub.next_token
+                                                local_hub.next_token += 1u64
+                                                let _ = try std.sys.Poll.register_fd(mut poller, ufd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))
+                                                local_hub.sessions.push(PeerSession {
+                                                    peer_id: pid.clone(),
+                                                    token_id: tok,
+                                                    fd: move ufd,
+                                                    rx: move peer_rx,
+                                                    asm: WsFragmentAssembler.new(),
+                                                    detached_buf: DetachedBuffer.new(),
+                                                    detached_since_ns: 0u64,
+                                                    scoped: !owner.is_empty(),
+                                                })
+                                                let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_opened(pid), false)
+                                            },
+                                            .Err(_) => {
+                                                let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                                let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 1011u16), false)
+                                            },
+                                        }
+                                    }
+                                } else if kind == "close" {
+                                    let pid: str = extract_json_str_field(json, "id")
+                                    match find_peer_by_id(local_hub.sessions.view_of(), pid) {
+                                        .Some(idx) => {
+                                            local_hub = hub_drop_peer(move local_hub, mut poller, idx)
+                                            let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                        },
+                                        .None => {},
+                                    }
+                                    let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 1000u16), false)
+                                } else if kind == "resident" {
+                                    // Native routers own one peer. A shared Fly tunnel must name a live peer.
+                                    let pid=if owner.is_empty() { extract_json_str_field(json,"id") } else { owner.clone() }
+                                    if !is_hex64(pid) || (find_peer_by_id(local_hub.sessions.view_of(),pid) is .None) { continue }
+                                    let now=(std.sys.Clock.wall().ns/1_000_000_000i64).to_u64()
+                                    let until=std.json.Cursor.new(json).u64_or("until",0u64) ?? 0u64
+                                    if resident_valid(now,until) && until>stats.resident_until.load(std.sync.Ordering.Acquire) {
+                                        stats.resident_until.store(until,std.sync.Ordering.Release)
+                                    }
+                                } else if kind == "park" {
+                                    let (busy, _, _, _): (bool, u64, u64, u64) = guest_check_busy(cfg.sqlite_path)
+                                    if busy {
+                                        let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, "C{\"t\":\"busy\"}", false)
+                                    } else {
+                                        park_ack = true
+                                        parked_cleanly = true
+                                        mux_closed = true
+                                        break
+                                    }
+                                }
+                            },
+                            .Ok(MuxTextDecoded.Data { peer_id, payload }) => {
+                                match find_peer_by_id(local_hub.sessions.view_of(), peer_id) {
+                                    .Some(idx) => {
+                                        if (try ws_write_frame(local_hub.sessions[idx].fd, http.WS_OPCODE_TEXT, payload, true)) is .Err(_) {
+                                            local_hub = hub_drop_peer(move local_hub, mut poller, idx)
+                                            let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                            let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(peer_id, 1012u16), false)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    } else if frame.opcode == http.WS_OPCODE_BINARY {
+                        match (try decode_mux_binary_frame(frame.payload.view_of())) {
+                            .Ok(mf) => {
+                                match find_peer_by_id(local_hub.sessions.view_of(), mf.peer_id) {
+                                    .Some(idx) => {
+                                        if (try ws_write_frame(local_hub.sessions[idx].fd, http.WS_OPCODE_BINARY, mf.payload.view_of(), true)) is .Err(_) {
+                                            let pid: str = mf.peer_id.clone()
+                                            local_hub = hub_drop_peer(move local_hub, mut poller, idx)
+                                            let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                            let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 1012u16), false)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                },
+                .Ok(.None) => break,
+                .Err(_) => {
+                    mux_closed = true
+                    break
+                },
+            }
+        }
+        if mux_closed { break }
+
+        // Drain any already-buffered frames from peer T3 sockets (with full RFC 6455 fragmentation reassembly).
+        let pi: u64 = 0u64
+        while pi < local_hub.sessions.len() {
+            let peer_dead: bool = false
+            loop {
+                match (try ws_try_pop_frame(mut local_hub.sessions[pi].rx, false)) {
+                    .Ok(.Some(raw_pf)) => {
+                        did_work = true
+                        last_activity = std.sys.Clock.now()
+                        let pmsg_opt: Option<WsMessage> = match (try local_hub.sessions[pi].asm.push(move raw_pf)) {
+                            .Ok(m) => move m,
+                            .Err(_) => { peer_dead = true; break },
+                        }
+                        let pf: WsMessage = match move pmsg_opt {
+                            .Some(m) => move m,
+                            .None => continue,
+                        }
+                        let pid: str = local_hub.sessions[pi].peer_id.clone()
+                        if pf.opcode == http.WS_OPCODE_PING {
+                            if (try ws_write_frame(local_hub.sessions[pi].fd, http.WS_OPCODE_PONG, pf.payload.view_of(), true)) is .Err(_) {
+                                peer_dead = true
+                                break
+                            }
+                        } else if pf.opcode == http.WS_OPCODE_PONG {
+                            // ignore
+                        } else if pf.opcode == http.WS_OPCODE_CLOSE {
+                            peer_dead = true
+                            break
+                        } else if pf.opcode == http.WS_OPCODE_TEXT {
+                            match (try std.text.from_utf8(pf.payload)) {
+                                .Ok(ts) => {
+                                    match (try encode_mux_text_data(pid, ts)) {
+                                        .Ok(d) => {
+                                            if (try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, d, false)) is .Err(_) {
+                                                mux_closed = true
+                                                break
+                                            }
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                        } else if pf.opcode == http.WS_OPCODE_BINARY {
+                            match (try encode_mux_binary_data(pid, pf.payload.view_of())) {
+                                .Ok(b) => {
+                                    if (try ws_write_frame(mux_fd, http.WS_OPCODE_BINARY, b.view_of(), false)) is .Err(_) {
+                                        mux_closed = true
+                                        break
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                        }
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => { peer_dead = true; break },
+                }
+            }
+            if mux_closed { break }
+            if peer_dead {
+                let pid: str = local_hub.sessions[pi].peer_id.clone()
+                local_hub = hub_drop_peer(move local_hub, mut poller, pi)
+                let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 1000u16), false)
+            } else {
+                pi += 1u64
+            }
+        }
+        if mux_closed { break }
+        if did_work { continue }
+
+        let now: u64 = std.sys.Clock.now()
+        if now >= last_activity && (now - last_activity) >= WS_IDLE_TIMEOUT_NS { break }
+        let ready: u64 = match (try std.sys.Poll.wait(mut poller, mut events, Option.Some(STOP_POLL_SLICE_NS))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if ready == 0u64 { continue }
+        last_activity = std.sys.Clock.now()
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            let ev: std.sys.PollEvent = events[ei]
+            if ev.token.raw == 1u64 {
+                match (try std.sys.Net.recv_upto(mux_fd, mut mux_rx, 16384u64)) {
+                    .Ok(0u64) => { mux_closed = true; break },
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        if !(err.kind is std.sys.IoKind.WouldBlock) { mux_closed = true; break }
+                    },
+                }
+            } else {
+                match find_peer_by_token(local_hub.sessions.view_of(), ev.token.raw) {
+                    .Some(idx) => {
+                        let recv_res: Result<u64, std.sys.IoError> = local_hub.sessions[idx].recv_more()
+                        match recv_res {
+                            .Ok(0u64) => {
+                                let pid: str = local_hub.sessions[idx].peer_id.clone()
+                                local_hub = hub_drop_peer(move local_hub, mut poller, idx)
+                                let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 1000u16), false)
+                            },
+                            .Ok(_) => {},
+                            .Err(err) => {
+                                if !(err.kind is std.sys.IoKind.WouldBlock) {
+                                    let pid: str = local_hub.sessions[idx].peer_id.clone()
+                                    local_hub = hub_drop_peer(move local_hub, mut poller, idx)
+                                    let _=stats.open_peers.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                                    let _ = try ws_write_frame(mux_fd, http.WS_OPCODE_TEXT, build_mux_ctrl_closed(pid, 1012u16), false)
+                                }
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            ei += 1u64
+        }
+    }
+    finish_mux_hub(move local_hub, parked_cleanly, hub_mu, stats)
+    // A foreground event may arrive during the park handshake. Commit first
+    // so an immediate second connection can always find its suspended peer.
+    if park_ack {
+        let _=try ws_write_frame(mux_fd,http.WS_OPCODE_TEXT,"C{\"t\":\"parked\"}",false)
+        let _=try ws_write_frame(mux_fd,http.WS_OPCODE_CLOSE,[],false)
+    }
+}
+
+// The standby Worker always supplies a live roster, including for an empty
+// machine. Native per-client tunnels omit it and must not evict a sibling.
+priv fn claim_mux(req: IncomingHttp, stats: GuestHubStats, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    let roster = false
+    for h in req.headers {
+        if h.name.eq_ignore_ascii_case("x-turbostart-live") { roster = true; break }
+    }
+    let deadline = std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS
+    while stats.mux_claiming.swap(true, std.sync.Ordering.AcqRel) {
+        if !roster || stop.load(std.sync.Ordering.Acquire) || std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    defer stats.mux_claiming.store(false, std.sync.Ordering.Release)
+    if !roster && (stats.mux_connected.load(std.sync.Ordering.Acquire) ||
+            stats.detached_peers.load(std.sync.Ordering.Acquire) != 0u64) { return false }
+    if stats.mux_connected.load(std.sync.Ordering.Acquire) {
+        stats.mux_replace.store(true, std.sync.Ordering.Release)
+        defer stats.mux_replace.store(false, std.sync.Ordering.Release)
+        while stats.mux_connected.load(std.sync.Ordering.Acquire) {
+            if stop.load(std.sync.Ordering.Acquire) || std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    stats.mux_connected.store(true, std.sync.Ordering.Release)
+    true
+}
+
+pub fn handle_relay_conn(
+    move fd: std.os.Fd,
+    cfg: GuestConfig,
+    secret_mu: std.sync.Mutex<SecretCache>,
+    hub_mu: std.sync.Mutex<GuestHub>,
+    stats: GuestHubStats,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let req_idx: u64 = 0u64
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { break }
+        let timeout: u64 = if req_idx == 0u64 { HTTP_HEAD_TIMEOUT_NS } else { HTTP_KEEPALIVE_TIMEOUT_NS }
+        let req_res: Result<IncomingHttp, WireError> = try read_http_request_stop(fd, mut rx, timeout, stop)
+        let req: IncomingHttp = match move req_res {
+            .Ok(r) => move r,
+            .Err(_) => break,
+        }
+        req_idx += 1u64
+        // Production contract: strictly require X-Turbostart-Origin-Secret, return 404 on failure.
+        let offered: str = req.header("x-turbostart-origin-secret")
+        if !check_guest_secret(cfg, secret_mu, offered) {
+            let _ = try write_http_text(fd, req.method, 404u16, "not found", false)
+            break
+        }
+        if req.path == "/ready" && (req.method == "GET" || req.method == "HEAD") {
+            let t3_ready: bool = http_probe_t3_ready_stop(cfg.upstream_port, stop)
+            let body: str = build_ready_json(cfg, t3_ready, stats)
+            if (try write_http_json_raw(fd, req.method, 200u16, body, req.keep_alive)) is .Err(_) { break }
+            if !req.keep_alive { break }
+        } else if req.path == "/mux" {
+            if req.method != "GET" || !req.is_ws_upgrade() || req.header("sec-websocket-version") != "13" {
+                let _ = try write_http_text(fd, req.method, 426u16, "upgrade required", false)
+                break
+            }
+            let owner=req.header("x-turbostart-peer")
+            if !owner.is_empty() {
+                if !is_hex64(owner) || !req.header("x-turbostart-live").is_empty() {
+                    let _=try write_http_text(fd,req.method,400u16,"invalid peer",false)
+                    break
+                }
+                if stats.scoped_tunnels.fetch_add(1u64,std.sync.Ordering.AcqRel)>=std.num.clamp(cfg.workers,2u64,24u64)-1u64 {
+                    let _=stats.scoped_tunnels.fetch_sub(1u64,std.sync.Ordering.AcqRel)
+                    let _=try write_http_text(fd,req.method,503u16,"overloaded",false)
+                    break
+                }
+                defer {let _=stats.scoped_tunnels.fetch_sub(1u64,std.sync.Ordering.AcqRel)}
+                if (try ws_send_server_upgrade(fd,req.header("sec-websocket-key").trim())) is .Ok(()) {
+                    handle_mux_ws_session(fd,mut rx,owner,owner,guest_public_host(req,cfg),cfg,hub_mu,stats,stop)
+                }
+                break
+            }
+            if !claim_mux(req, stats, stop) {
+                let _ = try write_http_text(fd, req.method, 409u16, "tunnel busy", false)
+                break
+            }
+            // The next owner may take the hub only after all peer sockets are returned.
+            defer stats.mux_connected.store(false, std.sync.Ordering.Release)
+            let ws_key: str = req.header("sec-websocket-key").trim()
+            let live_hdr: str = req.header("x-turbostart-live")
+            if (try ws_send_server_upgrade(fd, ws_key)) is .Ok(()) {
+                handle_mux_ws_session(fd, mut rx, live_hdr, "", guest_public_host(req, cfg), cfg, hub_mu, stats, stop)
+            }
+            break
+        } else {
+            let _ = try write_http_text(fd, req.method, 404u16, "not found", false)
+            break
+        }
+    }
+}
+
+priv fn parse_bind_socket_addr(bind_addr: str, port: u16) -> std.sys.SocketAddr {
+    if bind_addr == "0.0.0.0" || bind_addr == "*" {
+        return std.sys.SocketAddr.unspecified(port)
+    }
+    if bind_addr == "127.0.0.1" || bind_addr == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    match (try std.sys.Ipv4Addr.parse(bind_addr)) {
+        .Ok(ip) => std.sys.SocketAddr.v4(ip, port),
+        .Err(_) => std.sys.SocketAddr.localhost(port),
+    }
+}
+
+pub fn run_guest_daemon(
+    cfg: GuestConfig,
+    stop: std.sync.Atomic<bool>,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let sc_init: SecretCache = SecretCache.new(cfg.secret_file, cfg.origin_secret)
+    let initial_secret: str = sc_init.current(std.sys.Clock.now())
+    if initial_secret.len() < 32u64 {
+        std.sys.Stdio.eprintln("guest refused to start: origin secret (>= 32 chars) required via --secret-file or TURBOSTART_ORIGIN_SECRET")
+        return 2u8
+    }
+
+    let secret_mu: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(move sc_init)
+    let hub_mu: std.sync.Mutex<GuestHub> = std.sync.Mutex.new<GuestHub>(GuestHub.new())
+    let stats: GuestHubStats = GuestHubStats.new()
+
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 }
+    let proxy_listener: std.os.Fd = match (try std.sys.Net.listen(parse_bind_socket_addr(cfg.bind_addr, cfg.proxy_port), opts)) {
+        .Ok(l) => move l,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("guest proxy bind failed: ${std.text.show(err)}")
+            let _ = std.sync.Mutex.into_inner<SecretCache>(move secret_mu)
+            GuestHub.close_all(std.sync.Mutex.into_inner<GuestHub>(move hub_mu))
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move proxy_listener)
+    let _ = try std.sys.Net.set_nonblocking(proxy_listener, true)
+
+    let relay_listener: std.os.Fd = match (try std.sys.Net.listen(parse_bind_socket_addr(cfg.bind_addr, cfg.relay_port), opts)) {
+        .Ok(l) => move l,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("guest relay bind failed: ${std.text.show(err)}")
+            let _ = std.sync.Mutex.into_inner<SecretCache>(move secret_mu)
+            GuestHub.close_all(std.sync.Mutex.into_inner<GuestHub>(move hub_mu))
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move relay_listener)
+    let _ = try std.sys.Net.set_nonblocking(relay_listener, true)
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
+        .Ok(w) => Option.Some(move w),
+        .Err(_) => Option.None,
+    }
+    defer {
+        match move sig_watcher_opt {
+            .Some(w) => { let _ = try std.sys.Signals.close(move w) },
+            .None => {},
+        }
+    }
+
+    let proxy_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(128u64)
+    let relay_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(64u64)
+
+    // Clamp worker count so total tasks (2 * eff_workers + 3 control tasks) stay well below PoolTasks' 62-thread pool!
+    let eff_workers: u64 = if cfg.workers == 0u64 { 1u64 } else if cfg.workers > 24u64 { 24u64 } else { cfg.workers }
+    std.sys.Stdio.eprintln("turbostart guest (blood) listening on ${cfg.bind_addr}: host-proxy :${cfg.proxy_port} + idle-relay :${cfg.relay_port} -> 127.0.0.1:${cfg.upstream_port} (workers=${eff_workers}x2)")
+
+    scope {
+        // Fork acceptors and wake keeper FIRST so they always acquire PoolTasks slots ahead of blocking workers.
+        let accept_proxy: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while !stop.load(std.sync.Ordering.Acquire) {
+                match (try accept_poll_once(proxy_listener, 250_000_000u64)) {
+                    .Ok(.Some(conn)) => {
+                        match proxy_ch.try_send(move conn) {
+                            .Ok(()) => {},
+                            .Err(std.sync.SendError.Full { item }) => {
+                                let _ = try write_http_text(item, "GET", 503u16, "overloaded", false)
+                                std.sys.Net.close_quiet(move item)
+                            },
+                            .Err(std.sync.SendError.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(_) => std.sys.Clock.sleep(std.time.millis(25)),
+                }
+            }
+            std.sync.Channel.close(proxy_ch)
+        }
+
+        let accept_relay: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while !stop.load(std.sync.Ordering.Acquire) {
+                match (try accept_poll_once(relay_listener, 250_000_000u64)) {
+                    .Ok(.Some(conn)) => {
+                        match relay_ch.try_send(move conn) {
+                            .Ok(()) => {},
+                            .Err(std.sync.SendError.Full { item }) => {
+                                let _ = try write_http_text(item, "GET", 503u16, "overloaded", false)
+                                std.sys.Net.close_quiet(move item)
+                            },
+                            .Err(std.sync.SendError.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(_) => std.sys.Clock.sleep(std.time.millis(25)),
+                }
+            }
+            std.sync.Channel.close(relay_ch)
+        }
+
+        let keeper_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_guest_wake_keeper(cfg, secret_mu, stats.resident_until, stop)
+        }
+
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0u64
+        while w < eff_workers {
+            workers.push(fork {
+                loop {
+                    match (try proxy_ch.recv()) {
+                        .Ok(conn) => handle_host_proxy_conn(move conn, cfg, secret_mu, stop),
+                        .Err(_) => break,
+                    }
+                }
+            })
+            w += 1u64
+        }
+        let rw: u64 = 0u64
+        while rw < eff_workers {
+            workers.push(fork {
+                loop {
+                    match (try relay_ch.recv()) {
+                        .Ok(conn) => handle_relay_conn(move conn, cfg, secret_mu, hub_mu, stats, stop),
+                        .Err(_) => break,
+                    }
+                }
+            })
+            rw += 1u64
+        }
+
+        // Wait on SIGTERM/SIGINT directly on the main thread inside scope, then join cleanly.
+        let took_sig: Option<std.sys.SignalWatcher> = std.mem.replace<Option<std.sys.SignalWatcher>>(mut sig_watcher_opt, Option.None)
+        match move took_sig {
+            .Some(w) => {
+                while !stop.load(std.sync.Ordering.Acquire) {
+                    service_parked_hub(hub_mu, stats)
+                    match (try std.sys.Signals.wait(w, Option.Some(250_000_000u64))) {
+                        .Ok(.Some(_)) => {
+                            stop.store(true, std.sync.Ordering.Release)
+                            break
+                        },
+                        _ => {},
+                    }
+                }
+                let _ = try std.sys.Signals.close(move w)
+            },
+            .None => {},
+        }
+
+        std.tasks.Task.join_ok(move accept_proxy)
+        std.tasks.Task.join_ok(move accept_relay)
+        std.tasks.Task.join_ok(move keeper_task)
+        for t in move workers {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    std.sync.Channel.close_drain<std.os.Fd>(move proxy_ch) { move c => std.sys.Net.close_quiet(move c) }
+    std.sync.Channel.close_drain<std.os.Fd>(move relay_ch) { move c => std.sys.Net.close_quiet(move c) }
+    let _ = std.sync.Mutex.into_inner<SecretCache>(move secret_mu)
+    GuestHub.close_all(std.sync.Mutex.into_inner<GuestHub>(move hub_mu))
+    0u8
+}

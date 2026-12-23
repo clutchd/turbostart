@@ -1,0 +1,801 @@
+namespace turbostart
+
+priv fn raw_http_exchange(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))) {
+        .Ok(f) => move f,
+        .Err(_) => return "",
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let dl: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    if (try send_deadline(fd, raw_req, dl)) is .Err(_) { return "" }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match (try recv_deadline(fd, mut rx, 8192u64, dl)) {
+            .Ok(0u64) => break,
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    rx.to_str() ?? ""
+}
+
+test "hardened end-to-end: secret redaction, smuggling defense, HEAD/chunked, WS proxy, and unsolicited push /mux" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turbostart-e2e-v2-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // Create a mini web-dir SPA fixture to verify static asset + SPA fallback + traversal guard!
+        let web_dir: str = std.path.join(tmp.path(), "web-dist")
+        let assets_dir: str = std.path.join(web_dir, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        std.sys.write_text(std.path.join(web_dir, "index.html"), "<!doctype html><html><body>turbostart-spa</body></html>")?
+        std.sys.write_text(std.path.join(assets_dir, "app.js"), "console.log('blood');")?
+
+        let secret: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let admin_tok: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 }
+
+        let mock_t3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move mock_t3)
+        let t3_port: u16 = std.sys.Net.local_port(mock_t3)?
+
+        let guest_proxy_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move guest_proxy_l)
+        let proxy_port: u16 = std.sys.Net.local_port(guest_proxy_l)?
+
+        let guest_relay_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move guest_relay_l)
+        let relay_port: u16 = std.sys.Net.local_port(guest_relay_l)?
+
+        let edge_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move edge_l)
+        let edge_port: u16 = std.sys.Net.local_port(edge_l)?
+
+        let kv_store: KvRouteStore = KvRouteStore.open(tmp.path())?
+        let put_ok: bool = (try kv_store.put_route(RouteRecord {
+            handle: "clutchd",
+            sprite_name: "ts-clutchd-01234567",
+            sprite_url: "http://127.0.0.1:${proxy_port}",
+            relay_host: "http://127.0.0.1:${relay_port}",
+            origin_secret: secret.clone(),
+        })) is .Ok(())
+        let kv_mu: std.sync.Mutex<KvRouteStore> = std.sync.Mutex.new<KvRouteStore>(move kv_store)
+        defer KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+        assert put_ok
+
+        let sql_store: SqlStore = SqlStore.open(tmp.path())?
+        let sql_mu: std.sync.Mutex<SqlStore> = std.sync.Mutex.new<SqlStore>(move sql_store)
+        defer SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+
+        let metrics: EdgeMetrics = EdgeMetrics.new(std.sys.Clock.now(), 1u64)
+        let rl_cfg: ratelimit.KeyedConfig = ratelimit.KeyedConfig.per_second(10_000u64, 10_000u64)
+        let limiter: ratelimit.ShardedKeyedLimiter<str> = ratelimit.ShardedKeyedLimiter.new<str>(rl_cfg)?
+        defer ratelimit.ShardedKeyedLimiter.release(move limiter)
+
+        let g_secret_mu: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(SecretCache.new("", secret.clone()))
+        defer { let _ = std.sync.Mutex.into_inner<SecretCache>(move g_secret_mu) }
+        let hub_mu: std.sync.Mutex<GuestHub> = std.sync.Mutex.new<GuestHub>(GuestHub.new())
+        defer GuestHub.close_all(std.sync.Mutex.into_inner<GuestHub>(move hub_mu))
+        let hub_stats: GuestHubStats = GuestHubStats.new()
+
+        let g_cfg: GuestConfig = GuestConfig {
+            proxy_port,
+            relay_port,
+            upstream_port: t3_port,
+            base_domain: "turbostart.dev",
+            origin_secret: secret.clone(),
+            workers: 2u64,
+        }
+        let e_cfg: EdgeConfig = EdgeConfig {
+            port: edge_port,
+            base_domain: "turbostart.dev",
+            stage: "preview",
+            data_dir: tmp.path(),
+            web_dir: web_dir.clone(),
+            admin_token: admin_tok.clone(),
+            workers: 2u64,
+            allow_loopback_upstreams: true,
+        }
+
+        let got_t3_ws_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let test_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            // 1. Mock T3 upstream:
+            //    (a) chunked HTTP response on /api/chunked
+            //    (b) HTTP 200 on /.well-known/t3/environment (for /ready check)
+            //    (c) rejected WS upgrade (401) for bad ticket (Opus B2 regression!)
+            //    (d) accepted WS upgrade that sends an UNSOLICITED push Chunk + answers getConfig! (Opus B4!)
+            let t_mock: std.tasks.Task<(), std.tasks.NoError> = fork {
+                // (a) chunked HTTP reply
+                match (try std.sys.Net.accept(mock_t3)) {
+                    .Ok(cfd) => {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if (try read_http_request(cfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(_) {
+                            let chunked: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n-blood\r\n0\r\n\r\n"
+                            let _ = try send_deadline(cfd, chunked, std.sys.Clock.now() + 5_000_000_000u64)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                // (b) /.well-known/t3/environment readiness probe
+                match (try std.sys.Net.accept(mock_t3)) {
+                    .Ok(cfd) => {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if (try read_http_request(cfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(_) {
+                            let _ = try write_http_json_raw(cfd, "GET", 200u16, "{\"ok\":true}", false)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                // (c1 + c2) Reject bad wsTicket with 401 on BOTH standby /mux dial AND direct :3773 fallback!
+                let rej: u64 = 0u64
+                while rej < 2u64 {
+                    match (try std.sys.Net.accept(mock_t3)) {
+                        .Ok(wfd) => {
+                            defer std.sys.Net.close_quiet(move wfd)
+                            let _ = try std.sys.Net.set_nonblocking(wfd, true)
+                            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                            if (try read_http_request(wfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(_) {
+                                let _ = try write_http_text(wfd, "GET", 401u16, "bad ticket", false)
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                    rej += 1u64
+                }
+                // (d) Valid WS connection: immediately push unsolicited event, then answer 1 getConfig!
+                match (try std.sys.Net.accept(mock_t3)) {
+                    .Ok(wfd) => {
+                        defer std.sys.Net.close_quiet(move wfd)
+                        let _ = try std.sys.Net.set_nonblocking(wfd, true)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if (try read_http_request(wfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(req) {
+                            if req.is_ws_upgrade() {
+                                let _ = try ws_send_server_upgrade(wfd, req.header("sec-websocket-key").trim())
+                                // Send unsolicited server push BEFORE any client frame arrives! (Opus B4!)
+                                let _ = try ws_write_frame(wfd, http.WS_OPCODE_TEXT, "{\"_tag\":\"Chunk\",\"requestId\":\"push-0\",\"values\":[{\"hello\":\"push\"}]}", false)
+                                // Now read client's getConfig request, answer it, and stay open until client closes!
+                                if (try ws_read_message(wfd, mut rx, true)) is .Ok(_) {
+                                    let _ = got_t3_ws_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                    let _ = try ws_write_frame(wfd, http.WS_OPCODE_TEXT, "{\"_tag\":\"Exit\",\"requestId\":\"c1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"version\":42}}}", false)
+                                    let _ = try ws_read_message(wfd, mut rx, true)
+                                }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            // 2. Guest host-proxy accepts 2 HTTP connections (chunked proxy + fallback rejected WS)
+            let t_proxy: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let k: u64 = 0u64
+                while k < 2u64 {
+                    match (try std.sys.Net.accept(guest_proxy_l)) {
+                        .Ok(cfd) => handle_host_proxy_conn(move cfd, g_cfg, g_secret_mu, test_stop),
+                        .Err(_) => break,
+                    }
+                    k += 1u64
+                }
+            }
+
+            // 3. Guest relay accepts 4 connections (unauth /ready -> 404, auth /ready -> 200, rejected WS /mux, valid WS /mux)
+            let t_relay: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    match (try std.sys.Net.accept(guest_relay_l)) {
+                        .Ok(cfd) => handle_relay_conn(move cfd, g_cfg, g_secret_mu, hub_mu, hub_stats, test_stop),
+                        .Err(_) => break,
+                    }
+                    k += 1u64
+                }
+            }
+
+            // 4. Edge server accepts 10 connections covering every security/parity assertion!
+            let t_edge: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let k: u64 = 0u64
+                while k < 10u64 {
+                    match (try std.sys.Net.accept(edge_l)) {
+                        .Ok(cfd) => handle_edge_conn(move cfd, e_cfg, kv_mu, sql_mu, metrics, limiter, test_stop),
+                        .Err(_) => break,
+                    }
+                    k += 1u64
+                }
+            }
+
+            // 5. Client assertions!
+            let t_client: std.tasks.Task<(), std.tasks.NoError> = fork {
+                // (1) Unauthenticated /api/status MUST NOT expose origin_secret (Opus B1, Astra B1, Sol #1)
+                let st_pub: str = raw_http_exchange(edge_port, "GET /api/status HTTP/1.1\r\nHost: turbostart.dev\r\nConnection: close\r\n\r\n")
+                assert st_pub.contains("200 OK")
+                assert !st_pub.contains(secret)
+
+                // (2) Admin /api/routes MUST redact origin_secret via PublicRoute (Opus B1)
+                let rt_adm: str = raw_http_exchange(edge_port, "GET /api/routes HTTP/1.1\r\nHost: turbostart.dev\r\nAuthorization: Bearer ${admin_tok}\r\nConnection: close\r\n\r\n")
+                assert rt_adm.contains("200 OK")
+                assert rt_adm.contains("ts-clutchd-01234567")
+                assert !rt_adm.contains(secret)
+
+                // (3) Duplicate Content-Length rejected with 400 (Opus B5)
+                let dup_cl: str = raw_http_exchange(edge_port, "POST /api/public/signup-count HTTP/1.1\r\nHost: turbostart.dev\r\nContent-Length: 5\r\nContent-Length: 3\r\nConnection: close\r\n\r\nhello")
+                assert dup_cl.contains("400 Bad Request")
+
+                // (4) Bare LF header smuggling rejected with 400 (Opus S6)
+                let bare_lf: str = raw_http_exchange(edge_port, "GET /api/health HTTP/1.1\r\nHost: turbostart.dev\r\nX-A: 1\nX-Evil: 2\r\nConnection: close\r\n\r\n")
+                assert bare_lf.contains("400 Bad Request")
+
+                // (5) HEAD on blocked tenant returns headers ONLY, zero body bytes (Opus B5)
+                let head_r: str = raw_http_exchange(edge_port, "HEAD / HTTP/1.1\r\nHost: clutchd.turbostart.dev\r\nConnection: close\r\n\r\n")
+                assert head_r.contains("401 Unauthorized")
+                assert !head_r.contains("<!doctype html>")
+
+                // (6) Unknown Host returns 421 Misdirected Request (Opus S7 + S15)
+                let unk_h: str = raw_http_exchange(edge_port, "GET /api/status HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n")
+                assert unk_h.contains("421 Misdirected Request")
+
+                // (7) Built SPA served from --web-dir + /dashboard SPA fallback (Sol #11)
+                let spa_r: str = raw_http_exchange(edge_port, "GET /dashboard HTTP/1.1\r\nHost: turbostart.dev\r\nConnection: close\r\n\r\n")
+                assert spa_r.contains("200 OK")
+                assert spa_r.contains("turbostart-spa")
+
+                // (8) Chunked upstream response decoded cleanly through edge -> guest host-proxy (Opus B7)
+                let ch_r: str = raw_http_exchange(edge_port, "GET /api/chunked HTTP/1.1\r\nHost: clutchd.turbostart.dev\r\nAuthorization: Bearer 0123456789abcdef0123\r\nConnection: close\r\n\r\n")
+                assert ch_r.contains("200 OK")
+                assert ch_r.contains("hello-blood")
+                assert !ch_r.contains("5\r\nhello")
+
+                // (9a) Guest /ready without secret returns 404 (Sol #5); with secret returns running:true, t3Ready:true
+                let rd_noauth: str = raw_http_exchange(relay_port, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                assert rd_noauth.contains("404 Not Found")
+                let rd_ok: str = raw_http_exchange(relay_port, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Turbostart-Origin-Secret: ${secret}\r\nConnection: close\r\n\r\n")
+                assert rd_ok.contains("\"running\":true")
+                assert rd_ok.contains("\"t3Ready\":true")
+
+                // (9b) Rejected wsTicket does NOT wedge the edge (Opus B2)!
+                let bad_ws: str = raw_http_exchange(edge_port, "GET /ws?orchestrationProtocol=2&wsTicket=badticket123 HTTP/1.1\r\nHost: clutchd.turbostart.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                assert !bad_ws.contains("101 Switching Protocols")
+
+                // (10) Live standby WS via /mux: receives unsolicited push BEFORE sending, local Pong,
+                //      then 1 getConfig crosses /mux and 2nd getConfig hits warm edge cache (Opus B4)!
+                let ws_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                let ws_hdrs: Vec<HttpHeader> = []
+                match (try ws_dial_loopback(edge_port, "/ws?orchestrationProtocol=2&wsTicket=goodticket123", "clutchd.turbostart.dev", ws_hdrs.view_of(), mut ws_rx)) {
+                    .Ok(wfd) => {
+                        defer std.sys.Net.close_quiet(move wfd)
+                        // Unsolicited push arrives immediately with ZERO client prompt!
+                        match (try ws_read_message(wfd, mut ws_rx, false)) {
+                            .Ok(push_m) => {
+                                let ps: str = try { std.text.from_utf8(push_m.payload)? } catch { std.Malformed { .. } => "" }
+                                assert ps.contains("\"hello\":\"push\"")
+                            },
+                            .Err(_) => assert false,
+                        }
+                        // Local Ping -> Pong (exact object JSON)
+                        let _ = try ws_write_frame(wfd, http.WS_OPCODE_TEXT, RPC_PING_FRAME, true)
+                        match (try ws_read_message(wfd, mut ws_rx, false)) {
+                            .Ok(pm) => {
+                                let ps: str = try { std.text.from_utf8(pm.payload)? } catch { std.Malformed { .. } => "" }
+                                assert ps == RPC_PONG_FRAME
+                            },
+                            .Err(_) => assert false,
+                        }
+                        // First getConfig crosses /mux to T3
+                        let _ = try ws_write_frame(wfd, http.WS_OPCODE_TEXT, "{\"_tag\":\"Request\",\"id\":\"c1\",\"tag\":\"server.getConfig\"}", true)
+                        match (try ws_read_message(wfd, mut ws_rx, false)) {
+                            .Ok(m1) => {
+                                let s1: str = try { std.text.from_utf8(m1.payload)? } catch { std.Malformed { .. } => "" }
+                                assert s1.contains("\"version\":42")
+                            },
+                            .Err(_) => assert false,
+                        }
+                        // Second getConfig hits warm edge cache without hitting T3!
+                        let _ = try ws_write_frame(wfd, http.WS_OPCODE_TEXT, "{\"_tag\":\"Request\",\"id\":\"c2\",\"tag\":\"server.getConfig\"}", true)
+                        match (try ws_read_message(wfd, mut ws_rx, false)) {
+                            .Ok(m2) => {
+                                let s2: str = try { std.text.from_utf8(m2.payload)? } catch { std.Malformed { .. } => "" }
+                                assert s2.contains("\"requestId\":\"c2\"")
+                                assert s2.contains("\"version\":42")
+                            },
+                            .Err(_) => assert false,
+                        }
+                        let _ = try ws_write_frame(wfd, http.WS_OPCODE_CLOSE, [], true)
+                    },
+                    .Err(_) => assert false,
+                }
+            }
+
+            std.tasks.Task.join_ok(move t_client)
+            std.tasks.Task.join_ok(move t_edge)
+            std.tasks.Task.join_ok(move t_relay)
+            std.tasks.Task.join_ok(move t_proxy)
+            std.tasks.Task.join_ok(move t_mock)
+        }
+
+        assert got_t3_ws_calls.load(std.sync.Ordering.Acquire) == 1u64
+        assert metrics.cache_hits.load(std.sync.Ordering.Relaxed) == 2u64
+    }
+}
+
+test "guest /mux multi-peer concurrent sessions and park/reattach reconciliation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let secret: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32i32 }
+
+        let mock_t3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move mock_t3)
+        let t3_port: u16 = std.sys.Net.local_port(mock_t3)?
+
+        let relay_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move relay_l)
+        let relay_port: u16 = std.sys.Net.local_port(relay_l)?
+
+        let g_secret_mu: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(SecretCache.new("", secret.clone()))
+        defer { let _ = std.sync.Mutex.into_inner<SecretCache>(move g_secret_mu) }
+        let hub_mu: std.sync.Mutex<GuestHub> = std.sync.Mutex.new<GuestHub>(GuestHub.new())
+        defer GuestHub.close_all(std.sync.Mutex.into_inner<GuestHub>(move hub_mu))
+        let stats: GuestHubStats = GuestHubStats.new()
+
+        let g_cfg: GuestConfig = GuestConfig {
+            proxy_port: 0u16,
+            relay_port,
+            upstream_port: t3_port,
+            base_domain: "turbostart.dev",
+            origin_secret: secret.clone(),
+            workers: 2u64,
+        }
+
+        let peer_a: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let peer_b: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let peer_gone: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let mux_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            // Mock T3 accepts peer_a (completing its 101 handshake immediately) then accepts peer_b concurrently!
+            let t_t3: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let fa_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(mock_t3)
+                match move fa_res {
+                    .Ok(fa) => {
+                        defer std.sys.Net.close_quiet(move fa)
+                        let _ = try std.sys.Net.set_nonblocking(fa, true)
+                        let rxa: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if (try read_http_request(fa, mut rxa, HTTP_HEAD_TIMEOUT_NS)) is .Ok(ra) {
+                            assert ra.header("host") == "demo.turbostart.dev"
+                            assert ra.header("x-forwarded-host") == "demo.turbostart.dev"
+                            assert ra.header("x-forwarded-proto") == "https"
+                            assert ra.header("x-turbostart-origin-secret").is_empty()
+                            let _ = try ws_send_server_upgrade(fa, ra.header("sec-websocket-key").trim())
+                        }
+                        let fb_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(mock_t3)
+                        match move fb_res {
+                            .Ok(fb) => {
+                                defer std.sys.Net.close_quiet(move fb)
+                                let _ = try std.sys.Net.set_nonblocking(fb, true)
+                                let rxb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                if (try read_http_request(fb, mut rxb, HTTP_HEAD_TIMEOUT_NS)) is .Ok(rb) {
+                                    assert rb.header("origin") == "https://demo.turbostart.dev"
+                                    assert rb.header("cookie") == "t3_session=fixture"
+                                    let _ = try ws_send_server_upgrade(fb, rb.header("sec-websocket-key").trim())
+                                }
+                                // Push from peer B FIRST while peer A is still open (proves both live concurrently!).
+                                let _ = try ws_write_frame(fb, http.WS_OPCODE_TEXT, "hello-from-b", false)
+                                // Wait until reattach client sends frame to peer A, then echo on A!
+                                if (try ws_read_message(fa, mut rxa, true)) is .Ok(ma) {
+                                    let _ = try ws_write_frame(fa, http.WS_OPCODE_TEXT, ma.payload.view_of(), false)
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            // Initial attach, park recovery, no-roster conflict, then a live replacement.
+            let relays: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0u64..4u64 {
+                relays.push(fork {
+                    if (try std.sys.Net.accept(relay_l)) is .Ok(cfd) {
+                        handle_relay_conn(move cfd, g_cfg, g_secret_mu, hub_mu, stats, mux_stop)
+                    }
+                })
+            }
+
+            let t_client: std.tasks.Task<(), std.tasks.NoError> = fork {
+                // Attach #1: open BOTH peer_a and peer_b, receive push on peer_b, then park!
+                let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+                let h1: Vec<HttpHeader> = [
+                    HttpHeader { name: "X-Turbostart-Origin-Secret", value: secret.clone() },
+                    HttpHeader { name: "X-Turbostart-Host", value: "demo.turbostart.dev" },
+                ]
+                match (try ws_dial_loopback(relay_port, "/mux", "127.0.0.1", h1.view_of(), mut rx1)) {
+                    .Ok(m1) => {
+                        defer std.sys.Net.close_quiet(move m1)
+                        let _ = try ws_read_message(m1, mut rx1, false) // attached
+                        let empty_oh: Vec<HttpHeader> = []
+                        let same_origin: Vec<HttpHeader> = [
+                            HttpHeader { name: "X-Turbostart-Origin-Same", value: "1" },
+                            HttpHeader { name: "Cookie", value: "t3_session=fixture" },
+                            HttpHeader { name: "Origin", value: "https://upstream.invalid" },
+                        ]
+                        let _ = try ws_write_frame(m1, http.WS_OPCODE_TEXT, build_mux_ctrl_open(peer_a, "?orchestrationProtocol=2&wsTicket=fixture", empty_oh.view_of()), true)
+                        let _ = try ws_write_frame(m1, http.WS_OPCODE_TEXT, build_mux_ctrl_open(peer_b, "?orchestrationProtocol=2", same_origin.view_of()), true)
+                        // Read opened(A), opened(B), and unsolicited data from B!
+                        let saw_a: bool = false
+                        let saw_b: bool = false
+                        let saw_push_b: bool = false
+                        let tries: u64 = 0u64
+                        while tries < 5u64 && !(saw_a && saw_b && saw_push_b) {
+                            match (try ws_read_message(m1, mut rx1, false)) {
+                                .Ok(msg) => {
+                                    let s: str = try { std.text.from_utf8(msg.payload)? } catch { std.Malformed { .. } => "" }
+                                    if s.contains("\"opened\"") && s.contains(peer_a) { saw_a = true }
+                                    if s.contains("\"opened\"") && s.contains(peer_b) { saw_b = true }
+                                    if s == "D${peer_b}:hello-from-b" { saw_push_b = true }
+                                },
+                                .Err(_) => break,
+                            }
+                            tries += 1u64
+                        }
+                        assert saw_a && saw_b && saw_push_b
+
+                        // Park tunnel cleanly (keeps peer_a & peer_b T3 sockets alive in GuestHub!).
+                        let _ = try ws_write_frame(m1, http.WS_OPCODE_TEXT, "C{\"t\":\"park\"}", true)
+                        match (try ws_read_message(m1, mut rx1, false)) {
+                            .Ok(pm) => {
+                                let ps: str = try { std.text.from_utf8(pm.payload)? } catch { std.Malformed { .. } => "" }
+                                assert ps == "C{\"t\":\"parked\"}"
+                            },
+                            .Err(_) => assert false,
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+
+                // Attach #2: send X-Turbostart-Live with peer_a + peer_gone -> must keep peer_a, report peer_gone in gone, drop peer_b!
+                let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+                let h2: Vec<HttpHeader> = [
+                    HttpHeader { name: "X-Turbostart-Origin-Secret", value: secret.clone() },
+                    HttpHeader { name: "X-Turbostart-Live", value: "${peer_a},${peer_gone}" },
+                ]
+                match (try ws_dial_loopback(relay_port, "/mux", "127.0.0.1", h2.view_of(), mut rx2)) {
+                    .Ok(m2) => {
+                        defer std.sys.Net.close_quiet(move m2)
+                        match (try ws_read_message(m2, mut rx2, false)) {
+                            .Ok(att) => {
+                                let s: str = try { std.text.from_utf8(att.payload)? } catch { std.Malformed { .. } => "" }
+                                assert s.contains(peer_a)
+                                assert s.contains(peer_gone)
+                                assert !s.contains(peer_b)
+                            },
+                            .Err(_) => assert false,
+                        }
+                        let conflict = raw_http_exchange(relay_port, "GET /mux HTTP/1.1\r\nHost: localhost\r\nX-Turbostart-Origin-Secret: ${secret}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                        assert conflict.starts_with("HTTP/1.1 409")
+                        let rx3 = std.bytes.Bytes.new()
+                        match (try ws_dial_loopback(relay_port, "/mux", "127.0.0.1", h2.view_of(), mut rx3)) {
+                            .Ok(m3) => {
+                                defer std.sys.Net.close_quiet(move m3)
+                                match (try ws_read_message(m2, mut rx2, false)) {
+                                    .Ok(old) => assert old.opcode == http.WS_OPCODE_CLOSE && std.bytes.eq(old.payload.view_of(), b"\x03\xe8replaced"),
+                                    .Err(_) => assert false,
+                                }
+                                match (try ws_read_message(m3, mut rx3, false)) {
+                                    .Ok(ack) => assert std.bytes.eq(ack.payload.view_of(), mux_attachment([peer_a.clone()], [peer_gone.clone()], true)),
+                                    .Err(_) => assert false,
+                                }
+                                assert stats.open_peers.load(std.sync.Ordering.Acquire) == 1u64
+                                assert stats.mux_connected.load(std.sync.Ordering.Acquire)
+                                let _ = try ws_write_frame(m3, http.WS_OPCODE_TEXT, "D${peer_a}:survived-park", true)
+                                match (try ws_read_message(m3, mut rx3, false)) {
+                                    .Ok(em) => assert std.bytes.eq(em.payload.view_of(), "D${peer_a}:survived-park"),
+                                    .Err(_) => assert false,
+                                }
+                                let _ = try ws_write_frame(m3, http.WS_OPCODE_CLOSE, [], true)
+                            },
+                            .Err(_) => assert false,
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+            }
+
+            std.tasks.Task.join_ok(move t_client)
+            for task in move relays { std.tasks.Task.join_ok(move task) }
+            std.tasks.Task.join_ok(move t_t3)
+        }
+    }
+}
+
+test "wave 2 security regressions: static traversal, trailer cap, dup accept, activeMutations, ws frag, wake db err" {
+    // 1. Static path traversal defense (Opus //etc/passwd critical fix)
+    assert is_safe_static_rel_path("/")
+    assert is_safe_static_rel_path("/dashboard")
+    assert is_safe_static_rel_path("/assets/index-123.js")
+    assert !is_safe_static_rel_path("//etc/passwd")
+    assert !is_safe_static_rel_path("///etc/passwd")
+    assert !is_safe_static_rel_path("/assets//index.js")
+    assert !is_safe_static_rel_path("/assets/../secret")
+    assert !is_safe_static_rel_path("/.env")
+    assert !is_safe_static_rel_path("/%2e%2e/etc/passwd")
+
+    // 2. Duplicate Sec-WebSocket-Accept and bad status rejected (Astra Wave 2 should-fix)
+    let exp_acc: str = http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let good_hs: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${exp_acc}"
+    let dup_hs: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\nSec-WebSocket-Accept: ${exp_acc}"
+    let bad_st: str = "HTTP/1.1 1010 Nope\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${exp_acc}"
+    assert verify_ws_upgrade_response(good_hs, exp_acc)
+    assert !verify_ws_upgrade_response(dup_hs, exp_acc)
+    assert !verify_ws_upgrade_response(bad_st, exp_acc)
+
+    // 2b. Route origin URL validation blocks fragment/query/userinfo bypasses and SSRF (Opus Wave 2)
+    assert is_valid_route_origin("https://ts-acme-b7t4l.sprites.app", false)
+    assert !is_valid_route_origin("https://evil.com#.sprites.app", false)
+    assert !is_valid_route_origin("https://evil.com?.sprites.app", false)
+    assert !is_valid_route_origin("https://ok.sprites.app@evil.com", false)
+    assert !is_valid_route_origin("http://169.254.169.254", false)
+
+    // 3. PeerStandbyState active_mutations blocks stale config cache fill (Opus Wave 2)
+    let st: PeerStandbyState = PeerStandbyState.new()
+    let _ = st.on_client_text("{\"_tag\":\"Request\",\"id\":\"m1\",\"tag\":\"server.upsertKeybinding\"}", 1000u64, true)
+    let _ = st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r1\",\"tag\":\"server.getConfig\"}", 1010u64, true)
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"v\":1}}}", 1020u64)
+    assert st.cached_exit is .None
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"m1\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}", 1030u64)
+    let _ = st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r2\",\"tag\":\"server.getConfig\"}", 1040u64, true)
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"v\":2}}}", 1050u64)
+    assert st.cached_exit is .Some(_)
+
+    // 4. WsFragmentAssembler reassembles fragmented text with interleaved PING (Opus Wave 2)
+    let asm: WsFragmentAssembler = WsFragmentAssembler.new()
+    let f1: http.WsFrame = http.WsFrame { fin: false, opcode: http.WS_OPCODE_TEXT, masked: false, payload: [104u8, 101u8] }
+    let fp: http.WsFrame = http.WsFrame { fin: true, opcode: http.WS_OPCODE_PING, masked: false, payload: [112u8] }
+    let f2: http.WsFrame = http.WsFrame { fin: true, opcode: http.WS_OPCODE_CONTINUATION, masked: false, payload: [108u8, 108u8, 111u8] }
+    assert (asm.push(move f1)?) is .None
+    match (asm.push(move fp)?) {
+        .Some(pm) => assert pm.opcode == http.WS_OPCODE_PING,
+        .None => assert false,
+    }
+    match (asm.push(move f2)?) {
+        .Some(dm) => {
+            assert dm.opcode == http.WS_OPCODE_TEXT
+            let ds: str = std.text.from_utf8(dm.payload)?
+            assert ds == "hello"
+        },
+        .None => assert false,
+    }
+
+    // 5. Live loopback: //etc/passwd returns 400 (never reads file), trailer flood returns 413,
+    //    and corrupt SQLite returns Err from guest_inspect_busy (Astra wake-cancel blocker fix)!
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turbostart-w2-sec-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let bad_db: str = std.path.join(tmp.path(), "broken.sqlite")
+        std.sys.write_text(bad_db, "not a sqlite file")?
+        assert (try guest_inspect_busy(bad_db)) is .Err(_)
+
+        let web_dir: str = std.path.join(tmp.path(), "web")
+        std.sys.Fs.make_dir_all(web_dir)?
+        std.sys.write_text(std.path.join(web_dir, "index.html"), "<html>safe</html>")?
+
+        let admin_tok: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 }
+        let edge_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move edge_l)
+        let edge_port: u16 = std.sys.Net.local_port(edge_l)?
+
+        let kv_store: KvRouteStore = KvRouteStore.open(tmp.path())?
+        let kv_mu: std.sync.Mutex<KvRouteStore> = std.sync.Mutex.new<KvRouteStore>(move kv_store)
+        defer KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+        let sql_store: SqlStore = SqlStore.open(tmp.path())?
+        let sql_mu: std.sync.Mutex<SqlStore> = std.sync.Mutex.new<SqlStore>(move sql_store)
+        defer SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+        let metrics: EdgeMetrics = EdgeMetrics.new(std.sys.Clock.now(), 0u64)
+        let rl_cfg: ratelimit.KeyedConfig = ratelimit.KeyedConfig.per_second(10_000u64, 10_000u64)
+        let limiter: ratelimit.ShardedKeyedLimiter<str> = ratelimit.ShardedKeyedLimiter.new<str>(rl_cfg)?
+        defer ratelimit.ShardedKeyedLimiter.release(move limiter)
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let e_cfg: EdgeConfig = EdgeConfig {
+            port: edge_port,
+            base_domain: "turbostart.dev",
+            data_dir: tmp.path(),
+            web_dir,
+            admin_token: admin_tok,
+            workers: 2u64,
+        }
+
+        scope {
+            let t_srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let k: u64 = 0u64
+                while k < 2u64 {
+                    match (try std.sys.Net.accept(edge_l)) {
+                        .Ok(cfd) => handle_edge_conn(move cfd, e_cfg, kv_mu, sql_mu, metrics, limiter, stop),
+                        .Err(_) => break,
+                    }
+                    k += 1u64
+                }
+            }
+            let t_cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let r1: str = raw_http_exchange(edge_port, "GET //etc/passwd HTTP/1.1\r\nHost: turbostart.dev\r\nConnection: close\r\n\r\n")
+                assert r1.contains("400 Bad Request")
+                assert !r1.contains("root:")
+
+                let flood: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20000u64)
+                flood.push_str("POST /api/health HTTP/1.1\r\nHost: turbostart.dev\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n")
+                let ti: u64 = 0u64
+                while ti < 3000u64 {
+                    flood.push_str("a: b\r\n")
+                    ti += 1u64
+                }
+                flood.push_str("\r\n")
+                let r2: str = raw_http_exchange(edge_port, flood.to_str() ?? "")
+                assert r2.contains("413 Content Too Large")
+            }
+            std.tasks.Task.join_ok(move t_cli)
+            std.tasks.Task.join_ok(move t_srv)
+        }
+    }
+}
+
+test "wave 3 regressions: stop-aware readiness probe and full 80KB upstream rejection body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 }
+
+        // 1. Stalled upstream readiness probe aborts immediately when stop=true (< 1s!)
+        let stall_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move stall_l)
+        let stall_port: u16 = std.sys.Net.local_port(stall_l)?
+        let probe_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let probe_ok: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+        let t0: u64 = std.sys.Clock.now()
+        scope {
+            let t_hold: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try std.sys.Net.accept(stall_l)) {
+                    .Ok(cfd) => {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        std.sys.Clock.sleep(std.time.millis(800))
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let t_probe: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let res: bool = http_probe_t3_ready_stop(stall_port, probe_stop)
+                probe_ok.store(res, std.sync.Ordering.Release)
+            }
+            let t_sig: std.tasks.Task<(), std.tasks.NoError> = fork {
+                std.sys.Clock.sleep(std.time.millis(120))
+                probe_stop.store(true, std.sync.Ordering.Release)
+            }
+            std.tasks.Task.join_ok(move t_sig)
+            std.tasks.Task.join_ok(move t_probe)
+            std.tasks.Task.join_ok(move t_hold)
+        }
+        let dt_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert !probe_ok.load(std.sync.Ordering.Acquire)
+        assert dt_ms < 1500u64
+
+        // 2. proxy_ws_upgrade_raw streams an 80,000-byte upstream 401 rejection body intact!
+        let up_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move up_l)
+        let up_port: u16 = std.sys.Net.local_port(up_l)?
+        let px_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move px_l)
+        let px_port: u16 = std.sys.Net.local_port(px_l)?
+        let px_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let got_len: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let t_up: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try std.sys.Net.accept(up_l)) {
+                    .Ok(cfd) => {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if (try read_http_request(cfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(_) {
+                            let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80200u64)
+                            big.push_str("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 80000\r\nConnection: close\r\n\r\n")
+                            let bi: u64 = 0u64
+                            while bi < 80000u64 {
+                                big.push_byte(88u8)
+                                bi += 1u64
+                            }
+                            let _ = try send_deadline(cfd, big.view_of(), std.sys.Clock.now() + 5_000_000_000u64)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let t_px: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try std.sys.Net.accept(px_l)) {
+                    .Ok(cfd) => {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if (try read_http_request(cfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(req) {
+                            proxy_ws_upgrade_raw(cfd, mut rx, req, std.sys.Ipv4Addr.LOCALHOST, up_port, req.headers.view_of(), px_stop)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let t_cl: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let raw_ws: str = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                let resp: str = raw_http_exchange(px_port, raw_ws)
+                got_len.store(resp.len(), std.sync.Ordering.Release)
+            }
+            std.tasks.Task.join_ok(move t_cl)
+            std.tasks.Task.join_ok(move t_px)
+            std.tasks.Task.join_ok(move t_up)
+        }
+        assert got_len.load(std.sync.Ordering.Acquire) > 80050u64
+    }
+}
+
+test "guest denies unauthenticated probes and requires a ticket or a same-origin cookie for protocol 2" {
+    let host = "demo.turbostart.dev"
+    let cookie = "{\"h\":{\"cookie\":\"t3_session=fixture\"}}"
+    assert parse_open_headers(cookie, host, "?orchestrationProtocol=2") is .None
+    assert parse_open_headers(cookie, host, "?orchestrationProtocol=1&wsTicket=stub") is .None
+    assert parse_open_headers("{}", host, "?orchestrationProtocol=2&wsTicket=") is .None
+    assert parse_open_headers("{}", host, "?orchestrationProtocol=2&wsTicket=stub") is .Some(_)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let auth = std.sync.Mutex.new<SecretCache>(SecretCache.new("", std.text.repeat("y", 64u64)))
+        defer { let _ = std.sync.Mutex.into_inner<SecretCache>(move auth) }
+        let hub = std.sync.Mutex.new<GuestHub>(GuestHub.new())
+        defer GuestHub.close_all(std.sync.Mutex.into_inner<GuestHub>(move hub))
+        let stats = GuestHubStats.new()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork {
+                for _ in 0u64..2u64 {
+                    if (try std.sys.Net.accept(listener)) is .Ok(fd) {
+                        handle_relay_conn(move fd, GuestConfig {}, auth, hub, stats, stop)
+                    }
+                }
+            }
+            for path in ["/ready", "/mux"] {
+                let result = raw_http_exchange(port, "GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                assert result.starts_with("HTTP/1.1 404") && !result.contains("t3Ready")
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "guest parked peers acknowledge pings, retain real pushes, discard heartbeat noise and expire" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        let peer = PeerSession {
+            peer_id: std.text.repeat("f", 64u64), token_id: 44u64, fd: move fd,
+            rx: std.bytes.Bytes.new(), asm: WsFragmentAssembler.new(),
+            detached_buf: DetachedBuffer.new(), detached_since_ns: 1u64,
+        }
+        defer PeerSession.close(move peer)
+        std.sys.Net.set_nonblocking(peer.fd, true)?
+        let t3 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move t3)
+        std.sys.Net.set_nonblocking(t3, true)?
+        http.ws_encode_frame_into(mut peer.rx, true, http.WS_OPCODE_TEXT, "{\"_tag\":\"Pong\"}", .None)
+        http.ws_encode_frame_into(mut peer.rx, true, http.WS_OPCODE_PING, "hi", .None)
+        http.ws_encode_frame_into(mut peer.rx, true, http.WS_OPCODE_TEXT, "push", .None)
+        assert service_parked_peer(mut peer, 2u64)
+        assert peer.detached_buf.frames.len() == 1u64
+        assert std.bytes.eq(peer.detached_buf.frames[0].payload.view_of(), "push")
+        let pong = std.bytes.Bytes.new()
+        let _ = recv_deadline(t3, mut pong, 128u64, std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS)?
+        assert ws_try_pop_frame(mut pong, true)? is .Some(m) && m.opcode == http.WS_OPCODE_PONG
+        assert !service_parked_peer(mut peer, 43_200_000_000_001u64)
+    }
+}

@@ -1,0 +1,80 @@
+namespace turbostart
+
+// Only an explicit metrics request runs a guest process. A normal dashboard
+// read uses the metadata API and never touches the guest.
+priv const DASHBOARD_METRICS:str="set -o pipefail
+export LC_ALL=C
+cpus=$$(nproc)
+mem=$$(free -m | awk '/^Mem:/ {print $$2,$$3,$$7}')
+rss=$$(ps -eo rss,args | awk '/t3 serve/ && !/awk/ {sum+=$$1} END {print sum+0}')
+disk=$$(df -h /home/sprite | awk 'NR==2 {print $$2,$$3,$$5}')
+load=$$(cut -d' ' -f1-3 /proc/loadavg)
+up=$$(cut -d. -f1 /proc/uptime)
+printf '%s|%s|%s|%s|%s|%s\\n' \"$$cpus\" \"$$mem\" \"$$rss\" \"$$disk\" \"$$load\" \"$$up\""
+
+@derive(std.Json)
+priv struct DashboardMetrics {
+    cpus:u64,memTotalMb:u64,memUsedMb:u64,memAvailableMb:u64,t3RssMb:u64,
+    diskUsedPercent:str,diskUsed:str,diskTotal:str,loadAvg:str,uptimeSeconds:u64,
+}
+
+priv fn metric_number(text:str) -> bool {
+    if text.is_empty() || text.len()>20u64 {return false}
+    let parts=text.split(".")
+    if parts.len()>2u64 {return false}
+    for part in parts {if part.is_empty() || !is_all_ascii_digits(part) {return false}}
+    true
+}
+
+priv fn metric_size(text:str) -> bool {
+    if text.len()<2u64 {return text=="0"}
+    let last=text.len()-1u64
+    if "KMGTPEZY".contains(text[last..text.len()]) {return metric_number(text[0u64..last])}
+    metric_number(text)
+}
+
+priv fn dashboard_metrics(line:str) -> Option<DashboardMetrics> {
+    if line.len()>256u64 || line.contains("\n") || line.contains("\r") {return .None}
+    let parts=line.split("|")
+    if parts.len()!=6u64 {return .None}
+    let mem=parts[1].split(" ")
+    let disk=parts[3].split(" ")
+    let load=parts[4].split(" ")
+    if mem.len()!=3u64 || disk.len()!=3u64 || load.len()!=3u64 {return .None}
+    for value in load {if !metric_number(value) {return .None}}
+    if !metric_size(disk[0]) || !metric_size(disk[1]) || !disk[2].ends_with("%") ||
+       !is_all_ascii_digits(disk[2][0u64..disk[2].len()-1u64]) {return .None}
+    let rss=std.num.parse_u64(parts[2]) ?? return .None
+    let cpus=std.num.parse_u64(parts[0]) ?? return .None
+    if cpus==0u64 || rss>9007199254740991u64 {return .None}
+    .Some(DashboardMetrics{cpus,memTotalMb:std.num.parse_u64(mem[0]) ?? return .None,
+        memUsedMb:std.num.parse_u64(mem[1]) ?? return .None,memAvailableMb:std.num.parse_u64(mem[2]) ?? return .None,
+        t3RssMb:(rss+512u64)/1024u64,diskUsedPercent:disk[2].clone(),diskUsed:disk[1].clone(),
+        diskTotal:disk[0].clone(),loadAvg:parts[4].clone(),uptimeSeconds:std.num.parse_u64(parts[5]) ?? return .None})
+}
+
+priv fn live_metrics(mut io:ManagedIO,row:std.json.Value) -> ManagedReply fails {ManagedError} {
+    let sprite=managed_str(row,"sprite_name")
+    let status=managed_str(row,"status")
+    if !fly_tenant(io.env.domain,managed_str(row,"handle"),sprite) || managed_str(row,"provider")!="fly-sprite-v2" ||
+       !billing_entitled(managed_str(row,"subscription_status")) || (status!="running" && status!="sleeping") {
+        return managed_error(409u16,"Server metrics unavailable.")
+    }
+    let start=io.cursor
+    let snapshot=dashboard_metrics(fly_exec(mut io,sprite,DASHBOARD_METRICS,[])?)
+        ?? return managed_error(502u16,"The server did not return valid metrics.")
+    let metrics=std.json.encode<DashboardMetrics>(snapshot)
+    ManagedReply{body:"{\"ok\":true,\"metrics\":${metrics},\"latencyMs\":${op_elapsed(io,start)}}"}
+}
+
+priv fn live_health(mut io:ManagedIO,handle:str,sprite:str) -> ManagedReply fails {ManagedError} {
+    let start=io.cursor
+    let result=managed_power(mut io,handle,sprite,"health")?
+    if result.status!=200u16 {return result}
+    let data=workos_json(result.body)
+    let ready=(data.get("t3Ready") ?? std.json.Value.Null).as_bool() ?? false
+    let running=(data.get("running") ?? std.json.Value.Null).as_bool() ?? false
+    let busy=(data.get("busy") ?? std.json.Value.Null).as_bool() ?? false
+    let status=if running {"running"} else {"sleeping"}
+    ManagedReply{body:"{\"ok\":${running && ready},\"status\":\"${status}\",\"running\":${running},\"t3Ready\":${ready},\"busy\":${busy},\"latencyMs\":${op_elapsed(io,start)}}"}
+}

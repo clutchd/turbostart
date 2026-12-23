@@ -1,0 +1,596 @@
+namespace turbostart
+
+// Internal stored route record (NEVER serialize directly to HTTP/CLI/MCP list responses!).
+@derive(std.Json, std.Eq, std.Show)
+pub struct RouteRecord {
+    pub handle: str,
+    pub sprite_name: str,
+    pub sprite_url: str,
+    pub relay_host: str = "",
+    pub origin_secret: str,
+    pub demo_bearer_token: str = "",
+    pub org_slug: str = "personal",
+    pub status: str = "active",
+    pub public_demo: bool = false,
+}
+
+// Credential-free projection returned by all route listing, status, CLI, and MCP endpoints.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PublicRoute {
+    pub handle: str,
+    pub sprite_name: str,
+    pub sprite_url: str,
+    pub relay_host: str,
+    pub org_slug: str,
+    pub status: str,
+    pub public_demo: bool,
+    pub has_origin_secret: bool,
+}
+
+pub fn RouteRecord.to_public(r: RouteRecord) -> PublicRoute {
+    PublicRoute {
+        handle: r.handle.clone(),
+        sprite_name: r.sprite_name.clone(),
+        sprite_url: r.sprite_url.clone(),
+        relay_host: r.relay_host.clone(),
+        org_slug: r.org_slug.clone(),
+        status: r.status.clone(),
+        public_demo: r.public_demo,
+        has_origin_secret: r.origin_secret.len() >= 32u64,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScheduledWakeRow {
+    pub handle: str,
+    pub sprite_name: str,
+    pub reported_at: i64,
+    pub due_at: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct T3BusySnapshot {
+    pub busy: bool,
+    pub active_runs: u64,
+    pub watching_prs: u64,
+    pub active_workflows: u64,
+    pub running_schedules: u64,
+    pub pending_webhooks: u64,
+    pub next_wake_epoch: u64,
+    pub near_due_busy: bool,
+}
+
+@derive(std.Show)
+pub enum StoreError {
+    Sql { message: str },
+    Busy { message: str },
+    Kv { message: str },
+    Io { message: str },
+    Json { message: str },
+}
+
+pub const CONTROL_SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS preview_boxes(id TEXT PRIMARY KEY,data TEXT NOT NULL,deadline INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS preview_expiry ON preview_boxes(deadline); CREATE TABLE IF NOT EXISTS preview_tokens(digest TEXT PRIMARY KEY,box TEXT NOT NULL,deadline INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS token_expiry ON preview_tokens(deadline); CREATE TABLE IF NOT EXISTS scheduled_wakes (handle TEXT PRIMARY KEY NOT NULL, sprite_name TEXT NOT NULL, reported_at INTEGER NOT NULL, due_at INTEGER NOT NULL, claimed_until INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, event_type TEXT NOT NULL, handle TEXT NOT NULL, detail TEXT NOT NULL); CREATE TABLE IF NOT EXISTS signup_events (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, event_name TEXT NOT NULL);"
+
+pub linear struct SqlStore {
+    pub db: bsqlite.Database,
+}
+
+pub linear struct KvRouteStore {
+    pub routes: kv.KvDb,
+    pub wake_generation: Map<str, u64>,
+    pub stock_clients: Map<str,str>,
+}
+
+pub linear struct ControlStore {
+    pub db: bsqlite.Database,
+    pub routes: kv.KvDb,
+}
+
+pub fn SqlStore.open(data_dir: str) -> SqlStore needs { std.sys.Fs } fails { StoreError } {
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+        err => fail StoreError.Io { message: std.text.show(err) },
+    }
+    let db_path: str = std.path.join(data_dir, "control.sqlite")
+    let db: bsqlite.Database = try { bsqlite.Database.open_rw(db_path)? } catch {
+        err => fail StoreError.Sql { message: std.text.show(err) },
+    }
+    match (try db.exec("PRAGMA journal_mode=WAL")) {
+        .Ok(_) => {},
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sql { message: std.text.show(err) }
+        },
+    }
+    match (try db.exec(CONTROL_SCHEMA_SQL)) {
+        .Ok(_) => {},
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sql { message: std.text.show(err) }
+        },
+    }
+    SqlStore { db: move db }
+}
+
+pub fn SqlStore.close(move s: SqlStore) needs { std.sys.Fs } {
+    let SqlStore { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+pub fn KvRouteStore.open(data_dir: str) -> KvRouteStore needs { std.sys.Fs } fails { StoreError } {
+    let kv_dir: str = std.path.join(data_dir, "routes-kv")
+    try { std.sys.Fs.make_dir_all(kv_dir)? } catch {
+        err => fail StoreError.Io { message: std.text.show(err) },
+    }
+    let routes: kv.KvDb = try { kv.KvDb.open(kv_dir)? } catch {
+        err => fail StoreError.Kv { message: std.text.show(err) },
+    }
+    KvRouteStore { routes: move routes, wake_generation: Map.new<str, u64>(), stock_clients: Map.new<str,str>() }
+}
+
+pub fn KvRouteStore.close(move s: KvRouteStore) needs { std.sys.Fs } {
+    let KvRouteStore { routes, wake_generation, stock_clients } = move s
+    kv.KvDb.close_quiet(move routes)
+}
+
+pub fn ControlStore.open(data_dir: str) -> ControlStore needs { std.sys.Fs } fails { StoreError } {
+    let sql_s: SqlStore = SqlStore.open(data_dir)?
+    let kv_s: KvRouteStore = match (try KvRouteStore.open(data_dir)) {
+        .Ok(k) => move k,
+        .Err(err) => {
+            SqlStore.close(move sql_s)
+            fail err
+        },
+    }
+    let SqlStore { db } = move sql_s
+    let KvRouteStore { routes, wake_generation, stock_clients } = move kv_s
+    ControlStore { db: move db, routes: move routes }
+}
+
+pub fn ControlStore.close(move s: ControlStore) needs { std.sys.Fs } {
+    let ControlStore { db, routes } = move s
+    bsqlite.Database.close(move db)
+    kv.KvDb.close_quiet(move routes)
+}
+
+pub fn route_kv_key(handle: str) -> str {
+    "route:${handle}"
+}
+
+pub fn standby_kv_key(sprite_name: str) -> str {
+    "standby:${sprite_name}"
+}
+
+priv fn kv_get_route_raw(mut routes: kv.KvDb, handle: str) -> Option<RouteRecord> needs { std.sys.Fs } fails { StoreError } {
+    let key: str = route_kv_key(handle)
+    let val_opt: Option<Vec<u8>> = try { routes.get(key)? } catch {
+        err => fail StoreError.Kv { message: std.text.show(err) },
+    }
+    let raw: Vec<u8> = match move val_opt {
+        .Some(v) => move v,
+        .None => return Option.None,
+    }
+    let text: str = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => fail StoreError.Json { message: "corrupt route utf8" },
+    }
+    let rec: RouteRecord = try { std.json.decode<RouteRecord>(text)? } catch {
+        err => fail StoreError.Json { message: std.text.show(err) },
+    }
+    Option.Some(move rec)
+}
+
+// Atomic WriteBatch put: updates route:<handle>, cleans up old standby:<old_sprite> if changed,
+// and writes standby:<sprite_name> in a single atomic LSM batch.
+priv fn kv_put_route_raw(mut routes: kv.KvDb, rec: RouteRecord) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    let prev_opt: Option<RouteRecord> = kv_get_route_raw(mut routes, rec.handle)?
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    match move prev_opt {
+        .Some(old) => {
+            if !old.sprite_name.is_empty() && old.sprite_name != rec.sprite_name {
+                batch.delete(standby_kv_key(old.sprite_name))
+            }
+        },
+        .None => {},
+    }
+    let key: str = route_kv_key(rec.handle)
+    let encoded: str = std.json.encode<RouteRecord>(rec)
+    batch.put(key, encoded)
+    if !rec.sprite_name.is_empty() {
+        let sk: str = standby_kv_key(rec.sprite_name)
+        if !rec.relay_host.is_empty() {
+            batch.put(sk, rec.relay_host)
+        } else {
+            batch.delete(sk)
+        }
+    }
+    indexed_write(mut routes, batch)?
+}
+
+priv fn kv_delete_route_raw(mut routes: kv.KvDb, handle: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    let prev_opt: Option<RouteRecord> = kv_get_route_raw(mut routes, handle)?
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    batch.delete(route_kv_key(handle))
+    match move prev_opt {
+        .Some(old) => {
+            if !old.sprite_name.is_empty() {
+                batch.delete(standby_kv_key(old.sprite_name))
+            }
+        },
+        .None => {},
+    }
+    indexed_write(mut routes, batch)?
+}
+
+priv fn kv_list_routes_raw(mut routes: kv.KvDb) -> Vec<RouteRecord> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<RouteRecord> = []
+    let entries: Vec<kv.Entry> = try { routes.scan_prefix("route:")? } catch {
+        err => fail StoreError.Kv { message: std.text.show(err) },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        match (try std.text.from_utf8_slice(entries[i].value.view_of())) {
+            .Ok(text) if !text.is_empty() => {
+                match (try std.json.decode<RouteRecord>(text)) {
+                    .Ok(rec) => out.push(move rec),
+                    .Err(_) => {},
+                }
+            },
+            _ => {},
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn KvRouteStore.put_route(mut s: KvRouteStore, rec: RouteRecord) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    kv_put_route_raw(mut s.routes, rec)?
+}
+
+pub fn KvRouteStore.get_route(mut s: KvRouteStore, handle: str) -> Option<RouteRecord> needs { std.sys.Fs } fails { StoreError } {
+    kv_get_route_raw(mut s.routes, handle)?
+}
+
+pub fn KvRouteStore.delete_route(mut s: KvRouteStore, handle: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    kv_delete_route_raw(mut s.routes, handle)?
+}
+
+pub fn KvRouteStore.list_routes(mut s: KvRouteStore) -> Vec<RouteRecord> needs { std.sys.Fs } fails { StoreError } {
+    kv_list_routes_raw(mut s.routes)?
+}
+
+pub fn KvRouteStore.list_public_routes(mut s: KvRouteStore) -> Vec<PublicRoute> needs { std.sys.Fs } fails { StoreError } {
+    let all: Vec<RouteRecord> = kv_list_routes_raw(mut s.routes)?
+    let out: Vec<PublicRoute> = Vec.with_capacity<PublicRoute>(all.len())
+    let i: u64 = 0u64
+    while i < all.len() {
+        out.push(all[i].to_public())
+        i += 1u64
+    }
+    out
+}
+
+pub fn ControlStore.put_route(mut s: ControlStore, rec: RouteRecord) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    kv_put_route_raw(mut s.routes, rec)?
+}
+
+pub fn ControlStore.get_route(mut s: ControlStore, handle: str) -> Option<RouteRecord> needs { std.sys.Fs } fails { StoreError } {
+    kv_get_route_raw(mut s.routes, handle)?
+}
+
+pub fn ControlStore.delete_route(mut s: ControlStore, handle: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    kv_delete_route_raw(mut s.routes, handle)?
+}
+
+pub fn ControlStore.list_routes(mut s: ControlStore) -> Vec<RouteRecord> needs { std.sys.Fs } fails { StoreError } {
+    kv_list_routes_raw(mut s.routes)?
+}
+
+pub fn ControlStore.list_public_routes(mut s: ControlStore) -> Vec<PublicRoute> needs { std.sys.Fs } fails { StoreError } {
+    let all: Vec<RouteRecord> = kv_list_routes_raw(mut s.routes)?
+    let out: Vec<PublicRoute> = Vec.with_capacity<PublicRoute>(all.len())
+    let i: u64 = 0u64
+    while i < all.len() {
+        out.push(all[i].to_public())
+        i += 1u64
+    }
+    out
+}
+
+priv fn sql_upsert_wake(
+    mut db: bsqlite.Database,
+    handle: str,
+    sprite_name: str,
+    reported_at: u64,
+    due_at: u64,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(handle),
+        bsqlite.OwnedVal.text(sprite_name),
+        bsqlite.OwnedVal.Int(reported_at.to_i64()),
+        bsqlite.OwnedVal.Int(due_at.to_i64()),
+    ]
+    let sql: str = "INSERT INTO scheduled_wakes (handle, sprite_name, reported_at, due_at, claimed_until) VALUES (?, ?, ?, ?, 0) ON CONFLICT(handle) DO UPDATE SET sprite_name=excluded.sprite_name, reported_at=excluded.reported_at, due_at=excluded.due_at, claimed_until=0 WHERE scheduled_wakes.reported_at < excluded.reported_at"
+    let changed: i64 = try { db.exec_params(sql, params.view_of())? } catch {
+        bsqlite.Error.Busy => fail StoreError.Busy { message: "database is locked" },
+        err => fail StoreError.Sql { message: std.text.show(err) },
+    }
+    changed > 0i64
+}
+
+priv fn sql_list_due_wakes(
+    mut db: bsqlite.Database,
+    now_sec: u64,
+) -> Vec<ScheduledWakeRow> needs { std.sys.Fs } fails { StoreError } {
+    let min_due: i64 = if now_sec > 540u64 { (now_sec - 540u64).to_i64() } else { 1i64 }
+    let max_due: i64 = (now_sec + 90u64).to_i64()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(min_due),
+        bsqlite.OwnedVal.Int(max_due),
+        bsqlite.OwnedVal.Int(now_sec.to_i64()),
+    ]
+    let rows: bsqlite.RowSet = try {
+        db.query_params(
+            "SELECT handle, sprite_name, reported_at, due_at FROM scheduled_wakes WHERE due_at > 0 AND due_at >= ? AND due_at <= ? AND claimed_until <= ? ORDER BY due_at ASC LIMIT 100",
+            params.view_of(),
+        )?
+    } catch {
+        bsqlite.Error.Busy => fail StoreError.Busy { message: "database is locked" },
+        err => fail StoreError.Sql { message: std.text.show(err) },
+    }
+    let out: Vec<ScheduledWakeRow> = []
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push(ScheduledWakeRow {
+            handle: row_str(rows, r, 0u64),
+            sprite_name: row_str(rows, r, 1u64),
+            reported_at: row_i64(rows, r, 2u64),
+            due_at: row_i64(rows, r, 3u64),
+        })
+        r += 1u64
+    }
+    out
+}
+
+pub fn SqlStore.upsert_scheduled_wake(
+    mut s: SqlStore,
+    handle: str,
+    sprite_name: str,
+    reported_at: u64,
+    due_at: u64,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    sql_upsert_wake(mut s.db, handle, sprite_name, reported_at, due_at)?
+}
+
+pub fn SqlStore.list_due_wakes(mut s: SqlStore, now_sec: u64) -> Vec<ScheduledWakeRow> needs { std.sys.Fs } fails { StoreError } {
+    sql_list_due_wakes(mut s.db, now_sec)?
+}
+
+pub fn SqlStore.record_signup_event(mut s: SqlStore, created_at: u64, event_name: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(created_at.to_i64()),
+        bsqlite.OwnedVal.text(event_name),
+    ]
+    let _ = try {
+        s.db.exec_params("INSERT INTO signup_events (created_at, event_name) VALUES (?, ?)", params.view_of())?
+    } catch {
+        err => fail StoreError.Sql { message: std.text.show(err) },
+    }
+}
+
+pub fn ControlStore.upsert_scheduled_wake(
+    mut s: ControlStore,
+    handle: str,
+    sprite_name: str,
+    reported_at: u64,
+    due_at: u64,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    sql_upsert_wake(mut s.db, handle, sprite_name, reported_at, due_at)?
+}
+
+pub fn ControlStore.list_due_wakes(mut s: ControlStore, now_sec: u64) -> Vec<ScheduledWakeRow> needs { std.sys.Fs } fails { StoreError } {
+    sql_list_due_wakes(mut s.db, now_sec)?
+}
+
+priv fn row_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn row_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => Option.None,
+    }
+}
+
+priv fn row_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn count_sql_strict(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rows: bsqlite.RowSet = db.query_params(sql, empty.view_of())?
+    if rows.len() == 0u64 { return 0u64 }
+    let v: i64 = row_i64(rows, 0u64, 0u64)
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+// Pure Blood check for T3 thread payload_json pullRequests watches (replaces SQLite json_each).
+pub fn payload_has_pending_pr_watch(payload_json: str) -> bool {
+    let res: Result<bool, std.json.Bad> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(payload_json)
+        let prs_opt: Option<std.json.Cursor> = root.opt_field("pullRequests")?
+        let prs: std.json.Cursor = match prs_opt {
+            .Some(c) => c,
+            .None => return false,
+        }
+        if !(prs.kind()? is std.json.Kind.Array) { return false }
+        loop {
+            match prs.next_elem()? {
+                .Some(pr) => {
+                    if !(pr.kind()? is std.json.Kind.Object) { continue }
+                    let source: str = pr.opt_str("source")? ?? ""
+                    if source == "stack-dismissed" { continue }
+                    match pr.opt_field("watch")? {
+                        .Some(w) => {
+                            if w.kind()? is std.json.Kind.Object {
+                                let pending: bool = w.bool_or("checksPending", true)?
+                                if pending { return true }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => break false,
+            }
+        }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+// Single-transaction atomic snapshot of T3's statev2.sqlite (zero snapshot tearing across tables,
+// fail-closed error propagation, exact guest.go:522-531 ISO + webhook ms deadline computation).
+pub fn inspect_t3_database_at(mut db: bsqlite.Database, now_sec: u64) -> T3BusySnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN")?
+    let res: Result<T3BusySnapshot, bsqlite.Error> = try {
+        let active_runs: u64 = count_sql_strict(
+            mut db,
+            "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE status IN ('preparing','starting','running')",
+        )?
+        let active_workflows: u64 = count_sql_strict(
+            mut db,
+            "SELECT COUNT(*) FROM workflow_runs WHERE ended_at IS NULL AND status IN ('running','starting','queued')",
+        )?
+        let running_schedules: u64 = count_sql_strict(
+            mut db,
+            "SELECT COUNT(*) FROM scheduled_tasks WHERE last_run_status = 'running'",
+        )?
+        let pending_webhooks: u64 = count_sql_strict(
+            mut db,
+            "SELECT COUNT(*) FROM scheduled_task_webhook_pending WHERE state IN ('dispatching','running')",
+        )?
+
+        let watching_prs: u64 = 0u64
+        let empty: Vec<bsqlite.OwnedVal> = []
+        let thread_rows: bsqlite.RowSet = db.query_params(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL",
+            empty.view_of(),
+        )?
+        let r: u64 = 0u64
+        while r < thread_rows.len() {
+            let pj: str = row_str(thread_rows, r, 0u64)
+            if !pj.is_empty() && payload_has_pending_pr_watch(pj) {
+                watching_prs += 1u64
+            }
+            r += 1u64
+        }
+
+        // Exact match to apps/router/relay/guest.go:522-531:
+        // 1) scheduled_tasks.next_run_at parsed via strftime('%s', next_run_at) (handles ISO strings)
+        //    with fallback for numeric epoch sec/ms, excluding running tasks and stale > 600s old.
+        let floor_sec: i64 = if now_sec > 600u64 { (now_sec - 600u64).to_i64() } else { 0i64 }
+        let floor_ms: i64 = floor_sec * 1000i64
+        let sched_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(floor_sec)]
+        let sched_rows: bsqlite.RowSet = db.query_params(
+            "SELECT MIN(CASE WHEN typeof(next_run_at) IN ('integer','real') THEN CASE WHEN next_run_at > 10000000000 THEN CAST(next_run_at / 1000 AS INTEGER) ELSE CAST(next_run_at AS INTEGER) END ELSE CAST(strftime('%s', next_run_at) AS INTEGER) END) FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NOT NULL AND COALESCE(last_run_status, '') <> 'running' AND (CASE WHEN typeof(next_run_at) IN ('integer','real') THEN CASE WHEN next_run_at > 10000000000 THEN CAST(next_run_at / 1000 AS INTEGER) ELSE CAST(next_run_at AS INTEGER) END ELSE CAST(strftime('%s', next_run_at) AS INTEGER) END) >= ?",
+            sched_params.view_of(),
+        )?
+        let best_due: Option<u64> = Option.None
+        if sched_rows.len() > 0u64 {
+            match row_opt_i64(sched_rows, 0u64, 0u64) {
+                .Some(v) if v > 0i64 => { best_due = Option.Some(v.to_u64()) },
+                _ => {},
+            }
+        }
+
+        // 2) scheduled_task_webhook_pending.due_at (epoch milliseconds, state = 'pending')
+        let wh_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(floor_ms)]
+        let wh_rows: bsqlite.RowSet = db.query_params(
+            "SELECT MIN(due_at) FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at >= ?",
+            wh_params.view_of(),
+        )?
+        if wh_rows.len() > 0u64 {
+            match row_opt_i64(wh_rows, 0u64, 0u64) {
+                .Some(ms) if ms > 0i64 => {
+                    let sec: u64 = (ms / 1000i64).to_u64()
+                    match best_due {
+                        .Some(prev) => { if sec < prev { best_due = Option.Some(sec) } },
+                        .None => { best_due = Option.Some(sec) },
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        let next_wake_epoch: u64 = best_due ?? 0u64
+        let near_due_busy: bool = match best_due {
+            .Some(d) => d.to_i64() >= floor_sec && d <= (now_sec + 105u64),
+            .None => false,
+        }
+        let busy: bool = active_runs > 0u64 || watching_prs > 0u64 ||
+            active_workflows > 0u64 || running_schedules > 0u64 ||
+            pending_webhooks > 0u64 || near_due_busy
+        T3BusySnapshot {
+            busy,
+            active_runs,
+            watching_prs,
+            active_workflows,
+            running_schedules,
+            pending_webhooks,
+            next_wake_epoch,
+            near_due_busy,
+        }
+    }
+    match res {
+        .Ok(snap) => {
+            match (try db.exec("COMMIT")) {
+                .Ok(_) => snap,
+                .Err(err) => {
+                    let _ = try db.exec("ROLLBACK")
+                    fail err
+                },
+            }
+        },
+        .Err(err) => {
+            let _ = try db.exec("ROLLBACK")
+            fail err
+        },
+    }
+}
+
+pub fn inspect_t3_database(mut db: bsqlite.Database) -> T3BusySnapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    inspect_t3_database_at(mut db, now_sec)?
+}
+
+priv fn inspect_t3_once(path: str, now_sec: u64) -> T3BusySnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    inspect_t3_database_at(mut db, now_sec)?
+}
+
+// Opens statev2.sqlite read-only with bounded Busy retries (matches SQLite WAL contention guidance).
+// Fails closed with StoreError so callers treat DB open/read errors as busy rather than idle.
+pub fn inspect_t3_sqlite_path(path: str) -> T3BusySnapshot needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let attempt: u64 = 0u64
+    loop {
+        match (try inspect_t3_once(path, now_sec)) {
+            .Ok(snap) => break snap,
+            .Err(bsqlite.Error.Busy) if attempt < 5u64 => {
+                attempt += 1u64
+                std.sys.Clock.sleep(std.time.millis(15))
+                continue
+            },
+            .Err(bsqlite.Error.Busy) => fail StoreError.Busy { message: "database is locked" },
+            .Err(err) => fail StoreError.Sql { message: std.text.show(err) },
+        }
+    }
+}

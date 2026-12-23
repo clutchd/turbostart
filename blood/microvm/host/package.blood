@@ -1,0 +1,5 @@
+Package {
+    name: "wake"
+    entry: "wake.main"
+    ffi: Ffi { symbols: ["posix_fadvise", "mincore"] }
+}

@@ -569,6 +569,66 @@ export const fleetTargets = sqliteTable(
   ],
 );
 
+export const bloodFleetRollouts = sqliteTable(
+  "blood_fleet_rollouts",
+  {
+    id: text("id").primaryKey(),
+    release: text("release").notNull(),
+    digest: text("digest").notNull(),
+    pilot: text("pilot").notNull(),
+    wake: integer("wake").notNull(),
+    state: text("state", {
+      enum: ["staging", "running", "paused", "complete", "cancelled"],
+    }).notNull(),
+    reason: text("reason"),
+    nextBatchAt: integer("next_batch_at").notNull().default(0),
+    createdAt: integer("created_at").notNull(),
+    openSlot: integer("open_slot").notNull().default(1),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("blood_fleet_one_open")
+      .on(t.openSlot)
+      .where(inArray(t.state, ["staging", "running", "paused"]).inlineParams()),
+    check("blood_open_slot", sql`${t.openSlot} = 1`),
+    check("blood_rollout_wake", sql`${t.wake} in (0,1)`),
+    check("blood_rollout_state", inArray(t.state, t.state.enumValues).inlineParams()),
+  ],
+);
+
+export const bloodFleetTargets = sqliteTable(
+  "blood_fleet_targets",
+  {
+    rollout: text("rollout")
+      .notNull()
+      .references(() => bloodFleetRollouts.id),
+    instance: text("instance").notNull(),
+    org: text("org").notNull(),
+    handle: text("handle").notNull(),
+    sprite: text("sprite").notNull(),
+    state: text("state", { enum: ["queued", "working", "sleeping", "busy", "verified", "failed"] })
+      .notNull()
+      .default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    checkpoint: text("checkpoint"),
+    version: text("version"),
+    reason: text("reason"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.rollout, t.instance] }),
+    unique().on(t.rollout, t.handle),
+    unique().on(t.rollout, t.sprite),
+    index("blood_fleet_next").on(t.rollout, t.state, t.updatedAt),
+    check("blood_target_state", inArray(t.state, t.state.enumValues).inlineParams()),
+  ],
+);
+
+export const managedStatusSamples = sqliteTable("managed_status_samples", {
+  bucket: integer("bucket").primaryKey(),
+  sample: text("sample").notNull(),
+});
+
 export const serverUpdateLocks = sqliteTable("server_update_locks", {
   sprite: text("sprite").primaryKey(),
   token: text("token").notNull(),
@@ -619,4 +679,14 @@ export const scheduledWakes = sqliteTable(
       .on(t.dueAt)
       .where(sql`${t.dueAt} is not null`),
   ],
+);
+
+export const authLimits = sqliteTable(
+  "auth_limits",
+  {
+    key: text("key").primaryKey(),
+    expiresAt: integer("expires_at").notNull(),
+    attempts: integer("attempts").notNull(),
+  },
+  (t) => [index("auth_limits_expiry").on(t.expiresAt)],
 );

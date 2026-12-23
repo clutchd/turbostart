@@ -1,0 +1,118 @@
+namespace turbostart
+
+priv fn agent_help(read_only: bool, mcp: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if mcp {
+        out.push_str("{\"tools\":[")
+    } else {
+        out.push_str("{\"usage\":\"turbostart cli [--canary] [--read-only] <command> [--help | --flag value | JSON | -]\",")
+        out.push_str("\"authentication\":\"Preview uses TURBOSTART_PREVIEW_TOKEN. Canary uses TURBOSTART_TOKEN and optional TURBOSTART_CF_ACCESS_TOKEN.\",")
+        out.push_str("\"input\":\"Pass - to read a JSON object from stdin. Use --local for local operator help.\",\"commands\":[")
+    }
+    let first = true
+    let ops = agent_operations()
+    for op in move ops {
+        if read_only && !op.read_only { continue }
+        if !first { out.push_str(",") }
+        first = false
+        if mcp { out.push_str(op.tool) } else { out.push_str(op.command) }
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn agent_flag(flag: str) -> str fails { ClientError } {
+    let invalid = ClientError { message: "Use named flags or a single JSON object." }
+    if !flag.starts_with("--") || flag.len() <= 2u64 { fail invalid }
+    let out = std.bytes.Bytes.new()
+    let i = 2u64
+    let upper = false
+    while i < flag.len() {
+        let c = flag.byte(i)
+        if c == 45u8 && i != 2u64 && !upper {
+            upper = true
+        } else if c >= 97u8 && c <= 122u8 {
+            out.push_byte(if upper { c - 32u8 } else { c })
+            upper = false
+        } else { fail invalid }
+        i += 1u64
+    }
+    if upper { fail invalid }
+    out.to_str() ?? fail invalid
+}
+
+priv fn agent_flags(name: str, parts: [str]) -> std.json.Value fails { ClientError } {
+    let args = std.json.object()
+    let server = std.json.object()
+    let one = name == "create_servers" && has_flag(parts, "--handle")
+    let seen: Vec<str> = []
+    let i = 0u64
+    while i < parts.len() {
+        let key = agent_flag(parts[i])?
+        if seen.contains(key) { fail ClientError { message: "Each flag may only be used once." } }
+        seen.push(key.clone())
+        i += 1u64
+        if key == "confirm" || key == "sendInvite" {
+            args.push(key, std.json.Value.Bool { value: true })
+            continue
+        }
+        if i == parts.len() || parts[i].is_empty() || parts[i].starts_with("--") {
+            fail ClientError { message: "Unknown flag or missing value. Check --help for supported options." }
+        }
+        let value = parts[i]
+        if key == "servers" {
+            if one { fail ClientError { message: "Choose either --handle or --servers." } }
+            args.push(key, agent_parse(value, BAD_ARGUMENTS)?)
+        } else if one && (key == "handle" || key == "displayName" || key == "assigneeEmail") {
+            server.push(key, std.json.Value.Str { value: value.clone() })
+        } else {
+            args.push(key, std.json.Value.Str { value: value.clone() })
+        }
+        i += 1u64
+    }
+    if one {
+        let servers = std.buf.new<std.json.Value>()
+        servers.push(std.json.ObjectBuilder.finish(move server))
+        args.push("servers", std.json.Value.List { items: move servers })
+    }
+    std.json.ObjectBuilder.finish(move args)
+}
+
+priv fn agent_input(name: str, parts: [str]) -> std.json.Value needs { std.sys.Stdio } fails { ClientError } {
+    if parts.len() == 1u64 {
+        if parts[0] == "-" {
+            let bytes = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Stdio.read_in_max(mut bytes, 16384u64) ?? fail ClientError { message: "Could not read stdin." }
+                if bytes.len() > MCP_MAX_LINE_BYTES { fail ClientError { message: "Arguments exceed 1 MiB." } }
+                if n == 0u64 { break }
+            }
+            return agent_parse(bytes.to_str() ?? "", BAD_ARGUMENTS)?
+        }
+        if parts[0].trim().starts_with("{") { return agent_parse(parts[0], BAD_ARGUMENTS)? }
+    }
+    agent_flags(name, parts)?
+}
+
+priv fn agent_cli(args: [str]) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { ClientError } {
+    let parts: Vec<str> = []
+    let canary = false
+    let read_only = false
+    let help = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--canary" || arg == "--staging" { canary = true }
+        else if arg == "--read-only" { read_only = true }
+        else if arg == "--help" || arg == "-h" { help = true }
+        else { parts.push(arg.clone()) }
+        i += 1u64
+    }
+    if parts.is_empty() || parts[0] == "help" { return agent_help(read_only, false) }
+    let op = agent_operation(std.text.replace(parts[0], "-", "_"), read_only)?
+    if help { return op.spec.clone() }
+    let raw = agent_input(op.name, parts.view_of()[1u64..parts.len()])?
+    agent_run(agent_context(canary), op, raw)?
+}

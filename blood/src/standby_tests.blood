@@ -1,0 +1,102 @@
+namespace turbostart
+
+test "Native standby only parks explicitly hidden clients after work and recent interaction" {
+    let s=standby_session("peer",0u64,0u64)
+    let hidden="{\"_tag\":\"Request\",\"id\":\"a\",\"tag\":\"server.reportClientActivity\",\"payload\":{\"visible\":false,\"focused\":false,\"appState\":\"background\",\"clientId\":\"ios\"}}"
+    let visible="{\"_tag\":\"Request\",\"id\":\"b\",\"tag\":\"server.reportClientActivity\",\"payload\":{\"visible\":true,\"focused\":false,\"clientId\":\"ios\"}}"
+    assert !standby_can_park(s,20_000_000_000u64)
+    assert standby_request(mut s,"{\"_tag\":\"Request\",\"id\":\"sub\",\"tag\":\"server.subscribeState\"}",1u64)
+    assert standby_request(mut s,"{\"_tag\":\"Request\",\"id\":\"edit\",\"tag\":\"server.setConfig\"}",2u64)
+    assert standby_request(mut s,hidden,3u64)
+    standby_response(mut s,"{\"_tag\":\"Exit\",\"requestId\":\"a\",\"exit\":{\"_tag\":\"Success\"}}",4u64)
+    assert !standby_can_park(s,20_000_000_000u64)
+    standby_response(mut s,"{\"_tag\":\"Exit\",\"requestId\":\"edit\",\"exit\":{\"_tag\":\"Success\"}}",5u64)
+    assert !standby_can_park(s,STANDBY_GRACE_NS)
+    assert standby_can_park(s,STANDBY_GRACE_NS+3u64)
+    assert standby_request(mut s,visible,30_000_000_000u64)
+    standby_response(mut s,"{\"_tag\":\"Exit\",\"requestId\":\"b\",\"exit\":{\"_tag\":\"Success\"}}",30_000_000_001u64)
+    assert !standby_can_park(s,60_000_000_000u64)
+    let active="{\"_tag\":\"Request\",\"id\":\"c\",\"tag\":\"server.reportClientActivity\",\"payload\":{\"visible\":true,\"focused\":true,\"clientId\":\"ios\",\"recentlyInteracted\":true,\"ttlMs\":240000}}"
+    assert standby_request(mut s,active,60_000_000_000u64)
+    standby_response(mut s,"{\"_tag\":\"Exit\",\"requestId\":\"c\",\"exit\":{\"_tag\":\"Success\"}}",60_000_000_001u64)
+    assert standby_request(mut s,hidden,60_000_000_002u64)
+    standby_response(mut s,"{\"_tag\":\"Exit\",\"requestId\":\"a\",\"exit\":{\"_tag\":\"Success\"}}",60_000_000_003u64)
+    assert !standby_can_park(s,194_000_000_000u64)
+    assert standby_can_park(s,195_000_000_000u64)
+}
+
+test "Fly standby binds credentials to the exact private relay and forwards only the T3 session" {
+    let route=ws_test_route()
+    route.sprite_name="ts-canary-lab"
+    route.relay_host="idle--ts-canary-lab--default--myorg.sprites.app"
+    assert standby_authorized(route,"myorg","test")
+    assert !standby_authorized(route,"another","test")
+    assert !standby_authorized(route,"myorg","test\r\nspoof: injected")
+    route.public_demo=true
+    assert !standby_authorized(route,"myorg","test")
+    route.public_demo=false
+    route.status="suspended"
+    assert !standby_authorized(route,"myorg","test")
+    let req=ws_test_request()
+    req.headers.push(HttpHeader{name:"cf-connecting-ip",value:"192.0.2.1"})
+    req.headers.push(HttpHeader{name:"cookie",value:"ignored"})
+    for i in 0u64..req.headers.len() {
+        if req.headers[i].name=="Cookie" {
+            req.headers[i].value="t3_session_a=1234567890abcdefgh; unrelated=other; CF_Authorization=admin"
+        }
+    }
+    let frame=standby_open(req,"lab.canary.turbostart.dev","peer")
+    assert frame.contains("t3_session_a=1234567890abcdefgh") && frame.contains("tenant-proof")
+    assert !frame.contains("other") && !frame.contains("admin") && !frame.contains("forged") && !frame.contains("Bearer")
+}
+
+test "Native peer reattachment cannot evict or accept a different parked session" {
+    provide {std.sys.Host} {
+        let hub=GuestHub.new()
+        defer GuestHub.close_all(move hub)
+        let stats=GuestHubStats.new()
+        for id in ["one","two","legacy"] {
+            let fd=std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16),std.sys.ListenOptions{backlog:1i32})?
+            hub.sessions.push(PeerSession{peer_id:id.clone(),token_id:11u64,fd:move fd,
+                rx:std.bytes.Bytes.new(),asm:WsFragmentAssembler.new(),detached_buf:DetachedBuffer.new(),
+                detached_since_ns:1u64,scoped:id!="legacy"})
+        }
+        let client=take_parked(mut hub,"one",stats)
+        defer GuestHub.close_all(move client)
+        assert client.sessions.len()==1u64 && client.sessions[0].peer_id=="one"
+        assert stats.detached_peers.load(std.sync.Ordering.Acquire)==2u64
+        let roster=take_parked(mut hub,"",stats)
+        defer GuestHub.close_all(move roster)
+        assert roster.sessions.len()==1u64 && roster.sessions[0].peer_id=="legacy"
+        assert hub.sessions.len()==1u64 && hub.sessions[0].peer_id=="two"
+    }
+}
+
+test "Resident standby is peer-local, bounded from user input and only earned after T3 accepts it" {
+    let s=standby_session("pilot",0u64,0u64)
+    let other=standby_session("other",0u64,0u64)
+    let active="{\"_tag\":\"Request\",\"id\":\"a\",\"tag\":\"server.reportClientActivity\",\"payload\":{\"visible\":true,\"focused\":true,\"clientId\":\"web\",\"recentlyInteracted\":true,\"ttlMs\":120000}}"
+    let hidden="{\"_tag\":\"Request\",\"id\":\"b\",\"tag\":\"server.reportClientActivity\",\"payload\":{\"visible\":false,\"focused\":false,\"clientId\":\"web\",\"appState\":\"background\"}}"
+    let accepted="{\"_tag\":\"Exit\",\"requestId\":\"a\",\"exit\":{\"_tag\":\"Success\"}}"
+    let ack="{\"_tag\":\"Exit\",\"requestId\":\"b\",\"exit\":{\"_tag\":\"Success\"}}"
+    s.resident_enabled=true
+    assert standby_request(mut other,active,1u64)
+    assert standby_request(mut s,active,1u64)
+    standby_response(mut other,accepted,2u64)
+    standby_response(mut s,"{\"_tag\":\"Exit\",\"requestId\":\"a\",\"exit\":{\"_tag\":\"Failure\"}}",3u64)
+    standby_response(mut s,accepted,4u64)
+    assert s.resident_until==0u64 && other.resident_until==0u64
+    let start=10_000_000_000u64
+    assert standby_request(mut s,active,start)
+    standby_response(mut s,accepted,start+500u64)
+    assert standby_request(mut s,hidden,start+600u64)
+    standby_response(mut s,ack,start+700u64)
+    let back=start+220_000_000_000u64
+    assert standby_quiet(s,back) && !standby_can_park(s,back)
+    assert standby_request(mut s,hidden,back)
+    standby_response(mut s,ack,back+1u64)
+    assert s.resident_until==start+RESIDENT_WINDOW_NS
+    assert standby_can_park(s,start+RESIDENT_WINDOW_NS)
+    assert standby_request(mut s,"{\"_tag\":\"Request\",\"id\":\"p\",\"tag\":\"server.probe\"}",back)
+    assert !standby_can_park(s,start+RESIDENT_WINDOW_NS)
+}

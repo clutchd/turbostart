@@ -1,0 +1,48 @@
+namespace turbostart
+
+priv fn web_submit(mut state: PanelState, session: str, body: str) -> PanelReply {
+    let random = panel_hash(body)
+    panel_handle(mut state,PanelRequest {
+        method:"POST", path:"/form", now:1800000000u64,
+        session:session.clone(), body:body.clone(), random,
+    })
+}
+
+test "Blood pages preserve a chosen plan through sign-in, checkout, pairing and logout" {
+    let state = PanelState {}
+    let home = panel_handle(mut state,PanelRequest {})
+    assert home.html && home.body.contains("$32") && !home.body.contains("<script")
+    let params = "flow=signup&handle=myoffice&tier=standard&email=owner%40example.invalid"
+    let request = web_submit(mut state,"","action=request&${params}")
+    assert request.code.len() == 6u64 && request.body.contains(request.code)
+    let verify = web_submit(mut state,"","action=verify&${params}&code=${request.code}")
+    assert !verify.session.is_empty() && verify.body.contains("value='myoffice'")
+    assert verify.body.contains("value='standard' selected") && verify.body.contains("$32/month")
+    let slug = state.teams[0u64].slug.clone()
+    let review = web_submit(mut state,verify.session,"action=signup&team=${slug}&${params}")
+    assert review.body.contains("Complete simulated checkout") && state.servers.is_empty()
+    let checkout = state.orders[0u64].session.clone()
+    let ready = web_submit(mut state,verify.session,"action=checkout&sessionId=${checkout}")
+    assert ready.body.contains("Your workspace is ready") && ready.body.contains("myoffice.example.invalid/#token=")
+    let id = state.servers[0u64].id.clone()
+    let revoked = web_submit(mut state,verify.session,"action=revokePair&handle=myoffice&id=${id}")
+    assert revoked.status == 200u16 && !revoked.body.contains("#token=")
+    let logout = web_submit(mut state,verify.session,"action=logout")
+    assert logout.session == "-" && !logout.body.contains("myoffice")
+}
+
+test "Blood pages escape form values and reject machine credentials" {
+    let state = PanelState {}
+    let page = panel_handle(mut state,PanelRequest { path:"/signup",query:"handle=%27%3E%3Csvg%3E" })
+    assert page.body.contains("&#39;&gt;&lt;svg&gt;") && !page.body.contains("<svg>")
+    let denied = panel_handle(mut state,PanelRequest {path:"/dashboard",bearer:"ts_agent_demo"})
+    assert denied.status == 403u16
+}
+
+test "Canary handoff carries only the server name and plan" {
+    let setup = canary_setup("handle=myoffice&tier=standard&email=private&token=secret")
+    assert setup.contains("https://blood.canary.turbostart.dev/?start=1&amp;tier=standard&amp;handle=myoffice'")
+    assert !setup.contains("private") && !setup.contains("secret")
+    let bad = canary_setup("handle=foo%26token%3Dsecret&tier=%27")
+    assert !bad.contains("secret") && bad.contains("tier=starter'")
+}

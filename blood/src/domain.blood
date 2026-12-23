@@ -1,0 +1,767 @@
+namespace turbostart
+
+pub const MAX_STANDBY_SPRITE_NAME_LENGTH: u64 = 30u64
+
+@derive(std.Eq, std.Show)
+pub enum HandleCheck {
+    Ok { handle: str },
+    Invalid { reason: str, requires_verification: bool },
+}
+
+@derive(std.Eq, std.Show)
+pub enum HostClass {
+    Control,
+    Tenant { handle: str, public_demo: bool },
+    Unknown,
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_ascii_lower_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+pub fn is_ascii_hex_lower(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !is_ascii_hex_lower(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_valid_cf_ray(raw: str) -> bool {
+    let s: str = raw.trim()
+    if s.len() < 4u64 || s.len() > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_valid_client_ip(raw: str) -> bool {
+    let s: str = raw.trim()
+    if s.len() < 2u64 || s.len() > 45u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) ||
+            (c >= 65u8 && c <= 70u8) || c == 46u8 || c == 58u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn escape_html(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn normalize_handle(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_dash: bool = true
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let c: u8 = ascii_lower_byte(trimmed.byte(i))
+        if is_ascii_lower_alnum(c) {
+            out.push_byte(c)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    let s: str = out.to_str() ?? ""
+    trim_trailing_dashes(s)
+}
+
+pub fn trim_trailing_dashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 45u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+pub fn is_reserved_handle(h: str) -> bool {
+    if h.starts_with("api-") { return true }
+    h == "www" || h == "api" || h == "api-canary" || h == "app" || h == "admin" ||
+    h == "auth" || h == "billing" || h == "canary" || h == "cdn" || h == "cloud" ||
+    h == "connect" || h == "dashboard" || h == "dev" || h == "docs" || h == "edge" ||
+    h == "health" || h == "mail" || h == "org" || h == "orgs" || h == "preview" ||
+    h == "relay" || h == "router" || h == "staging" || h == "static" || h == "status" ||
+    h == "studio" || h == "support" || h == "turbostart" || h == "webhooks" || h == "ws"
+}
+
+pub fn is_public_demo_handle(h: str) -> bool {
+    h == "studio"
+}
+
+priv fn is_brand_word(w: str) -> bool {
+    w == "clutchd" || w == "crutchtheclutch" || w == "formbro" ||
+    w == "icandrivers" || w == "loro" || w == "tryloro" || w == "turbostart"
+}
+
+priv fn is_owner_flat(flat: str) -> bool {
+    flat == "crutch" || flat == "crutchfield" || flat == "wcrutchfield" ||
+    flat == "william" || flat == "williamcrutchfield" || flat == "williamrcrutchfield"
+}
+
+pub fn is_owner_address(handle: str) -> bool {
+    let flat: str = handle.replace("-", "")
+    if is_owner_flat(flat) { return true }
+    let words: Vec<str> = handle.split("-")
+    let start: u64 = 0u64
+    while start < words.len() {
+        let acc: str = ""
+        let end: u64 = start
+        while end < words.len() {
+            acc.push(words[end])
+            if is_brand_word(acc) { return true }
+            end += 1u64
+        }
+        start += 1u64
+    }
+    false
+}
+
+priv fn matches_strict_handle(s: str) -> bool {
+    if s.len() < 3u64 || s.len() > 32u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_lower_alnum(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn matches_legacy_handle(s: str) -> bool {
+    if s.len() < 3u64 || s.len() > 32u64 { return false }
+    if !is_ascii_lower_alnum(s.byte(0u64)) || !is_ascii_lower_alnum(s.byte(s.len() - 1u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if !is_ascii_lower_alnum(c) && c != 45u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn validate_managed_handle(handle: str, existing: bool) -> HandleCheck {
+    let valid_chars: bool = if existing {
+        matches_legacy_handle(handle)
+    } else {
+        matches_strict_handle(handle)
+    }
+    if !valid_chars {
+        return HandleCheck.Invalid {
+            reason: "Use 3 to 32 lowercase letters (a–z) or digits (0–9).",
+            requires_verification: false,
+        }
+    }
+    if is_reserved_handle(handle) {
+        return HandleCheck.Invalid {
+            reason: "Handle \"${handle}\" is reserved by turbostart.",
+            requires_verification: false,
+        }
+    }
+    HandleCheck.Ok { handle: handle.clone() }
+}
+
+// Account-aware handle validation matching packages/core/src/handles.ts:validateHandle.
+pub fn validate_handle_for(
+    raw: str,
+    signed_in: bool,
+    can_use_reserved: bool,
+    reserved_require_signin: bool,
+) -> HandleCheck {
+    let name: str = if raw.len() <= 32u64 { normalize_handle(raw) } else { "" }
+    if is_owner_address(name) && !can_use_reserved {
+        if (!signed_in || reserved_require_signin) && (validate_managed_handle(raw, false) is HandleCheck.Ok { .. }) {
+            return HandleCheck.Invalid {
+                reason: "This address is reserved. Verify the authorized email to use it.",
+                requires_verification: true,
+            }
+        }
+        return HandleCheck.Invalid {
+            reason: "Handle \"${name}\" is reserved by turbostart.",
+            requires_verification: false,
+        }
+    }
+    validate_managed_handle(raw, false)
+}
+
+pub fn validate_handle(raw: str, can_use_reserved: bool) -> HandleCheck {
+    validate_handle_for(raw, can_use_reserved, can_use_reserved, false)
+}
+
+pub fn sprites2_name_for_session(handle: str, session_id: str, canary: bool) -> str {
+    let prefix: str = if canary { "ts-canary" } else { "ts" }
+    let raw_suffix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let i: u64 = 0u64
+    while i < session_id.len() && raw_suffix.len() < 8u64 {
+        let c: u8 = ascii_lower_byte(session_id.byte(i))
+        if is_ascii_lower_alnum(c) {
+            raw_suffix.push_byte(c)
+        }
+        i += 1u64
+    }
+    let suffix: str = raw_suffix.to_str() ?? ""
+    let suffix_overhead: u64 = if suffix.len() > 0u64 { suffix.len() + 1u64 } else { 0u64 }
+    let overhead: u64 = prefix.len() + 1u64 + suffix_overhead
+    let max_handle_len: u64 = if MAX_STANDBY_SPRITE_NAME_LENGTH > overhead {
+        MAX_STANDBY_SPRITE_NAME_LENGTH - overhead
+    } else {
+        1u64
+    }
+    let norm: str = normalize_handle(handle)
+    let clip_len: u64 = if norm.len() < max_handle_len { norm.len() } else { max_handle_len }
+    let clipped: str = trim_trailing_dashes(norm[0u64..clip_len].clone())
+    let clean: str = if clipped.is_empty() { "box" } else { clipped }
+    if suffix.len() > 0u64 {
+        "${prefix}-${clean}-${suffix}"
+    } else {
+        "${prefix}-${clean}"
+    }
+}
+
+pub fn is_valid_dns_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63u64 { return false }
+    if label.byte(0u64) == 45u8 || label.byte(label.len() - 1u64) == 45u8 { return false }
+    let i: u64 = 0u64
+    while i < label.len() {
+        let c: u8 = label.byte(i)
+        if !is_ascii_lower_alnum(c) && c != 45u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Exact match to apps/router/src/standby.ts:isValidRelayHost:
+// lowercase `idle--<spriteName>--default--<org>.sprites.app`, <= 253 total, every DNS label valid.
+pub fn is_valid_relay_host(relay_host: str, sprite_name: str) -> bool {
+    if relay_host.is_empty() || relay_host.len() > 253u64 || sprite_name.is_empty() {
+        return false
+    }
+    let prefix: str = "idle--${sprite_name}--default--"
+    if !relay_host.starts_with(prefix) || !relay_host.ends_with(".sprites.app") {
+        return false
+    }
+    let org_start: u64 = prefix.len()
+    let org_end: u64 = relay_host.len() - 12u64
+    if org_end <= org_start { return false }
+    let org: str = relay_host[org_start..org_end].clone()
+    let i: u64 = 0u64
+    while i < org.len() {
+        let c: u8 = org.byte(i)
+        if !is_ascii_lower_alnum(c) && c != 45u8 { return false }
+        i += 1u64
+    }
+    let labels: Vec<str> = relay_host.split(".")
+    let li: u64 = 0u64
+    while li < labels.len() {
+        if !is_valid_dns_label(labels[li]) { return false }
+        li += 1u64
+    }
+    true
+}
+
+priv fn is_control_subdomain(label: str) -> bool {
+    label == "www" || label == "api" || label == "api-canary" ||
+    label == "app" || label == "admin" || label == "canary" || label == "dashboard"
+}
+
+pub fn strip_host_port(raw_host: str) -> str {
+    let low: str = ascii_lower(raw_host.trim())
+    match (try low.find(":")) {
+        .Ok(idx) => low[0u64..idx].clone(),
+        .Err(_) => low,
+    }
+}
+
+pub fn classify_host(raw_host: str, base_domain: str) -> HostClass {
+    let host: str = strip_host_port(raw_host)
+    let domain: str = ascii_lower(base_domain.trim())
+    if host.is_empty() || host == domain || host == "localhost" || host == "127.0.0.1" ||
+       host.ends_with(".sprites.app") || host.ends_with(".workers.dev") || host.ends_with(".localhost") {
+        return HostClass.Control
+    }
+    let suffix: str = ".${domain}"
+    if !host.ends_with(suffix) {
+        return HostClass.Unknown
+    }
+    let label: str = host[0u64..(host.len() - suffix.len())].clone()
+    if !is_valid_dns_label(label) {
+        return HostClass.Unknown
+    }
+    if is_public_demo_handle(label) {
+        return HostClass.Tenant { handle: label, public_demo: true }
+    }
+    if is_control_subdomain(label) || is_reserved_handle(label) {
+        return HostClass.Control
+    }
+    HostClass.Tenant { handle: label, public_demo: false }
+}
+
+priv fn is_cookie_ident_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+    (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+pub fn has_t3_session_cookie(cookie: str) -> bool {
+    let parts: Vec<str> = cookie.split(";")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part: str = parts[i].trim()
+        if part.starts_with("t3_session") {
+            match (try part.find("=")) {
+                .Ok(eq) => {
+                    let name: str = part[0u64..eq].clone()
+                    let val: str = part[(eq + 1u64)..part.len()].clone()
+                    let name_ok: bool = if name == "t3_session" {
+                        true
+                    } else if name.starts_with("t3_session_") && name.len() > 11u64 {
+                        let ok: bool = true
+                        let j: u64 = 11u64
+                        while j < name.len() {
+                            if !is_cookie_ident_char(name.byte(j)) { ok = false; break }
+                            j += 1u64
+                        }
+                        ok
+                    } else {
+                        false
+                    }
+                    if name_ok && val.len() >= 16u64 && !val.contains(" ") && !val.contains("\t") {
+                        return true
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn has_auth_header(auth: str) -> bool {
+    let s: str = auth.trim()
+    let low: str = ascii_lower(s)
+    let rest: str = if low.starts_with("bearer ") {
+        s[7u64..s.len()].trim()
+    } else if low.starts_with("dpop ") {
+        s[5u64..s.len()].trim()
+    } else {
+        return false
+    }
+    rest.len() >= 16u64 && !rest.contains(" ") && !rest.contains("\t")
+}
+
+priv fn is_b64url_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+    (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn is_b64url_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_b64url_char(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Match `eyJ[\w-]{32,}\.[\w-]{43}` exactly (used by T3 signed upload/asset paths).
+priv fn matches_signed_t3_token(tok: str) -> bool {
+    if !tok.starts_with("eyJ") { return false }
+    let dot: u64 = match (try tok.find(".")) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let payload_len: u64 = dot - 3u64
+    let sig_len: u64 = tok.len() - dot - 1u64
+    if payload_len < 32u64 || sig_len != 43u64 { return false }
+    is_b64url_str(tok[3u64..dot].clone()) && is_b64url_str(tok[(dot + 1u64)..tok.len()].clone())
+}
+
+pub fn is_t3_upload_path(path: str) -> bool {
+    let prefix: str = "/api/attachments/upload/"
+    if !path.starts_with(prefix) { return false }
+    let rest: str = path[prefix.len()..path.len()].clone()
+    if rest.contains("/") { return false }
+    matches_signed_t3_token(rest)
+}
+
+pub fn is_t3_asset_path(path: str) -> bool {
+    let prefix: str = "/api/assets/"
+    if !path.starts_with(prefix) { return false }
+    let rest: str = path[prefix.len()..path.len()].clone()
+    let slash: u64 = match (try rest.find("/")) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let tok: str = rest[0u64..slash].clone()
+    let filename: str = rest[(slash + 1u64)..rest.len()].clone()
+    if filename.is_empty() || filename.contains("/") { return false }
+    matches_signed_t3_token(tok)
+}
+
+pub fn has_dpop_jwt(dpop: str) -> bool {
+    let s: str = dpop.trim()
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 3u64 { return false }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let p: str = parts[i]
+        if p.len() < 8u64 || !is_b64url_str(p) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn has_tenant_credential(cookie: str, auth: str, dpop: str) -> bool {
+    has_t3_session_cookie(cookie) || has_auth_header(auth) || has_dpop_jwt(dpop)
+}
+
+pub fn first_query_param(query: str, name: str) -> Option<str> {
+    if query.is_empty() { return Option.None }
+    let pairs: Vec<str> = query.split("&")
+    let prefix: str = "${name}="
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let pair: str = pairs[i]
+        if pair.starts_with(prefix) {
+            return Option.Some(pair[prefix.len()..pair.len()].clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn query_param_min_len(query: str, name: str, min_len: u64) -> bool {
+    match first_query_param(query, name) {
+        .Some(val) => val.len() >= min_len,
+        .None => false,
+    }
+}
+
+pub fn is_tenant_auth_handshake(method: str, path: str, acrm: str) -> bool {
+    let m: str = ascii_lower(method)
+    if (m == "get" || m == "head" || m == "options") &&
+       (path == "/pair" || path == "/pair/" || path == "/api/auth/session") {
+        return true
+    }
+    if (m == "post" || m == "options") &&
+       (path == "/api/auth/browser-session" || path == "/oauth/token") {
+        return true
+    }
+    if m == "options" && acrm == "POST" &&
+       (path == "/api/auth/websocket-ticket" ||
+        path == "/api/auth/websocket-ticket/rpc" ||
+        path == "/api/auth/websocket-ticket/media") {
+        return true
+    }
+    false
+}
+
+pub fn should_allow_tenant_request(
+    method: str,
+    path: str,
+    query: str,
+    cookie: str,
+    auth: str,
+    dpop: str,
+    upgrade: str,
+    acrm: str,
+) -> bool {
+    if has_tenant_credential(cookie, auth, dpop) {
+        return true
+    }
+    let m: str = ascii_lower(method)
+    if ascii_lower(upgrade) == "websocket" && (path == "/ws" || path.starts_with("/ws/")) {
+        if query_param_min_len(query, "token", 8u64) ||
+           query_param_min_len(query, "wsTicket", 8u64) ||
+           query_param_min_len(query, "dpop", 8u64) {
+            return true
+        }
+    }
+    if is_tenant_auth_handshake(method, path, acrm) {
+        return true
+    }
+    if is_t3_upload_path(path) {
+        return m == "post" || (m == "options" && acrm == "POST")
+    }
+    if is_t3_asset_path(path) {
+        return m == "get" || (m == "options" && acrm == "GET")
+    }
+    if (m == "get" || m == "head" || m == "options") &&
+       (path.starts_with("/.well-known/") || path.starts_with("/assets/") ||
+        path.starts_with("/favicon") || path.starts_with("/icon") ||
+        path.starts_with("/manifest") || path.starts_with("/apple-touch-icon") ||
+        path == "/robots.txt") {
+        return true
+    }
+    false
+}
+
+// Match apps/router/src/standby.ts:isT3Socket exactly.
+pub fn is_t3_standby_socket(
+    method: str,
+    path: str,
+    query: str,
+    upgrade: str,
+    origin: str,
+    expected_origin: str,
+    cookie: str,
+) -> bool {
+    if method != "GET" || ascii_lower(upgrade) != "websocket" || path != "/ws" {
+        return false
+    }
+    let proto: str = first_query_param(query, "orchestrationProtocol") ?? ""
+    if proto != "2" { return false }
+    let has_ticket: bool = match first_query_param(query, "wsTicket") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    has_ticket || (origin == expected_origin && has_t3_session_cookie(cookie))
+}
+
+pub fn is_allowed_public_demo_request(method: str, path: str) -> bool {
+    let m: str = ascii_lower(method)
+    if m == "get" || m == "head" || m == "options" { return true }
+    m == "post" && path == "/api/auth/websocket-ticket"
+}
+
+pub fn scrub_tenant_cookies(cookie: str) -> str {
+    if cookie.is_empty() { return "" }
+    let parts: Vec<str> = cookie.split(";")
+    let kept: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let trimmed: str = parts[i].trim()
+        let low: str = ascii_lower(trimmed)
+        let drop: bool = trimmed.is_empty() ||
+            low.starts_with("turbostart_session=") ||
+            low.starts_with("__host-turbostart_session=") ||
+            low.starts_with("cf_authorization=")
+        if !drop {
+            kept.push(trimmed)
+        }
+        i += 1u64
+    }
+    std.text.join(kept, "; ")
+}
+
+pub fn build_demo_csp_frame_ancestors(base_domain: str) -> str {
+    "frame-ancestors 'self' https://${base_domain} https://canary.${base_domain} http://localhost:* http://127.0.0.1:*"
+}
+
+pub fn decorate_demo_html(html: str, base_domain: str) -> str {
+    let snippet: str = "<style data-turbostart-demo>.chat-banner-lane{display:none!important}#turbostart-demo-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 16px;height:44px;background:#17141f;color:#d9d5e4;font:500 13px/1.2 system-ui,sans-serif}#turbostart-demo-bar a{display:flex;align-items:center;height:100%;color:#ccb4ff;text-decoration:none;font-weight:600}</style><script data-turbostart-demo>if(window.self===window.top)document.addEventListener('DOMContentLoaded',function(){var r=document.getElementById('root');if(!r)return;var b=document.createElement('aside');b.id='turbostart-demo-bar';b.textContent='Read-only demo';var a=document.createElement('a');a.href='https://${base_domain}/?start=1';a.textContent='Host yours from $9/mo ->';b.append(a);r.before(b);});</script>"
+    match (try html.find("<head>")) {
+        .Ok(pos) => {
+            let cut: u64 = pos + 6u64
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(html.len() + snippet.len())
+            out.push_str(html[0u64..cut])
+            out.push_str(snippet)
+            out.push_str(html[cut..html.len()])
+            out.to_str() ?? html.clone()
+        },
+        .Err(_) => "${snippet}${html}",
+    }
+}
+
+// --- Production T3 Code Standby RPC Frames (exact match to apps/router/src/standby.ts) ---
+
+pub const RPC_PING_FRAME: str = "{\"_tag\":\"Ping\"}"
+pub const RPC_PONG_FRAME: str = "{\"_tag\":\"Pong\"}"
+
+@derive(std.Eq, std.Show)
+pub enum RpcTagKind {
+    Ping,
+    ConfigRead { id: str },
+    ConfigSub { id: str },
+    ConfigMutation { id: str },
+    BackgroundReport { id: str },
+    OtherRequest { id: str },
+    Unknown,
+}
+
+@derive(std.Eq, std.Show)
+pub enum T3ServerFrameKind {
+    SuccessExit { request_id: str },
+    NonSuccessExit { request_id: str },
+    Chunk { request_id: str },
+    Other,
+}
+
+priv fn is_read_only_server_tag(tag: str) -> bool {
+    tag == "server.getConfig" || tag == "server.getSettings" ||
+    tag == "server.reportClientActivity" || tag == "server.probe" ||
+    tag == "server.getHostResources" || tag == "server.getUsageSummary" ||
+    tag == "server.getDatabaseStorage" || tag == "server.getProcessDiagnostics" ||
+    tag == "server.getResourceTelemetryHistory" || tag == "server.getTraceDiagnostics" ||
+    tag == "server.getNpmRelease" || tag == "server.getProviderRuntimeModeLimits"
+}
+
+pub fn invalidates_config_cache_tag(tag: str) -> bool {
+    if tag.starts_with("server.") && !is_read_only_server_tag(tag) { return true }
+    tag.starts_with("project.") || tag.starts_with("provider.")
+}
+
+pub fn classify_client_rpc(text: str) -> RpcTagKind {
+    if text == RPC_PING_FRAME { return RpcTagKind.Ping }
+    let res: Result<RpcTagKind, std.json.Bad> = try {
+        let item: std.json.Cursor = std.json.Cursor.new(text)
+        if !(item.kind()? is std.json.Kind.Object) { return RpcTagKind.Unknown }
+        let tag: str = item.opt_str("_tag")? ?? ""
+        if tag == "Ping" { return RpcTagKind.Ping }
+        if tag != "Request" { return RpcTagKind.Unknown }
+        let id: str = item.opt_str("id")? ?? ""
+        let method: str = item.opt_str("tag")? ?? ""
+        if method == "server.getConfig" && !id.is_empty() {
+            RpcTagKind.ConfigRead { id }
+        } else if method == "subscribeServerConfig" && !id.is_empty() {
+            RpcTagKind.ConfigSub { id }
+        } else if invalidates_config_cache_tag(method) {
+            RpcTagKind.ConfigMutation { id }
+        } else if method == "server.reportClientActivity" {
+            match item.opt_field("payload")? {
+                .Some(p) => {
+                    let vis: bool = p.bool_or("visible", true)?
+                    let foc: bool = p.bool_or("focused", true)?
+                    let cid: str = p.opt_str("clientId")? ?? ""
+                    let app_state: str = p.opt_str("appState")? ?? ""
+                    if !vis && !foc && !cid.is_empty() && app_state != "active" {
+                        RpcTagKind.BackgroundReport { id }
+                    } else {
+                        RpcTagKind.OtherRequest { id }
+                    }
+                },
+                .None => RpcTagKind.OtherRequest { id },
+            }
+        } else {
+            RpcTagKind.OtherRequest { id }
+        }
+    }
+    match res {
+        .Ok(k) => k,
+        .Err(_) => RpcTagKind.Unknown,
+    }
+}
+
+pub fn classify_t3_server_frame(text: str) -> T3ServerFrameKind {
+    let res: Result<T3ServerFrameKind, std.json.Bad> = try {
+        let item: std.json.Cursor = std.json.Cursor.new(text)
+        if !(item.kind()? is std.json.Kind.Object) { return T3ServerFrameKind.Other }
+        let tag: str = item.opt_str("_tag")? ?? ""
+        let req_id: str = item.opt_str("requestId")? ?? ""
+        if req_id.is_empty() { return T3ServerFrameKind.Other }
+        if tag == "Chunk" {
+            return T3ServerFrameKind.Chunk { request_id: req_id }
+        }
+        if tag == "Exit" {
+            match item.opt_field("exit")? {
+                .Some(ex) => {
+                    let ex_tag: str = ex.opt_str("_tag")? ?? ""
+                    if ex_tag == "Success" {
+                        return T3ServerFrameKind.SuccessExit { request_id: req_id }
+                    }
+                },
+                .None => {},
+            }
+            return T3ServerFrameKind.NonSuccessExit { request_id: req_id }
+        }
+        T3ServerFrameKind.Other
+    }
+    match res {
+        .Ok(k) => k,
+        .Err(_) => T3ServerFrameKind.Other,
+    }
+}
+
+pub fn build_rpc_null_exit(id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"_tag\":\"Exit\",\"requestId\":")
+    std.json.push_str(mut b, id)
+    b.push_str(",\"exit\":{\"_tag\":\"Success\",\"value\":null}}")
+    b.to_str() ?? "{}"
+}
+
+pub fn rewrite_cached_exit_request_id(cached_exit: str, new_id: str) -> Option<str> {
+    let marker: str = "\"requestId\":\""
+    let start: u64 = match (try cached_exit.find(marker)) {
+        .Ok(pos) => pos + marker.len(),
+        .Err(_) => return Option.None,
+    }
+    let end: u64 = match (try cached_exit.find_from("\"", start)) {
+        .Ok(pos) => pos,
+        .Err(_) => return Option.None,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cached_exit.len() + new_id.len())
+    out.push_str(cached_exit[0u64..start])
+    let escaped: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut escaped, new_id)
+    let esc_str: str = match (try escaped.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    if esc_str.len() < 2u64 { return Option.None }
+    out.push_str(esc_str[1u64..(esc_str.len() - 1u64)])
+    out.push_str(cached_exit[end..cached_exit.len()])
+    match (try out.to_str()) {
+        .Ok(s) => Option.Some(s),
+        .Err(_) => Option.None,
+    }
+}

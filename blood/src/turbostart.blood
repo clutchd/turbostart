@@ -1,0 +1,125 @@
+namespace turbostart
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg: str = "turbostart ${TURBOSTART_VERSION} (hardened single-binary Blood monolith)\n\nusage: turbostart <command> [flags]\n\ncommands:\n  guest   Run unified VM guest daemon (host-proxy :3773 + idle-relay :3792 + bsqlite keeper)\n          flags: --bind ADDR --proxy-port N --relay-port N --upstream-port N\n                 --secret-file PATH --sqlite PATH --edge-url URL --handle H --check\n  edge    Run unified edge router + control plane + native HTML + kv/bsqlite + /mux standby relay\n          flags: --bind ADDR --port N --base-domain D --stage S --data-dir DIR --web-dir DIR\n                 --admin-token-file PATH or --sandbox [--allow-loopback-upstreams] or --managed-config PATH --stage canary\n  cli     Workspace CLI [--read-only] [--canary] [command] [--help] or --local for operator commands\n  mcp     Run native JSON-RPC 2.0 stdio MCP server [--read-only] [--canary] or --local [--data-dir DIR] [--sqlite PATH]\n  bench   Run built-in benchmark suite [--sqlite PATH]\n  version Print binary version\n"
+    let _ = try std.sys.Stdio.write_out(msg)
+}
+
+priv fn load_secret_from_file_or_env(file_path: str, env_key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !file_path.is_empty() {
+        let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(file_path)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+        }
+        return match raw_opt {
+            .Some(raw) => raw.trim(),
+            .None => "",
+        }
+    }
+    (std.sys.Env.var(env_key) ?? "").trim()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+            print_usage()
+            return 0u8
+        }
+
+        let cmd: str = args[0]
+        let rest: Vec<str> = args.slice(1u64, args.len())
+        if cmd == "maintain-server" { return maintain_server(rest) }
+        if cmd == "inspect-connections" { return inspect_connections(rest) }
+
+        if cmd == "version" || cmd == "--version" || cmd == "-v" {
+            let line: str = "turbostart ${TURBOSTART_VERSION}\n"
+            let _ = try std.sys.Stdio.write_out(line)
+            return 0u8
+        }
+
+        if cmd == "guest" {
+            let sf_env: str = std.sys.Env.var("TURBOSTART_ORIGIN_SECRET_FILE") ?? ""
+            let secret_file: str = flag_value(rest.view_of(), "--secret-file", sf_env)
+            let secret_env: str = (std.sys.Env.var("TURBOSTART_ORIGIN_SECRET") ?? "").trim()
+            let sqlite_env: str = std.sys.Env.var("T3_SQLITE_PATH") ?? ""
+            let cfg: GuestConfig = GuestConfig {
+                bind_addr: flag_value(rest.view_of(), "--bind", "127.0.0.1"),
+                proxy_port: parse_port_or(flag_value(rest.view_of(), "--proxy-port", "3773"), 3773u16),
+                relay_port: parse_port_or(flag_value(rest.view_of(), "--relay-port", "3792"), 3792u16),
+                upstream_port: parse_port_or(flag_value(rest.view_of(), "--upstream-port", "3774"), 3774u16),
+                base_domain: flag_value(rest.view_of(), "--base-domain", "turbostart.dev"),
+                origin_secret: secret_env,
+                secret_file,
+                sqlite_path: flag_value(rest.view_of(), "--sqlite", sqlite_env),
+                edge_url: flag_value(rest.view_of(), "--edge-url", ""),
+                handle: flag_value(rest.view_of(), "--handle", ""),
+                workers: 16u64,
+            }
+            if has_flag(rest.view_of(), "--check") || has_flag(rest.view_of(), "--verify") {
+                if !cfg.sqlite_path.is_empty() {
+                    match (try guest_inspect_busy(cfg.sqlite_path)) {
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("guest: activity check failed: ${std.text.show(err)}")
+                            return 1u8
+                        },
+                        .Ok(_) => {},
+                    }
+                }
+                let json: str = "${guest_self_check(cfg)}\n"
+                let _ = try std.sys.Stdio.write_out(json)
+                return 0u8
+            }
+            let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            return run_guest_daemon(cfg, stop)
+        }
+
+        if cmd == "edge" {
+            let at_file: str = flag_value(rest.view_of(), "--admin-token-file", "")
+            let admin_token: str = load_secret_from_file_or_env(at_file, "TURBOSTART_ADMIN_TOKEN")
+            let sandbox = has_flag(rest.view_of(), "--sandbox")
+            let managed_path=flag_value(rest.view_of(),"--managed-config","")
+            let managed:Option<NativeControl> = .None
+            if !managed_path.is_empty() {
+                let raw=std.sys.Fs.read_text(managed_path) ?? ""
+                let settings=std.json.decode<NativeControl>(raw) ?? {
+                    std.sys.Stdio.eprintln("Could not load managed configuration.")
+                    return 2u8
+                }
+                managed=.Some(move settings)
+            }
+            let app = std.sys.Env.var("FLY_APP_NAME") ?? ""
+            let domain = if managed.is_some() {"canary.turbostart.dev"} else if sandbox && is_valid_dns_label(app) { "${app}.fly.dev" } else { "turbostart.dev" }
+            let cfg: EdgeConfig = EdgeConfig {
+                preview_control: sandbox, managed:move managed,
+                bind_addr: flag_value(rest.view_of(), "--bind", "127.0.0.1"),
+                port: parse_port_or(flag_value(rest.view_of(), "--port", "8787"), 8787u16),
+                base_domain: flag_value(rest.view_of(), "--base-domain", domain),
+                stage: flag_value(rest.view_of(), "--stage", "preview"),
+                data_dir: flag_value(rest.view_of(), "--data-dir", ""),
+                web_dir: flag_value(rest.view_of(), "--web-dir", ""),
+                admin_token,
+                workers: if sandbox { 4u64 } else { 32u64 },
+                allow_loopback_upstreams: has_flag(rest.view_of(), "--allow-loopback-upstreams"),
+            }
+            let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            return run_edge_server(cfg, stop)
+        }
+
+        if cmd == "cli" {
+            return run_cli(rest.view_of())
+        }
+
+        if cmd == "mcp" {
+            return run_mcp_stdio(rest.view_of())
+        }
+
+        if cmd == "bench" {
+            let sqlite_override: str = flag_value(rest.view_of(), "--sqlite", "")
+            return run_bench_suite(sqlite_override)
+        }
+
+        std.sys.Stdio.eprintln("unknown command: ${cmd}")
+        print_usage()
+        2u8
+    }
+}

@@ -1,0 +1,107 @@
+namespace turbostart
+
+priv fn wake_private_route(mut io:ManagedIO,handle:str) -> Option<FlyRoute> fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || !is_valid_dns_label(handle) || is_public_demo_handle(handle) {return .None}
+    let data=io.kv_get("route:${handle}")?
+    let route=std.json.decode<FlyRoute>(data) ?? return .None
+    if route.handle!=handle || route.publicDemo || route.status!="active" || route.orgSlug.is_empty() ||
+        !fly_tenant(io.env.domain,handle,route.spriteName) || route.originSecret.len()<32u64 {return .None}
+    .Some(route)
+}
+
+priv const WAKE_SAVE:str="INSERT INTO scheduled_wakes (instance_id,sprite_name,reported_at,due_at,claimed_until)
+    SELECT i.id,i.sprite_name,CAST(?1 AS INTEGER),NULLIF(CAST(?2 AS INTEGER),0),NULL
+    FROM instances i JOIN organizations o ON o.id=i.org_id
+    WHERE i.handle=?3 AND i.sprite_name=?4 AND o.slug=?5 AND i.provider='fly-sprite-v2'
+      AND i.status IN ('running','sleeping') AND (o.stripe_subscription_id IS NULL OR o.subscription_status IN ('active','trialing'))
+      AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.sprite_name=?4 AND s.status='deleting')
+    ON CONFLICT(instance_id) DO UPDATE SET sprite_name=excluded.sprite_name,reported_at=excluded.reported_at,
+        due_at=excluded.due_at,claimed_until=NULL WHERE scheduled_wakes.reported_at<excluded.reported_at"
+
+pub fn managed_wake(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails {ManagedError} {
+    let denied=ManagedReply {status:404,body:""}
+    if req.method!="POST" || req.path!="/api/hosting/next-wake" || req.signature.len()>160u64 {return denied}
+    let raw=parse_wake_header_raw(req.signature) ?? return denied
+    if raw.reported_at>io.now+120u64 || raw.reported_at+120u64<io.now {return denied}
+    let route=wake_private_route(mut io,raw.handle)? ?? return denied
+    let claim=verify_wake_header(req.signature,io.now,route.originSecret) ?? return denied
+    // A cancellation stores NULL with a timestamp. Replaying an earlier report
+    // must not restore a deadline or clear an in-flight wake lease.
+    let saved=io.query(WAKE_SAVE,["${claim.reported_at}","${claim.due_at}",claim.handle.clone(),route.spriteName.clone(),route.orgSlug.clone()])?
+    ManagedReply {status:if saved.changes==1u64 {204u16} else {409u16},body:""}
+}
+
+priv const WAKE_DUE:str="SELECT i.id,i.handle,o.slug,w.sprite_name,w.reported_at,w.due_at FROM scheduled_wakes w
+    JOIN instances i ON i.id=w.instance_id AND w.sprite_name=i.sprite_name JOIN organizations o ON i.org_id=o.id
+    LEFT JOIN onboarding_sessions s ON s.sprite_name=w.sprite_name AND s.status='deleting'
+    WHERE s.id IS NULL AND w.due_at>=CAST(?1 AS INTEGER)-540 AND w.due_at<=CAST(?1 AS INTEGER)+90
+      AND COALESCE(w.claimed_until,0)<=CAST(?1 AS INTEGER) AND i.provider='fly-sprite-v2'
+      AND i.status IN ('running','sleeping') AND (o.stripe_subscription_id IS NULL OR o.subscription_status IN ('active','trialing'))
+      AND i.handle!='studio' AND substr(i.sprite_name,1,10)='ts-canary-'
+    ORDER BY w.due_at LIMIT 48"
+
+priv const WAKE_CLAIM:str="UPDATE scheduled_wakes SET claimed_until=CAST(?1 AS INTEGER)+55
+    WHERE instance_id=?2 AND sprite_name=?3 AND reported_at=CAST(?4 AS INTEGER) AND due_at=CAST(?5 AS INTEGER)
+      AND COALESCE(claimed_until,0)<=CAST(?1 AS INTEGER)
+      AND EXISTS (SELECT 1 FROM instances i JOIN organizations o ON o.id=i.org_id
+        WHERE i.id=?2 AND i.sprite_name=?3 AND i.handle=?6 AND o.slug=?7 AND i.provider='fly-sprite-v2'
+          AND i.status IN ('running','sleeping') AND (o.stripe_subscription_id IS NULL OR o.subscription_status IN ('active','trialing')))
+      AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.sprite_name=?3 AND s.status='deleting')"
+
+priv fn wake_notify(mut io:ManagedIO,sprite:str,handle:str) fails {ManagedError} {
+    let raw=io.kv_get("standby:${sprite}")?
+    if panel_field(raw,"spriteName")!=sprite || !is_valid_relay_host(panel_field(raw,"relayHost"),sprite) {return}
+    let _=io.notify("${handle}.${io.env.domain}")?
+}
+
+priv enum ManagedWakeResult {Skipped,Started,Failed}
+
+priv fn wake_claim(mut io:ManagedIO,row:std.json.Value) -> ManagedWakeResult fails {ManagedError} {
+    let handle=managed_str(row,"handle")
+    let id=managed_str(row,"id")
+    let sprite=managed_str(row,"sprite_name")
+    let org=managed_str(row,"slug")
+    let reported=managed_int(row,"reported_at")
+    let due=managed_int(row,"due_at")
+    if !fly_tenant(io.env.domain,handle,sprite) || reported==0u64 || due==0u64 ||
+        due+540u64<io.now || due>io.now+90u64 {return .Skipped}
+    let route=wake_private_route(mut io,handle)? ?? return .Skipped
+    if route.orgSlug!=org || route.spriteName!=sprite {return .Skipped}
+    let params:Vec<str> = ["${io.now}",id.clone(),sprite.clone(),"${reported}","${due}",handle.clone(),org.clone()]
+    if io.query(WAKE_CLAIM,params)?.changes!=1u64 {return .Skipped}
+    let running=match (try fly_start(mut io,sprite)) {
+        .Ok(value)=>value,
+        .Err(.Pending)=>fail ManagedError.Pending,
+        .Err(_)=>false,
+    }
+    // T3 owns task execution. Only acknowledge the exact deadline we claimed.
+    // Failed starts remain eligible after the lease expires.
+    let writes:Vec<ManagedSql> = []
+    if running {
+        if (try wake_notify(mut io,sprite,handle)) is .Err(.Pending) {fail ManagedError.Pending}
+        writes.push(ManagedSql {sql:"UPDATE scheduled_wakes SET due_at=NULL,claimed_until=NULL WHERE instance_id=?
+            AND sprite_name=? AND reported_at=CAST(? AS INTEGER) AND due_at=CAST(? AS INTEGER) AND claimed_until=CAST(? AS INTEGER)",
+            params:[id.clone(),sprite.clone(),"${reported}","${due}","${io.now+55u64}"]})
+    }
+    let detail=if running {"Confirmed server running for scheduled work."} else {"Scheduled wake failed. Retrying while the task is due."}
+    writes.push(ManagedSql {sql:"INSERT INTO health_events(id,instance_handle,event_type,status_code,detail,created_at) VALUES (?,?,'wake',?,?,?)",
+        params:[panel_id("wake/${id}/${reported}/${io.now}"),handle.clone(),if running {"200"} else {"503"},detail,fly_time(io.now)]})
+    let _=io.batch(writes)?
+    if running {.Started} else {.Failed}
+}
+
+pub fn managed_tick(mut io:ManagedIO) -> ManagedReply fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || io.now<540u64 {fail ManagedError.Invalid}
+    let due=io.query(WAKE_DUE,["${io.now}"])?
+    let started=0u64
+    let failed=0u64
+    for row in due.rows {
+        match (try wake_claim(mut io,row)) {
+            .Ok(.Started)=>{started+=1u64},
+            .Ok(.Skipped)=>{},
+            .Err(.Pending)=>fail ManagedError.Pending,
+            _=>{failed+=1u64},
+        }
+    }
+    ManagedReply {status:if failed>0u64 {503u16} else {200u16},body:"{\"started\":${started},\"failed\":${failed}}"}
+}

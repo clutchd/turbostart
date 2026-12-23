@@ -1,0 +1,237 @@
+namespace turbostart
+
+priv fn fly_test_result(body:str) -> ManagedResponse {
+    ManagedResponse {status:200,body:body.clone()}
+}
+
+test "Fly guest accepts a completed exec only and binds pairing to the managed origin" {
+    let frames=std.bytes.Bytes.new()
+    frames.push_byte(2u8)
+    frames.push_str("discard")
+    frames.push_byte(1u8)
+    frames.push_str("IN")
+    frames.push_byte(1u8)
+    frames.push_str("STALLED")
+    assert fly_stdout(fly_test_result(frames.to_str()?))==""
+    frames.push_byte(3u8)
+    frames.push_byte(0u8)
+    assert fly_stdout(fly_test_result(frames.to_str()?))=="INSTALLED"
+    assert fly_stdout(fly_test_result("{\"type\":\"stdout\",\"data\":\"ok\"}\n{\"exit_status\":1}"))==""
+    assert fly_stdout(fly_test_result("{\"type\":\"stdout\",\"data\":\"ok\"}\n{\"exit_status\":0}"))=="ok"
+    let pair=fly_pair_output("{\"credential\":\"a&b\",\"expiresAt\":\"now\",\"pairUrl\":\"https://wrong.test\"}","https://lab.canary.turbostart.dev")
+    assert pair is .Some(FlyPair {pairUrl:"https://lab.canary.turbostart.dev/pair#token=a%26b",..})
+    assert !fly_tenant("turbostart.dev","lab","ts-canary-lab")
+    assert !fly_tenant("canary.turbostart.dev","studio","ts-canary-studio")
+    assert !fly_tenant("canary.turbostart.dev","lab","ts-live-lab")
+    assert fly_origin("https://elsewhere.test#.sprites.app")==""
+}
+
+test "Fly paid provisioning claims once and verifies the guest before publishing a route" {
+    let now=1700000000u64
+    let sprite="ts-canary-lab-12345678"
+    let random=panel_hash("entropy")
+    let io=ManagedIO {now,random,env:ManagedEnv {guest_hash:panel_hash("build")}}
+    let ok=fly_test_result("")
+    let absent=ManagedResponse {status:404}
+    let record="[{\"rows\":[{\"id\":\"12345678\",\"handle\":\"lab\",\"org_slug\":\"team\",\"org_id\":\"o1\",\"display_name\":\"Demo\",\"owner_email\":\"member@example.invalid\",\"machine_tier\":\"standard\",\"status\":\"creating_sprite\",\"source\":\"ts-golden-t3code\",\"checkpoint\":\"v9\",\"version\":\"t3 v0.1.16\"}]}]"
+    let claimed="[{\"rows\":[{\"status\":\"starting_t3\",\"sprite_name\":\"${sprite}\",\"updated_at\":\"${fly_time(now)}\"}]}]"
+    let metadata=fly_test_result("{\"name\":\"${sprite}\",\"url\":\"https://${sprite}.sprites.app\",\"labels\":[\"turbostart\",\"org-team\",\"handle-lab\",\"tier-standard\",\"order-${panel_hash("order/12345678")[0u64..32u64]}\"],\"config\":{\"auto_idle\":\"suspend\",\"idle_timeout_ms\":60000},\"services\":{\"idle\":{\"exposure\":\"authenticated\",\"grants\":[],\"endpoint\":{\"port\":3792},\"public_url\":\"https://idle--${sprite}--default--org.sprites.app\"}}}")
+    io.responses=[fly_test_result("[{}]")]
+    assert managed_provision(mut io,"12345678")?.status==402u16 && io.cursor==1u64
+    io.cursor=0u64
+    io.responses=[fly_test_result(record),fly_test_result("[{\"changes\":0}]")]
+    assert managed_provision(mut io,"12345678")?.status==202u16 && io.cursor==2u64
+    io.cursor=0u64
+    io.responses=[fly_test_result(record),fly_test_result("[{\"changes\":1}]"),absent.clone(),absent.clone()]
+    assert (try managed_provision(mut io,"12345678")) is .Err(ManagedError.Pending)
+    assert io.next.request.path=="/v1/sprites/ts-golden-t3code/fork" && io.next.request.body.contains("\"auth\":\"sprite\"")
+    io.cursor=0u64
+    io.responses.push(ok.clone())
+    io.responses.push(metadata.clone())
+    io.responses.push(ok.clone())
+    assert (try managed_provision(mut io,"12345678")) is .Err(ManagedError.Pending)
+    assert io.next.request.kv_body=="canary:guest:${panel_hash("build")}"
+    io.cursor=0u64
+    let steps:Vec<ManagedResponse> = [
+        ok.clone(),ok.clone(),fly_test_result("{\"type\":\"exec\",\"stdout\":\"INSTALLED\",\"exit_status\":0}"),
+        ok.clone(),ok.clone(),ok.clone(),ok.clone(),fly_test_result("{\"type\":\"exec\",\"stdout\":\"READY\",\"exit_status\":0}"),absent.clone(),
+        metadata.clone(),fly_test_result("{\"type\":\"output\",\"data\":\"ID: v2\"}"),
+        fly_test_result("{\"type\":\"exec\",\"stdout\":\"{\\\"credential\\\":\\\"token\\\",\\\"expiresAt\\\":\\\"later\\\"}\",\"exit_status\":0}"),
+        fly_test_result(claimed),ok.clone(),
+    ]
+    for step in steps {io.responses.push(step.clone())}
+    assert (try managed_provision(mut io,"12345678")) is .Err(ManagedError.Pending)
+    assert io.next.kind=="kv_put" && io.next.key=="route:lab"
+    assert panel_field(io.next.value,"spriteName")==sprite && is_hex64(panel_field(io.next.value,"originSecret"))
+    io.cursor=0u64
+    io.responses.push(ok.clone())
+    io.responses.push(ok.clone())
+    io.responses.push(fly_test_result("[{\"changes\":1},{\"changes\":1},{},{}]"))
+    let result=managed_provision(mut io,"12345678")?
+    assert result.status==200u16 && panel_field(result.body,"status")=="ready"
+    assert !result.body.contains("token") && io.cursor==io.responses.len()
+}
+
+test "Managed connection checks scope the session and preserve creator attribution without leaking identities" {
+    let req=ManagedRequest {path:"/api/servers/lab/connections",method:"POST",origin:"https://blood.canary.turbostart.dev",
+        body:"{\"serverId\":\"box\",\"wake\":false}"}
+    let user=ManagedUser {id:"alice",email:"alice@example.invalid",active_org_ids:["org_test"],workos_user_id:"user_a"}
+    let io=ManagedIO {now:1700000000u64,random:panel_hash("entropy"),env:ManagedEnv {guest_hash:panel_hash("guest")}}
+    user.key_id="agent"
+    assert managed_connections(mut io,req,user)?.status==403u16 && io.cursor==0u64
+    user.key_id=""
+    let row=fly_test_result("[{\"rows\":[{\"id\":\"team\",\"instance_id\":\"box\",\"owner_email\":\"owner@example.invalid\",\"assigned_email\":\"alice@example.invalid\",\"workos_org_id\":\"org_test\",\"linked_user_id\":\"user_a\",\"role\":\"member\",\"handle\":\"lab\",\"status\":\"running\",\"sprite_name\":\"ts-canary-lab\",\"subscription_status\":\"active\"}]}]")
+    io.responses=[row.clone(),fly_test_result("[{}]"),fly_test_result("{\"name\":\"ts-canary-lab\",\"status\":\"suspended\"}")]
+    assert managed_connections(mut io,req,user)?.body.contains("\"connections\":null") && io.cursor==3u64
+    io.cursor=0u64
+    let fingerprint=panel_hash("grant")
+    let id=panel_hash("session")
+    let snapshot="{\"live\":true,\"revocation\":\"\",\"sessions\":[{\"id\":\"${id}\",\"label\":\"Alice\",\"createdAt\":\"2026-12-12T01:00:00Z\",\"expiresAt\":\"2026-12-12T01:05:00Z\",\"pairingFingerprint\":\"${fingerprint}\",\"connected\":true,\"token\":\"secret\"}],\"pairings\":[],\"devices\":[],\"origins\":{\"email\":\"forged\"}}"
+    io.responses[2]=fly_test_result("{\"name\":\"ts-canary-lab\",\"status\":\"running\"}")
+    io.responses.push(fly_test_result("{\"type\":\"exec\",\"exit_status\":0,\"stdout\":${std.json.encode<str>(snapshot)}}"))
+    io.responses.push(fly_test_result("[{\"rows\":[{\"fingerprint\":\"${fingerprint}\",\"id\":\"bob\",\"source\":\"link\",\"role\":\"admin\",\"email\":\"bob@example.invalid\"}]}]"))
+    let result=managed_connections(mut io,req,user)?
+    assert result.status==200u16 && result.body.contains("\"source\":\"link\"") && result.body.contains("\"self\":false")
+    assert !result.body.contains("secret") && !result.body.contains("forged") && !result.body.contains("bob@example.invalid")
+    io.cursor=0u64
+    let form=req.clone()
+    form.body="action=connections&handle=lab&serverId=box"
+    let page=managed_connections_page(mut io,form,user)?
+    assert page.status==200u16 && page.html && page.body.contains("Link created by a workspace admin")
+    assert page.body.contains("Revoke this session") && !page.body.contains("bob@example.invalid")
+    io.cursor=0u64
+    form.body="action=connections&handle=lab&serverId=box&kind=all"
+    assert managed_connections_page(mut io,form,user)?.status==400u16 && io.cursor==0u64
+    req.body="{\"serverId\":\"old\",\"wake\":true}"
+    assert managed_connections(mut io,req,user)?.status==409u16 && io.cursor==1u64
+    let both=std.json.decode_value_bytes("{\"revokeAll\":{},\"revoke\":{\"kind\":\"session\",\"id\":\"${id}\"}}",8u64)?
+    assert access_target(both) is .None
+}
+
+test "Managed revocation checks require the target to disappear from a fresh snapshot" {
+    let id=panel_hash("old")
+    let target=AccessTarget {kind:"device",fingerprint:id.clone()}
+    let same="{\"live\":false,\"revocation\":\"revoked\",\"sessions\":[],\"pairings\":[],\"devices\":[{\"id\":\"${id}\",\"approvedAt\":\"2026-12-12T00:00:00Z\"}]}"
+    assert access_snapshot(same,target) is .None
+    let gone="{\"live\":true,\"revocation\":\"gone\",\"sessions\":[],\"pairings\":[],\"devices\":[]}"
+    assert access_snapshot(gone,target) is .Some(_)
+    assert access_snapshot(gone,AccessTarget {kind:"all"}) is .Some(_)
+}
+
+test "Operator diagnostics require a WorkOS browser session and publish only selected metadata" {
+    let req=ManagedRequest{path:"/api/operator/overview",cookie:"${AUTH_COOKIE}=local"}
+    let user=ManagedUser{id:"alice",operator:true,workos_user_id:"user_a",method:"MagicAuth"}
+    let io=ManagedIO{now:1700000000u64}
+    req.authorization="Bearer local"
+    assert managed_operator(mut io,req,user)?.status==404u16 && io.cursor==0u64
+    req.authorization=""
+    user.operator=false
+    assert managed_operator(mut io,req,user)?.status==404u16 && io.cursor==0u64
+    user.operator=true
+    user.key_id="agent"
+    assert managed_operator(mut io,req,user)?.status==404u16 && io.cursor==0u64
+    user.key_id=""
+    io.responses=[
+        fly_test_result("[{\"rows\":[{\"id\":\"vm\",\"handle\":\"lab\",\"sprite_name\":\"ts-canary-lab\",\"status\":\"sleeping\",\"org_id\":\"team\",\"name\":\"<company>\",\"reported_at\":1699999999,\"due_at\":1700000099}]},{}]"),
+        fly_test_result("{\"handle\":\"lab\",\"spriteName\":\"ts-canary-lab\",\"originSecret\":\"private-key\",\"status\":\"active\"}"),
+        fly_test_result("{\"name\":\"ts-canary-lab\",\"status\":\"running\",\"config\":{\"auto_idle\":\"suspend\",\"idle_timeout_ms\":60000},\"token\":\"private-key\"}"),
+    ]
+    let response=managed_operator(mut io,req,user)?
+    assert response.status==200u16 && !response.body.contains("private-key")
+    let view=std.json.decode<OpOverview>(response.body)?
+    assert view.summary.running==1u64 && view.summary.routeDrift==0u64
+    assert managed_int(view.instances[0].scheduledWake,"dueAt")==1700000099u64
+    io.cursor=0u64
+    req.path="/operator"
+    io.responses.push(fly_test_result("[{\"rows\":[{\"instance_id\":\"vm\",\"client\":\"private-key\",\"source\":\"router\",\"operation\":\"upload\",\"status_code\":503,\"total\":2}]}]"))
+    let page=managed_operator(mut io,req,user)?
+    assert page.html && page.body.contains("Failed (2)") && !page.body.contains("private-key")
+    assert page.body.contains("&lt;company&gt;") && !page.body.contains("<company>")
+    io.cursor=0u64
+    req.path="/api/operator/instances/lab/events"
+    io.responses=[fly_test_result("[{\"rows\":[{\"id\":\"one\",\"event_type\":\"wake\",\"detail\":\"private-key\",\"latency_ms\":85}]}]")]
+    let events=managed_operator(mut io,req,user)?
+    assert events.status==200u16 && !events.body.contains("private-key") && events.body.contains("\"latencyMs\":85")
+}
+
+test "Operator controls bind the browser, server identity and private route before issuing commands" {
+    let io=ManagedIO{now:1700000000u64,random:panel_hash("entropy"),env:ManagedEnv{guest_hash:panel_hash("build")}}
+    let user=ManagedUser{id:"alice",operator:true,method:"MagicAuth",workos_user_id:"user_a"}
+    let req=ManagedRequest{path:"/api/operator/instances/lab/action",method:"POST",body:"{\"serverId\":\"vm\",\"action\":\"restart\"}",
+        cookie:"${AUTH_COOKIE}=local",origin:"https://other.invalid"}
+    assert managed_operator(mut io,req,user)?.status==403u16 && io.cursor==0u64
+    req.origin="https://blood.canary.turbostart.dev"
+    req.path="/api/operator/instances/studio/action"
+    assert managed_operator(mut io,req,user)?.status==403u16 && io.cursor==0u64
+    req.path="/api/operator/instances/lab/action"
+    io.responses=[fly_test_result("[{\"rows\":[{\"instance_id\":\"new-vm\"}]}]")]
+    assert managed_operator(mut io,req,user)?.status==409u16 && io.cursor==1u64
+    let row=fly_test_result("[{\"rows\":[{\"id\":\"org\",\"slug\":\"team\",\"role\":\"admin\",\"instance_id\":\"vm\",\"handle\":\"lab\",\"provider\":\"fly-sprite-v2\",\"sprite_name\":\"ts-canary-lab\",\"status\":\"sleeping\",\"subscription_status\":\"active\"}]}]")
+    let route=FlyRoute{handle:"lab",orgSlug:"team",spriteName:"ts-canary-other",spriteUrl:"https://lab.sprites.app",
+        originSecret:panel_hash("secret"),status:"active",updatedAt:"now"}
+    io.cursor=0u64
+    io.responses=[row.clone(),fly_test_result(std.json.encode<FlyRoute>(route))]
+    assert managed_operator(mut io,req,user)?.status==409u16 && io.cursor==2u64
+    route.spriteName="ts-canary-lab"
+    io.cursor=0u64
+    let kv=fly_test_result(std.json.encode<FlyRoute>(route))
+    let update=fly_test_result("[{\"changes\":1}]")
+    let ok=ManagedResponse{status:200u16,elapsed_ms:17u64}
+    io.responses=[row.clone(),kv.clone(),fly_test_result("{\"name\":\"ts-canary-lab\",\"status\":\"running\"}"),ok.clone(),
+        fly_test_result("{\"type\":\"exec\",\"stdout\":\"{\\\"serverVersion\\\":\\\"0.1.16\\\"}\",\"exit_status\":0}"),update.clone(),ManagedResponse{status:404u16}]
+    assert (try managed_operator(mut io,req,user)) is .Err(.Pending)
+    assert io.next.kind=="sql" && io.next.statements[0].sql.contains("health_events") && io.next.statements[0].params[4]=="17"
+    io.cursor=0u64
+    io.responses.push(update.clone())
+    let restarted=managed_operator(mut io,req,user)?
+    assert restarted.status==200u16 && restarted.body.contains("t3 v0.1.16") && restarted.body.contains("\"latencyMs\":17")
+    req.path="/api/operator/instances/lab/connections"
+    req.body="{\"serverId\":\"old-vm\",\"wake\":false}"
+    io.cursor=0u64
+    assert managed_operator(mut io,req,user)?.status==409u16 && io.cursor==1u64
+    io.cursor=0u64
+    req.body="{\"serverId\":\"vm\",\"wake\":false}"
+    io.responses=[row.clone(),kv.clone(),fly_test_result("[{}]"),fly_test_result("{\"name\":\"ts-canary-lab\",\"status\":\"suspended\"}")]
+    assert managed_operator(mut io,req,user)?.body.contains("\"connections\":null") && io.cursor==4u64
+    io.cursor=0u64
+    req.path="/api/operator/instances/lab/action"
+    req.body="{\"serverId\":\"vm\",\"action\":\"suspend\"}"
+    io.responses=[row.clone(),kv.clone(),kv.clone(),ok.clone(),ok.clone(),ok.clone(),update.clone(),update.clone()]
+    let locked=managed_operator(mut io,req,user)?
+    assert locked.status==200u16 && locked.body.contains("\"routeStatus\":\"suspended\"")
+    io.cursor=0u64
+    route.status="suspended"
+    let restricted=fly_test_result(std.json.encode<FlyRoute>(route))
+    req.body="{\"serverId\":\"vm\",\"action\":\"reactivate\"}"
+    io.responses=[row.clone(),restricted.clone(),restricted.clone(),ok.clone(),ok.clone(),update.clone()]
+    let restored=managed_operator(mut io,req,user)?
+    assert restored.status==200u16 && restored.body.contains("\"routeStatus\":\"active\"")
+}
+
+test "Fly wake validates ownership before one start and confirms the named running event" {
+    let sprite="ts-canary-lab"
+    let route=FlyRoute{handle:"lab",spriteName:sprite.clone(),spriteUrl:"https://lab.sprites.app",orgSlug:"other",
+        originSecret:panel_hash("secret"),status:"active",updatedAt:"now"}
+    let row=fly_test_result("[{\"rows\":[{\"status\":\"sleeping\",\"slug\":\"team\",\"sprite_url\":\"https://lab.sprites.app\"}]}]")
+    let io=ManagedIO{responses:[row.clone(),fly_test_result(std.json.encode<FlyRoute>(route))]}
+    assert managed_power(mut io,"lab",sprite,"wake")?.status==409u16 && io.cursor==2u64
+    route.orgSlug="team"
+    io.cursor=0u64
+    io.responses[1]=fly_test_result(std.json.encode<FlyRoute>(route))
+    assert (try managed_power(mut io,"lab",sprite,"wake")) is .Err(.Pending)
+    assert io.next.request.method=="POST" && io.next.request.path=="/v1/sprites/ts-canary-lab/start"
+    io.cursor=0u64
+    io.responses.push(fly_test_result("{\"type\":\"sprite_resumed\",\"name\":\"ts-canary-lab\",\"status\":\"running\"}\n"))
+    assert (try managed_power(mut io,"lab",sprite,"wake")) is .Err(.Pending)
+    assert io.next.kind=="sql" && io.next.statements[0].sql.contains("UPDATE instances")
+    io.cursor=0u64
+    io.responses=[fly_test_result("{\"type\":\"vm\",\"name\":\"ts-canary-other\",\"status\":\"running\"}")]
+    assert !fly_start(mut io,sprite)?
+    io.cursor=0u64
+    io.responses=[ManagedResponse{status:409}]
+    assert (try fly_start(mut io,sprite)) is .Err(.Pending)
+    assert io.next.request.method=="GET" && io.next.request.path=="/v1/sprites/ts-canary-lab"
+    io.cursor=0u64
+    io.responses.push(fly_test_result("{\"name\":\"ts-canary-lab\",\"status\":\"running\"}"))
+    assert fly_start(mut io,sprite)?
+}

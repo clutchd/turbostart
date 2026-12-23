@@ -1,0 +1,62 @@
+namespace turbostart
+
+test "Canary status cron reads only synthetic lookups and aggregates, recording no provider data" {
+    let io=ManagedIO{env:ManagedEnv{client_id:"client_fixture",starter:"price_fixture"},now:1800000000u64,
+        random:panel_hash("status fixture")}
+    io.responses=[ManagedResponse{status:200,body:"[{}]"},
+        ManagedResponse{status:200,body:"[{\"rows\":[{\"hits\":0}]}]",elapsed_ms:1u64},
+        ManagedResponse{status:404,elapsed_ms:2u64}]
+    assert (try managed_status_tick(mut io)) is .Err(.Pending)
+    assert io.next.kind=="fetch" && io.next.request.provider=="workos" && io.next.request.method=="GET"
+    assert io.next.request.path.contains("example.invalid") && io.next.request.body.is_empty()
+    io.cursor=0u64
+    io.responses.push(ManagedResponse{status:200,body:"{\"data\":[],\"private\":\"must-not-be-stored\"}",elapsed_ms:42u64})
+    assert (try managed_status_tick(mut io)) is .Err(.Pending)
+    assert io.next.request.provider=="stripe" && io.next.request.path=="/v1/prices/price_fixture" && io.next.request.method=="GET"
+    io.cursor=0u64
+    io.responses.push(ManagedResponse{status:200,body:"{\"id\":\"price_fixture\",\"livemode\":false,\"active\":true}",elapsed_ms:36u64})
+    io.responses.push(ManagedResponse{status:200,body:"[{\"rows\":[{\"overdue\":1}]}]",elapsed_ms:2u64})
+    assert (try managed_status_tick(mut io)) is .Err(.Pending)
+    assert io.next.kind=="sql" && io.next.statements.len()==2u64
+    let sample=io.next.statements[0].params[1].clone()
+    assert sample=="[[1800000000,1,2,42,36,-1]]"
+    io.cursor=0u64
+    io.now+=59u64
+    io.responses=[ManagedResponse{status:200,body:"[{\"rows\":[{\"sample\":${std.json.encode<str>(sample)}}]}]"}]
+    assert managed_status_tick(mut io)?.body=="{\"sampled\":false}" && io.cursor==1u64
+}
+
+test "status history distinguishes failed checks, recovery, missed checks and service freshness" {
+    let rows:Vec<std.json.Value> = [workos_json("{\"bucket\":500000,\"sample\":\"[[1800000000,1,2,-1,-2,5],[1800000300,0,2,8,-2,7]]\"}"),
+        workos_json("{\"bucket\":500001,\"sample\":\"[[1800003600,5,3,6,4,8]]\"}")]
+    let report=status_summary(1800003600u64,rows)
+    assert report.status=="operational" && report.incidents.len()==1u64
+    assert report.incidents[0].service=="WorkOS" && report.incidents[0].start==1800000000000u64
+    assert report.incidents[0].end.as_u64() is .Some(1800000300000u64)
+    assert report.components[2].checks==3u64 && report.components[2].passed==2u64
+    assert report.components[3].checks==1u64 && report.components[3].passed==1u64
+    assert report.components[2].bars.len()==48u64 && report.components[2].bars[45] is .Bool{value:false}
+    assert report.components[2].bars[47] is .Bool{value:true}
+    let stale=status_summary(1800004501u64,rows)
+    assert stale.status=="stale" && stale.components[0].ms.is_null()
+    let missing=status_summary(1800007200u64,[rows[0].clone()])
+    assert missing.components[0].bars[46].is_null()
+    assert status_summary(1803000000u64,rows).status=="pending"
+}
+
+test "reading the status page uses one bounded query and never probes services" {
+    let io=ManagedIO{now:1800000000u64}
+    let req=ManagedRequest{path:"/status",now:io.now}
+    assert (try managed_status(mut io,req)) is .Err(.Pending)
+    assert io.next.kind=="sql" && io.next.statements.len()==1u64
+    assert io.next.statements[0].sql.starts_with("SELECT") && io.next.statements[0].sql.contains("LIMIT 721")
+    io.responses=[ManagedResponse{status:200,body:"[{\"rows\":[{\"bucket\":500000,\"sample\":\"[[1800000000,1,2,3,-2,5]]\"}]}]"}]
+    let page=managed_status(mut io,req)?
+    assert page.html && page.status==200u16 && page.body.contains("Some results are unknown")
+    assert !page.body.contains("status.turbostart.dev") && io.cursor==1u64
+    req.path="/api/status"
+    io.cursor=0u64
+    io.responses=[ManagedResponse{}]
+    let unavailable=managed_status(mut io,req)?
+    assert unavailable.status==503u16 && !unavailable.html && panel_field(unavailable.body,"status")=="unknown"
+}

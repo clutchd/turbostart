@@ -1,0 +1,131 @@
+namespace turbostart
+
+pub struct ManagedUser {
+    pub id:str="", pub email:str="", pub org_id:str="", pub method:str="", pub operator:bool=false,
+    pub workos_user_id:str="", pub active_org_ids:Vec<str> = [], pub reserved:bool=false, pub reserved_legacy:bool=false,
+    pub key_id:str="", pub key_team_id:str="", pub scopes:Vec<str> = [],
+}
+@derive(std.Json)
+pub struct ManagedRequest {
+    pub method:str="GET", pub path:str="/", pub body:str="", pub query:str="", pub cookie:str="",
+    pub authorization:str="", pub ip:str="", pub agent:str="", pub origin:str="", pub signature:str="",
+    pub random:str="", pub now:u64=0u64,
+}
+@derive(std.Json)
+pub struct ManagedReply {
+    pub status:u16=200u16, pub body:str="{}", pub cookie:str="", pub location:str="", pub html:bool=false,
+}
+pub fn managed_error(status:u16,message:str) -> ManagedReply {
+    let text=std.json.encode<str>(message)
+    ManagedReply { status, body:"{\"error\":${text}}" }
+}
+@derive(std.Json)
+pub struct ManagedEnv {
+    pub credentials_key:str="", pub client_id:str="", pub test_emails:str="", pub operators:str="", pub domain:str="canary.turbostart.dev",
+    pub app_domain:str="blood.canary.turbostart.dev", pub webhook_secret:str="", pub portal:str="", pub guest_hash:str="",
+    pub starter:str="", pub standard:str="", pub pro:str="", pub team_starter:str="", pub team_standard:str="", pub team_pro:str="",
+}
+@derive(std.Json)
+pub struct ManagedSql { pub sql:str, pub params:Vec<str> = [] }
+@derive(std.Json)
+pub struct ManagedRows { pub rows:Vec<std.json.Value> = [], pub changes:u64=0u64 }
+pub fn managed_str(row:std.json.Value,key:str) -> str {
+    if (try row.get(key)) is .Ok(.Str { value }) { return value.clone() }
+    ""
+}
+pub fn managed_int(row:std.json.Value,key:str) -> u64 {
+    let value=row.get(key) ?? return 0u64
+    if value is .Str { value:s } { return std.json.decode<u64>(s) ?? 0u64 }
+    std.json.decode<u64>(std.json.encode<std.json.Value>(value)) ?? 0u64
+}
+@derive(std.Json)
+pub struct ManagedFetch {
+    pub provider:str="", pub method:str="GET", pub path:str="", pub body:str="", pub content_type:str="",
+    pub version_header:str="", pub version:str="", pub secret_field:str="", pub kv_body:str="", pub idempotency:str="", pub binary:bool=false, pub timeout_ms:u64=0u64,
+}
+@derive(std.Json)
+pub struct ManagedResponse { pub status:u16=0u16, pub body:str="", pub elapsed_ms:u64=0u64 }
+@derive(std.Show)
+pub enum ManagedError { Pending, Invalid, Constraint, Unavailable }
+@derive(std.Json)
+pub struct ManagedEffect {
+    pub kind:str="", pub statements:Vec<ManagedSql> = [], pub request:ManagedFetch=ManagedFetch{},
+    pub key:str="", pub value:str="", pub ms:u64=0u64, pub to:str="", pub subject:str="", pub html:str="", pub text:str="",
+}
+pub struct ManagedIO {
+    pub env:ManagedEnv=ManagedEnv{}, pub now:u64=0u64, pub random:str="",
+    pub responses:Vec<ManagedResponse> = [], pub cursor:u64=0u64, pub next:ManagedEffect=ManagedEffect{},
+}
+pub fn ManagedIO.price(io:ManagedIO,tier:str,team:bool) -> str {
+    if tier=="starter" { return if team {io.env.team_starter.clone()} else {io.env.starter.clone()} }
+    if tier=="standard" { return if team {io.env.team_standard.clone()} else {io.env.standard.clone()} }
+    if tier=="pro" { return if team {io.env.team_pro.clone()} else {io.env.pro.clone()} }
+    ""
+}
+// Each step reads the result of an earlier effect in this request or yields
+// one new effect to the host. Time and entropy stay fixed until the reply.
+priv fn ManagedIO.step(mut io:ManagedIO,effect:ManagedEffect) -> ManagedResponse fails { ManagedError } {
+    if io.cursor>=io.responses.len() {
+        io.next=effect.clone()
+        fail ManagedError.Pending
+    }
+    let r=io.responses[io.cursor].clone()
+    io.cursor+=1u64
+    if r.status==0u16 {fail ManagedError.Unavailable}
+    r
+}
+pub fn ManagedIO.batch(mut io:ManagedIO,statements:Vec<ManagedSql>) -> Vec<ManagedRows> fails { ManagedError } {
+    let r=io.step(ManagedEffect{kind:"sql",statements:statements.clone()})?
+    if r.status==409u16 {fail ManagedError.Constraint}
+    if r.status!=200u16 {fail ManagedError.Unavailable}
+    let rows=std.json.decode<Vec<ManagedRows>>(r.body) ?? fail ManagedError.Unavailable
+    if rows.len()!=statements.len() {fail ManagedError.Unavailable}
+    rows
+}
+pub fn ManagedIO.query(mut io:ManagedIO,sql:str,params:Vec<str>) -> ManagedRows fails { ManagedError } {
+    let results=io.batch([ManagedSql{sql:sql.clone(),params:params.clone()}])?
+    results[0u64].clone()
+}
+pub fn ManagedIO.fetch(mut io:ManagedIO,request:ManagedFetch) -> ManagedResponse fails { ManagedError } {
+    let outbound=request.clone()
+    if request.provider=="stripe" && request.path.starts_with("/v1/") {
+        outbound.version_header="Stripe-Version"
+        outbound.version="2026-09-30.endive"
+        outbound.content_type="application/x-www-form-urlencoded"
+    } else if request.provider=="workos" && (request.path.starts_with("/user_management/") || request.path.starts_with("/organizations")) {
+        if request.path=="/user_management/authenticate" {outbound.secret_field="client_secret"}
+    } else if request.provider=="sprites" && request.path.starts_with("/v1/sprites/") {
+        outbound.version_header="Sprites-Api-Beta"
+        outbound.version="2026-12-01"
+    } else {fail ManagedError.Invalid}
+    if outbound.content_type.is_empty() {outbound.content_type="application/json"}
+    io.step(ManagedEffect{kind:"fetch",request:move outbound})?
+}
+pub fn ManagedIO.kv_get(mut io:ManagedIO,key:str) -> str fails { ManagedError } {
+    let r=io.step(ManagedEffect{kind:"kv_get",key:key.clone()})?
+    if r.status==404u16 {return ""}
+    if r.status!=200u16 {fail ManagedError.Unavailable}
+    r.body.clone()
+}
+pub fn ManagedIO.kv_put(mut io:ManagedIO,key:str,value:str) -> bool fails { ManagedError } {
+    let r=io.step(ManagedEffect{kind:"kv_put",key:key.clone(),value:value.clone()})?
+    r.status==200u16
+}
+pub fn ManagedIO.sleep(mut io:ManagedIO,ms:u64) fails { ManagedError } {
+    let r=io.step(ManagedEffect{kind:"sleep",ms})?
+    if r.status!=200u16 { fail ManagedError.Unavailable }
+}
+pub fn ManagedIO.email(mut io:ManagedIO,to:str,subject:str,html:str,text:str) -> bool fails { ManagedError } {
+    let r=io.step(ManagedEffect{kind:"email",to:to.clone(),subject:subject.clone(),html:html.clone(),text:text.clone()})?
+    r.status==200u16
+}
+pub fn ManagedIO.kv_delete(mut io:ManagedIO,key:str) -> bool fails { ManagedError } {
+    let r=io.step(ManagedEffect{kind:"kv_delete",key:key.clone()})?
+    r.status==200u16
+}
+pub fn ManagedIO.notify(mut io:ManagedIO,host:str) -> bool fails { ManagedError } {
+    let labels=host.split(".")
+    if labels.len()!=4u64 || !is_valid_dns_label(labels[0]) || !host.ends_with(".canary.turbostart.dev") {return false}
+    let r=io.step(ManagedEffect{kind:"notify",key:host.clone()})?
+    r.status>=200u16 && r.status<300u16
+}

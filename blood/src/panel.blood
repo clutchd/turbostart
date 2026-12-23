@@ -1,0 +1,146 @@
+namespace turbostart
+
+@derive(std.Json)
+pub struct PanelState {
+    pub auth: PanelAuth = PanelAuth {},
+    pub teams: Vec<PanelTeam> = [],
+    pub servers: Vec<PanelServer> = [],
+    pub orders: Vec<PanelOrder> = [],
+}
+@derive(std.Json)
+pub struct PanelRequest {
+    pub method: str = "GET",
+    pub path: str = "/",
+    pub query: str = "",
+    pub body: str = "{}",
+    pub now: u64 = 0u64,
+    pub random: str = "",
+    pub session: str = "",
+    pub bearer: str = "",
+    pub taken: bool = false,
+    pub origin: str = "",
+}
+pub struct PanelActor {
+    pub email: str = "",
+    pub agent: bool = false,
+    pub key_id: str = "",
+    pub workspace: str = "",
+    pub scopes: Vec<str> = [],
+}
+@derive(std.Json)
+pub struct PanelReply {
+    pub status: u16 = 200u16,
+    pub body: str = "{}",
+    pub session: str = "",
+    pub code: str = "",
+    pub token: str = "",
+    pub html: bool = false,
+}
+pub fn panel_json(status: u16, body: str) -> PanelReply {
+    PanelReply { status, body:body.clone() }
+}
+pub fn panel_error(status:u16, message:str) -> PanelReply {
+    let text = std.json.encode<str>(message)
+    panel_json(status, "{\"error\":${text}}")
+}
+pub fn panel_field(body:str, key:str) -> str {
+    let data = std.json.decode_value_bytes(body, 16u64) ?? std.json.Value.Null
+    if (try data.get(key)) is .Ok(.Str { value }) { return value.clone() }
+    ""
+}
+
+pub fn panel_hash(text:str) -> str {
+    let hash = std.crypto.sha256(text)
+    hex_encode(hash)
+}
+
+pub fn panel_id(seed:str) -> str {
+    let s = panel_hash(seed)
+    let a = s[0u64..8u64].clone()
+    let b = s[8u64..12u64].clone()
+    let c = s[13u64..16u64].clone()
+    let d = s[17u64..20u64].clone()
+    let e = s[20u64..32u64].clone()
+    "${a}-${b}-4${c}-a${d}-${e}"
+}
+
+priv fn panel_nibble(byte:u8) -> u8 {
+    let c = ascii_lower_byte(byte)
+    if is_ascii_digit(c) { return c - 48u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 87u8 }
+    255u8
+}
+
+pub fn panel_arg(query:str, key:str) -> str {
+    let raw = first_query_param(query, key) ?? ""
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 37u8 {
+            if i + 2u64 >= raw.len() { return "" }
+            let hi = panel_nibble(raw.byte(i+1u64))
+            let lo = panel_nibble(raw.byte(i+2u64))
+            if hi > 15u8 || lo > 15u8 { return "" }
+            out.push_byte(hi*16u8 + lo)
+            i += 3u64
+        } else {
+            out.push_byte(if c == 43u8 {32u8} else {c})
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn panel_api(mut state:PanelState, req:PanelRequest, actor:PanelActor) -> PanelReply {
+    let path = req.path
+    if path == "/api/health" {
+        return panel_json(200u16, panel_health())
+    }
+    if path == "/api/public/availability" || path == "/api/public/handles/check" {
+        let raw = panel_arg(req.query, "handle")
+        let result = match validate_handle_for(raw, !actor.email.is_empty(), false, true) {
+            HandleCheck.Invalid { reason, .. } => invalid_availability(raw, reason, false),
+            HandleCheck.Ok { handle } => {
+                if req.taken || panel_taken(state,handle) { taken_address(handle,"turbostart.dev") }
+                else if path.ends_with("/check") { available_address(handle,panel_arg(req.query,"canary")=="true") }
+                else { public_address(handle) }
+            },
+        }
+        return panel_json(200u16,result)
+    }
+    if path.starts_with("/api/admin/") { return panel_error(401u16,"Unauthorized") }
+    if path.starts_with("/api/auth/workos/") { return panel_error(410u16,"Sign in with your email code.") }
+    if path == "/api/auth/providers" { return panel_json(200u16, PREVIEW_PROVIDERS) }
+    if path.starts_with("/api/operator/") && actor.email != "operator@example.invalid" {
+        return panel_error(404u16,"Not found")
+    }
+    if path.starts_with("/api/public/onboarding/") && actor.email.is_empty() {
+        return panel_error(404u16,"Onboarding session not found.")
+    }
+    if !path.starts_with("/api/auth/") && actor.email.is_empty() {
+        return panel_error(401u16,"Sign in required.")
+    }
+    if path.starts_with("/api/servers/") || path.starts_with("/api/agent/") ||
+       path.starts_with("/api/billing/") || path.starts_with("/api/public/") ||
+       (path.starts_with("/api/teams/") && (path.ends_with("/servers") || path.contains("/billing"))) {
+        return panel_machines(mut state, req, actor)
+    }
+    panel_accounts(mut state, req, actor)
+}
+
+pub fn panel_handle(mut state:PanelState, req:PanelRequest) -> PanelReply {
+    if req.body.len()>65536u64 || req.query.len()>4096u64 { return panel_error(413u16,"Request too large.") }
+    let actor = panel_actor(state, req)
+    if req.path.starts_with("/api/") { return panel_api(mut state, req, actor) }
+    if req.path == "/" || req.path == "/dashboard" || req.path == "/login" || req.path == "/signup" || req.path == "/form" {
+        return panel_web(mut state,req,actor)
+    }
+    panel_error(404u16,"Not found")
+}
+
+pub fn panel_health() -> str {
+    "{\"ok\":true,\"service\":\"turbostart-blood-edge\",\"stage\":\"preview\",\"revision\":\"${TURBOSTART_VERSION}\",\"runtime\":\"blood-wasm\",\"checkoutEnabled\":true,\"spritesBackend\":\"sprites2\",\"sandbox\":true,\"domain\":\"turbostart-blood-preview.clutchd.workers.dev\",\"notice\":\"Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.\"}"
+}
+
+pub const PANEL_CSP:str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"

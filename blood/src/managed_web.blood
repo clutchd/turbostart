@@ -1,0 +1,158 @@
+namespace turbostart
+
+priv fn live_page(title:str,body:str,signed_in:bool) -> ManagedReply {
+    let banner="<div class='preview'>Canary · Stripe test mode · Real Fly servers · <a href='/status'>Service status</a></div>"
+    ManagedReply{html:true,body:web_layout(title,body,signed_in,title=="Managed T3 Code",banner)}
+}
+
+priv fn live_login(params:str,signup:bool,verify:bool,error:str) -> ManagedReply {
+    let address=panel_arg(params,"email")
+    let fields=web_hidden("flow",if signup {"signup"} else {"dashboard"})
+    fields.push(web_hidden("handle",panel_arg(params,"handle")))
+    fields.push(web_hidden("tier",panel_arg(params,"tier")))
+    fields.push(web_hidden("teamSlug",panel_arg(params,"teamSlug")))
+    fields.push(web_hidden("session_id",panel_arg(params,"session_id")))
+    fields.push(web_hidden("approval",panel_arg(params,"approval")))
+    fields.push(web_hidden("id",panel_arg(params,"id")))
+    fields.push(web_hidden("token",panel_arg(params,"token")))
+    let notice=web_error(error)
+    if verify {
+        fields.push(web_hidden("email",address))
+        let code=web_form("verify","${fields}<label>Six-digit code<input required name='code' autocomplete='one-time-code' inputmode='numeric' maxlength='6' pattern='[0-9]{6}' autofocus></label><button class='primary'>Verify email</button>")
+        let resend=web_button("request","Send a new code",fields)
+        return live_page("Verify your email",web_sheet("Check your email","${notice}<p>Enter the code sent to <b>${escape_html(address)}</b>.</p>${code}<div class='row between'>${resend}<a href='/login'>Change email</a></div>"),false)
+    }
+    let form=web_form("request","${fields}<label>Email address<input required type='email' autocomplete='email' name='email' value='${escape_html(address)}' maxlength='254'></label><button class='primary'>Send verification code →</button>")
+    live_page("Sign in",web_sheet("Sign in to Turbostart","${notice}<p>Use the email address approved for Canary.</p>${form}"),false)
+}
+
+priv fn live_signup(params:str,error:str) -> ManagedReply {
+    let handle=escape_html(panel_arg(params,"handle"))
+    let team=panel_arg(params,"teamSlug")
+    let tier=panel_arg(params,"tier")
+    let options=web_option(tier,"starter","Agent · $12/month")
+    options.push(web_option(tier,"standard","Developer · $32/month"))
+    options.push(web_option(tier,"pro","Power · $64/month"))
+    let consent=if team.is_empty() {""} else {"<label><input type='checkbox' name='confirm'> If this workspace has a subscription, add the selected monthly price and prorate the first month.</label>"}
+    let form=web_form("signup","${web_hidden("teamSlug",team)}<label>Server address<input name='handle' autocapitalize='none' spellcheck='false' required pattern='[a-z0-9]{3,32}' maxlength='32' value='${handle}' placeholder='mystudio'><small>3 to 32 lowercase letters or digits before .canary.turbostart.dev</small></label><label>Plan<select name='tier'>${options}</select></label><p>Stripe is in test mode. This creates a real Fly server. Remove it when you finish testing.</p>${consent}<button class='primary'>Continue with test billing →</button>")
+    live_page("New server",web_sheet("Set up T3 Code","${web_error(error)}${form}<a href='/dashboard'>← Dashboard</a>"),true)
+}
+
+priv fn live_redirect(path:str) -> ManagedReply {
+    ManagedReply{status:303u16,location:path.clone(),body:""}
+}
+
+priv fn live_destination(reply:ManagedReply) -> ManagedReply {
+    if reply.status>=400u16 {return reply.clone()}
+    let checkout=panel_field(reply.body,"checkoutUrl")
+    let portal=panel_field(reply.body,"url")
+    if checkout.starts_with("https://checkout.stripe.com/") {return live_redirect(checkout)}
+    if portal.starts_with("https://billing.stripe.com/") {return live_redirect(portal)}
+    if !checkout.is_empty() || !portal.is_empty() {return managed_error(502u16,"Unexpected Stripe destination.")}
+    let details=std.json.decode_value_bytes(reply.body,16u64) ?? std.json.Value.Null
+    let setup=billing_nested(details,"setup")
+    let id=managed_str(setup,"id")
+    let token=managed_str(setup,"token")
+    if !id.is_empty() && !token.is_empty() {
+        return live_redirect("/onboarding?id=${stripe_value(id)}&token=${stripe_value(token)}")
+    }
+    let url=managed_str(details,"onboardingUrl")
+    if url.starts_with("https://blood.canary.turbostart.dev/onboarding?") {return live_redirect(url)}
+    live_redirect("/dashboard")
+}
+
+priv fn live_message(reply:ManagedReply) -> ManagedReply {
+    let page=live_page("Request failed",web_sheet("Couldn’t complete the request","${web_error(panel_field(reply.body,"error"))}<a class='btn' href='/dashboard'>Return to your dashboard</a>"),true)
+    page.status=reply.status
+    page
+}
+
+priv fn live_web(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails {ManagedError} {
+    let posting=req.method=="POST" && req.path=="/form"
+    let get=req.method=="GET"
+    if !req.authorization.is_empty() || (!posting && !get) {return managed_error(405u16,"Method not allowed.")}
+    let params=if posting {req.body.clone()} else {req.query.clone()}
+    let action=if posting {panel_arg(params,"action")} else {""}
+    let signup=req.path=="/signup" || panel_arg(params,"flow")=="signup" || panel_arg(params,"start")=="1" || action=="signup" || panel_arg(params,"canceled")=="1" && req.path=="/"
+    if req.path=="/" && !signup {
+        return live_page("Managed T3 Code",web_home(),!auth_token(req).is_empty())
+    }
+    let call=req.clone()
+    if action=="request" || action=="verify" || action=="logout" {
+        call.path=if action=="request" {"/api/auth/request-code"} else if action=="verify" {"/api/auth/verify-code"} else {"/api/auth/logout"}
+        call.body="{\"email\":${web_field(params,"email")},\"code\":${web_field(params,"code")}}"
+        let auth=managed_auth(mut io,call)?
+        if auth.status>=400u16 {
+            let page=live_login(params,signup,action=="verify",panel_field(auth.body,"error"))
+            page.status=auth.status
+            return page
+        }
+        if action=="request" {return live_login(params,signup,true,"")}
+        let next=if action=="logout" {"/login"} else {"/dashboard"}
+        if action=="verify" {
+            let session=panel_arg(params,"session_id")
+            let approval=panel_arg(params,"approval")
+            if signup {
+                next="/signup?handle=${stripe_value(panel_arg(params,"handle"))}&tier=${stripe_value(panel_arg(params,"tier"))}&teamSlug=${stripe_value(panel_arg(params,"teamSlug"))}"
+            } else if !session.is_empty() {next="/dashboard?session_id=${stripe_value(session)}"}
+            else if !panel_arg(params,"id").is_empty() && !panel_arg(params,"token").is_empty() {
+                next="/onboarding?id=${stripe_value(panel_arg(params,"id"))}&token=${stripe_value(panel_arg(params,"token"))}"
+            }
+            else if !approval.is_empty() {next="/dashboard?approval=${stripe_value(approval)}"}
+        }
+        let response=live_redirect(next)
+        response.cookie=auth.cookie.clone()
+        return response
+    }
+    let user=managed_identity(mut io,req)?
+    if user.email.is_empty() {return live_login(params,signup,false,"")}
+    if req.path=="/onboarding" || action.starts_with("onboard-") {return live_onboarding(mut io,req,user)?}
+    if !panel_arg(params,"approval").is_empty() {return live_approval(mut io,req,user)?}
+    if action.starts_with("team-") {return live_team_admin(mut io,req,user)?}
+    if action.starts_with("server-") {return live_server_change(mut io,req,user)?}
+    if action=="connections" {return managed_connections_page(mut io,req,user)?}
+    if get && signup {return live_signup(params,"")}
+    if get && req.path=="/login" {return live_redirect("/dashboard")}
+    if action=="signup" || action=="portal" || action=="checkout" {
+        let team=panel_arg(params,"teamSlug")
+        if !team.is_empty() && !web_segment(team) {return managed_error(400u16,"Invalid workspace.")}
+        if action=="signup" {
+            call.path=if team.is_empty() {"/api/public/signup"} else {"/api/teams/${team}/servers"}
+            let confirm=panel_arg(params,"confirm")=="on"
+            call.body="{\"email\":${std.json.encode<str>(user.email)},\"handle\":${web_field(params,"handle")},\"machineTier\":${web_field(params,"tier")},\"confirmProration\":${confirm}}"
+        } else if action=="checkout" {
+            call.path="/api/billing/checkout-complete"
+            call.body="{\"sessionId\":${web_field(params,"session_id")}}"
+        } else {
+            call.path="/api/billing/portal"
+            call.body="{\"teamSlug\":${web_field(params,"teamSlug")}}"
+        }
+        let result=live_destination(managed_billing(mut io,call,user)?)
+        if result.status==303u16 {return result}
+        if action=="signup" {return live_signup(params,panel_field(result.body,"error"))}
+        return live_message(result)
+    }
+    if action=="update" {
+        call.body="{\"action\":\"update\",\"serverId\":${web_field(params,"serverId")}}"
+        let result=managed_maintenance(mut io,call,user,panel_arg(params,"handle"))?
+        if result.status>=400u16 {return live_message(result)}
+        return live_redirect("/dashboard")
+    }
+    if action=="wake" || action=="sleep" || action=="restart" || action=="pairing" {
+        let reply=managed_action(mut io,user,panel_arg(params,"handle"),action)?
+        if reply.status>=400u16 {return live_message(reply)}
+        if action!="pairing" {return live_redirect("/dashboard")}
+        let link=escape_html(panel_field(reply.body,"pairUrl"))
+        let pair="<p>Copy the entire link below. It grants access to this server for one device. Keep it private.</p><label>Pairing link<input readonly value='${link}'></label><a class='btn primary' href='t3code://connections/new'>Open T3 Code</a><p>In Add environment, tap Address below the scanner. Tap again, choose Paste, then tap ✓.</p><a href='/dashboard'>← Dashboard</a>"
+        return live_page("Pair a device",web_sheet("Connect T3 Code",pair),true)
+    }
+    let session=panel_arg(params,"session_id")
+    if get && !session.is_empty() {
+        let check=web_button("checkout","Confirm checkout",web_hidden("session_id",session))
+        return live_page("Finish setup",web_sheet("Check your payment","<p>Confirm the payment with Stripe and finish setting up your server.</p>${check}"),true)
+    }
+    if !get {return managed_error(400u16,"Unknown action.")}
+    let teams=live_teams(mut io,user)?
+    let notice=if user.operator {"<div><a class='btn' href='/operator'>Service activity →</a></div>"} else {""}
+    live_page("Dashboard",live_dashboard(teams,user,notice),true)
+}

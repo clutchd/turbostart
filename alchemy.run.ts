@@ -3,6 +3,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Fly from "@alchemy.run/fly";
 import * as Stripe from "@alchemy.run/stripe";
 import * as Alchemy from "alchemy";
+import * as Output from "alchemy/Output";
 import { isActionState, State } from "alchemy/State";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -169,10 +170,9 @@ export default Alchemy.Stack(
         "Missing production STANDBY_RELAY_TOKEN. Deploy via `bun run deploy -- --stage prod`.",
       );
     }
-    if ((production || canary) && !dev && Option.isSome(relayToken) && webDomain) {
-      // Preserve the existing staging Alchemy logical ID ("CanaryRelay") so the Canary DO upgrades in place.
-      const relay = yield* Cloudflare.Worker(production ? "StandbyRelay" : "CanaryRelay", {
-        name: production ? "turbostart-standby" : "turbostart-standby-canary",
+    if (production && !dev && Option.isSome(relayToken) && webDomain) {
+      const relay = yield* Cloudflare.Worker("StandbyRelay", {
+        name: "turbostart-standby",
         main: "./apps/router/src/standby-worker.ts",
         compatibility: { date: "2026-05-22", flags: ["nodejs_compat"] },
         workersDev: false,
@@ -307,7 +307,10 @@ export default Alchemy.Stack(
           STRIPE_POWER_PRICE_ID: stripe.powerPriceId,
           STRIPE_TEAM_POWER_PRICE_ID: stripe.teamPowerPriceId,
           STRIPE_PORTAL_CONFIG_ID: stripe.portalId,
-          STRIPE_WEBHOOK_SECRET: stripe.webhookSecret,
+          STRIPE_WEBHOOK_SECRET: Output.map(stripe.webhookSecret, (value) => {
+            if (!value) throw new Error("Canary webhook secret required");
+            return value;
+          }),
         },
       });
     }

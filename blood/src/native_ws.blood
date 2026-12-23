@@ -1,0 +1,295 @@
+namespace turbostart
+
+// HTTPS origins are provisioned DNS authorities, never arbitrary URLs. Resolve
+// once and apply the same non-global-address policy as http.ClientFetch.
+priv fn ws_sprite_host(route:RouteRecord) -> str {
+    if route.status!="active" || route.public_demo || is_public_demo_handle(route.handle) ||
+        route.origin_secret.len()<32u64 || !header_value_is_safe(route.origin_secret) ||
+        !is_valid_dns_label(route.handle) || !is_valid_dns_label(route.sprite_name) ||
+        route.sprite_url!=route.sprite_url.trim() {return ""}
+    let base=fly_origin(route.sprite_url)
+    if base.is_empty() {return ""}
+    base[8u64..base.len()].clone()
+}
+
+priv fn ws_public_addresses(addrs:Vec<str>) -> bool {
+    let v4=false
+    for addr in addrs {
+        if http.is_private(addr) {return false}
+        match http.parse_ip(addr) {
+            .Some(.V4 {..})=>{v4=true},
+            .Some(.V6 {..})=>{},
+            .None=>return false,
+        }
+    }
+    v4
+}
+
+priv fn ws_cookie(value:str) -> str {
+    let result=""
+    for pair in scrub_tenant_cookies(value).split(";") {
+        let item=pair.trim()
+        let name=ascii_lower(item.split("=")[0].trim())
+        if name.starts_with("__host-turbostart_") || name.starts_with("turbostart_") ||
+            name=="cf_authorization" || name=="cf_clearance" || item.is_empty() {continue}
+        if !result.is_empty() {result.push("; ")}
+        result.push(item)
+    }
+    result
+}
+
+priv fn ws_sprite_request(req:IncomingHttp,route:RouteRecord,host:str,tenant:str) -> str {
+    if req.method!="GET" || !req.is_ws_upgrade() || !req.body.is_empty() ||
+        (req.path!="/ws" && !req.path.starts_with("/ws/")) || req.target.contains("#") ||
+        !header_value_is_safe(tenant) || req.header("sec-websocket-version")!="13" ||
+        !req.header("upgrade").eq_ignore_ascii_case("websocket") ||
+        http.websocket_accept_key(req.header("sec-websocket-key")).is_empty() {return ""}
+    let (path,query)=parse_target_parts(req.target)
+    if path!=req.path || query!=req.query {return ""}
+    for i in 0u64..req.target.len() {
+        if req.target.byte(i)<=32u8 || req.target.byte(i)==127u8 {return ""}
+    }
+    let request="GET ${req.target} HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+    let seen:Vec<str> = []
+    let allow:Vec<str> = ["authorization","dpop","cookie","origin","user-agent","sec-websocket-key","sec-websocket-version","sec-websocket-protocol"]
+    for header in req.headers {
+        let name=ascii_lower(header.name)
+        if !allow.contains(name) {continue}
+        if seen.contains(name) || !header_value_is_safe(header.value) {return ""}
+        seen.push(name.clone())
+        let value=if name=="cookie" {ws_cookie(header.value)} else {header.value.clone()}
+        if !value.is_empty() {request.push("${name}: ${value}\r\n")}
+    }
+    request.push("X-Forwarded-Host: ${tenant}\r\nX-Turbostart-Host: ${tenant}\r\nX-Turbostart-Origin-Secret: ${route.origin_secret}\r\n")
+    if ascii_lower(req.header("origin"))=="https://${tenant}" {request.push("X-Turbostart-Origin-Same: 1\r\n")}
+    let ip=req.header("cf-connecting-ip").trim()
+    if is_valid_client_ip(ip) {request.push("X-Turbostart-Client-IP: ${ip}\r\n")}
+    let ray=req.header("cf-ray").trim()
+    if is_valid_cf_ray(ray) {request.push("X-Turbostart-CF-Ray: ${ray}\r\n")}
+    request.push("\r\n")
+    if request.len()>MAX_HTTP_HEAD_BYTES {return ""}
+    request
+}
+
+// Do not echo arbitrary upstream headers. Compression was not offered, and
+// any negotiated subprotocol must have been offered by the original client.
+priv fn ws_sprite_response(head:str,req:IncomingHttp) -> str {
+    let accept=http.websocket_accept_key(req.header("sec-websocket-key"))
+    if accept.is_empty() || head_has_bare_ctl(head) || !verify_ws_upgrade_response(head,accept) {return ""}
+    let lines=head.split("\r\n")
+    if lines.len()>MAX_HTTP_HEADERS+1u64 {return ""}
+    let protocol=""
+    for i in 1u64..lines.len() {
+        let line=lines[i]
+        let at=line.find(":") ?? return ""
+        let name=ascii_lower(line[0u64..at].clone())
+        let value=line[at+1u64..line.len()].trim()
+        if name=="transfer-encoding" || name=="content-length" || name=="sec-websocket-extensions" {return ""}
+        if name=="sec-websocket-protocol" {
+            if !protocol.is_empty() || !is_valid_http_token(value) {return ""}
+            for item in req.header("sec-websocket-protocol").split(",") {
+                if item.trim()==value {protocol="Sec-WebSocket-Protocol: ${value}\r\n"}
+            }
+            if protocol.is_empty() {return ""}
+        }
+    }
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${protocol}\r\n"
+}
+
+priv fn ws_tls_budget(stop:std.sync.Atomic<bool>,deadline:u64) -> u64 needs {std.sys.Clock} {
+    let now=std.sys.Clock.now()
+    if stop.load(std.sync.Ordering.Acquire) || now>=deadline {return 0u64}
+    std.num.min<u64>(deadline-now,STOP_POLL_SLICE_NS)
+}
+
+// Do not forward the ticket or origin secret until both peer identity and
+// HTTP/1.1 negotiation have succeeded. Never follow an upgrade redirect.
+priv fn ws_tls_negotiate(stream:http.TlsStream,host:str,request:str,req:IncomingHttp,mut down:std.bytes.Bytes,
+    deadline:u64,stop:std.sync.Atomic<bool>) -> u16 needs {http.Tls,std.sys.Clock} {
+    loop {
+        let budget=ws_tls_budget(stop,deadline)
+        if budget==0u64 {return 504u16}
+        match (try http.Tls.handshake_within(stream,.Some(budget))) {
+            .Ok(.Some(.Http11)) | .Ok(.Some(.None))=>break,
+            .Ok(.None)=>continue,
+            _=>return 502u16,
+        }
+    }
+    let peer=http.Tls.peer_info(stream) ?? return 502u16
+    if peer.server_name!=host || peer.alpn is .H2 {return 502u16}
+    let offset=0u64
+    loop {
+        let budget=ws_tls_budget(stop,deadline)
+        if budget==0u64 {return 504u16}
+        let sent=http.Tls.write_some_within(stream,request[offset..request.len()],.Some(budget)) ?? return 502u16
+        if sent is .Some(n) {
+            if offset==request.len() {break}
+            if n==0u64 || n>request.len()-offset {return 502u16}
+            offset+=n
+        }
+    }
+    let rx=std.bytes.Bytes.with_capacity(4096u64)
+    while rx.len()<MAX_HTTP_HEAD_BYTES {
+        let budget=ws_tls_budget(stop,deadline)
+        if budget==0u64 {return 504u16}
+        let received=http.Tls.read_within(stream,MAX_HTTP_HEAD_BYTES-rx.len(),.Some(budget)) ?? return 502u16
+        if received is .Some(data) {
+            if data.is_empty() {return 502u16}
+            let previous=rx.len()
+            rx.push_bytes(data.view_of())
+            if find_crlfcrlf_from(rx.view_of(),previous) is .Some(end) {
+                let head=std.text.from_utf8_slice(rx.view_of()[0u64..end]) ?? return 502u16
+                let response=ws_sprite_response(head,req)
+                if response.is_empty() {
+                    let codes:Vec<u16> = [400u16,401u16,403u16,404u16,409u16,426u16,429u16,503u16,504u16]
+                    for code in codes {
+                        if head.starts_with("HTTP/1.1 ${code} ") {return code}
+                    }
+                    return 502u16
+                }
+                down.push_str(response)
+                down.push_bytes(rx.view_of()[end+4u64..rx.len()])
+                return 101u16
+            }
+        }
+    }
+    502u16
+}
+
+// The TLS stream owns its socket. Its raw number is borrowed for polling
+// only and is never used to transmit application bytes directly.
+priv fn ws_watch(mut poll:std.sys.Poller,raw:i32,mut previous:std.sys.Interest,read:bool,write:bool)
+    needs {std.sys.Poll} fails {std.sys.IoError} {
+    let want=std.sys.Interest.empty()
+    if read {want=want.with(.Readable)}
+    if write {want=want.with(.Writable)}
+    if want==previous {return}
+    let token=std.sys.Token{raw:raw.to_u64()}
+    if want==std.sys.Interest.empty() {std.sys.Poll.deregister(mut poll,raw)?}
+    else if previous==std.sys.Interest.empty() {std.sys.Poll.register(mut poll,raw,token,want)?}
+    else {std.sys.Poll.modify(mut poll,raw,token,want)?}
+    previous=want
+}
+
+// One bounded chunk per direction. Stop reading that source until its sink
+// has drained, but keep servicing the opposite direction under backpressure.
+priv fn ws_tls_pump(client:std.os.Fd,stream:http.TlsStream,raw:i32,mut up:std.bytes.Bytes,
+    mut down:std.bytes.Bytes,stop:std.sync.Atomic<bool>) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,http.Tls} {
+    let poll=std.sys.Poll.open() ?? return
+    defer {let _=try std.sys.Poll.close(mut poll)}
+    let events:Vec<std.sys.PollEvent> = []
+    let local=std.sys.Interest.empty()
+    let remote=std.sys.Interest.empty()
+    let last=std.sys.Clock.now()
+    let client_deadline=last+HTTP_BODY_TIMEOUT_NS
+    let tls_deadline=client_deadline
+    let up_at=0u64
+    let down_at=0u64
+    let flushing=false
+    let client_eof=false
+    let tls_eof=false
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let now=std.sys.Clock.now()
+        if now>=last+WS_IDLE_TIMEOUT_NS || (down.len()>0u64 && now>=client_deadline) ||
+            ((up.len()>0u64 || flushing) && now>=tls_deadline) {return}
+        let progress=false
+        if down.len()>0u64 {
+            match (try std.sys.Net.send_from(client,down,down_at)) {
+                .Ok(0u64)=>return,
+                .Ok(n)=>{
+                    down_at+=n
+                    if down_at==down.len() {down.clear(); down_at=0u64}
+                    client_deadline=now+HTTP_BODY_TIMEOUT_NS
+                    progress=true
+                },
+                .Err(e)=>{if !(e.kind is .WouldBlock) {return}},
+            }
+        }
+        if up_at<up.len() {
+            let accepted=http.Tls.write_some_within(stream,up.view_of()[up_at..up.len()],.Some(0u64)) ?? return
+            if accepted is .Some(n) {
+                if n==0u64 || n>up.len()-up_at {return}
+                up_at+=n
+                if up_at==up.len() {up.clear();up_at=0u64}
+                tls_deadline=now+HTTP_BODY_TIMEOUT_NS
+                progress=true
+            }
+        }
+        // Accepted plaintext can still have pending ciphertext. This empty
+        // write drains it without sealing or replaying the same bytes twice.
+        let drain=http.Tls.write_some_within(stream,[],.Some(0u64)) ?? return
+        if drain is .None && !flushing {tls_deadline=now+HTTP_BODY_TIMEOUT_NS}
+        flushing=drain is .None
+        if !client_eof && !tls_eof && up.len()==0u64 && !flushing {
+            match (try std.sys.Net.recv_upto(client,mut up,16384u64)) {
+                .Ok(0u64)=>{client_eof=true},
+                .Ok(_)=>{tls_deadline=now+HTTP_BODY_TIMEOUT_NS;progress=true},
+                .Err(e)=>{if !(e.kind is .WouldBlock) {return}},
+            }
+        }
+        if !tls_eof && down.len()==0u64 {
+            let got=http.Tls.read_within(stream,16384u64,.Some(0u64)) ?? return
+            if got is .Some(data) {
+                if data.is_empty() {tls_eof=true}
+                else {
+                    down.push_bytes(data.view_of())
+                    client_deadline=now+HTTP_BODY_TIMEOUT_NS
+                    progress=true
+                }
+            }
+        }
+        if (client_eof || tls_eof) && up.len()==0u64 && !flushing && down.len()==0u64 {return}
+        if progress {last=now;continue}
+        if (try ws_watch(mut poll,client.borrow().raw_fd(),mut local,
+            !client_eof && !tls_eof && up.len()==0u64 && !flushing,down.len()>0u64)) is .Err(_) {return}
+        if (try ws_watch(mut poll,raw,mut remote,!tls_eof && down.len()==0u64,up.len()>0u64 || flushing)) is .Err(_) {return}
+        let _=std.sys.Poll.wait(mut poll,mut events,.Some(STOP_POLL_SLICE_NS)) ?? return
+        for event in events {if event.error {return}}
+    }
+}
+
+priv fn ws_tls_connected(client:std.os.Fd,mut up:std.bytes.Bytes,move fd:std.os.Fd,host:str,request:str,
+    req:IncomingHttp,deadline:u64,stop:std.sync.Atomic<bool>) -> u16
+    needs {std.sys.Net,std.sys.Clock,std.sys.Poll,http.Tls} {
+    let raw=std.os.into_raw(move fd)
+    let config=http.TlsConnectConfig{server_name:host.clone(),alpn_h2:false,timeout_ms:5000u64}
+    let stream=match (try http.Tls.connect_start(raw.to_u64(),config)) {
+        .Err(_)=>{
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            return 502u16
+        },
+        .Ok(s)=>move s,
+    }
+    defer http.Tls.close(move stream)
+    let down=std.bytes.Bytes.with_capacity(16384u64)
+    let status=ws_tls_negotiate(stream,host,request,req,mut down,deadline,stop)
+    if status==101u16 {ws_tls_pump(client,stream,raw,mut up,mut down,stop)}
+    status
+}
+
+priv fn ws_sprite_upgrade(client:std.os.Fd,mut up:std.bytes.Bytes,req:IncomingHttp,route:RouteRecord,
+    tenant:str,stop:std.sync.Atomic<bool>) -> u16
+    needs {std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let host=ws_sprite_host(route)
+    if host.is_empty() {return 502u16}
+    let request=ws_sprite_request(req,route,host,tenant)
+    if request.is_empty() {return 400u16}
+    let start=std.sys.Clock.now()
+    let addresses=http.HostLookup.resolve(host) ?? return 502u16
+    if !ws_public_addresses(addresses) {return 502u16}
+    for address in addresses {
+        if http.parse_ip(address) is .Some(.V4 {addr}) {
+            let now=std.sys.Clock.now()
+            if stop.load(std.sync.Ordering.Acquire) || now>=start+HTTP_HEAD_TIMEOUT_NS {return 504u16}
+            let left=start+HTTP_HEAD_TIMEOUT_NS-now
+            let timeout=std.os.Timespec{sec:(left/1000000000u64).to_i64(),nsec:(left%1000000000u64).to_i64()}
+            let target=std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr),443u16)
+            let fd=std.sys.Net.connect(target,.Some(timeout)) ?? continue
+            // Never retry after handing a one-use WebSocket ticket to TLS.
+            return provide {http.tls.Live} {
+                ws_tls_connected(client,mut up,move fd,host,request,req,start+UPSTREAM_TIMEOUT_NS,stop)
+            }
+        }
+    }
+    502u16
+}

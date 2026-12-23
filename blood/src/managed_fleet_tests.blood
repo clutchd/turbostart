@@ -1,0 +1,41 @@
+namespace turbostart
+
+priv fn fleet_test(release:str,digest:str) -> ManagedIO {
+    let run="{\"id\":\"fleet\",\"release\":\"${release}\",\"digest\":\"${digest}\",\"pilot\":\"lab\",\"wake\":0}"
+    ManagedIO{env:ManagedEnv{guest_hash:panel_hash("guest")},random:panel_hash("tick"),now:1800000000u64,
+        responses:[ManagedResponse{status:200u16,body:"[{\"rows\":[${run}]}]"}]}
+}
+
+test "Managed fleet isolates Blood approvals and refuses a changed guest" {
+    let zero="0000000000000000000000000000000000000000000000000000000000000000"
+    assert managed_fleet_digest(zero)=="77ed9d76a9ee4aefb68963a3ff8886ae6b3b7feedc6e30628df9e1cbc72838ef"
+    assert managed_fleet_digest("").is_empty()
+    let legacy=fleet_test("t3-0.1.16",managed_fleet_digest(panel_hash("guest")))
+    assert (try managed_fleet(mut legacy)) is .Err(.Pending)
+    assert legacy.next.kind=="sql" && legacy.next.statements[0].sql.contains("blood_fleet_rollouts SET state='paused'")
+    let changed=fleet_test(managed_fleet_release(),managed_fleet_digest(panel_hash("other")))
+    changed.responses.push(ManagedResponse{status:200u16,body:"[{\"changes\":1}]"})
+    assert managed_fleet(mut changed)?=="paused" && changed.cursor==2u64
+    changed.env.domain="turbostart.dev"
+    assert (try managed_fleet(mut changed)) is .Err(.Invalid)
+}
+
+test "Managed fleet pauses interrupted work and restricts the first claim to the pilot" {
+    let io=fleet_test(managed_fleet_release(),managed_fleet_digest(panel_hash("guest")))
+    let write=ManagedResponse{status:200u16,body:"[{\"changes\":1}]"}
+    io.responses.push(write.clone())
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"changes\":1},{},{}]"})
+    io.responses.push(write.clone())
+    assert managed_fleet(mut io)?=="paused"
+    io.cursor=0u64
+    io.responses[2]=ManagedResponse{status:200u16,body:"[{},{},{\"rows\":[{\"state\":\"queued\"}]}]"}
+    io.responses[3]=ManagedResponse{status:200u16,body:"[{\"rows\":[{\"instance\":\"i\",\"org\":\"o\",\"handle\":\"lab\",\"sprite\":\"ts-canary-lab-00000000\"}]}]"}
+    assert (try managed_fleet(mut io)) is .Err(.Pending)
+    assert io.next.kind=="sql" && io.next.statements[0].sql.contains("SET state='working'") &&
+        io.next.statements[0].params[8]=="lab"
+    io.cursor=0u64
+    io.responses.push(write)
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"changes\":0}]"})
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"changes\":1},{\"changes\":0}]"})
+    assert managed_fleet(mut io)?=="busy"
+}

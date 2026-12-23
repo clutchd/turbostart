@@ -1,0 +1,322 @@
+namespace turbostart
+
+priv const CHANGE_SQL:str="SELECT o.id,o.kind,o.slug,o.owner_email,o.stripe_subscription_id,o.stripe_customer_id,
+    o.subscription_status,o.workos_org_id,o.login_policy,o.login_scope,m.workos_user_id AS linked_user_id,m.role,
+    s.id AS setup_id,s.handle,s.owner_email AS assigned_email,s.sprite_name,s.machine_tier,s.status AS setup_status,
+    s.stripe_session_id,c.paid_at,c.expired_at,i.id AS instance_id,i.status AS instance_status
+    FROM onboarding_sessions s JOIN organizations o ON s.org_slug=o.slug
+    LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?
+    LEFT JOIN subscription_checkouts c ON c.org_id=o.id AND c.stripe_session_id=s.stripe_session_id
+    LEFT JOIN instances i ON i.handle=s.handle
+    WHERE s.handle=? AND s.promo_code IS NULL AND (COALESCE(i.id,s.id)=?3 OR (s.status='deleting' AND s.id=?3))
+    AND (i.id IS NULL OR (i.provider='fly-sprite-v2' AND i.sprite_name=s.sprite_name
+        AND i.org_id=o.id AND i.machine_tier=s.machine_tier AND lower(i.owner_email)=lower(s.owner_email)))"
+priv const CHANGE_RETRY:str="Billing was updated. Retry removing this server to finish cleanup."
+
+priv struct ServerChange {
+    team:BillingTeam, setup:str, id:str, handle:str, sprite:str, assigned:str, tier:str, state:str, token:str,
+}
+
+priv fn change_target(row:std.json.Value,user:ManagedUser,remove:bool,token:str) -> Option<ServerChange> {
+    if !billing_visible(row,user) { return .None }
+    if !user.key_id.is_empty() && !server_scopes(user.scopes,if remove {"delete"} else {"transfer"}) { return .None }
+    let team=billing_team(row,user)
+    if team.role!="owner" && (remove || team.role!="admin") { return .None }
+    let state=managed_str(row,"setup_status")
+    let current=managed_str(row,"instance_status")
+    if state=="ready" {
+        if current!="running" && current!="sleeping" && !(remove && current=="suspended") { return .None }
+    } else if !remove || (state!="deleting" && state!="failed") || (current!="" && current!="deleted") { return .None }
+    let checkout=managed_str(row,"stripe_session_id")
+    if !checkout.is_empty() && (!billing_identifier(checkout,"cs_test_") || managed_str(row,"paid_at").is_empty() ||
+        !managed_str(row,"expired_at").is_empty()) { return .None }
+    let handle=managed_str(row,"handle")
+    let setup=managed_str(row,"setup_id")
+    let sprite=sprites2_name_for_session(handle,setup,true)
+    if setup.is_empty() || !fly_tenant("canary.turbostart.dev",handle,sprite) ||
+        (managed_str(row,"sprite_name")!=sprite && !(state=="failed" && managed_str(row,"sprite_name").is_empty())) { return .None }
+    .Some(ServerChange{team,setup,id:managed_str(row,"instance_id"),handle,sprite,assigned:managed_str(row,"assigned_email"),
+        tier:managed_str(row,"machine_tier"),state,token:token.clone()})
+}
+
+priv fn change_owner_labels(data:std.json.Value,t:ServerChange) -> bool {
+    if managed_str(data,"name")!=t.sprite { return false }
+    let digest=panel_hash("order/${t.setup}")
+    let labels=std.json.decode<Vec<str>>(std.json.encode<std.json.Value>(billing_nested(data,"labels"))) ?? return false
+    labels.contains("order-${digest[0u64..32u64]}") && labels.contains("turbostart") &&
+        labels.contains("handle-${t.handle}") && labels.contains("tier-${t.tier}")
+}
+
+priv fn change_reassign(mut io:ManagedIO,user:ManagedUser,t:ServerChange,recipient:str) -> ManagedReply fails {ManagedError} {
+    if !billing_entitled(t.team.status) { return managed_error(402u16,"Check the subscription before transferring a server.") }
+    if recipient==ascii_lower(t.assigned) || !billing_allowed(io.env.test_emails,recipient) {
+        return managed_error(400u16,"Choose another active Canary teammate.")
+    }
+    let member=io.query("SELECT m.id,m.workos_user_id,o.workos_org_id FROM members m JOIN organizations o ON m.org_id=o.id
+        JOIN accounts a ON lower(m.email)=a.email AND m.workos_user_id=a.workos_user_id
+        WHERE m.org_id=? AND lower(m.email)=? AND m.workos_user_id IS NOT NULL",[t.team.id.clone(),recipient.clone()])?
+    if member.rows.len()!=1u64 { return managed_error(403u16,"Only linked teammates can receive an existing server.") }
+    let uid=managed_str(member.rows[0],"workos_user_id")
+    let org=managed_str(member.rows[0],"workos_org_id")
+    let active:Vec<str> = []
+    if !billing_identifier(uid,"user_") || !billing_identifier(org,"org_") || !workos_memberships(mut io,uid,org,mut active)? {
+        return managed_error(403u16,"This teammate is no longer active in the workspace.")
+    }
+    // A transfer may revoke all grants, but never exposes the connections
+    // endpoint, individual sessions, or fresh pairing credentials to agents.
+    let row=live_instance(mut io,user,t.handle)? ?? return managed_error(409u16,MAINTENANCE_CHANGED)
+    if managed_str(row,"id")!=t.team.id || managed_str(row,"sprite_name")!=t.sprite ||
+        managed_str(row,"assigned_email")!=t.assigned || access_role(row,user)=="member" ||
+        !server_grant(mut io,user,t.team.id,"transfer")? { return managed_error(403u16,MAINTENANCE_CHANGED) }
+    let revoked=access_checked(mut io,user,row,t.id,true,AccessTarget{kind:"all",expire:true})?
+    if revoked.status!=200u16 { return revoked }
+    let report=std.json.decode_value_bytes(revoked.body,24u64) ?? fail ManagedError.Invalid
+    let access=billing_nested(report,"connections")
+    if !((try access.get("setupLinksExpired")) is .Ok(.Bool{value:true})) { fail ManagedError.Invalid }
+    for field in ["sessions","pairings","devices"] {
+        let rows=access.get(field) ?? fail ManagedError.Invalid
+        if rows is .List{items} && items.len()==0u64 { continue }
+        return managed_error(409u16,"Existing access is still active. Review connections before retrying.")
+    }
+    let now=billing_iso(io.now)
+    let changed=io.batch([
+        ManagedSql{sql:"UPDATE instances SET owner_email=?,updated_at=?
+            WHERE id=? AND org_id=? AND owner_email=? AND status IN ('running','sleeping')
+            AND EXISTS (SELECT 1 FROM members WHERE id=? AND org_id=instances.org_id AND lower(email)=? AND workos_user_id=?)
+            AND EXISTS (SELECT 1 FROM onboarding_sessions WHERE id=? AND status='ready' AND owner_email=instances.owner_email)
+            AND EXISTS (SELECT 1 FROM billing_locks WHERE org_id=instances.org_id AND token=? AND expires_at>unixepoch())",
+            params:[recipient.clone(),now.clone(),t.id.clone(),t.team.id.clone(),t.assigned.clone(),
+                managed_str(member.rows[0],"id"),recipient.clone(),uid,t.setup.clone(),t.token.clone()]},
+        ManagedSql{sql:"UPDATE onboarding_sessions SET owner_email=?,access_token=?,pair_url=NULL,mobile_app_link=NULL,
+            pair_expires_at=NULL,updated_at=? WHERE id=? AND status='ready' AND owner_email=?
+            AND EXISTS (SELECT 1 FROM instances WHERE id=? AND owner_email=? AND updated_at=?)",
+            params:[recipient.clone(),panel_hash("transfer/${io.random}"),now.clone(),t.setup.clone(),t.assigned.clone(),
+                t.id.clone(),recipient.clone(),now]},
+    ])?
+    if changed[0].changes!=1u64 || changed[1].changes!=1u64 { return managed_error(409u16,MAINTENANCE_CHANGED) }
+    ManagedReply{body:"{\"ok\":true,\"handle\":\"${t.handle}\",\"ownerEmail\":${std.json.encode<str>(recipient)},\"accessRevoked\":true}"}
+}
+
+priv fn change_subscription(response:ManagedResponse,t:ServerChange) -> BillingSubscription fails {ManagedError} {
+    if response.status!=200u16 { fail ManagedError.Unavailable }
+    let sub=std.json.decode<BillingSubscription>(response.body) ?? fail ManagedError.Unavailable
+    if sub.livemode || sub.id!=t.team.subscription || sub.customer!=t.team.customer || sub.items.has_more {
+        fail ManagedError.Invalid
+    }
+    sub
+}
+
+priv fn change_stripe(mut io:ManagedIO,t:ServerChange,total:u64,quantity:u64) -> str fails {ManagedError} {
+    if t.state=="deleting" { return "skipped" }
+    if !billing_identifier(t.team.subscription,"sub_") || !billing_identifier(t.team.customer,"cus_") { fail ManagedError.Invalid }
+    let path="/v1/subscriptions/${t.team.subscription}"
+    let price=io.price(t.tier,t.team.kind=="business")
+    if !billing_identifier(price,"price_") { fail ManagedError.Invalid }
+    let current=io.fetch(ManagedFetch{provider:"stripe",path:path.clone()})?
+    let sub=change_subscription(current,t)?
+    if sub.status=="canceled" { return if total==0u64 {"canceled"} else {"skipped"} }
+    let line=""
+    let units=0u64
+    for item in sub.items.data {
+        if item.price.id!=price { continue }
+        if !line.is_empty() || !billing_identifier(item.id,"si_") ||
+            item.price.unit_amount!=tier_cents(t.tier) || item.price.currency!="usd" { fail ManagedError.Invalid }
+        line=item.id.clone()
+        units=item.quantity
+    }
+    // A prior call may have applied the target quantity before losing its response.
+    if total>0u64 && units==quantity { return "decremented" }
+    if units!=quantity+1u64 || line.is_empty() { fail ManagedError.Invalid }
+    if total==0u64 {
+        if sub.items.data.len()!=1u64 { fail ManagedError.Invalid }
+        let _=io.fetch(ManagedFetch{provider:"stripe",path:"${path}?prorate=true",method:"DELETE"})?
+    } else {
+        let update=if quantity==0u64 {"items[0][deleted]=true"} else {"items[0][quantity]=${quantity}"}
+        let _=io.fetch(ManagedFetch{provider:"stripe",method:"POST",path:path.clone(),
+            body:"proration_behavior=create_prorations&items[0][id]=${line}&${update}",
+            idempotency:"remove-${t.setup}-${quantity}"})?
+    }
+    let refreshed=io.fetch(ManagedFetch{provider:"stripe",path})?
+    let after=change_subscription(refreshed,t)?
+    if total==0u64 {
+        if after.status!="canceled" { fail ManagedError.Unavailable }
+        return "canceled"
+    }
+    let confirmed=0u64
+    for item in after.items.data {
+        if item.price.id==price { confirmed+=item.quantity }
+    }
+    if confirmed!=quantity { fail ManagedError.Unavailable }
+    "decremented"
+}
+
+priv fn change_remove(mut io:ManagedIO,t:ServerChange,present:bool) -> ManagedReply fails {ManagedError} {
+    let counts=io.query("SELECT COUNT(*) AS total,COUNT(CASE WHEN machine_tier=? THEN 1 END) AS tier_count
+        FROM onboarding_sessions WHERE org_slug=? AND handle!=? AND promo_code IS NULL AND status NOT IN ('awaiting_payment','deleting')",
+        [t.tier.clone(),t.team.slug.clone(),t.handle.clone()])?
+    if counts.rows.is_empty() { fail ManagedError.Invalid }
+    let total=managed_int(counts.rows[0],"total")
+    let quantity=managed_int(counts.rows[0],"tier_count")
+    let action=change_stripe(mut io,t,total,quantity)?
+    let now=billing_iso(io.now)
+    if t.state!="deleting" {
+        let changes:Vec<ManagedSql> = [
+            ManagedSql{sql:"UPDATE onboarding_sessions SET status='deleting',access_token=?,pair_url=NULL,
+                mobile_app_link=NULL,pair_expires_at=NULL,sprite_name=?,updated_at=? WHERE id=? AND status=? AND owner_email=?
+                AND EXISTS (SELECT 1 FROM billing_locks WHERE org_id=? AND token=? AND expires_at>unixepoch())",
+                params:[panel_hash("delete/${io.random}"),t.sprite.clone(),now.clone(),t.setup.clone(),t.state.clone(),
+                    t.assigned.clone(),t.team.id.clone(),t.token.clone()]},
+            ManagedSql{sql:"UPDATE instances SET status='deleted',updated_at=? WHERE id=? AND org_id=?
+                AND EXISTS (SELECT 1 FROM onboarding_sessions WHERE id=? AND status='deleting')",
+                params:[now.clone(),t.id.clone(),t.team.id.clone(),t.setup.clone()]},
+        ]
+        if action=="canceled" {
+            changes.push(ManagedSql{sql:"UPDATE organizations SET subscription_status='canceled',stripe_subscription_id=NULL,
+                updated_at=? WHERE id=? AND stripe_subscription_id=?
+                AND EXISTS (SELECT 1 FROM onboarding_sessions WHERE id=? AND status='deleting')",
+                params:[now.clone(),t.team.id.clone(),t.team.subscription.clone(),t.setup.clone()]})
+        }
+        let written=io.batch(changes)?
+        if written[0].changes!=1u64 || (!t.id.is_empty() && written[1].changes!=1u64) { return managed_error(409u16,CHANGE_RETRY) }
+    }
+    if !io.kv_delete("route:${t.handle}")? || !io.kv_delete("standby:${t.sprite}")? { return managed_error(502u16,CHANGE_RETRY) }
+    if present {
+        let lookup=fly_api(mut io,t.sprite,"GET","","")?
+        if lookup.status!=404u16 {
+            if !change_owner_labels(fly_metadata(lookup),t) { return managed_error(409u16,CHANGE_RETRY) }
+            let response=fly_api(mut io,t.sprite,"DELETE","","")?
+            if !fly_ok(response) && response.status!=404u16 { return managed_error(502u16,CHANGE_RETRY) }
+            let after=fly_api(mut io,t.sprite,"GET","","")?
+            if after.status!=404u16 { return managed_error(502u16,CHANGE_RETRY) }
+        }
+    }
+    let cleared=io.batch([
+        ManagedSql{sql:"DELETE FROM instances WHERE id=? AND org_id=? AND status='deleted'",params:[t.id.clone(),t.team.id.clone()]},
+        ManagedSql{sql:"DELETE FROM onboarding_sessions WHERE id=? AND status='deleting'",params:[t.setup.clone()]},
+        ManagedSql{sql:"DELETE FROM connection_events WHERE instance_handle=?",params:[t.handle.clone()]},
+        ManagedSql{sql:"INSERT INTO health_events (id,instance_handle,event_type,status_code,created_at) VALUES (?,?,'teardown',200,?)",
+            params:[t.token.clone(),t.handle.clone(),now]},
+        ManagedSql{sql:"SELECT COUNT(*) AS remaining FROM instances WHERE org_id=? AND status!='deleted'",params:[t.team.id.clone()]},
+    ])?
+    if cleared[1].changes!=1u64 || cleared[4].rows.is_empty() { fail ManagedError.Invalid }
+    let remaining=managed_int(cleared[4].rows[0],"remaining")
+    ManagedReply{body:"{\"ok\":true,\"deleted\":true,\"handle\":\"${t.handle}\",\"remainingServers\":${remaining},\"proration\":{\"action\":\"${action}\",\"quantity\":${total},\"detail\":\"Server removed.\"}}"}
+}
+
+priv fn change_locked(mut io:ManagedIO,user:ManagedUser,t:ServerChange,remove:bool,recipient:str) -> ManagedReply fails {ManagedError} {
+    let conflict=managed_error(409u16,MAINTENANCE_CHANGED)
+    let route_data=io.kv_get("route:${t.handle}")?
+    if !route_data.is_empty() {
+        let route=std.json.decode<FlyRoute>(route_data) ?? return conflict
+        if route.publicDemo || route.handle!=t.handle || route.orgSlug!=t.team.slug || route.spriteName!=t.sprite ||
+            !is_hex64(route.originSecret) { return conflict }
+    } else if t.state=="ready" { return conflict }
+    let machine=fly_api(mut io,t.sprite,"GET","","")?
+    let present=machine.status!=404u16
+    if present && !change_owner_labels(fly_metadata(machine),t) { return conflict }
+    if !present && !remove { return conflict }
+    let state=managed_str(fly_metadata(machine),"status")
+    if present && t.state=="ready" && state!="suspended" && state!="stopped" && state!="running" { return conflict }
+    if present && state=="running" && t.state=="ready" {
+        let health=managed_power(mut io,t.handle,t.sprite,"health")?
+        if health.status!=200u16 && billing_entitled(t.team.status) { return managed_error(409u16,MAINTENANCE_BUSY) }
+        if health.status==200u16 {
+            let report=std.json.decode_value_bytes(health.body,8u64) ?? return conflict
+            if !((try report.get("busy")) is .Ok(.Bool{value:false})) { return managed_error(409u16,MAINTENANCE_BUSY) }
+        }
+    }
+    let id=if t.id.is_empty() {t.setup.clone()} else {t.id.clone()}
+    let fresh=io.query(CHANGE_SQL,[user.email.clone(),t.handle.clone(),id])?
+    if fresh.rows.len()!=1u64 { return conflict }
+    let current=change_target(fresh.rows[0],user,remove,t.token) ?? return conflict
+    if current.assigned!=t.assigned || current.state!=t.state || current.setup!=t.setup ||
+        current.team.subscription!=t.team.subscription || current.team.status!=t.team.status { return conflict }
+    if remove {
+        if !server_grant(mut io,user,t.team.id,"delete")? { return managed_error(403u16,MAINTENANCE_CHANGED) }
+        return change_remove(mut io,t,present)?
+    }
+    change_reassign(mut io,user,t,recipient)?
+}
+
+pub fn managed_server_change(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,handle:str)
+    -> ManagedReply fails {ManagedError} {
+    let denied=managed_error(403u16,"Use an authorized workspace account to manage this server.")
+    let remove=req.method=="DELETE"
+    if !server_caller(io.env,req,user,if remove {"delete"} else {"transfer"}) ||
+        !is_hex64(req.random) || !is_valid_dns_label(handle) { return denied }
+    if !remove && req.method!="PATCH" { return managed_error(405u16,"Method not allowed.") }
+    let invalid=managed_error(400u16,"Confirm the exact server address before continuing.")
+    let input=std.json.decode_value_bytes(req.body,8u64) ?? return invalid
+    let id=managed_str(input,"serverId")
+    if managed_str(input,"confirmHandle")!=handle || id.is_empty() { return invalid }
+    if !remove && !((try input.get("revokeExistingAccess")) is .Ok(.Bool{value:true})) { return invalid }
+    let recipient=ascii_lower(managed_str(input,"ownerEmail").trim())
+    let result=io.query(CHANGE_SQL,[user.email.clone(),handle.clone(),id.clone()])?
+    if result.rows.len()!=1u64 { return denied }
+    let t=change_target(result.rows[0],user,remove,panel_id("change/${req.random}")) ?? return denied
+    let setup_id_allowed=t.id.is_empty() || t.state=="deleting"
+    if !billing_allowed(io.env.test_emails,t.team.owner) || t.handle!=handle ||
+        (t.id!=id && !(setup_id_allowed && t.setup==id)) { return denied }
+    let locked=io.batch([
+        ManagedSql{sql:"INSERT INTO billing_locks (org_id,token,expires_at)
+            SELECT id,?,unixepoch()+300 FROM organizations WHERE id=? AND stripe_subscription_id IS NULLIF(?,'')
+            AND subscription_status=? ON CONFLICT(org_id) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at
+            WHERE billing_locks.expires_at<=unixepoch()",
+            params:[t.token.clone(),t.team.id.clone(),t.team.subscription.clone(),t.team.status.clone()]},
+        ManagedSql{sql:"INSERT INTO server_update_locks (sprite,token,expires) VALUES (?,?,unixepoch()+300)
+            ON CONFLICT(sprite) DO UPDATE SET token=excluded.token,expires=excluded.expires
+            WHERE server_update_locks.expires<=unixepoch()",params:[t.sprite.clone(),t.token.clone()]},
+    ])?
+    let completed:Result<ManagedReply,ManagedError> = if locked[0].changes!=1u64 || locked[1].changes!=1u64 {
+        .Ok(managed_error(409u16,MAINTENANCE_BUSY))
+    } else { try change_locked(mut io,user,t,remove,recipient) }
+    if completed is .Err(ManagedError.Pending) { fail ManagedError.Pending }
+    let _=io.batch([
+        ManagedSql{sql:"DELETE FROM billing_locks WHERE org_id=? AND token=?",params:[t.team.id.clone(),t.token.clone()]},
+        ManagedSql{sql:"DELETE FROM server_update_locks WHERE sprite=? AND token=?",params:[t.sprite.clone(),t.token.clone()]},
+    ])?
+    match completed { .Ok(reply)=>reply, .Err(err)=>fail err }
+}
+
+pub fn live_server_changes(server:LiveServer,role:str) -> str {
+    if role!="owner" && role!="admin" { return "" }
+    let title=escape_html(server.handle)
+    let fields=web_hidden("handle",server.handle)
+    fields.push(web_hidden("serverId",server.id))
+    fields.push("<label>Type <b>${title}</b> to confirm<input name='confirmHandle' autocapitalize='none' autocomplete='off' spellcheck='false' required></label>")
+    let controls=""
+    if server.status=="running" || server.status=="sleeping" {
+        let transfer=web_form("server-transfer","<p>The new owner receives the entire server, including its files and signed-in services. This disconnects every T3 Code client and expires setup links.</p><label>Teammate email<input type='email' name='ownerEmail' required></label>${fields}<button>Transfer server and disconnect clients</button>")
+        controls.push("<details><summary>Transfer to a teammate</summary>${transfer}</details>")
+        if role=="owner" {
+            let restore=web_form("server-restore","<p>Restore the initial disk, discard later changes and disconnect all devices. A recovery checkpoint is saved first.</p>${fields}<button>Restore initial disk</button>")
+            controls.push("<details><summary>Restore initial disk</summary>${restore}</details>")
+        }
+    }
+    if role=="owner" {
+        let remove=web_form("server-delete","<p>Permanently delete the server, its files and its connections. Billing decreases for this plan. Removing the last server cancels the subscription.</p>${fields}<button>Delete ${title} permanently</button>")
+        controls.push("<details><summary>Delete server</summary>${remove}</details>")
+    }
+    controls
+}
+
+pub fn live_server_change(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let action=panel_arg(req.body,"action")
+    let handle=panel_arg(req.body,"handle")
+    let confirm=panel_arg(req.body,"confirmHandle")
+    if req.method!="POST" || !is_valid_dns_label(handle) || handle!=confirm {
+        return live_message(managed_error(400u16,"Type the exact server address to confirm."))
+    }
+    let call=req.clone()
+    let id=web_field(req.body,"serverId")
+    let result=if action=="server-restore" {
+        call.body="{\"serverId\":${id},\"action\":\"rollback\",\"confirmRollback\":true}"
+        managed_maintenance(mut io,call,user,handle)?
+    } else if action=="server-transfer" || action=="server-delete" {
+        call.method=if action=="server-delete" {"DELETE"} else {"PATCH"}
+        call.body="{\"serverId\":${id},\"confirmHandle\":${std.json.encode<str>(confirm)},\"ownerEmail\":${web_field(req.body,"ownerEmail")},\"revokeExistingAccess\":true}"
+        managed_server_change(mut io,call,user,handle)?
+    } else { return managed_error(400u16,"Unknown server action.") }
+    if result.status>=400u16 { return live_message(result) }
+    live_redirect("/dashboard")
+}

@@ -1,0 +1,461 @@
+namespace turbostart
+
+// Preview orders model the checkout boundary. They cannot reach a payment
+// processor or a provider, and every synthetic pairing target ends in .invalid.
+@derive(std.Json)
+pub struct PanelServer {
+    pub id: str = "",
+    pub team: str = "",
+    pub handle: str = "",
+    pub name: str = "",
+    pub owner: str = "",
+    pub status: str = "running",
+    pub tier: str = "starter",
+    pub version: str = "0.1.16",
+    pub pair_id: str = "",
+    pub pair_token: str = "",
+    pub pair_expiry: u64 = 0u64,
+    pub created: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct PanelOrder {
+    pub id: str = "",
+    pub team: str = "",
+    pub session: str = "",
+    pub token: str = "",
+    pub status: str = "",
+    pub actor: str = "",
+    pub key_id: str = "",
+    pub tier: str = "",
+    pub expires: u64 = 0u64,
+    pub servers: Vec<PanelServer> = [],
+}
+
+priv fn vm_time(now: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns:now.to_i64() * 1_000_000_000i64 })
+}
+
+priv fn vm_specs(tier: str) -> str {
+    if tier == "standard" { return "{\"cpus\":8,\"ramGb\":16}" }
+    if tier == "pro" { return "{\"cpus\":16,\"ramGb\":32}" }
+    "{\"cpus\":4,\"ramGb\":4}"
+}
+
+priv fn vm_public(s: PanelServer) -> str {
+    let name = std.json.encode<str>(s.name)
+    let owner = std.json.encode<str>(s.owner)
+    let url = "https://${s.handle}.example.invalid"
+    "{\"id\":\"${s.id}\",\"handle\":\"${s.handle}\",\"displayName\":${name},\"ownerEmail\":${owner},\"status\":\"${s.status}\",\"machineTier\":\"${s.tier}\",\"specs\":${vm_specs(s.tier)},\"t3Version\":\"${s.version}\",\"spriteName\":null,\"baselineCheckpointId\":null,\"deletionPending\":false,\"createdAt\":\"${vm_time(s.created)}\",\"publicUrl\":\"${url}\"}"
+}
+
+pub fn panel_servers(state: PanelState, actor: PanelActor, slug: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("[")
+    for server in state.servers {
+        if server.team != slug || !panel_can_read(state, actor, slug, server.owner) { continue }
+        if out.len() > 1u64 { out.push_str(",") }
+        out.push_str(vm_public(server))
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+pub fn panel_taken(state: PanelState, handle: str) -> bool {
+    for server in state.servers {
+        if server.handle == handle { return true }
+    }
+    false
+}
+
+priv fn vm_quote(order: PanelOrder, req: PanelRequest, status: u16) -> PanelReply {
+    let cents = if order.tier == "pro" { 6400u64 } else if order.tier == "standard" { 3200u64 } else { 1200u64 }
+    let count = order.servers.len()
+    let amount = cents * count
+    let url = std.json.encode<str>("${req.origin}/dashboard?approval=${order.id}")
+    let phase = if order.status == "ready" { "provisioning" } else if req.now >= order.expires && (order.status == "pending" || order.status == "checkout") { "expired" } else { order.status.clone() }
+    let list = std.bytes.Bytes.with_capacity(128u64)
+    for server in order.servers {
+        if list.len() > 0u64 { list.push_str(",") }
+        list.push_str("{\"handle\":\"${server.handle}\"}")
+    }
+    let items = list.to_str() ?? ""
+    panel_json(status, "{\"mode\":\"approval\",\"approvalId\":\"${order.id}\",\"approvalUrl\":${url},\"status\":\"${phase}\",\"workspace\":\"${order.team}\",\"requestedBy\":\"Preview agent\",\"machineTier\":\"${order.tier}\",\"servers\":[${items}],\"quantity\":${count},\"unitAmountCents\":${cents},\"monthlyIncreaseCents\":${amount},\"currency\":\"usd\",\"billing\":\"checkout\",\"expiresAt\":\"${vm_time(order.expires)}\"}")
+}
+
+priv fn vm_checkout(order: PanelOrder, req: PanelRequest, status: u16) -> PanelReply {
+    let url = std.json.encode<str>("${req.origin}/dashboard?checkout=success&session_id=${order.session}")
+    panel_json(status, "{\"mode\":\"checkout\",\"checkoutUrl\":${url},\"sessionId\":\"${order.session}\",\"onboardingId\":\"${order.id}\",\"count\":${order.servers.len()}}")
+}
+
+priv fn vm_create(mut state: PanelState, req: PanelRequest, actor: PanelActor, slug: str) -> PanelReply {
+    let role = panel_role(state, actor, slug)
+    if !panel_can_provision(state, actor, slug) || (actor.agent && role != "owner") {
+        return panel_error(403u16, "You cannot create servers in this workspace.")
+    }
+    let data = std.json.decode_value_bytes(req.body, 16u64) ?? return panel_error(400u16, "Invalid request.")
+    if (try data.get("useInvite")) is .Ok(_) || (try data.get("inviteCode")) is .Ok(_) || (try data.get("promoCode")) is .Ok(_) {
+        return panel_error(400u16, "Use checkout for discounts.")
+    }
+    if (try data.get("machineTier")) is .Ok(tier_value) && !(tier_value is .Str { .. }) {
+        return panel_error(400u16,"Unknown machine tier.")
+    }
+    let requested = panel_field(req.body,"machineTier")
+    let tier = if requested.is_empty() { "starter" } else { requested.clone() }
+    if tier != "starter" && tier != "standard" && tier != "pro" {
+        return panel_error(400u16, "Unknown machine tier.")
+    }
+    let rows: Vec<str> = []
+    if (try data.get("servers")) is .Ok(.List { items }) {
+        if items.len() == 0u64 || items.len() > 10u64 { return panel_error(400u16,"Choose between one and ten servers.") }
+        let i = 0u64
+        while i < items.len() {
+            rows.push(std.json.encode<std.json.Value>(items.get(i)))
+            i += 1u64
+        }
+    } else if (try data.get("servers")) is .Ok(_) {
+        return panel_error(400u16, "Expected a list of servers.")
+    } else { rows.push(req.body.clone()) }
+    if state.orders.len() >= 64u64 || state.servers.len()+rows.len() > 64u64 {
+        return panel_error(409u16, "Preview server limit reached.")
+    }
+    let order = PanelOrder {
+        id:panel_id("${req.random}:order"), team:slug.clone(), actor:actor.email.clone(),
+        session:"cs_test_${panel_hash("${req.random}:checkout")}", key_id:actor.key_id.clone(),
+        tier:tier.clone(), status:if actor.agent { "pending" } else { "checkout" }, expires:req.now+1800u64,
+    }
+    let handles: Vec<str> = []
+    for row in rows {
+        let raw = panel_field(row,"handle")
+        let handle = match validate_handle(raw,false) {
+            .Ok { handle } => handle.clone(),
+            .Invalid { reason, .. } => return panel_error(400u16,reason),
+        }
+        if req.taken || handles.contains(handle) || panel_taken(state,handle) {
+            return panel_error(409u16,"Server address unavailable.")
+        }
+        handles.push(handle.clone())
+        let assignee = ascii_lower(panel_field(row, "assigneeEmail").trim())
+        let owner = if assignee.is_empty() { actor.email.clone() } else { assignee.clone() }
+        if owner != actor.email && (role == "member" || !panel_is_member(state,slug,owner)) {
+            return panel_error(403u16,"Choose a member of this workspace.")
+        }
+        let display = panel_field(row,"displayName").trim()
+        if display.len() > 80u64 { return panel_error(400u16,"Server names must be 80 characters or shorter.") }
+        order.servers.push(PanelServer {
+            id:panel_id("${req.random}:${handle}"), team:slug.clone(), name:if display.is_empty() { handle.clone() } else { display.clone() },
+            owner:owner.clone(), handle:handle.clone(), tier:tier.clone(), created:req.now,
+        })
+    }
+    let reply = if actor.agent { vm_quote(order, req, 402u16) } else { vm_checkout(order, req, 201u16) }
+    state.orders.push(move order)
+    reply
+}
+
+priv fn vm_approval(mut state: PanelState, req: PanelRequest, actor: PanelActor, id: str, action: str) -> PanelReply {
+    let i = 0u64
+    while i < state.orders.len() {
+        let order = state.orders[i].clone()
+        i += 1u64
+        if order.id != id || order.key_id.is_empty() || panel_role(state,actor,order.team) != "owner" { continue }
+        if actor.agent && (actor.key_id != order.key_id || !actor.scopes.contains("provision")) { continue }
+        if req.method == "GET" && action.is_empty() { return vm_quote(order,req,200u16) }
+        if req.method != "POST" || (action != "approve" && action != "reject") { break }
+        if actor.agent { return panel_error(403u16,"The workspace owner must approve checkout.") }
+        if order.status != "pending" || order.expires <= req.now || !panel_key_active(state,order.key_id,req.now) {
+            return panel_error(409u16,"This approval is no longer pending.")
+        }
+        if action == "reject" {
+            state.orders[i-1u64].status = "rejected"
+            return panel_json(200u16,"{\"status\":\"rejected\"}")
+        }
+        state.orders[i-1u64].status = "checkout"
+        return vm_checkout(order,req,200u16)
+    }
+    panel_error(404u16,"Approval not found.")
+}
+
+priv fn vm_pair(mut server: PanelServer, req: PanelRequest) {
+    server.pair_token = panel_hash("${req.random}:pair:${server.id}")
+    server.pair_id = panel_hash(server.pair_token)
+    server.pair_expiry = req.now + 1800u64
+}
+
+priv fn vm_unpair(mut server: PanelServer) {
+    server.pair_id = ""
+    server.pair_token = ""
+    server.pair_expiry = 0u64
+}
+
+priv fn vm_pairing(server: PanelServer, now: u64) -> str {
+    if server.pair_token.is_empty() || server.pair_expiry <= now { return "null" }
+    let host = "${server.handle}.example.invalid"
+    let url = "https://${host}/#token=${server.pair_token}"
+    "{\"pairUrl\":\"${url}\",\"mobileAppLink\":\"t3code://pair?host=${host}&token=${server.pair_token}\",\"expiresAt\":\"${vm_time(server.pair_expiry)}\"}"
+}
+
+priv fn vm_complete(mut state: PanelState, req: PanelRequest, actor: PanelActor) -> PanelReply {
+    if actor.agent { return panel_error(403u16,"Checkout requires a signed-in owner.") }
+    let session = panel_field(req.body,"sessionId")
+    let i = 0u64
+    while i < state.orders.len() {
+        let order = state.orders[i].clone()
+        i += 1u64
+        if order.session != session || order.actor != actor.email || order.expires <= req.now { continue }
+        if !panel_can_provision(state,actor,order.team) || (!order.key_id.is_empty() && !panel_key_active(state,order.key_id,req.now)) {
+            return panel_error(403u16,"Checkout is no longer authorized.")
+        }
+        if order.status != "ready" {
+            if order.status != "checkout" || state.servers.len()+order.servers.len() > 64u64 {
+                return panel_error(409u16,"Checkout is unavailable.")
+            }
+            // Validate the entire batch before materializing any one machine.
+            for planned in order.servers {
+                if panel_taken(state,planned.handle) || !panel_is_member(state,order.team,planned.owner) {
+                    return panel_error(409u16,"A server address or assignee is no longer available.")
+                }
+            }
+            for planned in order.servers {
+                let server = planned.clone()
+                server.created = req.now
+                vm_pair(mut server, req)
+                state.servers.push(move server)
+            }
+            order.status = "ready"
+            order.token = panel_hash("${req.random}:setup")
+            state.orders[i-1u64] = order.clone()
+        }
+        let handles: Vec<str> = []
+        for server in order.servers { handles.push(server.handle.clone()) }
+        let names = std.json.encode<Vec<str>>(handles)
+        let setup = if order.token.is_empty() { "" } else {
+            ",\"setup\":{\"id\":\"${order.id}\",\"token\":\"${order.token}\"}"
+        }
+        return panel_json(200u16,"{\"ok\":true,\"teamSlug\":\"${order.team}\",\"count\":${handles.len()},\"handles\":${names}${setup}}")
+    }
+    panel_error(404u16,"Checkout session not found.")
+}
+
+priv fn vm_onboard(mut state: PanelState, req: PanelRequest, actor: PanelActor, id: str, action: bool) -> PanelReply {
+    let token = if action { panel_field(req.body,"token") } else { panel_arg(req.query,"token") }
+    let missing = panel_error(404u16,"Onboarding session not found.")
+    if actor.agent || !is_hex64(token) { return missing }
+    let target: str = ""
+    for order in state.orders {
+        if order.id != id || order.actor != actor.email || order.status != "ready" || order.expires <= req.now { continue }
+        if order.servers.len() == 0u64 || !std.crypto.ct_eq(token,order.token) { return missing }
+        target = order.servers[0u64].id.clone()
+        break
+    }
+    let i = 0u64
+    while i < state.servers.len() {
+        if state.servers[i].id != target { i += 1u64; continue }
+        let s = state.servers[i].clone()
+        if !panel_can_read(state,actor,s.team,s.owner) { return missing }
+        if action {
+            let op = panel_field(req.body,"action")
+            if op != "health" && op != "pair" && op != "restart" && op != "update" && op != "rollback" && op != "retry" {
+                return panel_error(400u16,"Unknown recovery action.")
+            }
+            if op != "retry" {
+                let result = vm_action(mut state.servers[i],req,actor)
+                if result.status != 200u16 { return result }
+            }
+        }
+        let pairing = vm_pairing(state.servers[i],req.now)
+        let version = state.servers[i].version.clone()
+        return panel_json(200u16,"{\"ok\":true,\"session\":{\"id\":\"${id}\",\"handle\":\"${s.handle}\",\"publicUrl\":\"https://${s.handle}.example.invalid\",\"spriteName\":null,\"t3Version\":\"${version}\",\"baselineCheckpointId\":null,\"updatedAt\":\"${vm_time(s.created)}\",\"errorDetail\":null,\"status\":\"ready\",\"pairing\":${pairing}}}")
+    }
+    missing
+}
+
+priv fn vm_action(mut server: PanelServer, req: PanelRequest, actor: PanelActor) -> PanelReply {
+    let action = panel_field(req.body,"action")
+    if actor.agent && (!actor.scopes.contains("operate") || action == "invite" || action == "pair") {
+        return panel_error(403u16,"This key cannot perform that action.")
+    }
+    let extra: str = ""
+    if action == "pair" {
+        vm_pair(mut server,req)
+        extra = ",\"pairing\":${vm_pairing(server,req.now)}"
+    } else if action == "start" || action == "restart" || action == "wake" {
+        server.status = "running"
+    } else if action == "suspend" {
+        server.status = "suspended"
+    } else if action == "update" {
+        let target = panel_field(req.body,"targetVersion")
+        if !target.is_empty() && target != "0.1.16" { return panel_error(409u16,"Refresh the available update.") }
+        server.version = "0.1.16"
+    } else if action == "rollback" {
+        return panel_error(409u16,"The preview has no previous checkpoint.")
+    } else if action == "metrics" {
+        let cpu = if server.tier == "starter" { 4u64 } else if server.tier == "standard" { 8u64 } else { 16u64 }
+        let mb = if server.tier == "starter" { 4096u64 } else { cpu*2048u64 }
+        let up = if req.now > server.created { req.now-server.created } else { 0u64 }
+        extra = ",\"metrics\":{\"cpus\":${cpu},\"memTotalMb\":${mb},\"memUsedMb\":0,\"memAvailableMb\":${mb},\"t3RssMb\":0,\"diskUsedPercent\":\"0%\",\"diskUsed\":\"0G\",\"diskTotal\":\"20G\",\"loadAvg\":\"0.00\",\"uptimeSeconds\":${up}}"
+    } else if action != "health" {
+        return panel_error(400u16,"Unknown server action.")
+    }
+    panel_json(200u16,"{\"ok\":true,\"status\":\"${server.status}\",\"latencyMs\":0,\"t3Version\":\"${server.version}\",\"sandbox\":true${extra}}")
+}
+
+priv fn vm_connections(mut server: PanelServer, req: PanelRequest) -> PanelReply {
+    let data = std.json.decode_value_bytes(req.body,16u64) ?? return panel_error(400u16,"Invalid request.")
+    if panel_field(req.body,"serverId") != server.id { return panel_error(409u16,"Refresh this server before changing access.") }
+    let revocation: str = "null"
+    let all = (try data.get("revokeAll")) is .Ok(.Object { .. }) || panel_field(req.body,"revokeAll") == "true"
+    if (try data.get("revoke")) is .Ok(target) {
+        if all { return panel_error(400u16,"Choose one revocation method.") }
+        let encoded = std.json.encode<std.json.Value>(target)
+        let id = panel_field(encoded,"id")
+        if !is_hex64(id) || panel_field(encoded,"kind") != "pairing" { return panel_error(400u16,"Invalid connection.") }
+        if id == server.pair_id && server.pair_expiry > req.now {
+            vm_unpair(mut server)
+            revocation = "\"revoked\""
+        } else { revocation = "\"gone\"" }
+    } else if all {
+        vm_unpair(mut server)
+        revocation = "\"revoked_all\""
+    }
+    if (try data.get("wake")) is .Ok(.Bool { value:true }) { server.status = "running" }
+    let live = if server.status == "running" { "true" } else { "false" }
+    let item: str = ""
+    if !server.pair_id.is_empty() && server.pair_expiry > req.now {
+        let start = vm_time(server.pair_expiry - 1800u64)
+        item = "{\"id\":\"${server.pair_id}\",\"label\":\"Preview pairing\",\"permissions\":[\"server:read\"],\"approvalPending\":false,\"createdAt\":\"${start}\",\"expiresAt\":\"${vm_time(server.pair_expiry)}\"}"
+    }
+    let expired = if revocation == "\"revoked_all\"" || revocation == "\"revoked\"" { "true" } else { "false" }
+    panel_json(200u16,"{\"connections\":{\"setupLinksExpired\":${expired},\"live\":${live},\"revocation\":${revocation},\"sessions\":[],\"devices\":[],\"pairings\":[${item}],\"checkedAt\":\"${vm_time(req.now)}\"},\"recentActivity\":[]}")
+}
+
+priv fn vm_server(mut state: PanelState, req: PanelRequest, actor: PanelActor, handle: str, part: str) -> PanelReply {
+    let i = 0u64
+    while i < state.servers.len() {
+        if state.servers[i].handle != handle { i += 1u64; continue }
+        let s = state.servers[i].clone()
+        if !panel_can_read(state,actor,s.team,s.owner) { break }
+        if part == "connections" && req.method == "POST" {
+            if actor.agent { return panel_error(403u16,"Sign in to manage access.") }
+            let reply = vm_connections(mut state.servers[i],req)
+            if reply.status == 200u16 && state.servers[i].pair_id.is_empty() {
+                vm_expire_setup(mut state,s.id)
+            }
+            return reply
+        }
+        if part == "actions" && req.method == "POST" {
+            let id = panel_field(req.body,"serverId")
+            if !id.is_empty() && id != s.id { return panel_error(409u16,"Refresh this server before operating it.") }
+            if panel_field(req.body,"action") == "invite" { return vm_invite(mut state,i,actor,req) }
+            return vm_action(mut state.servers[i],req,actor)
+        }
+        if !part.is_empty() { break }
+        if req.method == "GET" && (!actor.agent || actor.scopes.contains("read")) {
+            return panel_json(200u16,"{\"server\":${vm_public(s)}}")
+        }
+        if req.method == "DELETE" {
+            if !panel_can_delete(state,actor,s.team,s.owner) { return panel_error(403u16,"Deletion is not allowed.") }
+            vm_expire_setup(mut state,s.id)
+            let _ = try state.servers.remove(i)
+            let remaining = 0u64
+            for item in state.servers { if item.team == s.team { remaining += 1u64 } }
+            let change = if remaining == 0u64 { "canceled" } else { "updated" }
+            return panel_json(200u16,"{\"ok\":true,\"deleted\":true,\"handle\":\"${handle}\",\"remainingServers\":${remaining},\"proration\":{\"action\":\"${change}\",\"quantity\":${remaining}}}")
+        }
+        if req.method == "PATCH" {
+            if panel_role(state,actor,s.team) == "member" || (actor.agent && (!actor.scopes.contains("operate") || !actor.scopes.contains("members"))) {
+                return panel_error(403u16,"You cannot reassign this server.")
+            }
+            let owner = ascii_lower(panel_field(req.body,"ownerEmail").trim())
+            if !panel_is_member(state,s.team,owner) { return panel_error(400u16,"Choose a workspace member.") }
+            if owner != s.owner {
+                vm_expire_setup(mut state,s.id)
+                vm_unpair(mut state.servers[i])
+                state.servers[i].owner = owner.clone()
+            }
+            let email = std.json.encode<str>(owner)
+            return panel_json(200u16,"{\"ok\":true,\"handle\":\"${handle}\",\"ownerEmail\":${email},\"accessRevoked\":${owner != s.owner}}")
+        }
+        break
+    }
+    panel_error(404u16,"Server not found.")
+}
+
+priv fn vm_expire_setup(mut state: PanelState, id: str) {
+    let i = 0u64
+    while i < state.orders.len() {
+        if state.orders[i].servers.len() > 0u64 && state.orders[i].servers[0u64].id == id {
+            state.orders[i].token = ""
+            break
+        }
+        i += 1u64
+    }
+}
+
+pub fn panel_machines(mut state: PanelState, req: PanelRequest, actor: PanelActor) -> PanelReply {
+    let parts = req.path.split("/")
+    let n = parts.len()
+    if actor.email.is_empty() { return panel_error(401u16,"Sign in required.") }
+    if req.path == "/api/public/signup" && req.method == "POST" {
+        if actor.agent || ascii_lower(panel_field(req.body,"email").trim()) != actor.email {
+            return panel_error(403u16,"Verify this email address before continuing.")
+        }
+        let slug: str = ""
+        for team in state.teams {
+            if team.personal && team.owner == actor.email { slug = team.slug.clone(); break }
+        }
+        return vm_create(mut state,req,actor,slug)
+    }
+    if req.path == "/api/billing/checkout-complete" && req.method == "POST" {
+        return vm_complete(mut state,req,actor)
+    }
+    if req.path.starts_with("/api/public/onboarding/") {
+        if n == 5u64 && req.method == "GET" { return vm_onboard(mut state,req,actor,parts[4u64],false) }
+        if n == 6u64 && parts[5u64] == "actions" && req.method == "POST" {
+            return vm_onboard(mut state,req,actor,parts[4u64],true)
+        }
+    }
+    if req.path.starts_with("/api/agent/approvals/") && (n == 5u64 || n == 6u64) {
+        let action = if n == 6u64 { parts[5u64].clone() } else { "" }
+        return vm_approval(mut state,req,actor,parts[4u64],action)
+    }
+    if req.path.starts_with("/api/teams/") && n == 5u64 && parts[4u64] == "servers" && req.method == "POST" {
+        return vm_create(mut state,req,actor,parts[3u64])
+    }
+    if req.path.starts_with("/api/servers/") && (n == 4u64 || n == 5u64) {
+        let part = if n == 5u64 { parts[4u64].clone() } else { "" }
+        return vm_server(mut state,req,actor,parts[3u64],part)
+    }
+    let team_billing = req.path.starts_with("/api/teams/") && n == 5u64 && parts[4u64] == "billing"
+    if (req.path == "/api/billing/portal" || team_billing) && req.method == "POST" {
+        let slug = if team_billing { parts[3u64].clone() } else { panel_field(req.body,"teamSlug") }
+        if actor.agent || panel_role(state,actor,slug) != "owner" {
+            return panel_error(403u16,"Sign in as the workspace owner.")
+        }
+        let url = std.json.encode<str>("${req.origin}/dashboard")
+        return panel_json(200u16,"{\"url\":${url},\"sandbox\":true}")
+    }
+    panel_error(404u16,"Not found")
+}
+
+priv fn vm_invite(mut state: PanelState, i: u64, actor: PanelActor, req: PanelRequest) -> PanelReply {
+    let server = state.servers[i].clone()
+    let allowed = false
+    for team in state.teams {
+        if team.slug == server.team {
+            allowed = team.owner == actor.email || (team.admins_invite && panel_role(state,actor,team.slug) == "admin")
+        }
+    }
+    if actor.agent || !allowed { return panel_error(403u16,"You cannot invite other people.") }
+    let raw = ascii_lower(panel_field(req.body,"recipientEmail").trim())
+    let recipient = if raw.is_empty() { server.owner.clone() } else { raw.clone() }
+    if !panel_is_member(state,server.team,recipient) { return panel_error(400u16,"Add this person to your preview workspace first.") }
+    let data = std.json.decode_value_bytes(req.body,16u64) ?? return panel_error(400u16,"Invalid invitation.")
+    let transfer = (try data.get("transferOwnership")) is .Ok(.Bool { value:true }) && recipient != server.owner
+    if transfer {
+        vm_expire_setup(mut state,server.id)
+        vm_unpair(mut state.servers[i])
+        state.servers[i].owner = recipient.clone()
+    }
+    let email = std.json.encode<str>(recipient)
+    panel_json(200u16,"{\"ok\":true,\"invite\":{\"recipientEmail\":${email},\"emailed\":false,\"transferred\":${transfer},\"accessRevoked\":${transfer},\"shareText\":\"Preview only. No invitation was sent.\"}}")
+}

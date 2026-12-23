@@ -1,0 +1,113 @@
+namespace turbostart
+
+@derive(std.Json)
+priv struct NativeRouteSeed {
+    route:FlyRoute, relayHost:str,
+}
+
+priv fn native_route(route:FlyRoute,relay:str) -> Option<RouteRecord> {
+    let url=fly_origin(route.spriteUrl)
+    if route.publicDemo || route.handle=="blood" || is_reserved_handle(route.handle) || !fly_tenant("canary.turbostart.dev",route.handle,route.spriteName) ||
+       !is_valid_dns_label(route.orgSlug) || !is_hex64(route.originSecret) || url.is_empty() ||
+       (route.status!="active" && route.status!="suspended") || !is_valid_relay_host(relay,route.spriteName) {return .None}
+    .Some(RouteRecord{handle:route.handle.clone(),sprite_name:route.spriteName.clone(),sprite_url:url,
+        org_slug:route.orgSlug.clone(),origin_secret:route.originSecret.clone(),relay_host:relay.clone(),status:route.status.clone()})
+}
+
+priv fn native_route_matches(control:NativeControl,record:RouteRecord) -> bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let statements:Vec<ManagedSql> = [ManagedSql{sql:"SELECT i.sprite_url FROM instances i JOIN organizations o ON i.org_id=o.id
+        WHERE i.handle=?1 AND i.sprite_name=?2 AND o.slug=?3 AND i.provider='fly-sprite-v2'
+          AND ((?4='active' AND i.status IN ('running','sleeping')
+             AND (o.stripe_subscription_id IS NULL OR o.subscription_status IN ('active','trialing')))
+            OR (?4='suspended' AND i.status IN ('running','sleeping','suspended')))
+          AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.sprite_name=i.sprite_name AND s.status='deleting')",
+        params:[record.handle.clone(),record.sprite_name.clone(),record.org_slug.clone(),record.status.clone()]}]
+    let result=if native_cloud_enabled(control.credentials) {native_cloud_sql(control.credentials,statements)}
+        else {native_sql(control.database,statements)}
+    if result.status!=200u16 {return false}
+    let batch=std.json.decode<Vec<ManagedRows>>(result.body) ?? return false
+    batch.len()==1u64 && batch[0].rows.len()==1u64 && fly_origin(managed_str(batch[0].rows[0],"sprite_url"))==record.sprite_url
+}
+
+// Seed the local store once from the protected Canary snapshot. The digest and
+// every route commit together, so a restart cannot restore a deleted tenant.
+pub fn native_bootstrap_routes(control:NativeControl,mut store:KvRouteStore) -> bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let path=control.routes_file
+    if path.is_empty() {return true}
+    let org=control.credentials.relay_org
+    if !path.starts_with("/") || !is_valid_dns_label(org) || control.env.domain!="canary.turbostart.dev" {return false}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,4194304u64) ?? return false
+    let digest=hex_encode(std.crypto.sha256(data.view_of()))
+    let marker="native:import"
+    let imported=store.routes.get(marker) ?? return false
+    if imported is .Some(old) {return (std.text.from_utf8_slice(old.view_of()) ?? "")==digest}
+    let seeds=std.json.decode_bytes<Vec<NativeRouteSeed>>(data.view_of()) ?? return false
+    if seeds.is_empty() {return false}
+    let batch=kv.WriteBatch.new()
+    let seen=Map.new<str,bool>()
+    for seed in seeds {
+        let rec=native_route(seed.route,seed.relayHost) ?? return false
+        if seen.contains(rec.handle) || rec.relay_host!="idle--${rec.sprite_name}--default--${org}.sprites.app" ||
+            !native_route_matches(control,rec) {return false}
+        if native_cloud_enabled(control.credentials) {
+            let live=native_cloud_get(control.credentials,route_kv_key(rec.handle))
+            let standby=native_cloud_get(control.credentials,standby_kv_key(rec.sprite_name))
+            if live.status!=200u16 || standby.status!=200u16 {return false}
+            let row=std.json.decode<FlyRoute>(live.body) ?? return false
+            if (native_route(row,panel_field(standby.body,"relayHost")) ?? return false)!=rec {return false}
+        }
+        seen.insert(rec.handle.clone(),true)
+        let existing=store.get_route(rec.handle) ?? return false
+        if existing is .Some(old) && old!=rec {return false}
+        batch.put(route_kv_key(rec.handle),std.json.encode<RouteRecord>(rec))
+        batch.put(standby_kv_key(rec.sprite_name),rec.relay_host)
+    }
+    batch.put(marker,digest)
+    (try store.routes.write_batch_with(batch,kv.Durability.Stable)) is .Ok(_)
+}
+
+test "managed startup imports owned routes atomically and never replays deleted routes" {
+    provide {std.sys.Host,http.DnsLookup} {
+        let dir=std.r#test.TempDir.with_prefix("turbostart-native-routes-")?
+        defer {let _=try std.r#test.TempDir.close(move dir)}
+        let schema=std.path.join(dir.path(),"schema.sql")
+        std.sys.write_text(schema,"CREATE TABLE instances(org_id TEXT,handle TEXT,sprite_name TEXT,sprite_url TEXT,provider TEXT,status TEXT);
+          CREATE TABLE organizations(id TEXT,slug TEXT,stripe_subscription_id TEXT,subscription_status TEXT);
+          CREATE TABLE onboarding_sessions(sprite_name TEXT,status TEXT);
+          INSERT INTO instances VALUES ('vm','lab','ts-canary-lab','https://lab.sprites.app','fly-sprite-v2','sleeping');
+          INSERT INTO organizations VALUES ('vm','team','sub_fixture','active');")?
+        let file=std.path.join(dir.path(),"snapshot.json")
+        let cfg=NativeControl{database:std.path.join(dir.path(),"native.db"),schema:schema.clone(),routes_file:file.clone(),
+            env:ManagedEnv{},credentials:NativeCredentials{relay_org:"test"}}
+        assert native_init(cfg.database,schema)
+        let kv=KvRouteStore.open(dir.path())?
+        defer KvRouteStore.close(move kv)
+        let relay="idle--ts-canary-lab--default--test.sprites.app"
+        let rec=FlyRoute{handle:"lab",orgSlug:"team",spriteName:"ts-canary-lab",spriteUrl:"https://lab.sprites.app",
+            originSecret:panel_hash("fixture"),status:"active",updatedAt:""}
+        let entry=std.json.encode<NativeRouteSeed>(NativeRouteSeed{route:rec.clone(),relayHost:relay.clone()})
+        std.sys.write_text(file,"[${entry},${entry}]")?
+        assert !native_bootstrap_routes(cfg,mut kv)
+        std.sys.write_text(file,"[${entry.replace("team","wrong")}]")?
+        assert !native_bootstrap_routes(cfg,mut kv)
+        assert kv.get_route("lab")? is .None
+        std.sys.write_text(file,"[${entry}]")?
+        assert native_bootstrap_routes(cfg,mut kv)
+        assert native_bootstrap_routes(cfg,mut kv)
+        let lookup=ManagedEffect{kind:"kv_get",key:"standby:ts-canary-lab"}
+        assert panel_field(native_kv(mut kv,lookup,"").body,"relayHost")==relay
+        let notify=ManagedEffect{kind:"notify",key:"lab.canary.turbostart.dev"}
+        assert native_kv(mut kv,notify,"").status==204u16
+        assert (kv.wake_generation.get("lab") ?? 0u64)==1u64
+        rec.status="suspended"
+        let suspend=ManagedEffect{kind:"kv_put",key:"route:lab",value:std.json.encode<FlyRoute>(rec)}
+        assert native_kv(mut kv,suspend,"").status==200u16
+        assert native_bootstrap_routes(cfg,mut kv)
+        assert native_kv(mut kv,notify,"").status==404u16
+        assert native_kv(mut kv,ManagedEffect{kind:"kv_delete",key:"route:lab"},"").status==200u16
+        assert native_bootstrap_routes(cfg,mut kv)
+        assert kv.get_route("lab")? is .None && native_kv(mut kv,lookup,"").status==404u16
+    }
+}

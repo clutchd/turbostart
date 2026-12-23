@@ -1,0 +1,159 @@
+namespace turbostart
+
+priv struct AgentOperation {
+    name: str,
+    read_only: bool,
+    command: str,
+    tool: str,
+    spec: str,
+    response: str,
+}
+
+@derive(std.Show)
+priv struct ClientError {
+    message: str,
+}
+
+priv const BAD_ARGUMENTS: str = "Invalid arguments. See command help. Changes require explicit confirmation."
+priv const BAD_RESPONSE: str = "Unexpected Turbostart response. Check the dashboard before retrying."
+
+priv fn agent_parse(s: str, message: str) -> std.json.Value fails { ClientError } {
+    try { std.json.decode_value_bytes(s, 32u64)? } catch {
+        _ => fail ClientError { message: message.clone() },
+    }
+}
+
+priv fn agent_text(value: std.json.Value, key: str) -> str {
+    match value.get(key) ?? std.json.Value.Null {
+        .Str { value: text } => text,
+        _ => "",
+    }
+}
+
+priv fn agent_count(value: std.json.Value, key: str, fallback: u64) -> u64 {
+    let field = value.get(key) ?? std.json.Value.Null
+    std.num.parse_u64(std.json.encode<std.json.Value>(field)) ?? fallback
+}
+
+priv fn agent_word(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !is_ascii_lower_alnum(ascii_lower_byte(c)) && c != 45u8 && c != 95u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn matches_client_pattern(value: str, pattern: str) -> bool {
+    if pattern.is_empty() { return true }
+    if pattern == "^[a-z0-9]{3,32}$" { return matches_strict_handle(value) }
+    if pattern == "^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$" { return matches_legacy_handle(value) }
+    if pattern == "^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$" {
+        return matches_legacy_handle(value) || (value.len() == 2u64 && is_ascii_lower_alnum(value.byte(0u64)) && is_ascii_lower_alnum(value.byte(1u64)))
+    }
+    if pattern == "^[a-zA-Z0-9_-]{1,128}$" { return value.len() <= 128u64 && agent_word(value) }
+    if pattern.starts_with("^([0-9a-fA-F]{8}-") {
+        return value.len() == 36u64 && (try std.Uuid.parse(value)) is .Ok(uuid) && uuid.version() == 4u8 &&
+            "89ab".contains(ascii_lower(value[19u64..20u64].clone()))
+    }
+    if pattern == "\\S" { return !value.trim().is_empty() }
+    if pattern == "^\\S.*\\S$" {
+        return std.text.char_count(value) >= 2u64 && value.trim() == value &&
+            !value.contains("\r") && !value.contains("\n")
+    }
+    if pattern == "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$" {
+        let sides = value.split("@")
+        if sides.len() != 2u64 || sides[0u64].is_empty() || sides[1u64].len() < 3u64 { return false }
+        for cp in std.text.chars(value) {
+            if std.text.is_whitespace(cp) { return false }
+        }
+        let parts = sides[1u64].split(".")
+        return parts.len() >= 2u64 && !parts[0u64].is_empty() && !parts[parts.len()-1u64].is_empty()
+    }
+    false
+}
+
+// The catalog uses a bounded subset of JSON Schema. Reject unknown input keys,
+// and build output from the declared fields only. Dashboard and pairing secrets
+// must never pass through as arbitrary response objects.
+priv fn agent_project(
+    data: std.json.Value,
+    schema: std.json.Value,
+    input: bool,
+) -> std.json.Value fails { ClientError } {
+    let error = ClientError { message: if input { BAD_ARGUMENTS } else { BAD_RESPONSE } }
+    if (try schema.get("anyOf")) is .Ok(.List { items }) {
+        let i = 0u64
+        while i < items.len() {
+            if (try agent_project(data, items.get(i), input)) is .Ok(v) { return v }
+            i += 1u64
+        }
+        fail error
+    }
+    if (try schema.get("enum")) is .Ok(.List { items }) {
+        let i = 0u64
+        while i < items.len() && items.get(i) != data { i += 1u64 }
+        if i == items.len() { fail error }
+    }
+    let kind = agent_text(schema, "type")
+    if kind == "object" && data is .Object { keys, .. } {
+        let properties = schema.get("properties") ?? std.json.Value.Null
+        let result = std.json.object()
+        let seen: Vec<str> = []
+        let i = 0u64
+        while i < keys.len() {
+            let name = keys.get(i)
+            if (try properties.get(name)) is .Ok(_) {
+                if seen.contains(name) { fail error }
+                seen.push(name.clone())
+            } else if input { fail error }
+            i += 1u64
+        }
+        if (try schema.get("required")) is .Ok(.List { items }) {
+            let j = 0u64
+            while j < items.len() {
+                if items.get(j) is .Str { value: k } && !seen.contains(k) { fail error }
+                j += 1u64
+            }
+        }
+        // The reference client emits fields in schema order.
+        if properties is .Object { keys: names, values: specs } {
+            let k = 0u64
+            while k < names.len() {
+                let name = names.get(k)
+                if (try data.get(name)) is .Ok(value) {
+                    result.push(name, agent_project(value, specs.get(k), input)?)
+                }
+                k += 1u64
+            }
+        }
+        return std.json.ObjectBuilder.finish(move result)
+    }
+    if kind == "array" && data is .List { items } {
+        if items.len() < agent_count(schema, "minItems", 0u64) || items.len() > agent_count(schema, "maxItems", 1048576u64) { fail error }
+        let item = schema.get("items") ?? std.json.Value.Null
+        let projected = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < items.len() {
+            projected.push(agent_project(items.get(i), item, input)?)
+            i += 1u64
+        }
+        return std.json.Value.List { items: move projected }
+    }
+    if kind == "string" && data is .Str { value } {
+        let n = std.text.char_count(value)
+        if n < agent_count(schema, "minLength", 0u64) || n > agent_count(schema, "maxLength", 1048576u64) ||
+            !matches_client_pattern(value, agent_text(schema, "pattern")) { fail error }
+        return data.clone()
+    }
+    if kind == "boolean" && data is .Bool { .. } { return data.clone() }
+    if kind == "null" && data is .Null { return data.clone() }
+    if data is .Number { .. } {
+        if kind == "number" { return data.clone() }
+        if kind == "integer" && (try std.json.decode<i64>(std.json.encode<std.json.Value>(data))) is .Ok(n) &&
+            n >= -9007199254740991i64 && n <= 9007199254740991i64 { return data.clone() }
+    }
+    fail error
+}

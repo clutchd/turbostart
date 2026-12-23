@@ -1,0 +1,76 @@
+namespace turbostart
+
+priv fn billing_ok(body:str) -> ManagedResponse {
+    ManagedResponse{status:200u16,body:body.clone()}
+}
+
+test "Managed billing verifies the exact signed payload, tolerance and key rotation" {
+    let raw="{\"type\":\"noop\",\"livemode\":false}"
+    let signature="t=1700000000,v1=old,v1=33e0cb36bfc1a760150671dd0b8425bf20ad67df0a0f6e5858b71903c518faf1"
+    let io=ManagedIO{env:ManagedEnv{webhook_secret:"fixture"}}
+    let req=ManagedRequest{method:"POST",path:"/api/webhooks/stripe",body:raw.clone(),signature:signature.clone(),now:1700000300u64}
+    assert managed_billing(mut io,req,ManagedUser{})?.status==200u16
+    req.now+=1u64
+    assert managed_billing(mut io,req,ManagedUser{})?.status==401u16
+    assert !billing_valid_signature("${raw} ",signature,"fixture",1700000000u64)
+    assert !billing_valid_signature(raw,signature,"",1700000000u64)
+}
+
+test "Managed billing exposes Stripe URLs only after committing a scoped reservation" {
+    let owner=ManagedUser{id:"u",email:"u@example.invalid",workos_user_id:"w",active_org_ids:["org_home"]}
+    let io=ManagedIO{env:ManagedEnv{starter:"price_s",webhook_secret:"fixture",portal:"bpc_1"}}
+    let req=ManagedRequest{method:"POST",path:"/api/public/signup",body:"{\"email\":\"u@example.invalid\",\"handle\":\"phone\"}",random:panel_hash("sample"),now:1700000000u64}
+    assert managed_billing(mut io,req,owner)?.status==403u16
+    io.env.test_emails=owner.email.clone()
+    io.responses=[billing_ok("[{\"rows\":[{\"id\":\"team\",\"slug\":\"home\",\"kind\":\"personal\",\"workos_org_id\":\"org_home\",\"linked_user_id\":\"w\",\"owner_email\":\"u@example.invalid\"}]}]")]
+    owner.active_org_ids=[]
+    assert managed_billing(mut io,req,owner)?.status==404u16
+    owner.active_org_ids=["org_home"]
+    io.cursor=0u64
+    io.responses.push(billing_ok("[{}]"))
+    io.responses.push(billing_ok(""))
+    io.responses.push(billing_ok("[{}]"))
+    assert (try managed_billing(mut io,req,owner)) is .Err(ManagedError.Pending)
+    assert io.next.request.path=="/v1/checkout/sessions" && !io.next.request.idempotency.is_empty()
+    assert io.next.request.body.contains("blood.canary.turbostart.dev%2fdashboard")
+    io.responses.push(billing_ok("{\"id\":\"cs_test_1\",\"url\":\"https://checkout.stripe.com/test\"}"))
+    io.cursor=0u64
+    assert (try managed_billing(mut io,req,owner)) is .Err(ManagedError.Pending)
+    assert io.next.kind=="sql" && io.next.statements.len()==2u64
+    io.cursor=0u64
+    io.responses.push(ManagedResponse{status:409})
+    assert (try managed_billing(mut io,req,owner)) is .Err(ManagedError.Pending)
+    assert io.next.request.path=="/v1/checkout/sessions/cs_test_1/expire"
+    io.cursor=0u64
+    io.responses[5]=billing_ok("[{\"changes\":1},{\"changes\":1}]")
+    let reply=managed_billing(mut io,req,owner)?
+    assert reply.status==201u16 && panel_field(reply.body,"checkoutUrl")=="https://checkout.stripe.com/test"
+}
+
+test "Managed billing authenticates setup and withholds its token from a repeated webhook" {
+    let user=ManagedUser{id:"u",email:"owner@example.invalid"}
+    let io=ManagedIO{env:ManagedEnv{test_emails:user.email.clone()}}
+    io.responses=[
+        billing_ok("[{\"rows\":[{\"checkout_id\":\"order\",\"id\":\"org\",\"owner_email\":\"owner@example.invalid\",\"slug\":\"home\",\"paid_at\":\"now\",\"subscription_status\":\"active\"}]}]"),
+        billing_ok("[{\"rows\":[{\"id\":\"order\",\"handle\":\"phone\",\"org_slug\":\"home\",\"machine_tier\":\"starter\",\"status\":\"ready\",\"owner_email\":\"owner@example.invalid\",\"access_token\":\"fixture-only\"}]}]"),
+    ]
+    assert billing_fulfill(mut io,"cs_test_1",1u64,user,false)?.body.contains("fixture-only")
+    io.cursor=0u64
+    assert billing_fulfill(mut io,"cs_test_1",1u64,ManagedUser{},true)?.body=="{}"
+    io.cursor=0u64
+    user.email="other@example.invalid"
+    assert billing_fulfill(mut io,"cs_test_1",1u64,user,false)?.status==402u16
+    assert io.cursor==1u64
+}
+
+test "Managed billing forbids agent self approval and cross-team access" {
+    let user=ManagedUser{id:"u",email:"owner@example.invalid",key_id:"key",key_team_id:"own",scopes:["provision"]}
+    let row=std.json.decode_value_bytes("{\"id\":\"other\",\"owner_email\":\"owner@example.invalid\"}",8u64)?
+    assert !billing_visible(row,user)
+    let io=ManagedIO{env:ManagedEnv{test_emails:user.email.clone()}}
+    let req=ManagedRequest{method:"POST",path:"/api/agent/approvals/${panel_id("quote")}/approve",cookie:"test",origin:"https://blood.canary.turbostart.dev",random:panel_hash("sample")}
+    assert managed_approval(mut io,req,user)?.status==403u16
+    req.path="/api/billing/checkout-complete"
+    assert managed_billing(mut io,req,user)?.status==401u16
+    assert io.cursor==0u64
+}

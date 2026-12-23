@@ -1,0 +1,140 @@
+namespace turbostart
+
+priv fn fly_tenant(domain:str, handle:str, sprite:str) -> bool {
+    domain=="canary.turbostart.dev" && is_valid_dns_label(handle) && !is_public_demo_handle(handle) &&
+        sprite.starts_with("ts-canary-") && is_valid_dns_label(sprite)
+}
+
+priv fn fly_ok(r:ManagedResponse) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+priv fn fly_api(mut io:ManagedIO, sprite:str, method:str, suffix:str, body:str) -> ManagedResponse fails {ManagedError} {
+    if !is_valid_dns_label(sprite) {fail ManagedError.Invalid}
+    io.fetch(ManagedFetch {provider:"sprites",method:method.clone(),path:"/v1/sprites/${sprite}${suffix}",body:body.clone()})?
+}
+
+priv fn fly_stream_ok(r:ManagedResponse) -> bool {
+    if !fly_ok(r) {return false}
+    for line in r.body.split("\n") {
+        let event=std.json.decode_value_bytes(line,16u64) ?? continue
+        if managed_str(event,"type")=="error" || !managed_str(event,"error").is_empty() {return false}
+    }
+    true
+}
+
+priv fn fly_metadata(response:ManagedResponse) -> std.json.Value {
+    if !fly_ok(response) {return std.json.Value.Null}
+    let data=std.json.decode_value_bytes(response.body,32u64) ?? return std.json.Value.Null
+    data.get("data") ?? data.clone()
+}
+
+priv fn fly_origin(url:str) -> str {
+    let root=url.trim()
+    if !root.starts_with("https://") {return ""}
+    let end=if root.ends_with("/") {root.len()-1u64} else {root.len()}
+    if end<=8u64 {return ""}
+    let host=root[8u64..end].clone()
+    let parts=host.split(".")
+    if parts.len()!=3u64 || !is_valid_dns_label(parts[0u64]) || !host.ends_with(".sprites.app") {return ""}
+    "https://${host}"
+}
+
+priv fn fly_service(data:std.json.Value,name:str) -> std.json.Value {
+    let services=data.get("services") ?? return std.json.Value.Null
+    services.get(name) ?? std.json.Value.Null
+}
+
+priv fn fly_url(data:std.json.Value) -> str {
+    let url=managed_str(data,"url")
+    if !url.is_empty() {return fly_origin(url)}
+    fly_origin(managed_str(fly_service(data,"http"),"public_url"))
+}
+
+priv fn fly_verified_relay(data:std.json.Value,sprite:str) -> str {
+    let idle=fly_service(data,"idle")
+    let config=data.get("config") ?? return ""
+    let endpoint=idle.get("endpoint") ?? return ""
+    if managed_str(data,"name")!=sprite || managed_str(idle,"exposure")!="authenticated" ||
+        managed_int(endpoint,"port")!=3792u64 || managed_str(config,"auto_idle")!="suspend" ||
+        managed_int(config,"idle_timeout_ms")!=60000u64 {return ""}
+    let grants=idle.get("grants") ?? std.json.Value.Null
+    if grants is .List {items} {
+        if items.len()!=0u64 {return ""}
+    } else if !(grants is .Null) {return ""}
+    let url=fly_origin(managed_str(idle,"public_url"))
+    if url.is_empty() {return ""}
+    let host=url[8u64..url.len()].clone()
+    if !is_valid_relay_host(host,sprite) {return ""}
+    host
+}
+
+// Never treat an interrupted exec stream as successful. Output from stderr
+// cannot become a pairing credential, even when split across several frames.
+priv fn fly_stdout(r:ManagedResponse) -> str {
+    let raw=r.body
+    if !fly_ok(r) || raw.is_empty() {return ""}
+    let out=std.bytes.Bytes.new()
+    if raw.byte(0u64)<=3u8 {
+        if raw.len()<2u64 || raw.byte(raw.len()-2u64)!=3u8 || raw.byte(raw.len()-1u64)!=0u8 {return ""}
+        let i=0u64
+        let channel=0u8
+        while i<raw.len()-2u64 {
+            let b=raw.byte(i)
+            if b==1u8 || b==2u8 {channel=b}
+            else if b==3u8 || b==0u8 {return ""}
+            else if channel==1u8 {out.push_byte(b)}
+            i+=1u64
+        }
+    } else {
+        let exited=false
+        for line in raw.split("\n") {
+            if line.trim().is_empty() {continue}
+            let event=std.json.decode_value_bytes(line,16u64) ?? return ""
+            let kind=managed_str(event,"type")
+            if exited || kind=="error" || !managed_str(event,"error").is_empty() {return ""}
+            if kind=="stdout" {out.push_str(managed_str(event,"data"))}
+            if (try event.get("exit_status")) is .Ok(code) {
+                if std.json.encode<std.json.Value>(code)!="0" {return ""}
+                exited=true
+                if kind=="exec" {out.push_str(managed_str(event,"stdout"))}
+            }
+        }
+        if !exited {return ""}
+    }
+    let result=out.to_str() ?? ""
+    result.trim()
+}
+
+priv fn fly_exec(mut io:ManagedIO,sprite:str,script:str,args:Vec<str>) -> str fails {ManagedError} {
+    let path=std.bytes.Bytes.new()
+    path.push_str("/v1/sprites/${sprite}/exec?cmd=bash&cmd=-ceu&cmd=${stripe_value(script)}&cmd=turbostart")
+    for arg in args {path.push_str("&cmd=${stripe_value(arg)}")}
+    let raw=io.fetch(ManagedFetch {provider:"sprites",method:"POST",path:path.to_str() ?? fail ManagedError.Invalid,content_type:"application/octet-stream"})?
+    fly_stdout(raw)
+}
+
+priv fn fly_file(mut io:ManagedIO,sprite:str,dest:str,content:str,kv:str) -> bool fails {ManagedError} {
+    let path="/v1/sprites/${sprite}/fs/write?path=${stripe_value(dest)}&workingDir=%2F&mkdirParents=true&mode=0600"
+    let r=io.fetch(ManagedFetch {provider:"sprites",method:"PUT",path,content_type:"application/octet-stream",body:content.clone(),kv_body:kv.clone()})?
+    fly_ok(r)
+}
+
+priv fn fly_run(mut io:ManagedIO,sprite:str,name:str,argv:Vec<str>,cwd:str,port:u64) -> bool fails {ManagedError} {
+    let body="{\"process\":{\"argv\":${std.json.encode<Vec<str>>(argv)},\"cwd\":\"${cwd}\"},\"desired_state\":\"running\",\"restart\":\"always\",\"endpoint\":{\"port\":${port},\"protocol\":\"http\"}}"
+    if !fly_ok(fly_api(mut io,sprite,"PUT","/services/${name}",body)?) {return false}
+    fly_stream_ok(fly_api(mut io,sprite,"POST","/services/${name}/restart","")?)
+}
+
+priv fn fly_auth(mut io:ManagedIO,sprite:str,activate:bool) -> bool fails {ManagedError} {
+    let auth=if activate {"public"} else {"sprite"}
+    fly_ok(fly_api(mut io,sprite,"PUT","","{\"url_settings\":{\"auth\":\"${auth}\"}}")?)
+}
+
+priv fn fly_suspend(mut io:ManagedIO,sprite:str) -> bool fails {ManagedError} {
+    let result=fly_api(mut io,sprite,"POST","/suspend","")?
+    if result.status==400u16 || result.status==422u16 {
+        return fly_stream_ok(fly_api(mut io,sprite,"POST","/stop","")?)
+    }
+    fly_stream_ok(result)
+}

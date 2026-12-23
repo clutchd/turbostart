@@ -1,0 +1,620 @@
+namespace turbostart
+
+// Only hashes and synthetic metadata persist inside a single preview sandbox.
+@derive(std.Json)
+pub struct PanelAuth {
+    pub email: str = "",
+    pub session_hash: str = "",
+    pub session_until: u64 = 0u64,
+    pub recipient: str = "",
+    pub challenge: str = "",
+    pub challenge_until: u64 = 0u64,
+    pub attempts: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct PanelKey {
+    pub id: str,
+    pub name: str,
+    pub suffix: str,
+    pub scopes: Vec<str>,
+    pub expires: u64,
+    pub key_hash: str,
+}
+
+@derive(std.Json)
+pub struct PanelMember {
+    pub id: str,
+    pub email: str,
+    pub role: str = "member",
+    pub override_access: str = "null",
+    pub created: str = "",
+}
+
+@derive(std.Json)
+pub struct PanelTeam {
+    pub id: str = "",
+    pub name: str = "",
+    pub slug: str = "",
+    pub owner: str = "",
+    pub personal: bool = false,
+    pub members: Vec<PanelMember> = [],
+    pub can_provision: bool = true,
+    pub see_all: bool = false,
+    pub can_delete: bool = false,
+    pub admins_invite: bool = true,
+    pub login_scope: str = "everyone",
+    pub login_hours: u64 = 24u64,
+    pub version: u64 = 0u64,
+    pub credential_names: Vec<str> = [],
+    pub keys: Vec<PanelKey> = [],
+}
+
+pub fn panel_key_active(state: PanelState, id: str, now: u64) -> bool {
+    for team in state.teams {
+        for key in team.keys {
+            if key.id == id && key.expires > now { return true }
+        }
+    }
+    false
+}
+
+pub fn panel_actor(state: PanelState, req: PanelRequest) -> PanelActor {
+    if !req.bearer.is_empty() {
+        if req.bearer.len() != 73u64 || !req.bearer.starts_with("ts_agent_") { return PanelActor {} }
+        let hash = panel_hash(req.bearer)
+        for team in state.teams {
+            for key in team.keys {
+                if key.expires > req.now && std.crypto.ct_eq(hash, key.key_hash) {
+                    return PanelActor { email:team.owner.clone(), agent:true, workspace:team.slug.clone(), key_id:key.id.clone(), scopes:key.scopes.clone() }
+                }
+            }
+        }
+        return PanelActor {}
+    }
+    if is_hex64(req.session) && state.auth.session_until > req.now && std.crypto.ct_eq(state.auth.session_hash, panel_hash(req.session)) {
+        return PanelActor { email:state.auth.email.clone() }
+    }
+    PanelActor {}
+}
+
+pub fn panel_role(state: PanelState, actor: PanelActor, slug: str) -> str {
+    if actor.email.is_empty() || (actor.agent && actor.workspace != slug) { return "" }
+    for team in state.teams {
+        if team.slug != slug { continue }
+        if actor.email == team.owner { return "owner" }
+        for member in team.members {
+            if actor.email == member.email { return member.role.clone() }
+        }
+    }
+    ""
+}
+
+pub fn panel_is_member(state: PanelState, slug: str, email: str) -> bool {
+    !panel_role(state, PanelActor { email:email.clone() }, slug).is_empty()
+}
+
+priv fn workspace_permission(team: PanelTeam, email: str, action: str) -> bool {
+    if team.owner == email { return true }
+    for member in team.members {
+        if member.email != email { continue }
+        if action == "invite" { return member.role == "admin" && team.admins_invite }
+        if member.role == "admin" { return true }
+        if action == "delete" { return team.can_delete }
+        if action == "all" { return team.see_all }
+        return member.override_access == "true" || (member.override_access == "null" && team.can_provision)
+    }
+    false
+}
+
+pub fn panel_can_provision(state: PanelState, actor: PanelActor, slug: str) -> bool {
+    if panel_role(state, actor, slug).is_empty() || (actor.agent && !actor.scopes.contains("provision")) { return false }
+    for team in state.teams {
+        if team.slug == slug { return workspace_permission(team, actor.email, "provision") }
+    }
+    false
+}
+
+pub fn panel_can_read(state: PanelState, actor: PanelActor, slug: str, owner: str) -> bool {
+    if panel_role(state, actor, slug).is_empty() { return false }
+    for team in state.teams {
+        if team.slug == slug { return owner == actor.email || workspace_permission(team, actor.email, "all") }
+    }
+    false
+}
+
+pub fn panel_can_delete(state: PanelState, actor: PanelActor, slug: str, owner: str) -> bool {
+    let role = panel_role(state, actor, slug)
+    if role.is_empty() || (actor.agent && !actor.scopes.contains("delete")) { return false }
+    if role == "owner" || role == "admin" { return true }
+    for team in state.teams {
+        if team.slug == slug { return owner == actor.email && team.can_delete }
+    }
+    false
+}
+
+priv fn account_time(now: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns:now.to_i64() * 1_000_000_000i64 })
+}
+
+priv fn account_field(data: std.json.Value, key: str) -> str {
+    if (try data.get(key)) is .Ok(.Str { value }) { return value.clone() }
+    ""
+}
+
+priv fn account_raw(data: std.json.Value, key: str) -> str {
+    if (try data.get(key)) is .Ok(value) { return std.json.encode<std.json.Value>(value) }
+    ""
+}
+
+priv fn account_string(value: str) -> str { std.json.encode<str>(value) }
+
+priv fn account_email(email: str) -> bool {
+    let suffix = "@example.invalid"
+    if !email.ends_with(suffix) || email.len() <= suffix.len() || email.len() > 80u64 { return false }
+    let i = 0u64
+    while i < email.len() - suffix.len() {
+        let c = email.byte(i)
+        if !is_ascii_lower_alnum(c) && c != 43u8 && c != 45u8 && c != 46u8 && c != 95u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn add_workspace(mut state: PanelState, req: PanelRequest, email: str, slug: str, name: str, personal: bool, can_provision: bool) {
+    let owner = PanelMember { id:panel_id("member-${req.random}"), email:email.clone(), role:"owner", created:account_time(req.now) }
+    state.teams.push(PanelTeam { id:panel_id("team-${req.random}"), slug:slug.clone(), name:name.clone(), owner:email.clone(),
+        members:[owner], personal, can_provision })
+}
+
+priv fn owner_account(email: str, agent: bool) -> str {
+    if email.is_empty() { return "null" }
+    let operator = !agent && email == "operator@example.invalid"
+    let id = panel_id(email)
+    "{\"id\":\"${id}\",\"email\":\"${email}\",\"isPlatformOperator\":${operator},\"canUseReservedHandles\":false,\"workspaceScoped\":false}"
+}
+
+priv fn account_auth(mut state: PanelState, req: PanelRequest, actor: PanelActor, data: std.json.Value) -> PanelReply {
+    if !req.bearer.is_empty() { return panel_error(403u16, "Browser sign-in required.") }
+    if req.path.starts_with("/api/auth/workos/") {
+        return panel_error(410u16, "Sign in with your email code.")
+    }
+    if req.method == "GET" && req.path == "/api/auth/providers" {
+        return panel_json(200u16, "{\"providers\":[]}")
+    }
+    if req.method == "GET" && req.path == "/api/auth/me" {
+        let account = owner_account(actor.email,actor.agent)
+        return panel_json(200u16, "{\"account\":${account},\"workosConfigured\":false,\"workosSession\":false,\"emailDeliveryConfigured\":false,\"sandbox\":true}")
+    }
+    if req.method != "POST" { return panel_error(405u16, "Unsupported operation.") }
+    if req.path == "/api/auth/logout" {
+        if !actor.email.is_empty() { state.auth = PanelAuth {} }
+        return PanelReply { session:"-", body:"{\"ok\":true}" }
+    }
+    let email = ascii_lower(account_field(data,"email").trim())
+    if !account_email(email) { return panel_error(400u16, "Use an @example.invalid email in this preview.") }
+    if !is_hex64(req.random) { return panel_error(503u16, "Sign in unavailable.") }
+    if req.path == "/api/auth/request-code" {
+        let digits = std.bytes.Bytes.new()
+        let i = 0u64
+        while digits.len() < 6u64 && i < req.random.len() {
+            let c = req.random.byte(i)
+            if is_ascii_digit(c) { digits.push_byte(c) }
+            i += 1u64
+        }
+        if digits.len() != 6u64 { return panel_error(503u16, "Request another code.") }
+        let code = digits.to_str() ?? ""
+        state.auth.recipient = email.clone()
+        state.auth.challenge = panel_hash(code)
+        state.auth.challenge_until = req.now + 600u64
+        state.auth.attempts = 0u64
+        let expires = account_time(state.auth.challenge_until)
+        return PanelReply { code, body:"{\"ok\":true,\"email\":\"${email}\",\"expiresAt\":\"${expires}\"}" }
+    }
+    if req.path != "/api/auth/verify-code" { return panel_error(404u16, "Not found") }
+    let code = account_field(data,"code")
+    if state.auth.attempts >= 5u64 || state.auth.recipient != email || state.auth.challenge_until <= req.now {
+        return panel_error(401u16,"Request another code.")
+    }
+    state.auth.attempts += 1u64
+    if code.len() != 6u64 || !std.crypto.ct_eq(panel_hash(code), state.auth.challenge) {
+        return panel_error(401u16,"The code is incorrect or expired.")
+    }
+    let own = false
+    for team in state.teams {
+        if team.personal && team.owner == email { own = true }
+    }
+    if !own {
+        if state.teams.len() >= 16u64 { return panel_error(409u16,"Preview workspace limit reached.") }
+        let id = panel_hash("personal-${req.random}")[0u64..12u64].clone()
+        add_workspace(mut state, req, email, "personal${id}", "Personal", true, true)
+    }
+    state.auth = PanelAuth { email:email.clone(), session_hash:panel_hash(req.random), session_until:req.now+86400u64 }
+    let account = owner_account(email,false)
+    PanelReply { body:"{\"ok\":true,\"account\":${account}}", session:req.random.clone() }
+}
+
+priv fn workspace_member_json(member: PanelMember, count: u64) -> str {
+    "{\"id\":\"${member.id}\",\"email\":\"${member.email}\",\"role\":\"${member.role}\",\"serverCount\":${count},\"createdAt\":\"${member.created}\",\"workosLinked\":false,\"provisionOverride\":${member.override_access}}"
+}
+
+priv fn workspace_assignment_count(state: PanelState, slug: str, email: str) -> u64 {
+    let count = 0u64
+    for server in state.servers {
+        if server.team == slug && server.status != "deleted" && (email.is_empty() || server.owner == email) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn workspace_pending(state: PanelState, slug: str, email: str, now: u64) -> bool {
+    for order in state.orders {
+        if order.team != slug || (order.status != "pending" && order.status != "checkout" && order.status != "provisioning") { continue }
+        if order.expires <= now && order.status != "provisioning" { continue }
+        if email.is_empty() || order.actor == email { return true }
+        for server in order.servers { if server.owner == email { return true } }
+    }
+    false
+}
+
+priv fn workspace_view(state: PanelState, actor: PanelActor, team: PanelTeam) -> str {
+    let role = panel_role(state, actor, team.slug)
+    let name = account_string(team.name)
+    let members = std.bytes.Bytes.new()
+    for member in team.members {
+        if role == "member" && member.email != actor.email { continue }
+        if members.len() > 0u64 { members.push_str(",") }
+        let count = workspace_assignment_count(state, team.slug, member.email)
+        members.push_str(workspace_member_json(member,count))
+    }
+    let member_data = members.to_str() ?? ""
+    let servers = panel_servers(state,actor,team.slug)
+    let scopes = std.json.encode<Vec<str>>(actor.scopes)
+    let provision = panel_can_provision(state,actor,team.slug)
+    let invite = workspace_permission(team,actor.email,"invite") && (!actor.agent || actor.scopes.contains("members"))
+    let all = workspace_permission(team,actor.email,"all")
+    let count = workspace_assignment_count(state,team.slug,"")
+    let deletion = panel_can_delete(state,actor,team.slug,actor.email)
+    let monthly = 0u64
+    for server in state.servers {
+        if server.team != team.slug || server.status == "deleted" { continue }
+        monthly += if server.tier == "pro" { 64u64 } else if server.tier == "standard" { 32u64 } else { 12u64 }
+    }
+    let active = count > 0u64
+    let subscription = if active { "active" } else { "inactive" }
+    let kind = if team.personal { "personal" } else { "business" }
+    let policy = "\"membersCanProvision\":${team.can_provision},\"membersSeeAll\":${team.see_all},\"membersCanDelete\":${team.can_delete},\"adminsCanInvite\":${team.admins_invite},\"loginPolicy\":\"optional\",\"loginScope\":\"${team.login_scope}\",\"loginHours\":${team.login_hours}"
+    let identity = "{\"configured\":true,\"linked\":false,\"verified\":false,\"ssoVerified\":false,\"enterpriseEnabled\":false,\"method\":null}"
+    "{\"id\":\"${team.id}\",\"slug\":\"${team.slug}\",\"name\":${name},\"kind\":\"${kind}\",\"role\":\"${role}\",\"agentScopes\":${scopes},${policy},\"identity\":${identity},\"canProvision\":${provision},\"canInvite\":${invite},\"canSeeAll\":${all},\"locked\":false,\"canDeleteOwn\":${deletion},\"monthlyUsd\":${monthly},\"subscriptionStatus\":\"${subscription}\",\"hasStripeCustomer\":${active},\"hasStripeSubscription\":${active},\"billableServers\":${count},\"members\":[${member_data}],\"servers\":${servers}}"
+}
+
+priv fn account_dashboard(state: PanelState, actor: PanelActor) -> PanelReply {
+    let account = owner_account(actor.email,actor.agent)
+    let teams = std.bytes.Bytes.new()
+    for team in state.teams {
+        if panel_role(state,actor,team.slug).is_empty() { continue }
+        if teams.len() > 0u64 { teams.push_str(",") }
+        teams.push_str(workspace_view(state,actor,team))
+    }
+    let all = teams.to_str() ?? ""
+    panel_json(200u16, "{\"account\":${account},\"teams\":[${all}],\"checkoutEnabled\":true,\"spritesBackend\":\"sprites2\",\"emailDeliveryConfigured\":false,\"sandbox\":true}")
+}
+
+priv fn workspace_add(mut state: PanelState, req: PanelRequest, actor: PanelActor, data: std.json.Value) -> PanelReply {
+    if actor.agent { return panel_error(403u16, "Only signed-in accounts can create workspaces.") }
+    if state.teams.len() >= 16u64 { return panel_error(409u16,"Preview workspace limit reached.") }
+    let name = account_field(data,"name").trim()
+    if name.len() < 2u64 || name.len() > 48u64 { return panel_error(400u16,"Use a workspace name between 2 and 48 characters.") }
+    let slug = account_field(data,"slug")
+    if slug.is_empty() {
+        let b = std.bytes.Bytes.new()
+        for c in normalize_handle(name).split("-") { b.push_str(c) }
+        slug = b.to_str() ?? ""
+    }
+    if slug.len() < 2u64 || slug.len() > 32u64 { return panel_error(400u16, "Use 2–32 lowercase letters or digits.") }
+    let i = 0u64
+    while i < slug.len() {
+        if !is_ascii_lower_alnum(slug.byte(i)) { return panel_error(400u16,"Use lowercase letters or digits.") }
+        i += 1u64
+    }
+    if is_reserved_handle(slug) || is_owner_address(slug) { return panel_error(400u16,"This workspace address is reserved.") }
+    for team in state.teams {
+        if team.slug == slug { return panel_error(409u16,"Workspace address unavailable.") }
+    }
+    add_workspace(mut state,req,actor.email,slug,name,false,account_raw(data,"membersCanProvision") != "false")
+    let view = workspace_view(state,actor,state.teams[state.teams.len()-1u64])
+    panel_json(201u16,"{\"team\":${view}}")
+}
+
+priv fn workspace_credentials(mut team: PanelTeam, req: PanelRequest, data: std.json.Value, total: u64) -> PanelReply {
+    if req.method == "POST" {
+        let version = std.num.parse_u64(account_raw(data,"version")) ?? return panel_error(400u16,"Expected credential version.")
+        if version != team.version { return panel_error(409u16,"These keys changed. Refresh before editing.") }
+        let action = account_field(data,"action")
+        if action != "retry" {
+            let name = account_field(data,"name")
+            if name.len() < 9u64 || name.len() > 56u64 || !name.ends_with("_API_KEY") {
+                return panel_error(400u16,"Use a name ending in _API_KEY.")
+            }
+            let i = 0u64
+            while i < name.len() {
+                let byte = name.byte(i)
+                if !(byte >= 65u8 && byte <= 90u8) && (i == 0u64 || (!is_ascii_digit(byte) && byte != 95u8)) {
+                    return panel_error(400u16,"Use an uppercase key name.")
+                }
+                i += 1u64
+            }
+            if action == "save" {
+                if account_field(data,"value") != "demo-key-not-a-secret" {
+                    return panel_error(403u16,"Use only demo-key-not-a-secret in this preview.")
+                }
+                if !team.credential_names.contains(name) {
+                    if team.credential_names.len() >= 10u64 { return panel_error(400u16,"Store up to ten keys.") }
+                    team.credential_names.push(name.clone())
+                }
+            } else if action == "remove" && team.credential_names.contains(name) {
+                let index = 0u64
+                while index < team.credential_names.len() {
+                    if team.credential_names[index] == name {
+                        let _ = try team.credential_names.remove(index)
+                        break
+                    }
+                    index += 1u64
+                }
+            } else { return panel_error(400u16,"Unknown credential operation.") }
+            team.version += 1u64
+        }
+    } else if req.method != "GET" { return panel_error(405u16,"Unsupported operation.") }
+    let names = std.json.encode<Vec<str>>(team.credential_names)
+    panel_json(200u16,"{\"ok\":true,\"version\":${team.version},\"names\":${names},\"pending\":[],\"total\":${total},\"sandbox\":true}")
+}
+
+priv fn workspace_keys(mut team: PanelTeam, req: PanelRequest, id: str, data: std.json.Value) -> PanelReply {
+    let i = team.keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if team.keys[i].expires <= req.now || (req.method == "DELETE" && team.keys[i].id == id) {
+            let _ = try team.keys.remove(i)
+        }
+    }
+    if req.method == "DELETE" && !id.is_empty() { return panel_json(200u16,"{\"ok\":true}") }
+    if !id.is_empty() { return panel_error(405u16,"Unsupported operation.") }
+    if req.method == "GET" {
+        let result = std.bytes.Bytes.new()
+        for key in team.keys {
+            let name = account_string(key.name)
+            let scopes = std.json.encode<Vec<str>>(key.scopes)
+            if result.len() > 0u64 { result.push_str(",") }
+            result.push_str("{\"id\":\"${key.id}\",\"name\":${name},\"suffix\":\"${key.suffix}\",\"scopes\":${scopes},\"expiresAt\":${key.expires},\"lastUsedAt\":null}")
+        }
+        let keys = result.to_str() ?? ""
+        return panel_json(200u16,"{\"keys\":[${keys}]}")
+    }
+    if req.method != "POST" { return panel_error(405u16,"Unsupported operation.") }
+    if team.keys.len() >= 16u64 { return panel_error(409u16,"Preview key limit reached.") }
+    let name = account_field(data,"name").trim()
+    let days = std.num.parse_u64(account_raw(data,"days")) ?? 0u64
+    if name.is_empty() || name.len() > 48u64 || (days != 1u64 && days != 7u64 && days != 30u64 && days != 90u64) {
+        return panel_error(400u16,"Choose a name and a valid expiration.")
+    }
+    let scopes: Vec<str> = ["read"]
+    let choices = std.json.decode<Vec<str>>(account_raw(data,"scopes")) ?? return panel_error(400u16,"Expected a list of permissions.")
+    for scope in choices {
+        if scope != "read" && scope != "members" && scope != "provision" && scope != "operate" && scope != "delete" {
+            return panel_error(400u16,"Invalid key permission.")
+        }
+        if !scopes.contains(scope) { scopes.push(scope.clone()) }
+    }
+    if !is_hex64(req.random) { return panel_error(503u16,"Could not create key.") }
+    let token = "ts_agent_${req.random}"
+    let key_id = panel_id("key-${req.random}")
+    team.keys.push(PanelKey { id:key_id.clone(), name:name.clone(), suffix:req.random[58u64..64u64].clone(),
+        scopes, expires:req.now + days*86400u64, key_hash:panel_hash(token) })
+    PanelReply { status:201u16, body:"{\"id\":\"${key_id}\",\"token\":\"${token}\"}", token }
+}
+
+priv fn workspace_settings(mut team: PanelTeam, actor: PanelActor, data: std.json.Value) -> PanelReply {
+    let owner = !actor.agent && team.owner == actor.email
+    let name = account_field(data,"name").trim()
+    if !account_raw(data,"name").is_empty() && (name.len() < 2u64 || name.len() > 48u64) {
+        return panel_error(400u16,"Use a workspace name between 2 and 48 characters.")
+    }
+    let policy = account_field(data,"loginPolicy")
+    let scope = account_field(data,"loginScope")
+    let hours = account_raw(data,"loginHours")
+    if data is .Object { keys, .. } {
+        let i = 0u64
+        while i < keys.len() {
+            let key = keys.get(i)
+            i += 1u64
+            if key == "name" { continue }
+            if !owner { return panel_error(403u16,"Only the owner can change workspace permissions.") }
+            if key == "loginPolicy" {
+                if policy != "optional" { return panel_error(409u16,"Email codes are the only sign-in method.") }
+            } else if key == "loginScope" {
+                if scope != "everyone" && scope != "admins" && scope != "members" { return panel_error(400u16,"Invalid sign-in scope.") }
+            } else if key == "loginHours" {
+                if hours != "4" && hours != "12" && hours != "24" { return panel_error(400u16,"Invalid login window.") }
+            } else if key == "membersCanProvision" || key == "membersSeeAll" || key == "membersCanDelete" || key == "adminsCanInvite" {
+                let flag = account_raw(data,key)
+                if flag != "true" && flag != "false" { return panel_error(400u16,"Use a boolean for permissions.") }
+            } else { return panel_error(400u16,"Unknown workspace option.") }
+        }
+    } else { return panel_error(400u16,"Missing settings.") }
+    if !name.is_empty() { team.name = name.clone() }
+    if !scope.is_empty() { team.login_scope = scope.clone() }
+    if !hours.is_empty() { team.login_hours = std.num.parse_u64(hours) ?? team.login_hours }
+    if (try data.get("membersCanProvision")) is .Ok(.Bool { value }) { team.can_provision = value }
+    if (try data.get("membersSeeAll")) is .Ok(.Bool { value }) { team.see_all = value }
+    if (try data.get("membersCanDelete")) is .Ok(.Bool { value }) { team.can_delete = value }
+    if (try data.get("adminsCanInvite")) is .Ok(.Bool { value }) { team.admins_invite = value }
+    let updated = account_string(team.name)
+    panel_json(200u16,"{\"ok\":true,\"name\":${updated},\"membersCanProvision\":${team.can_provision}}")
+}
+
+priv fn workspace_invite(mut team: PanelTeam, actor: PanelActor, req: PanelRequest, data: std.json.Value) -> PanelReply {
+    let email = ascii_lower(account_field(data,"email").trim())
+    if !account_email(email) { return panel_error(400u16,"Use an @example.invalid email in this preview.") }
+    let role = account_field(data,"role")
+    if role.is_empty() { role = "member" }
+    if role != "member" && role != "admin" { return panel_error(400u16,"Choose member or admin.") }
+    if role == "admin" && (actor.agent || actor.email != team.owner) { return panel_error(403u16,"Only the owner can add admins.") }
+    if team.members.len() >= 32u64 { return panel_error(409u16,"Preview team limit reached.") }
+    for member in team.members {
+        if member.email == email { return panel_error(409u16,"This person is already a member.") }
+    }
+    let member = PanelMember { id:panel_id("member-${req.random}"), email, role, created:account_time(req.now) }
+    let summary = workspace_member_json(member,0u64)
+    team.members.push(move member)
+    panel_json(201u16,"{\"ok\":true,\"member\":${summary},\"emailed\":false,\"shareText\":\"No real invitation sent.\"}")
+}
+
+priv fn workspace_edit_member(mut team: PanelTeam, owner: bool, req: PanelRequest, id: str, data: std.json.Value, assigned: bool) -> PanelReply {
+    let i = 0u64
+    while i < team.members.len() && team.members[i].id != id { i += 1u64 }
+    if i == team.members.len() { return panel_error(404u16,"Member not found.") }
+    let role = team.members[i].role.clone()
+    if role == "owner" { return panel_error(400u16,"Team owner cannot be modified or removed.") }
+    if !owner && (req.method != "DELETE" || role != "member") { return panel_error(403u16,"Only the owner can change roles and individual permissions.") }
+    if req.method == "DELETE" {
+        if assigned { return panel_error(409u16,"Reassign servers and finish pending checkouts first.") }
+        let _ = try team.members.remove(i)
+        return panel_json(200u16,"{\"ok\":true,\"deleted\":true,\"memberId\":\"${id}\"}")
+    }
+    if req.method != "PATCH" { return panel_error(405u16,"Unsupported operation.") }
+    if !account_raw(data,"role").is_empty() { role = account_field(data,"role") }
+    if role != "admin" && role != "member" { return panel_error(400u16,"Choose member or admin.") }
+    let flag = account_raw(data,"provisionOverride")
+    if flag.is_empty() { flag = team.members[i].override_access.clone() }
+    if flag != "null" && flag != "false" && flag != "true" { return panel_error(400u16,"Invalid provisioning permission.") }
+    if role == "admin" { flag = "null" }
+    team.members[i].role = role.clone()
+    team.members[i].override_access = flag.clone()
+    panel_json(200u16,"{\"ok\":true,\"memberId\":\"${id}\",\"role\":\"${role}\",\"provisionOverride\":${flag}}")
+}
+
+pub fn panel_accounts(mut state: PanelState, req: PanelRequest, actor: PanelActor) -> PanelReply {
+    let data = std.json.decode_value_bytes(req.body,16u64) ?? std.json.Value.Null
+    if req.path.starts_with("/api/auth/") { return account_auth(mut state,req,actor,data) }
+    if req.path.starts_with("/api/operator/") { return account_operator(mut state,req,actor) }
+    if actor.email.is_empty() { return panel_error(401u16,"Sign in required.") }
+    if req.path == "/api/dashboard" && req.method == "GET" {
+        if actor.agent && !actor.scopes.contains("read") { return panel_error(403u16,"Read permission required.") }
+        return account_dashboard(state,actor)
+    }
+    if req.path == "/api/teams" && req.method == "POST" { return workspace_add(mut state,req,actor,data) }
+    if !req.path.starts_with("/api/teams/") { return panel_error(404u16,"Not found") }
+    let parts = req.path[11u64..req.path.len()].clone().split("/")
+    if parts.is_empty() || parts.len() > 3u64 { return panel_error(404u16,"Not found") }
+    let slug = parts[0u64]
+    let role = panel_role(state,actor,slug)
+    if role.is_empty() { return panel_error(404u16,"Team not found.") }
+    let i = 0u64
+    while i < state.teams.len() && state.teams[i].slug != slug { i += 1u64 }
+    if i == state.teams.len() { return panel_error(404u16,"Team not found.") }
+    let owner = role == "owner" && !actor.agent
+    if parts.len() == 1u64 && req.method == "DELETE" {
+        if !owner { return panel_error(403u16,"Only the owner can delete a workspace.") }
+        if state.teams[i].personal || workspace_assignment_count(state,slug,"") > 0u64 || workspace_pending(state,slug,"",req.now) {
+            return panel_error(409u16,"Keep your personal workspace and any workspace with servers or pending orders.")
+        }
+        let _ = try state.teams.remove(i)
+        return panel_json(200u16,"{\"ok\":true,\"deleted\":true,\"slug\":\"${slug}\"}")
+    }
+    if parts.len() < 2u64 { return panel_error(404u16,"Not found") }
+    let resource = parts[1u64]
+    let id = if parts.len() == 3u64 { parts[2u64].clone() } else { "" }
+    if parts.len() == 3u64 && id.is_empty() { return panel_error(404u16,"Not found") }
+    if resource == "keys" || resource == "credentials" || resource == "identity" {
+        if !owner { return panel_error(403u16,"Only the owner can manage access.") }
+        if resource == "keys" { return workspace_keys(mut state.teams[i],req,id,data) }
+        if !id.is_empty() { return panel_error(404u16,"Not found") }
+        if resource == "credentials" {
+            let total = workspace_assignment_count(state,slug,"")
+            return workspace_credentials(mut state.teams[i],req,data,total)
+        }
+        return panel_error(409u16,"External identity services are disabled in the preview.")
+    }
+    if actor.agent && !actor.scopes.contains("members") { return panel_error(403u16,"Member administration permission required.") }
+    if resource == "settings" && id.is_empty() && req.method == "PATCH" {
+        if role == "member" { return panel_error(403u16,"Only owners and admins can rename a workspace.") }
+        return workspace_settings(mut state.teams[i],actor,data)
+    }
+    if resource == "members" {
+        if !workspace_permission(state.teams[i],actor.email,"invite") { return panel_error(403u16,"Team owner or admin access required.") }
+        if id.is_empty() && req.method == "POST" { return workspace_invite(mut state.teams[i],actor,req,data) }
+        if !id.is_empty() {
+            let assigned = false
+            for member in state.teams[i].members {
+                if member.id == id {
+                    assigned = workspace_assignment_count(state,slug,member.email)>0u64 || workspace_pending(state,slug,member.email,req.now)
+                    break
+                }
+            }
+            return workspace_edit_member(mut state.teams[i],owner,req,id,data,assigned)
+        }
+    }
+    panel_error(404u16,"Not found")
+}
+
+priv fn operator_instance(server: PanelServer, team: PanelTeam) -> str {
+    let created = account_time(server.created)
+    let name = account_string(team.name)
+    let kind = if team.personal { "personal" } else { "business" }
+    let identity = "\"orgId\":\"${team.id}\",\"orgSlug\":\"${team.slug}\",\"orgName\":${name},\"orgKind\":\"${kind}\",\"orgOwnerEmail\":\"${team.owner}\",\"ownerEmail\":\"${server.owner}\",\"subscriptionStatus\":\"active\",\"membersSeeAll\":${team.see_all}"
+    let machine = "\"id\":\"${server.id}\",\"handle\":\"${server.handle}\",\"publicUrl\":\"https://${server.handle}.example.invalid\",\"spriteName\":\"preview-${server.handle}\",\"provider\":\"sandbox\",\"status\":\"${server.status}\",\"liveSpriteStatus\":\"${server.status}\",\"idleSeconds\":null,\"scheduledWake\":null,\"t3Version\":\"${server.version}\",\"machineTier\":\"${server.tier}\",\"baselineCheckpointId\":null"
+    "{${identity},${machine},\"hasKvRoute\":false,\"originHardened\":false,\"routeStatus\":null,\"publicDemo\":false,\"routeMatchesSprite\":false,\"routeUpdatedAt\":null,\"createdAt\":\"${created}\",\"updatedAt\":\"${created}\"}"
+}
+
+priv fn account_operator(mut state: PanelState, req: PanelRequest, actor: PanelActor) -> PanelReply {
+    if actor.agent || actor.email != "operator@example.invalid" { return panel_error(404u16,"Not found") }
+    if req.method == "GET" && req.path == "/api/operator/overview" {
+        let now = account_time(req.now)
+        let count = 0u64
+        let running = 0u64
+        let sleeping = 0u64
+        let rows = std.bytes.Bytes.new()
+        for server in state.servers {
+            if server.status == "deleted" { continue }
+            for team in state.teams {
+                if server.team != team.slug { continue }
+                if count > 0u64 { rows.push_str(",") }
+                rows.push_str(operator_instance(server,team))
+                count += 1u64
+                if server.status == "running" { running += 1u64 }
+                if server.status == "suspended" { sleeping += 1u64 }
+                break
+            }
+        }
+        let instances = rows.to_str() ?? ""
+        let summary = "{\"totalInstances\":${count},\"running\":${running},\"sleeping\":${sleeping},\"routeDrift\":0,\"workspaces\":${state.teams.len()}}"
+        return panel_json(200u16,"{\"sandbox\":true,\"stage\":\"preview\",\"tenantDomain\":\"example.invalid\",\"checkedAt\":\"${now}\",\"summary\":${summary},\"instances\":[${instances}],\"rollouts\":[]}")
+    }
+    if req.method == "GET" && req.path == "/api/operator/activity" {
+        return panel_json(200u16,"{\"sandbox\":true,\"checkedAt\":${req.now},\"outcomes\":[]}")
+    }
+    let parts = req.path.split("/")
+    if !req.path.starts_with("/api/operator/instances/") || parts.len() != 6u64 { return panel_error(404u16,"Not found") }
+    let i = 0u64
+    while i < state.servers.len() && state.servers[i].handle != parts[4u64] { i += 1u64 }
+    if i == state.servers.len() { return panel_error(404u16,"Not found") }
+    if parts[5u64] == "events" && req.method == "GET" { return panel_json(200u16,"{\"events\":[]}") }
+    if req.method != "POST" { return panel_error(405u16,"Unsupported operation.") }
+    if panel_field(req.body,"serverId") != state.servers[i].id { return panel_error(409u16,"Refresh this server before continuing.") }
+    if parts[5u64] == "connections" {
+        let caller = PanelActor { email:state.servers[i].owner.clone() }
+        let request = req.clone()
+        request.path = "/api/servers/${parts[4u64]}/connections"
+        return panel_machines(mut state,request,caller)
+    }
+    if parts[5u64] != "action" { return panel_error(404u16,"Not found") }
+    let action = panel_field(req.body,"action")
+    if action == "wake" || action == "restart" || action == "reactivate" {
+        state.servers[i].status = "running"
+    } else if action == "suspend" {
+        state.servers[i].status = "suspended"
+    } else if action != "health" { return panel_error(400u16,"Unsupported operation.") }
+    let server = state.servers[i]
+    panel_json(200u16,"{\"ok\":true,\"sandbox\":true,\"action\":\"${action}\",\"status\":\"${server.status}\",\"t3Version\":\"${server.version}\",\"latencyMs\":0,\"message\":\"Simulated in preview.\"}")
+}

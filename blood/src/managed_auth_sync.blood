@@ -1,0 +1,188 @@
+namespace turbostart
+
+// Queue records are inserted by the D1 triggers that create/change teams,
+// accounts and memberships. A worker leases one record per invocation.
+priv fn sync_escape(value:str) -> str {
+    let encoded=""
+    std.enc.push_percent(mut encoded,value,.Component)
+    encoded
+}
+
+priv fn sync_user(mut io:ManagedIO,id:str) -> str fails {ManagedError} {
+    let result=io.query("SELECT email,workos_user_id FROM accounts WHERE id=?",[id.clone()])?
+    if result.rows.is_empty() {return ""}
+    let row=result.rows[0]
+    let email=ascii_lower(managed_str(row,"email"))
+    if !auth_allowed(io.env.test_emails,email) {return ""}
+    let pinned=managed_str(row,"workos_user_id")
+    let external="turbostart:staging:account:${id}"
+    let user=std.json.Value.Null
+    if !pinned.is_empty() {
+        if !valid_user_id(pinned) {return ""}
+        let remote=io.fetch(ManagedFetch{provider:"workos",path:"/user_management/users/${pinned}"})?
+        if remote.status!=200u16 {return ""}
+        user=workos_json(remote.body)
+    } else {
+        let users=io.fetch(ManagedFetch{provider:"workos",path:"/user_management/users?email=${sync_escape(email)}"})?
+        if users.status!=200u16 {return ""}
+        let matches=workos_json(users.body).get("data") ?? return ""
+        if !matches.is_array() || matches.len()>1u64 {return ""}
+        if matches.len()==1u64 {user=matches.at(0u64) ?? return ""}
+        else {
+            let body="{\"email\":${std.json.encode<str>(email)},\"email_verified\":false,\"external_id\":${std.json.encode<str>(external)}}"
+            let created=io.fetch(ManagedFetch{provider:"workos",method:"POST",path:"/user_management/users",body,content_type:"application/json"})?
+            if created.status!=201u16 && created.status!=200u16 {return ""}
+            user=workos_json(created.body)
+        }
+    }
+    let uid=managed_str(user,"id")
+    if !valid_user_id(uid) || (!pinned.is_empty() && uid!=pinned) || ascii_lower(managed_str(user,"email"))!=email {return ""}
+    if managed_str(user,"external_id").is_empty() {
+        let body="{\"external_id\":${std.json.encode<str>(external)}}"
+        let updated=io.fetch(ManagedFetch{provider:"workos",method:"PUT",path:"/user_management/users/${uid}",body,content_type:"application/json"})?
+        if updated.status!=200u16 {return ""}
+        user=workos_json(updated.body)
+        if managed_str(user,"id")!=uid || ascii_lower(managed_str(user,"email"))!=email {return ""}
+    }
+    if managed_str(user,"external_id")!=external {return ""}
+    let saved=io.query("UPDATE accounts SET workos_user_id=?1 WHERE id=?2 AND LOWER(email)=?3
+        AND (workos_user_id IS NULL OR workos_user_id=?1) RETURNING id",[uid.clone(),id.clone(),email])?
+    if saved.rows.is_empty() {return ""}
+    uid
+}
+
+priv fn sync_membership(mut io:ManagedIO,org:str,uid:str,remove:bool) -> bool fails {ManagedError} {
+    if org.is_empty() || !valid_user_id(uid) {return false}
+    if remove {
+        let found=io.query("SELECT 1 FROM organizations o JOIN members m ON o.id=m.org_id
+            LEFT JOIN accounts a ON LOWER(m.email)=a.email WHERE o.workos_org_id=?1
+            AND (m.workos_user_id=?2 OR a.workos_user_id=?2) LIMIT 1",[org.clone(),uid.clone()])?
+        if !found.rows.is_empty() {return true}
+    }
+    let path="/user_management/organization_memberships"
+    let statuses=if remove {"active"} else {"active,pending,inactive"}
+    let list=io.fetch(ManagedFetch{provider:"workos",path:"${path}?organization_id=${sync_escape(org)}&user_id=${uid}&statuses=${statuses}"})?
+    if list.status!=200u16 {return false}
+    let rows=workos_json(list.body).get("data") ?? return false
+    if !rows.is_array() || rows.len()>1u64 {return false}
+    let item=std.json.Value.Null
+    if rows.len()==0u64 {
+        if remove {return true}
+        let body="{\"organization_id\":${std.json.encode<str>(org)},\"user_id\":${std.json.encode<str>(uid)}}"
+        let created=io.fetch(ManagedFetch{provider:"workos",method:"POST",path:path.clone(),body,content_type:"application/json"})?
+        if created.status!=201u16 && created.status!=200u16 {return false}
+        item=workos_json(created.body)
+    } else {item=rows.at(0u64) ?? return false}
+    if managed_str(item,"organization_id")!=org || managed_str(item,"user_id")!=uid {return false}
+    // Existing inactive memberships must remain inactive.
+    if !remove || managed_str(item,"status")!="active" {return true}
+    let link=managed_str(item,"id")
+    if !link.starts_with("om_") {return false}
+    let deactivated=io.fetch(ManagedFetch{provider:"workos",method:"PUT",path:"${path}/${sync_escape(link)}/deactivate",body:"{}",content_type:"application/json"})?
+    deactivated.status==200u16 || deactivated.status==204u16
+}
+
+priv fn sync_member(mut io:ManagedIO,id:str,pending:str) -> bool fails {ManagedError} {
+    let result=io.query("SELECT m.email,m.workos_user_id,o.workos_org_id,a.id AS acct,a.workos_user_id AS uid
+        FROM members m JOIN organizations o ON o.id=m.org_id LEFT JOIN accounts a ON LOWER(m.email)=a.email
+        WHERE m.id=?",[id.clone()])?
+    if result.rows.is_empty() {return pending.is_empty()}
+    let row=result.rows[0]
+    let email=ascii_lower(managed_str(row,"email"))
+    if !auth_allowed(io.env.test_emails,email) {return false}
+    let org=managed_str(row,"workos_org_id")
+    if org.is_empty() {org=pending.clone()}
+    if org.is_empty() || (!pending.is_empty() && org!=pending) {return false}
+    let uid=managed_str(row,"uid")
+    if uid.is_empty() {
+        let account=managed_str(row,"acct")
+        if account.is_empty() {
+            let created=io.query("INSERT INTO accounts(id,email,created_at,updated_at)
+                VALUES(?1,?2,?3,?3) ON CONFLICT(email) DO UPDATE SET email=excluded.email RETURNING id",
+                [panel_id("sync:${io.random}"),email.clone(),team_date(io.now)])?
+            if created.rows.is_empty() {return false}
+            account=managed_str(created.rows[0],"id")
+        }
+        uid=sync_user(mut io,account)?
+    }
+    if !valid_user_id(uid) {return false}
+    let linked=managed_str(row,"workos_user_id")
+    if !linked.is_empty() {return linked==uid}
+    if !sync_membership(mut io,org,uid,false)? {return false}
+    let saved=io.query("UPDATE members SET workos_user_id=?1 WHERE id=?2 AND LOWER(email)=?3
+        AND (workos_user_id IS NULL OR workos_user_id=?1) RETURNING id",[uid.clone(),id.clone(),email])?
+    if saved.rows.is_empty() {
+        let _=sync_membership(mut io,org,uid,true)?
+        return false
+    }
+    true
+}
+
+priv fn sync_org(mut io:ManagedIO,id:str) -> bool fails {ManagedError} {
+    let found=io.query("SELECT name,owner_email,workos_org_id FROM organizations WHERE id=?",[id.clone()])?
+    if found.rows.is_empty() {return true}
+    let row=found.rows[0]
+    let owner=ascii_lower(managed_str(row,"owner_email"))
+    if !auth_allowed(io.env.test_emails,owner) {return false}
+    let name=managed_str(row,"name")
+    let linked=managed_str(row,"workos_org_id")
+    let external="turbostart:staging:${id}"
+    let path=if linked.is_empty() {"/organizations/external_id/${sync_escape(external)}"} else {"/organizations/${sync_escape(linked)}"}
+    let response=io.fetch(ManagedFetch{provider:"workos",path})?
+    if response.status==404u16 && linked.is_empty() {
+        let body="{\"external_id\":${std.json.encode<str>(external)},\"name\":${std.json.encode<str>(name)}}"
+        response=io.fetch(ManagedFetch{provider:"workos",method:"POST",path:"/organizations",body,content_type:"application/json",idempotency:external.clone()})?
+    }
+    if response.status!=200u16 && response.status!=201u16 {return false}
+    let remote=workos_json(response.body)
+    let org=managed_str(remote,"id")
+    if !org.starts_with("org_") || managed_str(remote,"external_id")!=external || (!linked.is_empty() && org!=linked) {return false}
+    if managed_str(remote,"name")!=name {
+        let body="{\"name\":${std.json.encode<str>(name)}}"
+        let update=io.fetch(ManagedFetch{provider:"workos",method:"PUT",path:"/organizations/${sync_escape(org)}",body,content_type:"application/json"})?
+        if update.status!=200u16 || panel_field(update.body,"id")!=org {return false}
+    }
+    if !linked.is_empty() {return true}
+    // Do not expose a linked team until WorkOS can authorize the local owner.
+    let members=io.batch([
+        ManagedSql{sql:"INSERT INTO members(id,org_id,email,role,created_at)
+            SELECT ?1,id,LOWER(owner_email),'owner',?2 FROM organizations WHERE id=?3 AND LOWER(owner_email)=?4
+            AND NOT EXISTS(SELECT 1 FROM members WHERE org_id=?3 AND LOWER(email)=?4)
+            ON CONFLICT(org_id,email) DO NOTHING",params:[panel_id("member:${io.random}"),team_date(io.now),id.clone(),owner.clone()]},
+        ManagedSql{sql:"SELECT id FROM members WHERE org_id=? AND LOWER(email)=?",params:[id.clone(),owner.clone()]},
+    ])?
+    if members[1].rows.len()!=1u64 {return false}
+    let member=managed_str(members[1].rows[0],"id")
+    if !sync_member(mut io,member,org)? {return false}
+    let saved=io.query("UPDATE organizations SET workos_org_id=?1 WHERE id=?2 AND LOWER(owner_email)=?3
+        AND (workos_org_id IS NULL OR workos_org_id=?1) RETURNING id",[org,id.clone(),owner])?
+    !saved.rows.is_empty()
+}
+
+pub fn managed_sync(mut io:ManagedIO) -> ManagedReply fails {ManagedError} {
+    if io.now==0u64 || !is_hex64(io.random) || io.env.client_id.is_empty() || io.env.test_emails.is_empty() {
+        return managed_error(503u16,"WorkOS sync requires a configured Canary environment.")
+    }
+    let leased=io.query("UPDATE workos_sync SET next_attempt=CAST(?1 AS INTEGER)+180, attempts=attempts+1
+        WHERE id=(SELECT id FROM workos_sync WHERE next_attempt<=CAST(?1 AS INTEGER) ORDER BY id LIMIT 1)
+        RETURNING id,action,record_id,remote_org,attempts",["${io.now}"])?
+    if leased.rows.is_empty() {return ManagedReply{body:"{\"processed\":0,\"failed\":0}"}}
+    let row=leased.rows[0]
+    let id=managed_int(row,"id")
+    let attempt=managed_int(row,"attempts")
+    let action=managed_str(row,"action")
+    let record=managed_str(row,"record_id")
+    let ok=if action=="org" {sync_org(mut io,record)?}
+        else if action=="user" {!sync_user(mut io,record)?.is_empty()}
+        else if action=="member" {sync_member(mut io,record,"")?}
+        else if action=="remove" {sync_membership(mut io,managed_str(row,"remote_org"),record,true)?}
+        else {false}
+    if ok {
+        let _=io.query("DELETE FROM workos_sync WHERE id=? AND attempts=?",["${id}","${attempt}"])?
+    } else {
+        let _=io.query("UPDATE workos_sync SET next_attempt=CAST(? AS INTEGER)+MIN(3600,30*(1<<MIN(attempts,7)))
+            WHERE id=? AND attempts=?",["${io.now}","${id}","${attempt}"])?
+    }
+    let failed=if ok {0u64} else {1u64}
+    ManagedReply{body:"{\"processed\":1,\"failed\":${failed}}"}
+}

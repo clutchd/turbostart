@@ -22,7 +22,7 @@ import { and, count, desc, eq, ne, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { isPlatformOperator, randomHex, resolveAppHost } from "./auth.ts";
-import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT } from "./blueprint.ts";
+import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_LOCAL_PORT } from "./blueprint.ts";
 import { checkConnections, connectionOrigins, ConnectionsRequest } from "./connections.ts";
 import { type DashboardDeps, corsHeadersForRequest } from "./dashboard-api.ts";
 import { operationError, type Database } from "./database.ts";
@@ -516,7 +516,7 @@ export async function handleOperatorRequest(
           cmd: [
             "bash",
             "-c",
-            `curl -fsS --max-time 5 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}`,
+            `curl -fsS --max-time 5 http://127.0.0.1:${T3_LOCAL_PORT}${T3_HEALTH_PATH}`,
           ],
         });
         if (res.exitCode !== 0) {
@@ -581,7 +581,7 @@ export async function handleOperatorRequest(
           cmd: [
             "bash",
             "-c",
-            `for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.5; done; exit 1`,
+            `for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_LOCAL_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.5; done; exit 1`,
           ],
         });
         if (health.exitCode !== 0) {

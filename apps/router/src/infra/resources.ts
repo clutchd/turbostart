@@ -11,6 +11,7 @@ import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import { StageSettings } from "./stage.ts";
 
 const migrationsDir = NodeURL.fileURLToPath(new URL("../../../../migrations", import.meta.url));
@@ -136,6 +137,32 @@ export const WildcardEdgeRouting = (workerName: Input<string>) =>
     return { zone, dnsRecord, route };
   });
 
+// The connector is installed on the private router. Discover its public DNS
+// target at deployment without copying a connector token into Worker bindings.
+const nativeCanaryTunnel = Effect.gen(function* () {
+  const account = yield* Config.String("CLOUDFLARE_ACCOUNT_ID");
+  const token = yield* Config.Redacted("CLOUDFLARE_API_TOKEN");
+  return yield* Effect.promise(async () => {
+    const response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${account}/cfd_tunnel?is_deleted=false&per_page=100`,
+      {
+        headers: { authorization: `Bearer ${Redacted.value(token)}` },
+        redirect: "error",
+      },
+    );
+    if (!response.ok) throw new Error("Cannot read native Canary tunnels.");
+    const { result } = Schema.decodeUnknownSync(
+      Schema.Struct({
+        result: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
+      }),
+    )(await response.json());
+    const matches = result.filter((t) => /^turbostart-native-canary-[a-f0-9]{8}$/.test(t.name));
+    const id = matches[0]?.id;
+    if (matches.length !== 1 || !id || !/^[a-f0-9-]{36}$/.test(id))
+      throw new Error("Expected one native Canary tunnel.");
+    return `${id}.cfargotunnel.com`;
+  });
+});
 /**
  * Exact-host Worker Routes for Canary (`canary.<baseDomain>/*` and `api.canary.<baseDomain>/*`)
  * so they cleanly take precedence over production's `*.<baseDomain>/*` wildcard Worker Route.
@@ -163,12 +190,34 @@ export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName:
       script: routerWorkerName,
     }).pipe(adopt(true));
 
-    for (const { handle, hostname } of canaryServers) {
-      yield* Cloudflare.Workers.WorkerRoute(`CanaryServerRoute-${handle}`, {
+    // A route without a script overrides the parent production wildcard.
+    // Cloudflare terminates TLS and forwards directly to the private connector.
+    const tunnel = yield* nativeCanaryTunnel;
+    const aliases = [
+      ["CanaryTenant", `*.${webDomain}`],
+      ["CanaryCallback", legacyApiDomain],
+      ...canaryServers.map(({ handle, hostname }) => [`CanaryServer-${handle}`, hostname] as const),
+    ] as const;
+    for (const [id, name] of aliases) {
+      yield* Cloudflare.DNS.Record(id + "Dns", {
         zoneId: zone.zoneId,
-        pattern: `${hostname}/*`,
-        script: routerWorkerName,
-      });
+        name,
+        type: "CNAME",
+        content: tunnel,
+        proxied: true,
+        comment: "Turbostart native Canary",
+      }).pipe(adopt(true));
+    }
+    for (const [id, pattern] of [
+      ["CanaryTenantRoute", `*.${webDomain}/*`],
+      ["BloodCanaryRoute", `blood.${webDomain}/*`],
+      ["BloodWake", `${legacyApiDomain}/api/hosting/next-wake`],
+      ["BloodTestWebhook", `${legacyApiDomain}/api/webhooks/stripe`],
+      ...canaryServers.map(
+        ({ handle, hostname }) => [`CanaryServerRoute-${handle}`, `${hostname}/*`] as const,
+      ),
+    ] as const) {
+      yield* Cloudflare.Workers.WorkerRoute(id, { zoneId: zone.zoneId, pattern }).pipe(adopt(true));
     }
     return { webRoute, apiRoute };
   });

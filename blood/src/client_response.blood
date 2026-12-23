@@ -1,0 +1,97 @@
+namespace turbostart
+
+priv fn agent_with(data: std.json.Value, key: str, value: str) -> std.json.Value {
+    let result = std.json.object()
+    if data is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            result.push(keys.get(i), values.get(i))
+            i += 1u64
+        }
+    }
+    result.push(key, std.json.Value.Str { value: value.clone() })
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn agent_team(name: str, ctx: AgentContext, args: std.json.Value, data: std.json.Value)
+    -> std.json.Value fails { ClientError } {
+    let workspace = agent_text(args, "workspace")
+    if (try data.get("teams")) is .Ok(.List { items }) {
+        let i = 0u64
+        while i < items.len() {
+            let team = items.get(i)
+            i += 1u64
+            if workspace != agent_text(team, "slug") { continue }
+            if name == "list_members" { return team.clone() }
+            if name == "get_access" { return agent_with(team, "dashboardUrl", agent_dashboard(ctx)) }
+            if (try team.get("servers")) is .Ok(.List { items: servers }) {
+                let list = std.buf.new<std.json.Value>()
+                let j = 0u64
+                while j < servers.len() {
+                    let server = servers.get(j)
+                    let handle = agent_text(server, "handle")
+                    let domain=if ctx.canary {"canary.turbostart.dev"} else {"turbostart.dev"}
+                    let annotated = agent_with(server, "publicUrl", "https://${handle}.${domain}")
+                    if name == "get_server" && handle == agent_text(args, "handle") { return annotated }
+                    list.push(move annotated)
+                    j += 1u64
+                }
+                if name == "get_server" { fail ClientError { message: "No matching server in this workspace." } }
+                let output = std.json.object()
+                output.push("servers", std.json.Value.List { items: move list })
+                return std.json.ObjectBuilder.finish(move output)
+            }
+        }
+    }
+    fail ClientError { message: "Workspace unavailable to this token. Run list_workspaces to see its scope." }
+}
+
+priv fn agent_validate_approval(ctx: AgentContext, name: str, args: std.json.Value, summary: std.json.Value)
+    fails { ClientError } {
+    let error = ClientError { message: "Unexpected payment response. Review the request in the dashboard." }
+    let id = agent_text(summary, "approvalId")
+    let quantity = agent_count(summary, "quantity", 0u64)
+    let unit = agent_count(summary, "unitAmountCents", 0u64)
+    let handles = agent_handles(summary, false)?
+    let dashboard = agent_dashboard(ctx)
+    if agent_text(summary, "approvalUrl") != "${dashboard}?approval=${id}" ||
+        quantity != handles.len() || quantity == 0u64 || unit == 0u64 ||
+        unit > 9007199254740991u64 / quantity || agent_count(summary, "monthlyIncreaseCents", 0u64) != unit * quantity {
+        fail error
+    }
+    if name == "get_approval" {
+        if id != agent_text(args, "approvalId") { fail error }
+        return
+    }
+    let requested = agent_handles(args, true)?
+    if agent_text(summary, "status") != "pending" ||
+        agent_text(summary, "workspace") != agent_text(args, "workspace") ||
+        agent_text(summary, "machineTier") != agent_text(args, "machineTier") ||
+        requested.len() != quantity { fail error }
+    for handle in move requested {
+        if !handles.contains(handle) { fail error }
+    }
+}
+
+priv fn agent_response(ctx: AgentContext, op: AgentOperation, args: std.json.Value, status: u16, body: str)
+    -> str fails { ClientError } {
+    let approval = op.name == "create_servers"
+    if status < 200u16 || status >= 300u16 {
+        if !(approval && status == 402u16) { fail ClientError { message: agent_http_error(status, ctx.canary) } }
+    } else if approval {
+        fail ClientError { message: "Unexpected provisioning response. Check the dashboard before retrying." }
+    }
+    let data = agent_project(agent_parse(body, BAD_RESPONSE)?, agent_parse(op.response, BAD_RESPONSE)?, false)?
+    if approval || op.name == "get_approval" { agent_validate_approval(ctx, op.name, args, data)? }
+    let result = if op.name == "get_access" || op.name == "list_members" || op.name == "list_servers" || op.name == "get_server" {
+        agent_team(op.name, ctx, args, data)?
+    } else { move data }
+    let text = std.json.encode<std.json.Value>(result)
+    let lower = ascii_lower(text)
+    if (!ctx.token.is_empty() && text.contains(ctx.token)) || (!ctx.access_token.is_empty() && text.contains(ctx.access_token)) ||
+        lower.contains("ts_agent_") || lower.contains("https://checkout.stripe.com/") ||
+        lower.contains("https://billing.stripe.com/") || lower.contains("#token=") {
+        fail ClientError { message: "Sensitive response withheld. Check the Turbostart dashboard." }
+    }
+    text
+}

@@ -1,0 +1,71 @@
+namespace turbostart
+
+priv fn ws_test_route() -> RouteRecord {
+    RouteRecord{handle:"lab",sprite_name:"ts-lab",sprite_url:"https://ts-lab.sprites.app/",origin_secret:panel_hash("test")}
+}
+
+priv fn ws_test_request() -> IncomingHttp {
+    IncomingHttp{method:"GET",path:"/ws",target:"/ws?wsTicket=one-use-ticket",query:"wsTicket=one-use-ticket",body:[],keep_alive:true,
+        headers:[
+            HttpHeader{name:"Host",value:"lab.canary.turbostart.dev"},
+            HttpHeader{name:"Origin",value:"https://lab.canary.turbostart.dev"},
+            HttpHeader{name:"Upgrade",value:"websocket"},
+            HttpHeader{name:"Connection",value:"Upgrade"},
+            HttpHeader{name:"Sec-WebSocket-Version",value:"13"},
+            HttpHeader{name:"Sec-WebSocket-Key",value:"dGhlIHNhbXBsZSBub25jZQ=="},
+            HttpHeader{name:"Sec-WebSocket-Protocol",value:"app-v1, app-v2"},
+            HttpHeader{name:"Sec-WebSocket-Extensions",value:"permessage-deflate"},
+            HttpHeader{name:"Authorization",value:"Bearer tenant"},
+            HttpHeader{name:"DPoP",value:"tenant-proof"},
+            HttpHeader{name:"Cookie",value:"CF_Authorization=private; t3_session=sid; __Host-turbostart_session_staging=private"},
+            HttpHeader{name:"X-Turbostart-Origin-Secret",value:"forged"},
+            HttpHeader{name:"CF-Access-Jwt-Assertion",value:"private"},
+        ]}
+}
+
+test "Private WebSocket origins require an exact HTTPS Sprite host and fully public DNS answers" {
+    let route=ws_test_route()
+    assert ws_sprite_host(route)=="ts-lab.sprites.app"
+    route.public_demo=true
+    assert ws_sprite_host(route).is_empty()
+    route.public_demo=false
+    route.status="suspended"
+    assert ws_sprite_host(route).is_empty()
+    route.status="active"
+    let invalid:Vec<str> = ["https://x.sprites.app#ignored","https://x.sprites.app?bad","https://x.sprites.app/other",
+        "https://x.sprites.app:8443","https://a@x.sprites.app","https://x.sprites.app.example","https://a.b.sprites.app","http://x.sprites.app"]
+    for url in invalid {route.sprite_url=url.clone(); assert ws_sprite_host(route).is_empty()}
+    assert ws_public_addresses(["1.1.1.1"])
+    assert !ws_public_addresses(["1.1.1.1","127.0.0.1"])
+    assert !ws_public_addresses(["1.1.1.1","::1"])
+    assert !ws_public_addresses(["1.1.1.1","non-address"])
+    assert !ws_public_addresses([])
+}
+
+test "Private WebSocket upgrade forwards T3 credentials and replaces untrusted routing headers" {
+    let req=ws_test_request()
+    let route=ws_test_route()
+    let host=ws_sprite_host(route)
+    let tenant="lab.canary.turbostart.dev"
+    let request=ws_sprite_request(req,route,host,tenant)
+    assert request.starts_with("GET /ws?wsTicket=one-use-ticket HTTP/1.1\r\nHost: ts-lab.sprites.app\r\n")
+    assert request.contains("X-Turbostart-Host: lab.canary.turbostart.dev\r\n") && request.contains("X-Turbostart-Origin-Same: 1\r\n")
+    assert request.contains("X-Turbostart-Origin-Secret: ${route.origin_secret}\r\n")
+    assert request.contains("cookie: t3_session=sid\r\n") && request.contains("authorization: Bearer tenant\r\n")
+    assert request.contains("dpop: tenant-proof\r\n") && !request.contains("permessage-deflate")
+    assert !request.contains("private") && !request.contains("forged")
+    req.headers.push(HttpHeader{name:"authorization",value:"conflicting"})
+    assert ws_sprite_request(req,route,host,tenant).is_empty()
+}
+
+test "Private WebSocket upgrade checks the negotiated key and protocol and excludes injected headers" {
+    let req=ws_test_request()
+    let head="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let valid=ws_sprite_response("${head}\r\nSec-WebSocket-Protocol: app-v2\r\nSet-Cookie: unwanted",req)
+    assert valid.starts_with("HTTP/1.1 101") && valid.ends_with("Sec-WebSocket-Protocol: app-v2\r\n\r\n") && !valid.contains("unwanted")
+    assert ws_sprite_response("${head}x",req).is_empty()
+    assert ws_sprite_response("${head}\r\nSec-WebSocket-Protocol: app-v3",req).is_empty()
+    assert ws_sprite_response("${head}\r\nSec-WebSocket-Extensions: arbitrary",req).is_empty()
+    assert ws_sprite_response("${head}\r\nTransfer-Encoding: chunked",req).is_empty()
+    assert ws_sprite_response("HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example",req).is_empty()
+}

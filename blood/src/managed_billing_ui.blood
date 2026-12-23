@@ -1,0 +1,67 @@
+namespace turbostart
+
+priv fn approval_page(body:std.json.Value,id:str) -> ManagedReply fails {ManagedError} {
+    let state=managed_str(body,"status")
+    let workspace=escape_html(managed_str(body,"workspace"))
+    let source=escape_html(managed_str(body,"requestedBy"))
+    let tier=managed_str(body,"machineTier")
+    let count=managed_int(body,"quantity")
+    let unit=tier_cents(tier)
+    if count==0u64 || count>10u64 || unit==0u64 || managed_int(body,"monthlyIncreaseCents")!=count*unit {
+        fail ManagedError.Invalid
+    }
+    let plan=if tier=="starter" {"Agent"} else if tier=="standard" {"Developer"} else {"Power"}
+    let label=if count==1u64 {"server"} else {"servers"}
+    let page="<p>The agent key <b>${source}</b> requested ${count} ${label} in <b>${workspace}</b>.</p><ul>"
+    if (try body.get("servers")) is .Ok(.List{items}) && items.len()==count {
+        let i=0u64
+        while i<count {
+            let item=items.get(i)
+            let handle=escape_html(managed_str(item,"handle"))
+            let email=escape_html(managed_str(item,"ownerEmail"))
+            page.push("<li><b>${handle}.canary.turbostart.dev</b><br><small>${email}</small></li>")
+            i+=1u64
+        }
+    } else { fail ManagedError.Invalid }
+    page.push("</ul><p>${plan} · &#36;${unit/100u64} per server per month<br><b>+ &#36;${count*unit/100u64} per month</b></p>")
+    if state=="pending" {
+        let prorate=managed_str(body,"billing")=="proration"
+        let note=if prorate {"This adds servers to your subscription now. Stripe will prorate the first month."}
+            else {"Review the subscription in Stripe Checkout before creating the servers."}
+        let fields=web_hidden("approval",id)
+        let text=if prorate {"Approve and add servers"} else {"Approve and open Stripe"}
+        let approve=web_form("approve","${fields}<button class='primary'>${text}</button>")
+        let decline=web_button("reject","Decline",fields)
+        page.push("<p>${note} This test creates real Fly servers. Remove them when you finish testing.</p>${approve}${decline}")
+    } else {
+        let message=if state=="expired" {"This request expired. Ask the agent for a new quote."}
+            else if state=="rejected" {"You declined this request."}
+            else if state=="failed" {"This request failed. Check the workspace before trying again."}
+            else if state=="checkout" {"You already approved this request. Finish your Stripe checkout."}
+            else {"You already approved this request. Check your dashboard for setup progress."}
+        page.push("<p>${message}</p>")
+    }
+    page.push("<a href='/dashboard'>← Dashboard</a>")
+    live_page("Review server request",web_sheet("Review server request",page),true)
+}
+
+pub fn live_approval(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let get=req.method=="GET"
+    let params=if get {req.query.clone()} else {req.body.clone()}
+    let id=panel_arg(params,"approval")
+    if !web_segment(id) || id.len()!=36u64 || !user.key_id.is_empty() {
+        return live_message(managed_error(404u16,NO_APPROVAL))
+    }
+    let call=req.clone()
+    call.path="/api/agent/approvals/${id}"
+    if !get {
+        let action=panel_arg(params,"action")
+        if action!="approve" && action!="reject" { return live_message(managed_error(400u16,"Unknown decision.")) }
+        call.path.push("/${action}")
+    }
+    let reply=managed_approval(mut io,call,user)?
+    if reply.status>=400u16 { return live_message(reply) }
+    if !get { return live_destination(reply) }
+    let body=std.json.decode_value_bytes(reply.body,16u64) ?? fail ManagedError.Invalid
+    approval_page(body,id)?
+}

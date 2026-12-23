@@ -1,0 +1,15 @@
+--- storage/admit/catalog.blood
++++ storage/admit/catalog.blood
+@@ -991,6 +991,12 @@
+     if at is .Committed && p.edits.live is .Some { fail Error.Transaction }
+     let defs: Vec<CachedDef> = []
+     let s = load_schema_with(mut p, mut defs, hash_key)?
++    let usable: Vec<DbIndex> = []
++    for ix in move s.indexes {
++        if !ix.unique && (ix.name == "orchestration_v2_projection_messages_deferred_command_idx" || ix.name == "orchestration_v2_projection_runs_scheduled_prompt_idx") { continue }
++        usable.push(move ix)
++    }
++    s.indexes = move usable
+     let trees: Vec<TreeSpec> = [schema_tree()]
+     let rules: Vec<Rules> = []
+     for ti in 0..s.tables.len() {

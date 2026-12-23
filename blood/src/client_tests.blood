@@ -1,0 +1,61 @@
+namespace turbostart
+
+test "agent clients validate arguments and destructive confirmations before requesting access" {
+    assert agent_operations().len() == 15u64
+    assert (try agent_operation("manage_server", true)) is .Err(_)
+    assert (try agent_operation("get_approval", true)) is .Ok(_)
+    let op = agent_operation("delete_server", false)?
+    let missing = agent_parse("{\"handle\":\"demoone\",\"confirmHandle\":\"demoone\"}", BAD_ARGUMENTS)?
+    assert (try agent_args(op, missing)) is .Err(_)
+    let wrong = agent_parse("{\"handle\":\"demoone\",\"confirmHandle\":\"demotwo\",\"confirm\":true}", BAD_ARGUMENTS)?
+    assert (try agent_request(op.name, agent_args(op, wrong)?)) is .Err(_)
+    let correct = agent_parse("{\"handle\":\"demoone\",\"confirmHandle\":\"demoone\",\"confirm\":true}", BAD_ARGUMENTS)?
+    let req = agent_request(op.name, agent_args(op, correct)?)?
+    assert req.path == "/servers/demoone" && req.body.is_empty() && req.method == http.Method.Delete
+    assert (try agent_http_request(AgentContext {}, req)) is .Err(_)
+    let invite = agent_operation("invite_member", false)?
+    let admin = agent_parse("{\"workspace\":\"acme\",\"email\":\"test@example.invalid\",\"role\":\"admin\",\"confirm\":true}", BAD_ARGUMENTS)?
+    assert (try agent_args(invite, admin)) is .Err(_)
+}
+
+test "agent provisioning checks request and price, and accepts only trusted approval URLs" {
+    let op = agent_operation("create_servers", false)?
+    let flags: Vec<str> = ["--workspace", "acme", "--machine-tier", "starter", "--handle", "demoone", "--confirm"]
+    let args = agent_args(op, agent_flags(op.name, flags.view_of())?)?
+    let request = agent_request(op.name, args)?
+    assert request.method == http.Method.Post && request.path == "/teams/acme/servers"
+    assert request.body.contains("demoone") && !request.body.contains("confirm") && !request.body.contains("workspace")
+    let id = "9e42c2e9-d402-49f5-8792-28480bb02663"
+    let reply = "{\"mode\":\"approval\",\"approvalId\":\"${id}\",\"approvalUrl\":\"${CLIENT_PREVIEW}/dashboard?approval=${id}\",\"requestedBy\":\"test@example.invalid\",\"status\":\"pending\",\"workspace\":\"acme\",\"machineTier\":\"starter\",\"servers\":[{\"handle\":\"demoone\"}],\"quantity\":1,\"unitAmountCents\":1200,\"monthlyIncreaseCents\":1200,\"currency\":\"usd\",\"billing\":\"checkout\",\"expiresAt\":\"2030-01-01\"}"
+    let ctx = AgentContext {}
+    assert agent_response(ctx, op, args, 402u16, reply)?.contains(id)
+    assert (try agent_response(ctx, op, args, 200u16, reply)) is .Err(_)
+    assert (try agent_response(ctx, op, args, 402u16, std.text.replace(reply, CLIENT_PREVIEW, "https://invalid.example"))) is .Err(_)
+    assert (try agent_response(ctx, op, args, 402u16, std.text.replace(reply, "demoone", "demotwo"))) is .Err(_)
+    assert (try agent_response(ctx, op, args, 402u16, std.text.replace(reply, "Cents\":1200,\"currency", "Cents\":1201,\"currency"))) is .Err(_)
+}
+
+test "dashboard results are workspace scoped, omit secrets and withhold sensitive labels" {
+    let op = agent_operation("get_server", true)?
+    let args = agent_parse("{\"workspace\":\"acme\",\"handle\":\"demoone\"}", BAD_ARGUMENTS)?
+    let data = "{\"teams\":[{\"slug\":\"acme\",\"servers\":[{\"handle\":\"demoone\",\"status\":\"awake\",\"displayName\":\"Example\",\"t3Version\":null,\"createdAt\":\"today\",\"pairingUrl\":\"#token=private\"}]}]}"
+    let ctx = AgentContext {}
+    let safe = agent_response(ctx, op, args, 200u16, data)?
+    assert safe.contains("https://demoone.turbostart.dev") && !safe.contains("private")
+    assert (try agent_response(ctx, op, args, 200u16, std.text.replace(data, "acme", "elsewhere"))) is .Err(_)
+    assert (try agent_response(ctx, op, args, 200u16, std.text.replace(data, "Example", "#token=private"))) is .Err(_)
+    assert (try agent_response(ctx, op, args, 403u16, data)) is .Err(_)
+}
+
+test "Canary binds confirmed agent mutations to one server ID" {
+    let args=agent_parse("{\"handle\":\"garden\",\"ownerEmail\":\"member@example.invalid\",\"confirmHandle\":\"garden\",\"confirm\":true}",BAD_ARGUMENTS)?
+    let reply="{\"handle\":\"garden\",\"serverId\":\"server-01\"}"
+    let transfer=agent_request("reassign_server",args)?
+    let body=agent_parse(agent_bound_request(transfer,args,reply)?.body,BAD_RESPONSE)?
+    assert agent_text(body,"serverId")=="server-01" && agent_text(body,"confirmHandle")=="garden"
+    assert (try body.get("revokeExistingAccess")) is .Ok(.Bool{value:true})
+    let deletion=agent_request("delete_server",args)?
+    let bound=agent_bound_request(deletion,args,reply)?
+    assert bound.method==http.Method.Delete && bound.body.contains("server-01") && !bound.body.contains("ownerEmail")
+    assert (try agent_bound_request(deletion,args,"{\"handle\":\"other\",\"serverId\":\"server-01\"}")) is .Err(_)
+}

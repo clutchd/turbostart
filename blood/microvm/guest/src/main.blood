@@ -1,0 +1,167 @@
+namespace responder
+
+priv fn field(raw: str, key: str) -> str {
+    let item = std.json.Cursor.new(raw)
+    (item.opt_str(key) ?? .None) ?? ""
+}
+
+priv fn loopback(move request: http.ClientRequest) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let timeout = http.ClientTimeout { total_ms: 2000, connect_ms: 2000, headers_ms: 2000, idle_ms: 2000 }
+    let result = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try http.Client.execute(request.with_timeout(timeout))
+    }
+    if result is .Ok(r) && r.status == 200u16 { return std.text.from_utf8_slice(r.body.view_of()) ?? "" }
+    ""
+}
+
+priv fn identity() -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let deadline = std.sys.Clock.now()+45_000_000_000u64
+    while std.sys.Clock.now()<deadline {
+        let info = loopback(http.ClientRequest.get("http://127.0.0.1:3774/.well-known/t3/environment"))
+        if !info.is_empty() {
+            if field(info, "serverVersion") != "0.1.16" { return "" }
+            let id = field(info, "environmentId")
+            if id.is_empty() { return "" }
+            let hash = ""
+            std.enc.push_hex(mut hash, std.crypto.sha256(id), 8u64)
+            return hash
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    ""
+}
+
+priv fn auth(args: Vec<str>) -> str needs { std.sys.Process } {
+    let command = std.sys.Command { program: "t3", args: args.clone(), cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 8_000_000_000u64 }
+    let out = std.sys.Process.run_status(command) ?? return ""
+    if out.timed_out || !(out.status is .Code { code: 0u8 }) { return "" }
+    out.stdout.trim()
+}
+
+priv fn nonce_valid(s: str) -> bool {
+    if s.is_empty() || s.len()>64u64 { return false }
+    for c in s.chars() {
+        if !(c >= 48u32 && c <= 57u32 || c >= 65u32 && c <= 90u32 || c >= 97u32 && c <= 122u32) { return false }
+    }
+    true
+}
+
+priv fn valid_exit(text: str, id: str) -> bool {
+    let response = std.json.Cursor.new(text)
+    if field(text, "_tag") != "Exit" || field(text, "requestId") != id { return false }
+    let exit = response.field("exit") ?? return false
+    if ((exit.field("_tag") ?? return false).as_str() ?? "") != "Success" { return false }
+    let value = exit.field("value") ?? return false
+    let stamp = (value.field("serverTime") ?? return false).as_str() ?? return false
+    (try std.time.parse_rfc3339(stamp)) is .Ok(_)
+}
+
+priv fn probe(mut conn: http.WsConn, id: str) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let deadline = std.sys.Clock.now()+3_000_000_000u64
+    let req = "{\"_tag\":\"Request\",\"id\":\"$id\",\"tag\":\"server.probe\",\"payload\":{},\"headers\":[]}"
+    if (try conn.send_text(req, deadline)) is .Err(_) { return false }
+    loop {
+        let event = (conn.next_event(deadline) ?? return false) ?? return false
+        match event {
+            .Message(.Text(text)) => return valid_exit(text, id),
+            .Ping(_) | .Pong(_) => {},
+            _ => return false,
+        }
+    }
+}
+
+priv fn dial(token: str) -> Option<http.WsConn>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let req = http.ClientRequest.post("http://127.0.0.1:3774/api/auth/websocket-ticket/rpc").with_bearer(token) ?? return .None
+    let ticket = field(loopback(move req), "ticket")
+    if ticket.is_empty() { return .None }
+    let url = "ws://127.0.0.1:3774/ws?orchestrationProtocol=2&wsTicket=$ticket"
+    let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 3000u64 }
+    .Some(http.WsConn.connect(url, [], .None, cfg) ?? return .None)
+}
+
+priv struct Session {
+    guest: str,
+    env: str,
+    token: str,
+}
+
+priv fn line(mut conn: http.WsConn, session: Session, request: str) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    let parts = request.split(" ")
+    if parts.len() != 2u64 || !nonce_valid(parts[1]) { return false }
+    let id = parts[1].clone()
+    // A matching RPC request ID is required even on a restored connection.
+    let start = std.sys.Clock.now()
+    let ok = if parts[0] == "DIAL" {
+        let fresh = dial(session.token) ?? return false
+        defer fresh.abort()
+        probe(mut fresh, id)
+    } else {
+        parts[0] == "PROBE" && probe(mut conn, id)
+    }
+    if !ok { return false }
+    let us = (std.sys.Clock.now()-start)/1000u64
+    (try std.sys.Stdio.write_out("OK $id ${session.guest} ${session.env} $us\n")) is .Ok(_)
+}
+
+priv fn serve(session: Session) -> u8
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    let conn = dial(session.token) ?? return 5u8
+    defer conn.abort()
+    if !probe(mut conn, "init") { return 6u8 }
+    if (try std.sys.Stdio.write_out("READY ${session.guest} ${session.env} 0.1.16 rpc\n")) is .Err(_) { return 7u8 }
+    let buf = std.bytes.Bytes.new()
+    let partial = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf, 256u64) ?? return 7u8
+        if n == 0u64 { return 0u8 }
+        for b in buf.view_of() {
+            if b == 10u8 {
+                let request = partial.to_str() ?? ""
+                if !line(mut conn, session, request) {
+                    if (try std.sys.Stdio.write_out("ERR\n")) is .Err(_) { return 7u8 }
+                    return 9u8
+                }
+                partial.clear()
+            } else {
+                if partial.len() >= 80u64 { return 9u8 }
+                partial.push_byte(b)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        // Never issue a session against a developer's normal T3 configuration.
+        let home = std.sys.Env.var("HOME") ?? return 8u8
+        if !home.starts_with("/tmp/") || (std.sys.Env.var("T3CODE_HOME") ?? "") != "$home/.t3" { return 8u8 }
+        let env = identity()
+        if env.is_empty() { return 1u8 }
+        let guest = ""
+        let bytes = std.sys.Random.bytes(8u64) ?? return 2u8
+        std.enc.push_hex(mut guest, bytes.view_of(), bytes.len())
+        let session = auth(["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "20m", "--label", "isolated wake test", "--json"])
+        let id = field(session, "sessionId")
+        if id.is_empty() { return 3u8 }
+        defer { let _ = auth(["auth", "session", "revoke", id.clone()]) }
+        let token = field(session, "token")
+        if token.is_empty() { return 4u8 }
+        serve(Session { guest, env, token })
+    }
+}
+
+test "Only a successful server.probe for the current challenge is accepted" {
+    let result = "{\"_tag\":\"Exit\",\"requestId\":\"ab12\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"2026-12-23T12:00:00.000Z\"}}}"
+    assert nonce_valid("ab12") && !nonce_valid("ab\"12") && !nonce_valid("")
+    assert valid_exit(result, "ab12")
+    assert !valid_exit(result, "ab13")
+    assert !valid_exit(result.replace("Success", "Failure"), "ab12")
+    assert !valid_exit(result.replace("serverTime", "timestamp"), "ab12")
+    assert !valid_exit(result.replace("2026-12-23", "invalid"), "ab12")
+}

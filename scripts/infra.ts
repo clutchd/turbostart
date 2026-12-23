@@ -46,13 +46,30 @@ if (stage === "canary" || stage === "staging") {
   if (router !== -1) args.splice(router, 1);
   if (router !== -1 || process.env.WITH_ROUTER === "true") {
     process.env.WITH_ROUTER = "true";
-    args.push("--include", "Router");
-    if (!isDestroy && process.env.SPRITES2_API_TOKEN) {
-      process.env.STANDBY_RELAY_TOKEN = await attenuateStandbyToken(process.env.SPRITES2_API_TOKEN);
-      args.push("--include", "CanaryRelay");
-    }
+    args.push(
+      "--include",
+      "Router",
+      "--include",
+      "CanaryTenantRoute",
+      "--include",
+      "CanaryTenantDns",
+      "--include",
+      "CanaryCallbackDns",
+      "--include",
+      "BloodCanaryRoute",
+      "--include",
+      "BloodWake",
+      "--include",
+      "BloodTestWebhook",
+    );
     for (const handle of (process.env.CANARY_SERVER_HANDLES ?? "").split(",")) {
-      if (handle.trim()) args.push("--include", "CanaryServerRoute-" + handle.trim());
+      if (handle.trim())
+        args.push(
+          "--include",
+          "CanaryServerRoute-" + handle.trim(),
+          "--include",
+          "CanaryServer-" + handle.trim() + "Dns",
+        );
     }
   }
 } else if ((stage === "prod" || stage === "production") && !isDestroy) {

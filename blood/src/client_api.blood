@@ -1,0 +1,216 @@
+namespace turbostart
+
+priv const CLIENT_PREVIEW: str = "https://turbostart-blood-preview.clutchd.workers.dev"
+priv const CLIENT_TOKEN: str = "TURBOSTART_PREVIEW_TOKEN"
+
+priv struct AgentContext {
+    canary: bool = false,
+    preview: str = CLIENT_PREVIEW,
+    token: str = "",
+    access_token: str = "",
+}
+
+priv struct AgentRequest {
+    method: http.Method,
+    path: str,
+    body: str = "",
+}
+
+priv fn agent_context(canary: bool) -> AgentContext needs { std.sys.Env } {
+    // The experimental build must never forward a user's production token to a preview.
+    if canary {
+        return AgentContext {
+            canary: true,
+            token: std.sys.Env.var("TURBOSTART_TOKEN") ?? "",
+            access_token: (std.sys.Env.var("TURBOSTART_CF_ACCESS_TOKEN") ?? "").trim(),
+        }
+    }
+    if (std.sys.Env.var("TURBOSTART_PREVIEW_NATIVE") ?? "") == "1" {
+        return AgentContext { preview:"https://ts-blood-preview-b7t4l.sprites.app", token:std.sys.Env.var(CLIENT_TOKEN) ?? "" }
+    }
+    AgentContext { token: std.sys.Env.var(CLIENT_TOKEN) ?? "" }
+}
+
+priv fn agent_dashboard(ctx: AgentContext) -> str {
+    if ctx.canary { "https://blood.canary.turbostart.dev/dashboard" } else { "${ctx.preview}/dashboard" }
+}
+
+priv fn agent_operation(name: str, read_only: bool) -> AgentOperation fails { ClientError } {
+    let ops = agent_operations()
+    for op in move ops {
+        if op.name != name { continue }
+        if read_only && !op.read_only { fail ClientError { message: "This command is unavailable in read-only mode." } }
+        return move op
+    }
+    fail ClientError { message: "Unknown command. Use --help for available commands." }
+}
+
+priv fn agent_args(op: AgentOperation, raw: std.json.Value) -> std.json.Value fails { ClientError } {
+    let spec = agent_parse(op.spec, BAD_RESPONSE)?
+    agent_project(raw, spec.get("inputSchema") ?? std.json.Value.Null, true)?
+}
+
+priv fn agent_handles(data: std.json.Value, input: bool) -> Vec<str> fails { ClientError } {
+    let handles: Vec<str> = []
+    if (try data.get("servers")) is .Ok(.List { items }) {
+        let i = 0u64
+        while i < items.len() {
+            let handle = agent_text(items.get(i), "handle")
+            if handles.contains(handle) || (input && !(validate_handle(handle, false) is HandleCheck.Ok { .. })) {
+                fail ClientError { message: if input { "Each server needs its own available, unreserved address." } else { BAD_RESPONSE } }
+            }
+            handles.push(move handle)
+            i += 1u64
+        }
+    }
+    handles
+}
+
+// Construct each request from validated fields only. Client confirmations and
+// workspace selectors do not belong in the API body.
+priv fn agent_request(name: str, args: std.json.Value) -> AgentRequest fails { ClientError } {
+    let workspace = agent_text(args, "workspace")
+    let handle = agent_text(args, "handle")
+    if name == "check_address" {
+        return AgentRequest { method: http.Method.Get, path: "/public/availability?handle=${handle}" }
+    }
+    if name == "get_approval" {
+        let id = agent_text(args, "approvalId")
+        return AgentRequest { method: http.Method.Get, path: "/agent/approvals/${id}" }
+    }
+    if name == "list_workspaces" || name == "get_access" || name == "list_members" || name == "list_servers" || name == "get_server" {
+        return AgentRequest { method: http.Method.Get, path: "/dashboard" }
+    }
+    if name == "delete_server" {
+        if agent_text(args, "confirmHandle") != handle {
+            fail ClientError { message: "confirmHandle must match the server handle exactly." }
+        }
+        return AgentRequest { method: http.Method.Delete, path: "/servers/${handle}" }
+    }
+    if name == "remove_member" {
+        let id = agent_text(args, "memberId")
+        return AgentRequest { method: http.Method.Delete, path: "/teams/${workspace}/members/${id}" }
+    }
+
+    let body = std.json.object()
+    let method = http.Method.Post
+    let path: str = ""
+    if name == "create_servers" {
+        let _ = agent_handles(args, true)?
+        path = "/teams/${workspace}/servers"
+        body.push("machineTier", args.get("machineTier") ?? std.json.Value.Null)
+        body.push("servers", args.get("servers") ?? std.json.Value.Null)
+        if (try args.get("sendInvite")) is .Ok(v) { body.push("sendInvite", v) }
+    } else if name == "invite_member" {
+        path = "/teams/${workspace}/members"
+        body.push("email", args.get("email") ?? std.json.Value.Null)
+        body.push("role", std.json.Value.Str { value: "member" })
+    } else if name == "rename_workspace" {
+        method = http.Method.Patch
+        path = "/teams/${workspace}/settings"
+        body.push("name", args.get("name") ?? std.json.Value.Null)
+    } else if name == "reassign_server" {
+        method = http.Method.Patch
+        path = "/servers/${handle}"
+        body.push("ownerEmail", args.get("ownerEmail") ?? std.json.Value.Null)
+    } else if name == "manage_server" {
+        path = "/servers/${handle}/actions"
+        body.push("action", args.get("action") ?? std.json.Value.Null)
+    } else { fail ClientError { message: BAD_ARGUMENTS } }
+    AgentRequest { method, path, body: std.json.encode<std.json.Value>(std.json.ObjectBuilder.finish(move body)) }
+}
+
+priv fn agent_http_request(ctx: AgentContext, req: AgentRequest) -> http.ClientRequest fails { ClientError } {
+    let base = if ctx.canary { "https://blood.canary.turbostart.dev" } else { ctx.preview.clone() }
+    let url: str = "${base}/api${req.path}"
+    let net = http.ClientRequest.new(req.method, url).with_header("Accept", "application/json") ?? fail ClientError { message: "Could not prepare request." }
+    if !req.path.starts_with("/public/") {
+        let token = ctx.token
+        if token.len() != 73u64 || !token.starts_with("ts_agent_") || !is_hex64(token[9u64..73u64].clone()) {
+            let key = if ctx.canary { "TURBOSTART_TOKEN" } else { CLIENT_TOKEN }
+            fail ClientError { message: "Set ${key} to a workspace agent token for this environment." }
+        }
+        net = net.clone().with_header("Authorization", "Bearer ${token}") ?? fail ClientError { message: "Invalid workspace token." }
+    }
+    if ctx.canary && !ctx.access_token.is_empty() {
+        let access = ctx.access_token.split(".")
+        if access.len() != 3u64 || !agent_word(access[0u64]) || !agent_word(access[1u64]) || !agent_word(access[2u64]) {
+            fail ClientError { message: "Set TURBOSTART_CF_ACCESS_TOKEN to the raw Canary Cloudflare Access JWT." }
+        }
+        net = net.clone().with_header("Cookie", "CF_Authorization=${ctx.access_token}") ?? fail ClientError { message: "Invalid Cloudflare Access token." }
+    }
+    if !req.body.is_empty() { net = net.with_json_body(req.body.clone()) }
+    net.with_timeout(http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 90_000u64,
+        idle_ms: 90_000u64,
+        total_ms: 90_000u64,
+    })
+}
+
+priv fn agent_http_error(status: u16, canary: bool) -> str {
+    if canary && status >= 300u16 && status < 400u16 {
+        return "Canary redirected the request. Refresh TURBOSTART_CF_ACCESS_TOKEN."
+    }
+    match status {
+        400u16 | 422u16 => "Request rejected. Check the workspace, server names, assignments and plan.",
+        401u16 => "Sign-in failed. Check your workspace token and the selected environment.",
+        403u16 => "Access denied. Check the token scopes and workspace permissions.",
+        404u16 => "No matching resource in this workspace.",
+        409u16 => "The request conflicts with current workspace state. Refresh before retrying.",
+        429u16 => "Too many requests. Wait before retrying.",
+        _ => "Turbostart returned HTTP ${status}. Check the dashboard before retrying.",
+    }
+}
+
+priv fn agent_bound_request(request:AgentRequest,args:std.json.Value,reply:str) -> AgentRequest fails { ClientError } {
+    let server=agent_parse(reply,BAD_RESPONSE)?
+    let handle=agent_text(args,"handle")
+    let id=agent_text(server,"serverId")
+    if agent_text(server,"handle")!=handle || !agent_word(id) || id.len()>128u64 {
+        fail ClientError{message:BAD_RESPONSE}
+    }
+    let body=std.json.object()
+    body.push("serverId",std.json.Value.Str{value:id.clone()})
+    if request.method==http.Method.Patch || request.method==http.Method.Delete {
+        body.push("confirmHandle",std.json.Value.Str{value:handle.clone()})
+    }
+    if request.method==http.Method.Patch {
+        body.push("ownerEmail",args.get("ownerEmail") ?? std.json.Value.Null)
+        body.push("revokeExistingAccess",std.json.Value.Bool{value:true})
+    } else if request.method==http.Method.Post {
+        body.push("action",args.get("action") ?? std.json.Value.Null)
+    }
+    AgentRequest{method:request.method,path:request.path.clone(),body:std.json.encode<std.json.Value>(std.json.ObjectBuilder.finish(move body))}
+}
+
+priv fn agent_send(ctx:AgentContext,request:AgentRequest) -> http.ClientResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { ClientError } {
+    let net=agent_http_request(ctx,request)?
+    // Redirects and retries stay disabled for every mutation.
+    let result: Result<http.ClientResponse, http.ClientError> = provide {
+        http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false })
+    } { try http.Client.execute(net) }
+    match move result {
+        .Ok(response)=>move response,
+        .Err(_)=>fail ClientError { message: "No usable response from Turbostart. Check the dashboard before retrying." },
+    }
+}
+
+priv fn agent_run(ctx: AgentContext, op: AgentOperation, raw: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { ClientError } {
+    let args = agent_args(op, raw)?
+    if op.name == "list_plans" { return AGENT_PLANS }
+    let request = agent_request(op.name, args)?
+    if ctx.canary && (op.name=="delete_server" || op.name=="reassign_server" ||
+        (op.name=="manage_server" && agent_text(args,"action")=="update")) {
+        let probe=AgentRequest{method:http.Method.Get,path:"/servers/${agent_text(args,"handle")}/target"}
+        let target=agent_send(ctx,probe)?
+        if target.status!=200u16 {fail ClientError{message:agent_http_error(target.status,true)}}
+        request=agent_bound_request(request,args,std.text.from_utf8_slice(target.body.view_of()) ?? "")?
+    }
+    let r=agent_send(ctx,request)?
+    agent_response(ctx,op,args,r.status,std.text.from_utf8_slice(r.body.view_of()) ?? "")?
+}

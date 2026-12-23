@@ -1,0 +1,20 @@
+namespace turbostart
+
+// This listener is reachable only from the private tunnel. Its callback
+// hostname has no browser Access session and must never serve the dashboard.
+priv fn native_destination(raw:str,method:str,target:str,env:ManagedEnv) -> HostClass {
+    let value=ascii_lower(raw.trim())
+    let host=strip_host_port(value)
+    if host.is_empty() || (value!=host && value!="${host}:443") {return .Unknown}
+    if host=="api-canary.turbostart.dev" {
+        if method=="POST" && (target=="/api/hosting/next-wake" || target=="/api/webhooks/stripe") {
+            return .Control
+        }
+        return .Unknown
+    }
+    if host==env.app_domain {return .Control}
+    match classify_host(host,env.domain) {
+        .Tenant {handle,public_demo:false}=>.Tenant {handle:handle.clone(),public_demo:false},
+        _=>.Unknown,
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "contention"
+    entry: "contention.main"
+    ffi: Ffi {}
+}

@@ -1,0 +1,274 @@
+namespace turbostart
+
+// Match the stable target in packages/core/src/releases.ts. The caller cannot
+// supply a release, a download URL, a script, or a checkpoint to restore.
+priv const MAINTENANCE_RELEASE:str="0.1.16"
+priv const MAINTENANCE_CHANGED:str="Server access changed. Reload your dashboard."
+priv const MAINTENANCE_BUSY:str="A task or another update is in progress. Retry when the server is idle."
+
+priv fn maintenance_version(version:str) -> bool {
+    let parts=version.split(".")
+    if parts.len()!=3u64 { return false }
+    for part in parts {
+        if part.is_empty() || part.len()>8u64 || !is_all_ascii_digits(part) || (part.len()>1u64 && part.starts_with("0")) { return false }
+    }
+    true
+}
+
+priv fn maintenance_older(version:str) -> bool {
+    if !maintenance_version(version) { return false }
+    let parts=version.split(".")
+    let target=MAINTENANCE_RELEASE.split(".")
+    let i=0u64
+    while i<3u64 {
+        let current=std.num.parse_u64(parts[i]) ?? return false
+        let available=std.num.parse_u64(target[i]) ?? return false
+        if current!=available { return current<available }
+        i+=1u64
+    }
+    false
+}
+
+priv fn maintenance_checkpoint_id(value:str) -> bool {
+    value.len()>1u64 && value.len()<33u64 && value.starts_with("v") && is_all_ascii_digits(value[1u64..value.len()])
+}
+
+priv struct MaintenanceTarget {
+    id:str, org:str, handle:str, sprite:str, slug:str, assigned:str, baseline:str, route:FlyRoute,
+    rollback:bool, token:str, started:u64,
+}
+
+priv fn server_scopes(scopes:Vec<str>,action:str) -> bool {
+    if action=="delete" { return scopes.contains("delete") }
+    if action=="transfer" { return scopes.contains("operate") && scopes.contains("members") }
+    action=="update" && scopes.contains("operate")
+}
+
+priv fn server_caller(env:ManagedEnv,req:ManagedRequest,user:ManagedUser,action:str) -> bool {
+    if user.email.is_empty() || !billing_allowed(env.test_emails,user.email) ||
+        env.domain!="canary.turbostart.dev" { return false }
+    let site="https://${env.app_domain}"
+    if user.key_id.is_empty() {
+        return req.authorization.is_empty() && !req.cookie.is_empty() && req.origin==site
+    }
+    if user.key_team_id.is_empty() || user.id.is_empty() || (!req.origin.is_empty() && req.origin!=site) { return false }
+    let parts=req.authorization.split_whitespace()
+    parts.len()==2u64 && ascii_lower(parts[0])=="bearer" && parts[1].starts_with("ts_agent_") &&
+        agent_route(req,user.scopes) && server_scopes(user.scopes,action)
+}
+
+// A wake, checkpoint or provider check can outlive a grant. Re-read its
+// current scope before changing the machine, its assignment or billing.
+priv fn server_grant(mut io:ManagedIO,user:ManagedUser,org:str,action:str) -> bool fails {ManagedError} {
+    if user.key_id.is_empty() { return true }
+    if org!=user.key_team_id || !server_scopes(user.scopes,action) { return false }
+    let grant=io.query("SELECT k.scopes FROM agent_keys k JOIN accounts a ON a.id=k.account_id
+        JOIN organizations o ON o.id=k.org_id AND lower(o.owner_email)=a.email
+        WHERE k.id=? AND k.org_id=? AND k.account_id=? AND a.email=? AND k.revoked_at IS NULL AND k.expires_at>unixepoch()",
+        [user.key_id.clone(),org.clone(),user.id.clone(),user.email.clone()])?
+    if grant.rows.len()!=1u64 { return false }
+    let scopes=std.json.decode<Vec<str>>(managed_str(grant.rows[0],"scopes")) ?? return false
+    server_scopes(scopes,action)
+}
+
+priv fn maintenance_match(row:std.json.Value,user:ManagedUser,rollback:bool) -> bool {
+    if !user.key_id.is_empty() && (rollback || !server_scopes(user.scopes,"update")) { return false }
+    if !billing_visible(row,user) || !billing_entitled(managed_str(row,"subscription_status")) { return false }
+    let role=billing_team(row,user).role
+    if rollback && role!="owner" { return false }
+    role!="member" || ascii_lower(managed_str(row,"assigned_email"))==user.email
+}
+
+priv const MAINTENANCE_SQL:str="SELECT o.id,o.slug,o.owner_email,o.workos_org_id,o.login_policy,o.login_scope,o.subscription_status,
+    m.workos_user_id AS linked_user_id,m.role,i.id AS instance_id,i.owner_email AS assigned_email,
+    i.sprite_name,s.baseline_checkpoint_id,s.id AS setup_id,
+    CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) AS checked_at
+    FROM instances i JOIN organizations o ON o.id=i.org_id
+    JOIN onboarding_sessions s ON s.handle=i.handle AND s.sprite_name=i.sprite_name AND s.org_slug=o.slug
+    LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?
+    WHERE i.handle=? AND i.id=? AND i.provider='fly-sprite-v2' AND i.status IN ('running','sleeping')
+    AND s.status='ready' AND s.promo_code IS NULL AND lower(s.owner_email)=lower(i.owner_email)
+    AND NOT EXISTS (SELECT 1 FROM billing_locks b WHERE b.org_id=o.id AND b.expires_at>unixepoch())"
+
+priv fn maintenance_recheck(mut io:ManagedIO,user:ManagedUser,t:MaintenanceTarget) -> bool fails {ManagedError} {
+    let current=io.query("${MAINTENANCE_SQL} AND EXISTS (SELECT 1 FROM server_update_locks l WHERE l.sprite=i.sprite_name AND l.token=? AND l.expires>unixepoch())",
+        [user.email.clone(),t.handle.clone(),t.id.clone(),t.token.clone()])?
+    if current.rows.len()!=1u64 { return false }
+    let row=current.rows[0]
+    maintenance_match(row,user,t.rollback) && managed_str(row,"id")==t.org && managed_str(row,"slug")==t.slug &&
+        managed_str(row,"assigned_email")==t.assigned && managed_str(row,"sprite_name")==t.sprite &&
+        managed_str(row,"baseline_checkpoint_id")==t.baseline && server_grant(mut io,user,t.org,"update")?
+}
+
+priv fn maintenance_guest(mut io:ManagedIO,t:MaintenanceTarget,command:str) -> str fails {ManagedError} {
+    let digest=io.env.guest_hash
+    let path="/home/sprite/.turbostart/turbostart-${digest[0u64..12u64]}"
+    let script="export HOME=/home/sprite; export PATH=\"$$HOME/.local/bin:$$HOME/.bun/bin:/usr/local/share/mise/shims:/usr/local/bin:$$PATH\"; echo \"$$2  $$1\" | sha256sum -c - >/dev/null; exec \"$$1\" maintain-server \"$$3\""
+    fly_exec(mut io,t.sprite,script,[path,digest.clone(),command.clone()])?
+}
+
+priv fn maintenance_probe(mut io:ManagedIO,t:MaintenanceTarget) -> str fails {ManagedError} {
+    let output=maintenance_guest(mut io,t,"inspect")?
+    if output=="busy" { return "busy" }
+    let version=panel_field(output,"version")
+    if !maintenance_version(version) || panel_field(output,"origin")!=panel_hash(t.route.originSecret) { return "" }
+    version
+}
+
+priv fn maintenance_backup(mut io:ManagedIO,t:MaintenanceTarget) -> bool fails {ManagedError} {
+    let result=fly_api(mut io,t.sprite,"POST","/checkpoint","{\"comment\":\"Before Turbostart maintenance ${t.token}\"}")?
+    if !fly_stream_ok(result) { return false }
+    for line in result.body.split("\n") {
+        let event=panel_field(line,"data").trim()
+        if !event.starts_with("ID:") { continue }
+        let id=event[3u64..event.len()].trim()
+        if !maintenance_checkpoint_id(id) || id==t.baseline { return false }
+        let saved=io.query("INSERT INTO health_events (id,instance_handle,event_type,detail,created_at)
+            SELECT ?,handle,'checkpoint',?,? FROM instances WHERE id=? AND org_id=? AND sprite_name=?",
+            [panel_id("backup/${t.token}"),"Before maintenance ${id}",billing_iso(io.now),t.id.clone(),t.org.clone(),t.sprite.clone()])?
+        return saved.changes==1u64
+    }
+    false
+}
+
+priv fn maintenance_baseline(mut io:ManagedIO,t:MaintenanceTarget) -> bool fails {ManagedError} {
+    if !maintenance_checkpoint_id(t.baseline) { return false }
+    let result=fly_api(mut io,t.sprite,"GET","/checkpoints","")?
+    if !fly_ok(result) { return false }
+    let data=std.json.decode_value_bytes(result.body,16u64) ?? return false
+    let list=data.get("checkpoints") ?? data.clone()
+    if list is .List{items} {
+        let i=0u64
+        while i<items.len() {
+            let row=items.get(i)
+            if managed_str(row,"id")==t.baseline {
+                let note=managed_str(row,"comment")
+                return note.starts_with("baseline (") && note.ends_with(")")
+            }
+            i+=1u64
+        }
+    }
+    false
+}
+
+priv fn maintenance_restore(mut io:ManagedIO,user:ManagedUser,t:MaintenanceTarget) -> str fails {ManagedError} {
+    // Keep a restored image private until its identity, readiness and revoked
+    // grants are confirmed. A failed restore never republishes old credentials.
+    if !fly_auth(mut io,t.sprite,false)? { return "" }
+    let route=t.route.clone()
+    route.status="suspended"
+    route.updatedAt=billing_iso(io.now)
+    let key="route:${t.handle}"
+    if !io.kv_put(key,std.json.encode<FlyRoute>(route))? { return "" }
+    let expired=io.query("UPDATE onboarding_sessions SET access_token=?,pair_url=NULL,mobile_app_link=NULL,pair_expires_at=NULL,updated_at=?
+        WHERE handle=? AND sprite_name=? AND org_slug=? AND status='ready' AND baseline_checkpoint_id=?",
+        [panel_hash("reset/${io.random}"),billing_iso(io.now),t.handle.clone(),t.sprite.clone(),t.slug.clone(),t.baseline.clone()])?
+    if expired.changes!=1u64 || !maintenance_recheck(mut io,user,t)? { return "" }
+    let restore=fly_api(mut io,t.sprite,"POST","/checkpoints/${t.baseline}/restore","")?
+    if !fly_stream_ok(restore) || !fly_awake(mut io,t.sprite)? || !fly_ready(mut io,t.sprite)? { return "" }
+    let version=maintenance_probe(mut io,t)?
+    if !maintenance_version(version) || maintenance_guest(mut io,t,"reset-access")?!="reset" ||
+        !maintenance_recheck(mut io,user,t)? { return "" }
+    // Baselines predate credential sync. If keys were configured since,
+    // restore the current set and verify the restarted service before exposure.
+    let synced=sync_private_server(mut io,t.handle,t.sprite,true)?
+    if !synced {
+        let configured=io.query("SELECT version FROM workspace_credentials WHERE org_id=?",[t.org.clone()])?
+        if !configured.rows.is_empty() { return "" }
+    } else if !fly_ready(mut io,t.sprite)? { return "" }
+    if !maintenance_recheck(mut io,user,t)? { return "" }
+    route.status="active"
+    if !io.kv_put(key,std.json.encode<FlyRoute>(route))? || !fly_auth(mut io,t.sprite,true)? { return "" }
+    version
+}
+
+priv fn maintenance_success(mut io:ManagedIO,t:MaintenanceTarget,version:str) -> ManagedReply fails {ManagedError} {
+    let record="t3 v${version}"
+    let updated=billing_iso(io.now)
+    let event=if t.rollback {"rollback"} else {"update"}
+    let batch=io.batch([
+        ManagedSql{sql:"UPDATE instances SET t3_version=?,updated_at=? WHERE id=? AND org_id=? AND sprite_name=? AND status IN ('running','sleeping')",
+            params:[record.clone(),updated.clone(),t.id.clone(),t.org.clone(),t.sprite.clone()]},
+        ManagedSql{sql:"UPDATE onboarding_sessions SET t3_version=?,updated_at=? WHERE org_slug=? AND handle=? AND sprite_name=? AND status='ready'",
+            params:[record.clone(),updated.clone(),t.slug.clone(),t.handle.clone(),t.sprite.clone()]},
+        ManagedSql{sql:"INSERT INTO health_events (id,instance_handle,event_type,detail,created_at) VALUES (?,?,?,?,?)",
+            params:[t.token.clone(),t.handle.clone(),event,record.clone(),updated]},
+        ManagedSql{sql:"SELECT CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) AS checked_at"},
+    ])?
+    if batch[0].changes!=1u64 || batch[1].changes!=1u64 || batch[3].rows.is_empty() { return managed_error(409u16,MAINTENANCE_CHANGED) }
+    let finish=managed_int(batch[3].rows[0],"checked_at")
+    let elapsed=if finish>t.started {finish-t.started} else {0u64}
+    ManagedReply{body:"{\"ok\":true,\"t3Version\":\"${record}\",\"message\":\"Running ${record}.\",\"latencyMs\":${elapsed}}"}
+}
+
+priv fn maintenance_run(mut io:ManagedIO,user:ManagedUser,t:MaintenanceTarget) -> ManagedReply fails {ManagedError} {
+    let failed=managed_error(502u16,"Could not verify the server and its installed T3 Code release.")
+    let busy=managed_error(409u16,MAINTENANCE_BUSY)
+    if !maintenance_recheck(mut io,user,t)? { return managed_error(409u16,MAINTENANCE_CHANGED) }
+    if !fly_awake(mut io,t.sprite)? { return failed }
+    let before=maintenance_probe(mut io,t)?
+    if before=="busy" { return busy }
+    if before.is_empty() { return failed }
+    if !t.rollback && !maintenance_older(before) { return maintenance_success(mut io,t,before)? }
+    if t.rollback && !maintenance_baseline(mut io,t)? { return managed_error(409u16,"No verified baseline for this server.") }
+    if !maintenance_backup(mut io,t)? { return managed_error(502u16,"Could not save a recovery checkpoint.") }
+    if maintenance_probe(mut io,t)?!=before || !maintenance_recheck(mut io,user,t)? { return busy }
+    if t.rollback {
+        let version=maintenance_restore(mut io,user,t)?
+        if version.is_empty() { return managed_error(502u16,"Restore could not be verified. Check the private server before reconnecting.") }
+        return maintenance_success(mut io,t,version)?
+    }
+    if maintenance_guest(mut io,t,"stage")?!="ok" { return managed_error(502u16,"Could not stage the T3 Code update.") }
+    if maintenance_probe(mut io,t)?!=before || !maintenance_recheck(mut io,user,t)? { return busy }
+    if maintenance_guest(mut io,t,"activate")?!="ok" { return failed }
+    let attempt=0u64
+    while attempt<15u64 {
+        io.sleep(2000u64)?
+        if maintenance_probe(mut io,t)?==MAINTENANCE_RELEASE && fly_ready(mut io,t.sprite)? {
+            return maintenance_success(mut io,t,MAINTENANCE_RELEASE)?
+        }
+        attempt+=1u64
+    }
+    failed
+}
+
+pub fn managed_maintenance(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,handle:str)
+    -> ManagedReply fails {ManagedError} {
+    let denied=managed_error(403u16,"Sign in with an authorized workspace account.")
+    if req.method!="POST" || !is_valid_dns_label(handle) || !server_caller(io.env,req,user,"update") { return denied }
+    if !is_hex64(req.random) || !is_hex64(io.env.guest_hash) { fail ManagedError.Invalid }
+    let body=std.json.decode_value_bytes(req.body,8u64) ?? return managed_error(400u16,"Invalid request.")
+    let action=managed_str(body,"action")
+    let rollback=action=="rollback"
+    let id=managed_str(body,"serverId")
+    if rollback && !user.key_id.is_empty() { return denied }
+    if !rollback && action!="update" { return managed_error(400u16,"Unknown action.") }
+    if id.is_empty() || ((try body.get("targetVersion")) is .Ok(_) && managed_str(body,"targetVersion")!=MAINTENANCE_RELEASE) {
+        return managed_error(409u16,"The server or update changed. Reload your dashboard.")
+    }
+    if rollback && !((try body.get("confirmRollback")) is .Ok(.Bool{value:true})) {
+        return managed_error(409u16,"Confirm restoring the initial disk and disconnecting every device.")
+    }
+    let result=io.query(MAINTENANCE_SQL,[user.email.clone(),handle.clone(),id.clone()])?
+    if result.rows.len()!=1u64 || !maintenance_match(result.rows[0],user,rollback) { return denied }
+    let row=result.rows[0]
+    if id!=managed_str(row,"instance_id") { return denied }
+    let sprite=managed_str(row,"sprite_name")
+    if !fly_tenant(io.env.domain,handle,sprite) || sprite!=sprites2_name_for_session(handle,managed_str(row,"setup_id"),true) { return denied }
+    let data=io.kv_get("route:${handle}")?
+    let route=std.json.decode<FlyRoute>(data) ?? return denied
+    if route.publicDemo || route.status!="active" || route.spriteName!=sprite || route.handle!=handle ||
+        route.orgSlug!=managed_str(row,"slug") || !is_hex64(route.originSecret) { return denied }
+    let token=panel_id("maintenance/${req.random}")
+    let target=MaintenanceTarget{id,org:managed_str(row,"id"),handle:handle.clone(),sprite:sprite.clone(),slug:route.orgSlug.clone(),
+        assigned:managed_str(row,"assigned_email"),baseline:managed_str(row,"baseline_checkpoint_id"),route,
+        rollback,token:token.clone(),started:managed_int(row,"checked_at")}
+    let claim=io.query("INSERT INTO server_update_locks (sprite,token,expires) VALUES (?,?,unixepoch()+1200)
+        ON CONFLICT(sprite) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE server_update_locks.expires<unixepoch()",
+        [sprite.clone(),token.clone()])?
+    if claim.changes!=1u64 { return managed_error(409u16,MAINTENANCE_BUSY) }
+    let completed=try maintenance_run(mut io,user,target)
+    if completed is .Err(ManagedError.Pending) { fail ManagedError.Pending }
+    let _=io.query("DELETE FROM server_update_locks WHERE sprite=? AND token=?",[sprite.clone(),token])?
+    match completed { .Ok(reply)=>reply, .Err(err)=>fail err }
+}

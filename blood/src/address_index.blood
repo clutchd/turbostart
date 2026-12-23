@@ -1,0 +1,100 @@
+namespace turbostart
+
+// The opt-in preview index contains only names. The KV writer lock serializes
+// updates across edge, CLI and MCP. Keep the opt-in in KV across restarts.
+priv const INDEX_KEY: str = "preview-address-index"
+priv const INDEX_URL: str = "https://turbostart-blood-preview.clutchd.workers.dev/api/_address-index/"
+
+priv fn index_request(token: str, operation: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    if !is_hex64(token) { fail StoreError.Io { message: "invalid preview index token" } }
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post("${INDEX_URL}${operation}").with_header("X-Index-Token", token)?
+    } catch { _ => fail StoreError.Io { message: "invalid index header" } }
+    req = req.with_text_body(body).with_timeout(http.ClientTimeout {
+        connect_ms: 2_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64,
+    })
+    let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+    let result: Result<http.ClientResponse, http.ClientError> = provide { http.ClientFetch(cfg) } {
+        try http.Client.execute(req)
+    }
+    match move result {
+        .Ok(resp) if operation == "begin" && resp.status == 200u16 && resp.body.len() == 36u64 => {
+            let rev: str = std.text.from_utf8(resp.body) ?? ""
+            let i: u64 = 0u64
+            while i < rev.len() {
+                let c = rev.byte(i)
+                if !is_ascii_lower_alnum(c) && c != 45u8 { fail StoreError.Io { message: "invalid index revision" } }
+                i += 1u64
+            }
+            if rev.is_empty() { fail StoreError.Io { message: "invalid index revision" } }
+            rev
+        },
+        .Ok(resp) if operation != "begin" && resp.status == 204u16 => "",
+        _ => fail StoreError.Io { message: "preview index unavailable" },
+    }
+}
+
+priv fn preview_names(mut routes: kv.KvDb) -> str needs { std.sys.Fs } fails { StoreError } {
+    let entries = try { routes.scan_prefix("route:")? } catch {
+        err => fail StoreError.Kv { message: std.text.show(err) },
+    }
+    let names = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: str = std.text.from_utf8_slice(entries[i].key.view_of()) ?? ""
+        if key.len() <= 6u64 { fail StoreError.Kv { message: "invalid route key" } }
+        let handle = key[6u64..key.len()].clone()
+        if !matches_legacy_handle(handle) { fail StoreError.Kv { message: "invalid route handle" } }
+        if i > 0u64 { names.push_byte(10u8) }
+        names.push_str(handle)
+        i += 1u64
+    }
+    try { names.to_str()? } catch { _ => fail StoreError.Kv { message: "invalid route index" } }
+}
+
+priv fn indexed_write(mut routes: kv.KvDb, batch: kv.WriteBatch) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    let stored: Option<Vec<u8>> = try { routes.get(INDEX_KEY)? } catch {
+        err => fail StoreError.Kv { message: std.text.show(err) },
+    }
+    match move stored {
+        .None => try { routes.write_batch(batch)? } catch {
+            err => fail StoreError.Kv { message: std.text.show(err) },
+        },
+        .Some(bytes) => {
+            let token = std.text.from_utf8(bytes) ?? ""
+            let rev = index_request(token, "begin", "")?
+            try { routes.write_batch_with(batch, kv.Durability.Stable)? } catch {
+                err => fail StoreError.Kv { message: std.text.show(err) },
+            }
+            // The write is committed. A failed publication leaves the index
+            // invalid and reads fall back to the live KV until the next sync.
+            match (try preview_names(mut routes)) {
+                .Ok(names) => { let _ = try index_request(token, rev, names) },
+                .Err(_) => {},
+            }
+        },
+    }
+}
+
+// Persist the invalidation requirement before admitting any route mutations.
+// Network I/O is independent of first-request readiness.
+priv fn configure_preview_index(mut s: KvRouteStore, path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let token: str = (std.sys.Fs.read_text(path) ?? "").trim()
+    if !is_hex64(token) { fail StoreError.Io { message: "invalid preview index token" } }
+    let batch = kv.WriteBatch.new()
+    batch.put(INDEX_KEY, token)
+    try { s.routes.write_batch_with(batch, kv.Durability.Stable)? } catch {
+        err => fail StoreError.Kv { message: std.text.show(err) },
+    }
+    token
+}
+
+priv fn refresh_preview_index(kv_mu: std.sync.Mutex<KvRouteStore>, token: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { StoreError } {
+    // A concurrent writer invalidates this revision. Never hold KV over the network.
+    let rev = index_request(token, "begin", "")?
+    let result = kv_mu.with { mut s => try preview_names(mut s.routes) }
+    let names = match move result { .Ok(body) => move body, .Err(err) => fail err }
+    let _ = index_request(token, rev, names)?
+}

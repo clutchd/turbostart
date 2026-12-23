@@ -1,0 +1,171 @@
+namespace turbostart
+
+priv fn team_form_action(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,slug:str,action:str) -> ManagedReply fails {ManagedError} {
+    let call=req.clone()
+    let params=req.body
+    let base="/api/teams/${slug}"
+    let item=panel_arg(params,"id")
+    let denied=managed_error(400u16,"Invalid workspace action.")
+    if action.starts_with("team-credential-") {return credential_form_action(mut io,req,user,slug,action)?}
+    if action=="team-settings" {
+        call.method="PATCH"
+        call.path="${base}/settings"
+        let flags=""
+        if panel_arg(params,"permissions")=="1" {
+            for key in ["membersSeeAll","membersCanProvision","membersCanDelete","adminsCanInvite"] {
+                let yes=panel_arg(params,key)=="on"
+                flags.push(",\"${key}\":${yes}")
+            }
+        }
+        call.body="{\"name\":${web_field(params,"name")}${flags}}"
+    } else if action=="team-invite" {
+        call.path="${base}/members"
+        call.body="{\"email\":${web_field(params,"email")},\"role\":${web_field(params,"role")}}"
+    } else if action=="team-member" {
+        if item.is_empty() || !web_segment(item) {return denied}
+        call.path="${base}/members/${item}"
+        call.method="PATCH"
+        let permission=panel_arg(params,"provision")
+        if permission!="true" && permission!="false" && permission!="null" {return denied}
+        call.body="{\"role\":${web_field(params,"role")},\"provisionOverride\":${permission}}"
+    } else if action=="team-key" {
+        call.path="${base}/keys"
+        let scopes:Vec<str> = ["read"]
+        for key in ["provision","operate","members","delete"] {
+            if panel_arg(params,key)=="on" {scopes.push(key.clone())}
+        }
+        let days=panel_arg(params,"days")
+        if days!="1" && days!="7" && days!="30" && days!="90" {return denied}
+        call.body="{\"name\":${web_field(params,"name")},\"days\":${days},\"scopes\":${std.json.encode<Vec<str>>(scopes)}}"
+    } else if action=="team-revoke" || action=="team-remove" {
+        if item.is_empty() || !web_segment(item) || panel_arg(params,"confirm")!="on" {return denied}
+        call.path=if action=="team-revoke" {"${base}/keys/${item}"} else {"${base}/members/${item}"}
+        call.method="DELETE"
+        call.body="{}"
+    } else {return denied}
+    managed_teams(mut io,call,user)?
+}
+
+priv fn team_confirm(action:str,fields:str,label:str,confirm:str) -> str {
+    let control=web_form(action,"${fields}<label class='check'><input type='checkbox' name='confirm' required>${confirm}</label><div><button class='danger'>${label}</button></div>")
+    "<details><summary class='danger'>${label}</summary>${control}</details>"
+}
+
+priv fn team_people(people:Vec<std.json.Value>,fields:str,owner:bool,can_invite:bool) -> str {
+    let page="<article class='box stack'><h2>Members</h2>"
+    for person in people {
+        let role=managed_str(person,"role")
+        let email=escape_html(managed_str(person,"email"))
+        let items="${fields}${web_hidden("id",managed_str(person,"id"))}"
+        page.push("<div class='stack item'><div class='row between'><b class='grow'>${email}</b><span class='badge'>${escape_html(role)}</span></div>")
+        if role!="owner" && owner {
+            let roles=web_option(role,"member","Member")
+            roles.push(web_option(role,"admin","Admin"))
+            let setting=(person.get("provision_override") ?? std.json.Value.Null)
+            let mode=if setting.is_null() {"null"} else if managed_int(person,"provision_override")==1u64 {"true"} else {"false"}
+            let options=web_option(mode,"null","Workspace default")
+            options.push(web_option(mode,"true","Allow"))
+            options.push(web_option(mode,"false","Deny"))
+            let form=web_form("team-member","${items}<div class='row action'><label class='grow'>Role<select name='role'>${roles}</select></label><label class='grow'>Create servers as a member<select name='provision'>${options}</select></label><button>Save access</button></div>")
+            page.push("<details><summary>Edit access</summary>${form}</details>")
+        }
+        if (role=="member" && can_invite) || (role=="admin" && owner) {
+            page.push(team_confirm("team-remove",items,"Remove member","Remove ${email} from this workspace. Review paired devices separately."))
+        }
+        page.push("</div>")
+    }
+    if can_invite {
+        let admin=if owner {"<option value='admin'>Admin</option>"} else {""}
+        page.push("<h3>Invite a teammate</h3><small>Only approved Canary addresses can receive invitations.</small>")
+        page.push(web_form("team-invite","${fields}<div class='row action'><label class='grow'>Email address<input required type='email' name='email' maxlength='254'></label><label>Role<select name='role'><option value='member'>Member</option>${admin}</select></label><button>Send invite</button></div>"))
+    }
+    page.push("</article>")
+    page
+}
+
+priv fn team_key_list(keys:Vec<std.json.Value>,fields:str) -> str {
+    let page="<article class='box stack'><h2>Agent keys</h2><p>A key gives one agent access to this workspace. Revoke it here when you no longer need it.</p>"
+    for key in keys {
+        let name=escape_html(managed_str(key,"name"))
+        let suffix=escape_html(managed_str(key,"suffix"))
+        let expires=managed_int(key,"expires_at")
+        let scopes=std.json.decode<Vec<str>>(managed_str(key,"scopes")) ?? []
+        let access=""
+        for scope in scopes {
+            if !access.is_empty() {access.push(" · ")}
+            access.push(escape_html(scope))
+        }
+        let values="${fields}${web_hidden("id",managed_str(key,"id"))}"
+        let date=if expires>0u64 && expires<9223372036u64 {team_date(expires).split("T")[0].clone()} else {"unknown"}
+        page.push("<div class='stack item'><div class='row between'><b>${name}</b><code>••••${suffix}</code></div><small>${access} · Expires ${date} UTC</small>")
+        page.push(team_confirm("team-revoke",values,"Revoke key","Stop access for ${name} immediately."))
+        page.push("</div>")
+    }
+    let controls=web_check("provision","Request new servers for your approval",false)
+    controls.push(web_check("operate","Start, stop and update servers and view health and metrics",false))
+    controls.push(web_check("members","Manage members and rename this workspace",false))
+    controls.push(web_check("delete","Permanently delete servers and their data",false))
+    let form=web_form("team-key","${fields}<div class='row action'><label class='grow'>Key name<input required name='name' maxlength='48' placeholder='My assistant'></label><label>Expires after<select name='days'><option value='1'>1 day</option><option value='7' selected>7 days</option><option value='30'>30 days</option><option value='90'>90 days</option></select></label></div><p>New keys can read the workspace. Select any additional permissions below.</p>${controls}<div><button>Create key</button></div>")
+    page.push("<details><summary>Create an agent key</summary>${form}</details></article>")
+    page
+}
+
+pub fn live_team_admin(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let denied=managed_error(403u16,"Only owners and admins can manage a workspace.")
+    if req.method!="POST" || req.path!="/form" || user.email.is_empty() || !user.key_id.is_empty() || !req.authorization.is_empty() {
+        return live_message(denied)
+    }
+    let slug=panel_arg(req.body,"teamSlug")
+    if !web_segment(slug) || slug.is_empty() {return live_message(denied)}
+    let action=panel_arg(req.body,"action")
+    let fields=web_hidden("teamSlug",slug)
+    let notice=""
+    if action!="team-admin" {
+        let result=team_form_action(mut io,req,user,slug,action)?
+        if result.status>=400u16 {return live_message(result)}
+        if action=="team-key" {
+            let token=escape_html(panel_field(result.body,"token"))
+            let back=web_button("team-admin","Back to workspace settings",fields)
+            let details="<p>Copy this key now. It will only be shown once.</p><label>Agent key<input readonly autocomplete='off' value='${token}'></label><small>Keep it private. Anyone with this key can use its permissions.</small>${back}"
+            return live_page("Agent key",web_sheet("Your key is ready",details),true)
+        }
+        let message=if action=="team-invite" {
+            if (workos_json(result.body).get("emailed") ?? std.json.Value.Null).as_bool() ?? false {"Member added and invitation sent."}
+            else {"Member added. Email delivery failed. They can sign in with the address you added."}
+        } else if action=="team-remove" {"Member removed."}
+          else if action=="team-revoke" {"Key revoked."}
+          else {"Changes saved."}
+        notice="<div role='status' class='note'>${message}</div>"
+    }
+    let result=io.query("SELECT o.id,o.name,o.owner_email,o.workos_org_id,o.login_policy,o.login_scope,o.members_can_provision,
+        o.members_see_all,o.members_can_delete,o.admins_can_invite,m.workos_user_id AS linked_user_id,m.role
+        FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND LOWER(m.email)=?1
+        WHERE o.slug=?2 AND (LOWER(o.owner_email)=?1 OR m.role='admin')",[user.email.clone(),slug.clone()])?
+    if result.rows.len()!=1u64 || !billing_visible(result.rows[0],user) {return live_message(denied)}
+    let row=result.rows[0]
+    let id=managed_str(row,"id")
+    let owner=ascii_lower(managed_str(row,"owner_email"))==user.email
+    let can_invite=owner || managed_int(row,"admins_can_invite")==1u64
+    let name=escape_html(managed_str(row,"name"))
+    let people=io.query("SELECT id,email,role,provision_override FROM members WHERE org_id=? ORDER BY role='owner' DESC,LOWER(email)",[id.clone()])?
+    let page="<section class='dashboard'><a href='/dashboard'>← Your servers</a><h1>${name}</h1>${notice}"
+    page.push(team_people(people.rows,fields,owner,can_invite))
+    let controls="${fields}<label>Workspace name<input name='name' value='${name}' required minlength='2' maxlength='48'></label>"
+    if owner {
+        controls.push(web_hidden("permissions","1"))
+        controls.push(web_check("membersCanProvision","Members can create servers",managed_int(row,"members_can_provision")==1u64))
+        controls.push(web_check("membersSeeAll","Members can access everyone’s servers",managed_int(row,"members_see_all")==1u64))
+        controls.push(web_check("membersCanDelete","Members can delete their own servers",managed_int(row,"members_can_delete")==1u64))
+        controls.push(web_check("adminsCanInvite","Admins can invite and remove members",managed_int(row,"admins_can_invite")==1u64))
+    }
+    controls.push("<div><button class='primary'>Save changes</button></div>")
+    page.push("<article class='box stack'><h2>Workspace settings</h2>${web_form("team-settings",controls)}</article>")
+    if owner {
+        page.push(team_credential_list(mut io,id,slug,fields)?)
+        let keys=io.query("SELECT id,name,suffix,scopes,expires_at FROM agent_keys WHERE org_id=? AND revoked_at IS NULL
+            AND expires_at>CAST(? AS INTEGER) ORDER BY created_at DESC",[id,"${req.now}"])?
+        page.push(team_key_list(keys.rows,fields))
+    }
+    page.push("</section>")
+    live_page("Team settings",page,true)
+}

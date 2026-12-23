@@ -1,0 +1,62 @@
+namespace wake
+
+test "A response must belong to this restore, boot and environment" {
+    let id = Identity { boot: "boot1", environment: "t3a", fresh: true }
+    let valid = "OK nonce boot1 t3a 519"
+    assert verify_reply(valid.split(" "), "nonce", id) is .Some(519u64)
+    for other in ["OK old boot1 t3a 519", "OK nonce boot2 t3a 519", "OK nonce boot1 t3b 519",
+                  "OK nonce boot1 t3a NaN", "ERR nonce", "OK nonce boot1 t3a 1 extra"] {
+        assert verify_reply(other.split(" "), "nonce", id) is .None
+    }
+}
+
+test "Only present pages enter the profile and hints stop at one MiB" {
+    let entries = std.bytes.Bytes.zeroed(270u64*8u64)
+    entries.put_u64_le(0u64, 1u64)
+    assert spans(entries.view_of()).is_empty()
+    for page in 1u64..258u64 {
+        entries.put_u64_le(page*8u64, 0x8000000000000000u64)
+    }
+    entries.put_u64_le(269u64*8u64, 0x8000000000000000u64)
+    let mapped = spans(entries.view_of())
+    assert mapped.len() == 3u64
+    assert mapped[0].offset == PAGE && mapped[0].size == 256u64*PAGE
+    assert mapped[1].offset == 257u64*PAGE && mapped[1].size == PAGE
+    assert mapped[2].offset == 269u64*PAGE && mapped[2].size == PAGE
+}
+
+test "Nearest rank includes a slow 95th trial" {
+    let times: Vec<u64> = []
+    for i in 1u64..101u64 { times.push(i) }
+    assert percentile(times, 95u64) == 95u64
+    assert percentile([123u64], 95u64) == 123u64
+}
+
+test "Disk-cold validation rejects a resident page" {
+    provide { std.os.Libc, Readahead } {
+        let contents = std.bytes.Bytes.new()
+        assert (try std.os.read_file("package.blood", mut contents)) is .Ok(_)
+        assert (resident_bytes("package.blood") ?? 0u64) >= PAGE
+    }
+}
+
+test "A fleet requires distinct canonical CPU numbers" {
+    assert distinct_cpus(["0", "2", "10"])
+    assert !distinct_cpus([])
+    assert !distinct_cpus(["0", "2", "0"])
+    assert !distinct_cpus(["1", "01"])
+    assert !distinct_cpus(["-1"])
+    assert !distinct_cpus(["0-3"])
+    assert !distinct_cpus(["0", "1", "2", "3", "4", "5", "6", "7", "8"])
+}
+
+test "The page cache target is bounded for each VM and for the whole fleet" {
+    let mib = 1048576u64
+    assert cache_share(1u64) == 128u64*mib
+    assert cache_share(8u64) == 64u64*mib
+    for count in 1u64..9u64 {
+        let bytes = cache_share(count)
+        assert bytes%PAGE == 0u64
+        assert bytes*count <= 512u64*mib && bytes <= 128u64*mib
+    }
+}

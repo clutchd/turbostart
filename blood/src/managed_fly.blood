@@ -1,0 +1,279 @@
+namespace turbostart
+
+priv struct FlyOrder {
+    id:str, handle:str, org:str, org_id:str, owner:str, display:str, tier:str,
+    sprite:str, public_url:str, source:str, checkpoint:str, version:str,
+    labels:Vec<str>, now:str,
+}
+
+priv fn fly_order(io:ManagedIO,row:std.json.Value) -> FlyOrder fails {ManagedError} {
+    let id=managed_str(row,"id")
+    let handle=managed_str(row,"handle")
+    let owner=managed_str(row,"owner_email")
+    let display=managed_str(row,"display_name")
+    let org=managed_str(row,"org_slug")
+    let org_id=managed_str(row,"org_id")
+    let tier=managed_str(row,"machine_tier")
+    let source=managed_str(row,"source")
+    let checkpoint=managed_str(row,"checkpoint")
+    let version=managed_str(row,"version")
+    let sprite=sprites2_name_for_session(handle,id,true)
+    let previous=managed_str(row,"sprite_name")
+    if id.is_empty() || !matches_strict_handle(handle) || !fly_tenant(io.env.domain,handle,sprite) ||
+        !is_valid_dns_label(org) || org_id.is_empty() || owner.is_empty() || display.is_empty() ||
+        owner.contains("\n") || owner.contains("\r") || display.contains("\n") || display.contains("\r") ||
+        source!="ts-golden-t3code" || checkpoint.is_empty() || version.is_empty() ||
+        !is_hex64(io.env.guest_hash) || !is_hex64(io.random) || tier_cents(tier)==0u64 ||
+        (!previous.is_empty() && previous!=sprite) {fail ManagedError.Invalid}
+    let digest=panel_hash("order/${id}")
+    let org_label="org-${org}"
+    if org_label.len()>48u64 {org_label=org_label[0u64..48u64].clone()}
+    let labels:Vec<str> = ["turbostart",org_label,"handle-${handle}","tier-${tier}","order-${digest[0u64..32u64]}"]
+    FlyOrder {id,handle,org,org_id,owner,display,tier,sprite,source,checkpoint,version,labels,
+        public_url:"https://${handle}.${io.env.domain}",now:fly_time(io.now)}
+}
+
+priv fn fly_owned(data:std.json.Value,order:FlyOrder) -> bool {
+    if managed_str(data,"name")!=order.sprite {return false}
+    if (try data.get("labels")) is .Ok(.List {items}) {
+        for expected in order.labels {
+            let found=false
+            let i=0u64
+            while i<items.len() {
+                if items.get(i) is .Str {value} && value==expected {found=true}
+                i+=1u64
+            }
+            if !found {return false}
+        }
+        return true
+    }
+    false
+}
+
+priv fn fly_fork(mut io:ManagedIO,order:FlyOrder) -> bool fails {ManagedError} {
+    let sprite=order.sprite
+    let current=fly_api(mut io,sprite,"GET","","")?
+    if current.status!=404u16 {return fly_owned(fly_metadata(current),order)}
+    let labels=std.json.encode<Vec<str>>(order.labels)
+    let checkpoint=std.json.encode<str>(order.checkpoint)
+    let body="{\"id\":${checkpoint},\"new_sprite_name\":\"${sprite}\",\"labels\":${labels},\"url_settings\":{\"auth\":\"sprite\"}}"
+    let result=fly_api(mut io,order.source,"POST","/fork",body)?
+    if result.status!=409u16 && !fly_stream_ok(result) {return false}
+    let attempt=0u64
+    while attempt<4u64 {
+        let readback=fly_api(mut io,sprite,"GET","","")?
+        if readback.status!=404u16 {return fly_owned(fly_metadata(readback),order)}
+        attempt+=1u64
+        io.sleep(250u64*attempt)?
+    }
+    false
+}
+
+priv fn fly_config(tier:str) -> str {
+    let cpus=if tier=="pro" {16u64} else if tier=="standard" {8u64} else {4u64}
+    let ram=if tier=="pro" {32u64} else if tier=="standard" {16u64} else {4u64}
+    "{\"config\":{\"max_cpus\":${cpus},\"max_ram_gb\":${ram},\"auto_idle\":\"suspend\",\"idle_timeout_ms\":60000}}"
+}
+
+// Personal data and the origin key travel in a private file, never in an
+// exec URL. The VM checks the pinned artifact before running any of its code.
+priv const FLY_INSTALL:str="umask 077
+export HOME=/home/sprite
+export PATH=\"$$HOME/.local/bin:$$PATH\"
+trap 'rm -f -- \"$$1\" \"$$2\"' EXIT
+sudo -n chown sprite:sprite \"$$1\" \"$$2\"
+echo \"$$3  $$1\" | sha256sum -c - >/dev/null
+grep -qx 'T3CODE_HOST=127\\.0\\.0\\.1' \"$$HOME/.t3/service.env\"
+grep -qx T3CODE_PORT=3774 \"$$HOME/.t3/service.env\"
+chmod 755 \"$$1\"
+\"$$1\" guest --check --sqlite /home/sprite/.t3/userdata/statev2.sqlite >/dev/null
+mv -fT \"$$1\" \"$$4\"
+cd /home/sprite/.turbostart
+{ IFS= read -r key; IFS= read -r email; IFS= read -r display; } < \"$$2\"
+printf '%s\\n' \"$$key\" > origin-secret.new
+chmod 600 origin-secret.new
+mv -fT origin-secret.new origin-secret
+git -C \"$$HOME/workspace\" config user.name \"$$display\"
+git -C \"$$HOME/workspace\" config user.email \"$$email\"
+if [ ! -e .personalized ]; then
+    printf '# %s\\n\\nYour managed T3 Code cloud workspace is ready.\\nURL: %s\\n' \"$$display\" \"$$5\" > \"$$HOME/workspace/README.md\"
+    touch .personalized
+fi
+t3 environment name \"$$display\" >/dev/null 2>&1 || true
+echo INSTALLED"
+
+priv fn fly_install(mut io:ManagedIO,order:FlyOrder,secret:str) -> bool fails {ManagedError} {
+    let sprite=order.sprite
+    let digest=io.env.guest_hash.clone()
+    let binary="/home/sprite/.turbostart/turbostart-${digest[0u64..12u64]}"
+    let stage="${binary}-${panel_id("stage/${io.random}")}"
+    let metadata="${secret}\n${order.owner}\n${order.display}\n"
+    if !fly_ok(fly_api(mut io,sprite,"PUT","",fly_config(order.tier))?) {return false}
+    if !fly_file(mut io,sprite,stage,"","canary:guest:${digest}")? {return false}
+    if !fly_file(mut io,sprite,"${stage}.setup",metadata,"")? {return false}
+    let args:Vec<str> = [stage.clone(),"${stage}.setup",digest,binary.clone(),order.public_url.clone()]
+    if fly_exec(mut io,sprite,FLY_INSTALL,args)?!="INSTALLED" {return false}
+    let launcher=credential_launcher(false)
+    if !fly_run(mut io,sprite,"http",launcher,"/home/sprite/workspace",3773u64)? {return false}
+    let guest:Vec<str> = ["env","HOME=/home/sprite",binary,"guest","--bind","0.0.0.0","--proxy-port","3773","--upstream-port","3774",
+        "--relay-port","3792","--base-domain","canary.turbostart.dev","--handle",order.handle.clone(),"--edge-url","https://api-canary.turbostart.dev",
+        "--sqlite","/home/sprite/.t3/userdata/statev2.sqlite","--secret-file","/home/sprite/.turbostart/origin-secret"]
+    if !fly_run(mut io,sprite,"idle",guest,"/home/sprite",3792u64)? || !fly_ready(mut io,sprite)? {return false}
+    let remove=fly_api(mut io,sprite,"DELETE","/services/turbostart-keepalive","")?
+    remove.status==404u16 || fly_ok(remove)
+}
+
+priv fn fly_baseline(mut io:ManagedIO,order:FlyOrder) -> str fails {ManagedError} {
+    let comment=std.json.encode<str>("baseline (${order.version})")
+    let result=fly_api(mut io,order.sprite,"POST","/checkpoint","{\"comment\":${comment}}")?
+    if !fly_stream_ok(result) {return ""}
+    for line in result.body.split("\n") {
+        let event=panel_field(line,"data").trim()
+        if event.starts_with("ID:") {
+            let id=event[3u64..event.len()].trim()
+            if id.starts_with("v") && id.len()>1u64 && is_all_ascii_digits(id[1u64..id.len()]) {return id.clone()}
+        }
+    }
+    ""
+}
+
+// A reserved handle lives on one onboarding row. Stripe checkout fulfillment
+// and paid subscription additions both advance it to creating_sprite.
+priv const FLY_ORDER_SQL:str="SELECT s.id,s.handle,s.owner_email,s.display_name,s.org_slug,s.machine_tier,s.status,s.sprite_name,s.updated_at,
+    o.id AS org_id,o.owner_email AS org_owner,g.sprite_name AS source,
+    COALESCE(s.baseline_checkpoint_id,g.checkpoint_id) AS checkpoint,
+    COALESCE(s.t3_version,g.version) AS version
+    FROM onboarding_sessions s JOIN organizations o ON o.slug=s.org_slug
+    LEFT JOIN golden_checkpoints g ON g.package='t3code'
+    LEFT JOIN subscription_checkouts c ON c.stripe_session_id=s.stripe_session_id AND c.org_id=o.id
+    WHERE s.id=? AND s.promo_code IS NULL AND o.subscription_status IN ('active','trialing')
+      AND substr(o.stripe_subscription_id,1,4)='sub_' AND length(o.stripe_subscription_id)>4
+      AND (s.stripe_session_id IS NULL OR (c.paid_at IS NOT NULL AND c.expired_at IS NULL))"
+
+priv const FLY_CLAIM_SQL:str="UPDATE onboarding_sessions SET status='starting_t3',sprite_name=?,baseline_checkpoint_id=?,t3_version=?,
+    error_detail=NULL,updated_at=?
+    WHERE id=? AND updated_at=? AND handle=? AND org_slug=?
+      AND (status='creating_sprite'
+        OR (status='failed' AND sprite_name=?)
+        OR (status='starting_t3' AND julianday(updated_at)<=julianday(?,'-3 minutes')))
+      AND NOT EXISTS (SELECT 1 FROM instances WHERE (handle=onboarding_sessions.handle OR sprite_name=?))
+      AND EXISTS (SELECT 1 FROM organizations
+          WHERE id=? AND slug=onboarding_sessions.org_slug
+          AND subscription_status IN ('active','trialing'))"
+
+priv fn fly_failed(mut io:ManagedIO,order:FlyOrder,reason:str) -> ManagedReply fails {ManagedError} {
+    let _=io.query("UPDATE onboarding_sessions SET status='failed',error_detail=? WHERE id=? AND sprite_name=? AND status='starting_t3' AND updated_at=?",
+        [reason.clone(),order.id.clone(),order.sprite.clone(),order.now.clone()])?
+    managed_error(503,reason)
+}
+
+priv fn fly_response(handle:str,base:str,notified:bool) -> ManagedReply {
+    ManagedReply {body:"{\"status\":\"ready\",\"handle\":\"${handle}\",\"publicUrl\":\"${base}\",\"notified\":${notified}}"}
+}
+
+priv fn fly_persist(mut io:ManagedIO,order:FlyOrder,url:str,checkpoint:str,pair:FlyPair) -> bool fails {ManagedError} {
+    // D1 executes the batch transactionally. All dependent writes require the
+    // same lease, reservation and active organization as the verified order.
+    let batch:Vec<ManagedSql> = [
+        ManagedSql {sql:"UPDATE onboarding_sessions SET status='ready',sprite_url=?,baseline_checkpoint_id=NULLIF(?,''),pair_url=?,
+                mobile_app_link=?,pair_expires_at=?,error_detail=NULL
+            WHERE id=? AND sprite_name=? AND status='starting_t3' AND updated_at=?
+            AND EXISTS (SELECT 1 FROM organizations
+                WHERE id=? AND slug=onboarding_sessions.org_slug
+                AND subscription_status IN ('active','trialing'))",
+            params:[url.clone(),checkpoint.clone(),pair.pairUrl.clone(),pair.mobileAppLink.clone(),pair.expiresAt.clone(),order.id.clone(),order.sprite.clone(),order.now.clone(),order.org_id.clone()]},
+        ManagedSql {sql:"INSERT INTO instances (id,org_id,owner_email,handle,display_name,provider,
+                machine_tier,sprite_name,sprite_url,public_url,status,
+                last_checkpoint_id,t3_version,created_at,updated_at)
+            SELECT ?,?,owner_email,handle,display_name,'fly-sprite-v2',
+                machine_tier,sprite_name,sprite_url,?,'running',
+                baseline_checkpoint_id,t3_version,updated_at,updated_at
+            FROM onboarding_sessions
+            WHERE id=? AND status='ready' AND sprite_name=? AND updated_at=? AND pair_url=?",
+            params:[panel_id("vm/${order.id}"),order.org_id.clone(),order.public_url.clone(),order.id.clone(),order.sprite.clone(),order.now.clone(),pair.pairUrl.clone()]},
+        ManagedSql {sql:"INSERT OR IGNORE INTO members (id,org_id,email,role,created_at)
+            SELECT ?,i.org_id,lower(i.owner_email),CASE WHEN lower(i.owner_email)=lower(o.owner_email) THEN 'owner' ELSE 'member' END,i.created_at
+            FROM instances i JOIN organizations o ON o.id=i.org_id
+            WHERE i.id=? AND i.org_id=? AND i.sprite_name=? AND i.status='running'",
+            params:[panel_id("member/${order.id}"),panel_id("vm/${order.id}"),order.org_id.clone(),order.sprite.clone()]},
+        ManagedSql {sql:"UPDATE subscription_checkouts SET ready_at=?
+            WHERE org_id=? AND ready_at IS NULL
+            AND stripe_session_id=(SELECT stripe_session_id FROM onboarding_sessions WHERE id=? AND status='ready')",
+            params:[order.now.clone(),order.org_id.clone(),order.id.clone()]},
+    ]
+    let saved=io.batch(batch)?
+    saved[0].changes==1u64 && saved[1].changes==1u64
+}
+
+pub fn managed_provision(mut io:ManagedIO,onboarding_id:str) -> ManagedReply fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || onboarding_id.is_empty() {fail ManagedError.Invalid}
+    let found=io.query(FLY_ORDER_SQL,[onboarding_id.clone()])?
+    if found.rows.len()!=1u64 {return managed_error(402,"Confirm your subscription before starting setup.")}
+    let row=found.rows[0]
+    let status=managed_str(row,"status")
+    let handle=managed_str(row,"handle")
+    if status=="ready" && is_valid_dns_label(handle) {
+        return fly_response(handle,"https://${handle}.${io.env.domain}",false)
+    }
+    if status!="creating_sprite" && status!="starting_t3" && status!="failed" {
+        return managed_error(409,"The server is not awaiting setup.")
+    }
+    let order=fly_order(io,row)?
+    let sprite=order.sprite
+    let claim=io.query(FLY_CLAIM_SQL,[sprite.clone(),order.checkpoint.clone(),order.version.clone(),order.now.clone(),
+        onboarding_id.clone(),managed_str(row,"updated_at"),handle.clone(),order.org.clone(),sprite.clone(),order.now.clone(),sprite.clone(),order.org_id.clone()])?
+    if claim.changes!=1u64 {return ManagedReply {status:202,body:"{\"status\":\"starting_t3\"}"}}
+    let key="route:${handle}"
+    let existing=io.kv_get(key)?
+    let secret=panel_hash("origin/${order.id}/${io.random}")
+    if !existing.is_empty() {
+        let prior=std.json.decode<FlyRoute>(existing) ?? fail ManagedError.Invalid
+        if prior.spriteName!=sprite || prior.handle!=handle || prior.orgSlug!=order.org ||
+            prior.publicDemo || !is_hex64(prior.originSecret) {return fly_failed(mut io,order,"This address is already in use.")?}
+        secret=prior.originSecret.clone()
+    }
+    if !fly_fork(mut io,order)? {return fly_failed(mut io,order,"Fly could not confirm your reserved machine.")?}
+    if !fly_install(mut io,order,secret)? {return fly_failed(mut io,order,"The guest failed its installation or readiness check.")?}
+    let data=fly_metadata(fly_api(mut io,sprite,"GET","","")?)
+    let relay=fly_verified_relay(data,sprite)
+    let url=fly_url(data)
+    if relay.is_empty() || url.is_empty() || !fly_owned(data,order) {
+        return fly_failed(mut io,order,"Fly did not confirm the expected server configuration.")?
+    }
+    // The baseline must never contain the newly minted pairing credential.
+    let checkpoint=fly_baseline(mut io,order)?
+    let link=fly_pair(mut io,sprite,order.public_url,"turbostart onboarding")?
+    if link is .Some(pair) {
+        let check=io.query(FLY_ORDER_SQL,[onboarding_id.clone()])?
+        if check.rows.len()!=1u64 || managed_str(check.rows[0],"status")!="starting_t3" ||
+            managed_str(check.rows[0],"updated_at")!=order.now || managed_str(check.rows[0],"sprite_name")!=sprite {
+            return managed_error(409,"This server is no longer awaiting setup.")
+        }
+        let standby="{\"spriteName\":\"${sprite}\",\"relayHost\":\"${relay}\",\"updatedAt\":\"${order.now}\"}"
+        let route=FlyRoute {handle:handle.clone(),orgSlug:order.org.clone(),spriteName:sprite.clone(),spriteUrl:url.clone(),
+            status:"active",originSecret:secret.clone(),updatedAt:order.now.clone()}
+        if !io.kv_put("standby:${sprite}",standby)? || !io.kv_put(key,std.json.encode<FlyRoute>(route))? ||
+            !fly_auth(mut io,sprite,true)? {return fly_failed(mut io,order,"Unable to publish the secure server route.")?}
+        if !fly_persist(mut io,order,url,checkpoint,pair)? {
+            let _=fly_auth(mut io,sprite,false)?
+            return managed_error(409,"The setup reservation changed. Check your dashboard.")
+        }
+        // The machine is already ready. A failed key sync remains pending in team settings.
+        if (try sync_private_server(mut io,handle,sprite,false)) is .Err(.Pending) {fail ManagedError.Pending}
+        let notified=false
+        if auth_allowed(io.env.test_emails,order.owner) {
+            let dashboard="https://${io.env.app_domain}/dashboard"
+            let message="Your T3 Code server ${handle}.${io.env.domain} is ready."
+            // Billing and provisioning are committed. Mail failures must not retry them.
+            notified=match (try io.email(order.owner,"Your Turbostart server is ready",
+                "<p>${escape_html(message)} <a href='${dashboard}'>Open Turbostart</a> to connect your devices.</p>",
+                "${message} Visit ${dashboard} to connect your devices.")) {
+                .Ok(sent)=>sent,
+                .Err(.Pending)=>fail ManagedError.Pending,
+                .Err(_)=>false,
+            }
+        }
+        return fly_response(handle,order.public_url,notified)
+    }
+    fly_failed(mut io,order,"T3 Code could not create your pairing link.")?
+}

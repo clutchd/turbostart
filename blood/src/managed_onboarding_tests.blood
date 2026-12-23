@@ -1,0 +1,144 @@
+namespace turbostart
+
+priv fn setup_test_record(token:str,owner:str) -> ManagedResponse {
+    let data="{\"id\":\"org\",\"setup_id\":\"order\",\"instance_id\":\"instance\",\"access_token\":\"${token}\",\"handle\":\"lab\",\"status\":\"ready\",\"owner_email\":\"admin@example.invalid\",\"assigned_email\":\"u@example.invalid\",\"current_owner\":\"${owner}\",\"sprite_name\":\"ts-canary-lab-12345678\",\"instance_status\":\"running\",\"subscription_status\":\"active\",\"role\":\"member\",\"workos_org_id\":\"org_a\",\"linked_user_id\":\"w\",\"login_policy\":\"optional\",\"pair_url\":\"https://lab.canary.turbostart.dev/pair#token=test\",\"pair_expires_at\":\"2030-01-01T00:00:00Z\",\"fresh_pair\":1}"
+    billing_ok("[{\"rows\":[${data}]}]")
+}
+
+test "Managed setup withholds pairing on reassignment, membership loss, token rotation or agent access" {
+    let user=ManagedUser{id:"user",email:"u@example.invalid",workos_user_id:"w",active_org_ids:["org_a"]}
+    let io=ManagedIO{env:ManagedEnv{test_emails:user.email.clone()},random:panel_hash("test")}
+    let req=ManagedRequest{path:"/api/public/onboarding/order",query:"token=setup"}
+    io.responses=[setup_test_record("setup",user.email)]
+    let current=managed_onboarding(mut io,req,user)?
+    assert current.status==200u16 && current.body.contains("https://lab.canary.turbostart.dev/pair#token=test")
+    assert !current.body.contains("access_token") && !current.body.contains("u@example.invalid")
+    io.cursor=0u64
+    io.responses=[setup_test_record("setup","new@example.invalid")]
+    assert managed_onboarding(mut io,req,user)?.status==409u16
+    io.cursor=0u64
+    io.responses=[setup_test_record("other",user.email)]
+    assert managed_onboarding(mut io,req,user)?.status==404u16
+    io.cursor=0u64
+    io.responses=[setup_test_record("setup",user.email)]
+    user.active_org_ids=[]
+    assert managed_onboarding(mut io,req,user)?.status==403u16
+    user.key_id="agent"
+    assert managed_onboarding(mut io,req,user)?.status==403u16
+}
+
+test "Managed setup rechecks access after minting a link" {
+    let user=ManagedUser{id:"user",email:"u@example.invalid",workos_user_id:"w",active_org_ids:["org_a"]}
+    let io=ManagedIO{env:ManagedEnv{test_emails:user.email.clone()},random:panel_hash("test")}
+    let req=ManagedRequest{method:"POST",path:"/api/public/onboarding/order/actions",body:"{\"token\":\"setup\",\"action\":\"pair\"}"}
+    let result="{\"type\":\"exec\",\"stdout\":\"{\\\"id\\\":\\\"link\\\",\\\"credential\\\":\\\"private\\\",\\\"expiresAt\\\":\\\"2030\\\"}\",\"exit_status\":0}"
+    let current="{\"id\":\"org\",\"handle\":\"lab\",\"instance_id\":\"instance\",\"sprite_name\":\"ts-canary-lab-12345678\",\"status\":\"running\",\"owner_email\":\"admin@example.invalid\",\"subscription_status\":\"active\",\"role\":\"member\",\"workos_org_id\":\"org_a\",\"linked_user_id\":\"w\",\"login_policy\":\"optional\"}"
+    io.responses=[setup_test_record("setup",user.email),billing_ok("[{\"rows\":[${current}]}]"),
+        billing_ok(result),billing_ok("[{\"changes\":1}]"),billing_ok("[{\"changes\":1}]"),setup_test_record("other",user.email)]
+    let reply=managed_onboarding(mut io,req,user)?
+    assert reply.status==404u16 && !reply.body.contains("private") && io.cursor==6u64
+}
+
+test "Managed maintenance refuses alternate releases, unconfirmed restores and agent keys" {
+    assert maintenance_older("0.1.15") && !maintenance_older("0.1.16") && !maintenance_older("0.1.17")
+    assert !maintenance_version("0.1.15-nightly") && !maintenance_checkpoint_id("v1/x")
+    let io=ManagedIO{env:ManagedEnv{test_emails:"owner@example.invalid",guest_hash:panel_hash("artifact")}}
+    let owner=ManagedUser{email:"owner@example.invalid"}
+    let req=ManagedRequest{method:"POST",cookie:"test",origin:"https://blood.canary.turbostart.dev",random:panel_hash("r"),
+        body:"{\"action\":\"update\",\"serverId\":\"lab\",\"targetVersion\":\"0.1.15\"}"}
+    assert managed_maintenance(mut io,req,owner,"lab")?.status==409u16
+    req.body="{\"action\":\"rollback\",\"serverId\":\"lab\"}"
+    assert managed_maintenance(mut io,req,owner,"lab")?.status==409u16
+    owner.key_id="key"
+    req.body="{\"action\":\"update\",\"serverId\":\"lab\"}"
+    assert managed_maintenance(mut io,req,owner,"lab")?.status==403u16
+    assert io.cursor==0u64
+}
+
+test "Managed server removal requires a cookie, exact handle, current instance and deliberate confirmation" {
+    let owner=ManagedUser{id:"u",email:"owner@example.invalid"}
+    let io=ManagedIO{env:ManagedEnv{test_emails:owner.email.clone()}}
+    let req=ManagedRequest{method:"DELETE",origin:"https://blood.canary.turbostart.dev",cookie:"signed",random:panel_hash("seed"),
+        body:"{\"confirmHandle\":\"typo\",\"serverId\":\"i\"}"}
+    assert managed_server_change(mut io,req,owner,"lab")?.status==400u16
+    req.body="{\"confirmHandle\":\"lab\",\"serverId\":\"i\"}"
+    owner.key_id="agent"
+    assert managed_server_change(mut io,req,owner,"lab")?.status==403u16
+    owner.key_id=""
+    req.method="PATCH"
+    assert managed_server_change(mut io,req,owner,"lab")?.status==400u16
+    req.method="DELETE"
+    req.cookie=""
+    assert managed_server_change(mut io,req,owner,"lab")?.status==403u16
+    req.cookie="signed"
+    io.responses=[billing_ok("[{}]")]
+    assert managed_server_change(mut io,req,owner,"lab")?.status==403u16
+    assert io.cursor==1u64
+}
+
+test "Managed removal cancels only a verified final test subscription" {
+    let team=BillingTeam{id:"org",slug:"home",owner:"u@example.invalid",role:"owner",can_create:true,kind:"personal",
+        subscription:"sub_1",customer:"cus_1",status:"active"}
+    let t=ServerChange{team,setup:"abc",id:"i",handle:"lab",sprite:"ts-canary-lab-abc",assigned:"u@example.invalid",
+        tier:"starter",state:"ready",token:"lease"}
+    let line="{\"id\":\"si_1\",\"quantity\":1,\"price\":{\"id\":\"price_s\",\"currency\":\"usd\",\"unit_amount\":1200}}"
+    let before="{\"id\":\"sub_1\",\"customer\":\"cus_1\",\"livemode\":false,\"status\":\"active\",\"items\":{\"has_more\":false,\"data\":[${line}]}}"
+    let io=ManagedIO{env:ManagedEnv{starter:"price_s"}}
+    io.responses=[billing_ok(before.replace("cus_1","cus_foreign"))]
+    assert (try change_stripe(mut io,t,0u64,0u64)) is .Err(ManagedError.Invalid)
+    io.cursor=0u64
+    io.responses=[billing_ok(before)]
+    assert (try change_stripe(mut io,t,0u64,0u64)) is .Err(ManagedError.Pending)
+    assert io.next.request.method=="DELETE" && io.next.request.path=="/v1/subscriptions/sub_1?prorate=true"
+    io.cursor=0u64
+    io.responses.push(billing_ok("{}"))
+    io.responses.push(billing_ok(before.replace("active","canceled")))
+    assert change_stripe(mut io,t,0u64,0u64)?=="canceled"
+    t.state="deleting"
+    assert change_stripe(mut io,t,0u64,0u64)?=="skipped"
+    assert io.cursor==3u64
+}
+
+test "Managed agent maintenance is bound to the key workspace, server ID and current scope" {
+    let token=panel_hash("agent")
+    let agent=ManagedUser{id:"account",email:"owner@example.invalid",key_id:"key",key_team_id:"org",scopes:["operate"]}
+    let io=ManagedIO{env:ManagedEnv{guest_hash:token.clone(),test_emails:agent.email.clone()}}
+    let req=ManagedRequest{method:"POST",path:"/api/servers/lab/actions",authorization:"Bearer ts_agent_${token}",
+        random:token.clone(),body:"{\"action\":\"update\"}"}
+    assert managed_maintenance(mut io,req,agent,"lab")?.status==409u16
+    req.body="{\"action\":\"rollback\",\"serverId\":\"one\",\"confirmRollback\":true}"
+    assert managed_maintenance(mut io,req,agent,"lab")?.status==403u16
+    req.body="{\"action\":\"update\",\"serverId\":\"one\"}"
+    let record="{\"id\":\"org\",\"owner_email\":\"owner@example.invalid\",\"subscription_status\":\"active\",\"instance_id\":\"one\"}"
+    let row=std.json.decode_value_bytes(record,8u64) ?? fail ManagedError.Invalid
+    assert maintenance_match(row,agent,false) && !maintenance_match(row,agent,true)
+    agent.key_team_id="other"
+    assert !maintenance_match(row,agent,false)
+    assert !server_grant(mut io,agent,"org","update")? && io.cursor==0u64
+    agent.key_team_id="org"
+    io.responses=[billing_ok("[{\"rows\":[${record.replace("one","two")}]}]"),billing_ok("[{}]")]
+    assert managed_maintenance(mut io,req,agent,"lab")?.status==403u16
+    assert !server_grant(mut io,agent,"org","update")?
+    assert io.cursor==2u64
+}
+
+test "Managed agent transfer requires both scopes and removal requires explicit delete" {
+    let seed=panel_hash("server-operation")
+    let agent=ManagedUser{id:"account",email:"owner@example.invalid",key_id:"key",key_team_id:"org",scopes:["operate"]}
+    let io=ManagedIO{env:ManagedEnv{test_emails:agent.email.clone()}}
+    let req=ManagedRequest{method:"PATCH",path:"/api/servers/lab",authorization:"Bearer ts_agent_${seed}",
+        random:seed.clone(),body:"{\"confirmHandle\":\"lab\",\"serverId\":\"one\"}"}
+    assert managed_server_change(mut io,req,agent,"lab")?.status==403u16
+    agent.scopes=["members"]
+    assert managed_server_change(mut io,req,agent,"lab")?.status==403u16
+    agent.scopes=["members","operate"]
+    assert managed_server_change(mut io,req,agent,"lab")?.status==400u16
+    req.method="DELETE"
+    assert managed_server_change(mut io,req,agent,"lab")?.status==403u16
+    agent.scopes=["delete"]
+    req.body="{\"confirmHandle\":\"lab\"}"
+    assert managed_server_change(mut io,req,agent,"lab")?.status==400u16
+    req.body="{\"confirmHandle\":\"lab\",\"serverId\":\"one\"}"
+    assert (try managed_server_change(mut io,req,agent,"lab")) is .Err(ManagedError.Pending)
+    assert io.cursor==0u64 && io.next.kind=="sql" && io.next.statements[0].params[2]=="one"
+}

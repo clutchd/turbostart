@@ -1,0 +1,18 @@
+{
+  "name": "turbostart-blood-preview",
+  "main": "host.mjs",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [
+      { "name": "PREVIEW_CONTROL", "class_name": "PreviewControl" },
+      { "name": "ADDRESS_INDEX", "class_name": "AddressIndex" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AddressIndex"] },
+    { "tag": "v2", "new_sqlite_classes": ["PreviewControl"] },
+  ],
+  "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true }],
+}

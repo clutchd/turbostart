@@ -1,0 +1,159 @@
+namespace turbostart
+
+@derive(std.Json)
+priv struct FlyPair {
+    pairUrl:str,
+    mobileAppLink:str="t3code://connections/new",
+    expiresAt:str,
+}
+
+priv fn fly_time(now:u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp {ns:now.to_i64()*1000000000i64})
+}
+
+priv fn fly_pair_output(raw:str,base:str) -> Option<FlyPair> {
+    let credential=panel_field(raw,"credential")
+    let expires=panel_field(raw,"expiresAt")
+    if credential.is_empty() || credential.len()>4096u64 || expires.is_empty() {return .None}
+    // Never return a host suggested by a tenant-controlled process.
+    .Some(FlyPair {pairUrl:"${base}/pair#token=${stripe_value(credential)}",expiresAt:expires.clone()})
+}
+
+priv fn fly_pair_raw(mut io:ManagedIO,sprite:str,base:str,label:str) -> str fails {ManagedError} {
+    let script="export HOME=/home/sprite PATH=\"$$HOME/.local/bin:$$PATH\"; exec t3 auth pairing create --base-url \"$$1\" --ttl 30m --label \"$$2\" --json"
+    fly_exec(mut io,sprite,script,[base.clone(),label.clone()])?
+}
+
+priv fn fly_pair(mut io:ManagedIO,sprite:str,base:str,label:str) -> Option<FlyPair> fails {ManagedError} {
+    fly_pair_output(fly_pair_raw(mut io,sprite,base,label)?,base)
+}
+
+priv fn fly_awake(mut io:ManagedIO,sprite:str) -> bool fails {ManagedError} {
+    let state=fly_metadata(fly_api(mut io,sprite,"GET","","")?)
+    if managed_str(state,"name")!=sprite {return false}
+    if managed_str(state,"status")=="running" {return true}
+    fly_start(mut io,sprite)?
+}
+
+// A verified wake needs one round trip. Fly returns a named "vm" event
+// without restarting an already-running Sprite. Never retry the POST.
+priv fn fly_start(mut io:ManagedIO,sprite:str) -> bool fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || !sprite.starts_with("ts-canary-") || !is_valid_dns_label(sprite) {return false}
+    let r=fly_api(mut io,sprite,"POST","/start","")?
+    if fly_stream_ok(r) {
+        let confirmed=false
+        for line in r.body.split("\n") {
+            if line.trim().is_empty() {continue}
+            let event=std.json.decode_value_bytes(line,32u64) ?? std.json.Value.Null
+            let name=managed_str(event,"name")
+            if !name.is_empty() && name!=sprite {return false}
+            let kind=managed_str(event,"type")
+            confirmed=name==sprite && (kind=="vm" || kind=="sprite_resumed") && managed_str(event,"status")=="running"
+        }
+        if confirmed {return true}
+    } else if r.status!=409u16 {return false}
+    let state=fly_metadata(fly_api(mut io,sprite,"GET","","")?)
+    managed_str(state,"name")==sprite && managed_str(state,"status")=="running"
+}
+
+priv fn fly_ready(mut io:ManagedIO,sprite:str) -> bool fails {ManagedError} {
+    let script="secret=$$(tr -d '\\r\\n' < /home/sprite/.turbostart/origin-secret)
+for i in {1..24}; do
+    result=$$(printf 'X-Turbostart-Origin-Secret: %s\\n' \"$$secret\" | curl -fsS --max-time 2 -H @- http://127.0.0.1:3792/ready 2>/dev/null || true)
+    if grep -q '\"running\":true' <<<\"$$result\" && grep -q '\"t3Ready\":true' <<<\"$$result\" && grep -q '\"runtime\":\"blood\"' <<<\"$$result\"; then
+        echo READY
+        exit 0
+    fi
+    sleep 0.5
+done
+exit 1"
+    fly_exec(mut io,sprite,script,[])?=="READY"
+}
+
+pub fn managed_power(mut io:ManagedIO,handle:str,sprite:str,action:str) -> ManagedReply fails {ManagedError} {
+    if !fly_tenant(io.env.domain,handle,sprite) {return managed_error(403,"This server is outside Canary.")}
+    let pairing=action=="pairing" || action=="pair" || action=="refresh-pairing"
+    let sleep=action=="sleep" || action=="suspend"
+    if !sleep && !pairing && action!="health" && action!="start" && action!="wake" && action!="restart" {
+        return managed_error(400,"Unknown server action.")
+    }
+    let current=io.query("SELECT o.slug,i.sprite_url FROM instances i JOIN organizations o ON o.id=i.org_id
+        WHERE i.handle=? AND i.sprite_name=? AND i.provider='fly-sprite-v2' AND i.status IN ('running','sleeping')
+        AND o.subscription_status IN ('active','trialing')
+        AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.sprite_name=i.sprite_name AND s.status='deleting')",
+        [handle.clone(),sprite.clone()])?
+    if current.rows.len()!=1u64 {return managed_error(409,"This server is unavailable.")}
+    if action=="health" {
+        let machine=fly_metadata(fly_api(mut io,sprite,"GET","","")?)
+        if managed_str(machine,"name")!=sprite {return managed_error(502,"Server health unavailable.")}
+        if managed_str(machine,"status")!="running" {
+            return ManagedReply {body:"{\"status\":\"sleeping\",\"running\":false,\"t3Ready\":false,\"busy\":false}"}
+        }
+        let script="secret=$$(tr -d '\\r\\n' < /home/sprite/.turbostart/origin-secret); printf 'X-Turbostart-Origin-Secret: %s\\n' \"$$secret\" | curl -fsS --max-time 3 -H @- http://127.0.0.1:3792/ready"
+        let report=fly_exec(mut io,sprite,script,[])?
+        let data=std.json.decode_value_bytes(report,8u64) ?? return managed_error(502,"Guest health unavailable.")
+        let ready=(try data.get("t3Ready")) is .Ok(.Bool {value:true})
+        let busy= !((try data.get("busy")) is .Ok(.Bool {value:false}))
+        return ManagedReply {body:"{\"status\":\"running\",\"running\":true,\"t3Ready\":${ready},\"busy\":${busy}}"}
+    }
+    if pairing {
+        let base="https://${handle}.${io.env.domain}"
+        let link=fly_pair(mut io,sprite,base,"turbostart dashboard")?
+        if link is .Some(pair) {
+            let _=io.query("UPDATE onboarding_sessions SET pair_url=?,mobile_app_link=?,pair_expires_at=?,updated_at=? WHERE handle=? AND sprite_name=? AND status='ready'",[pair.pairUrl.clone(),pair.mobileAppLink.clone(),pair.expiresAt.clone(),fly_time(io.now),handle.clone(),sprite.clone()])?
+            return ManagedReply {body:std.json.encode<FlyPair>(pair)}
+        }
+        return managed_error(502,"T3 Code did not return a pairing link.")
+    }
+    let status=if sleep {"sleeping"} else {"running"}
+    if sleep {
+        if !fly_suspend(mut io,sprite)? {return managed_error(502,"The server did not suspend.")}
+    } else if action=="start" || action=="wake" {
+        let changed=managed_error(409,"The server route has changed. Reload the dashboard.")
+        let route=wake_private_route(mut io,handle)? ?? return changed
+        let origin=fly_origin(route.spriteUrl)
+        if route.spriteName!=sprite || route.orgSlug!=managed_str(current.rows[0],"slug") ||
+           origin.is_empty() || origin!=fly_origin(managed_str(current.rows[0],"sprite_url")) {return changed}
+        if !fly_start(mut io,sprite)? {return managed_error(502,"Fly did not confirm the server is running.")}
+    } else {
+        if !fly_awake(mut io,sprite)? {return managed_error(502,"Fly did not confirm the server is running.")}
+        if !fly_stream_ok(fly_api(mut io,sprite,"POST","/services/http/restart","")?) {
+            return managed_error(502,"T3 Code could not be restarted.")
+        }
+    }
+    let _=io.query("UPDATE instances SET status=?,updated_at=? WHERE handle=? AND sprite_name=? AND status IN ('running','sleeping')",[status.clone(),fly_time(io.now),handle.clone(),sprite.clone()])?
+    if !sleep {
+        if (try wake_notify(mut io,sprite,handle)) is .Err(.Pending) {fail ManagedError.Pending}
+    }
+    ManagedReply {body:"{\"ok\":true,\"handle\":\"${handle}\",\"status\":\"${status}\"}"}
+}
+
+@derive(std.Json)
+priv struct FlyRoute {
+    handle:str,
+    orgSlug:str,
+    spriteName:str,
+    spriteUrl:str,
+    originSecret:str,
+    status:str,
+    updatedAt:str,
+    publicDemo:bool=false,
+}
+
+pub fn managed_fly_billing(mut io:ManagedIO,handle:str,sprite:str,activate:bool) -> bool fails {ManagedError} {
+    if !fly_tenant(io.env.domain,handle,sprite) {return false}
+    let key="route:${handle}"
+    let data=io.kv_get(key)?
+    let route=std.json.decode<FlyRoute>(data) ?? return false
+    if route.spriteName!=sprite || route.handle!=handle || route.publicDemo || route.originSecret.len()<32u64 || fly_origin(route.spriteUrl).is_empty() {return false}
+    route.status=if activate {"active"} else {"suspended"}
+    route.updatedAt=fly_time(io.now)
+    if activate && !fly_auth(mut io,sprite,true)? {return false}
+    let saved=io.kv_put(key,std.json.encode<FlyRoute>(route))?
+    if !activate {
+        let restricted=fly_auth(mut io,sprite,false)?
+        let stopped=fly_suspend(mut io,sprite)?
+        return saved && restricted && stopped
+    }
+    saved
+}

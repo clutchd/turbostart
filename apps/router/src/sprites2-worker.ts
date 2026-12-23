@@ -9,11 +9,13 @@ import {
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { type GuestStore, guestArgs, installBloodGuest, t3Launcher } from "./blood-guest.ts";
 import {
   KEEPALIVE_SERVICE_NAME,
   REMOTE_HOST_PROXY_BIN,
   REMOTE_KEEPALIVE_PATH,
   REMOTE_ORIGIN_SECRET_PATH,
+  REMOTE_RUN_T3_PATH,
   REMOTE_STANDBY_BIN,
   REMOTE_STANDBY_SRC,
   STANDBY_SERVICE_NAME,
@@ -574,6 +576,12 @@ export class Sprites2Client {
     return state;
   }
 
+  async hasBloodGuest(name: string) {
+    const state = await this.#readIdlePolicyState(name);
+    const argv = state.services?.idle?.process?.argv;
+    return argv?.[3] === "guest" && argv[2]?.startsWith("/home/sprite/.turbostart/turbostart-");
+  }
+
   async configureSleep(name: string, handle: string, domain: string, verifyRegistration: boolean) {
     if (!/^[a-z0-9-]+$/.test(handle) || !/^[a-z0-9.-]+$/.test(domain))
       throw Error("Invalid wake registration");
@@ -583,7 +591,7 @@ export class Sprites2Client {
     if (verifyRegistration) {
       const existingKeepalive = await this.#sleepService(name);
       if (!existingKeepalive) {
-        // Servers upgraded to the unified Go standby relay already replace turbostart-keepalive.
+        // Both supported standby services own the idle lease.
         const [state, idleRuntime] = await Promise.all([
           this.#readIdlePolicyState(name),
           this.#serviceStatus(name, STANDBY_SERVICE_NAME),
@@ -591,18 +599,22 @@ export class Sprites2Client {
         const idleService = state.services?.[STANDBY_SERVICE_NAME];
         const argv = idleService?.process?.argv ?? [];
         const runtime = idleRuntime?.runtime;
+        const blood =
+          JSON.stringify(argv) === JSON.stringify(["env", ...guestArgs(handle, domain)]);
         const hasManagedRelay =
           idleService?.exposure === "authenticated" &&
           (idleService.grants?.length ?? 0) === 0 &&
           idleService.endpoint?.port === STANDBY_SERVICE_PORT &&
-          isManagedStandbyArgv(argv, handle, domain) &&
+          (blood || isManagedStandbyArgv(argv, handle, domain)) &&
           Boolean(runtime?.running && runtime.ready && !runtime.circuit_open);
         if (!hasManagedRelay) {
           throw Error("Check custom sleep service before updating");
         }
         const verify = await this.exec({
           name,
-          cmd: STANDBY_INSTALL_SPEC.verifyArgs,
+          cmd: blood
+            ? ["bash", "-c", STANDBY_INSTALL_SPEC.readyCheckScript]
+            : STANDBY_INSTALL_SPEC.verifyArgs,
           env: [
             "HOME=/home/sprite",
             `TURBOSTART_WAKE_HANDLE=${handle}`,
@@ -674,6 +686,7 @@ export class Sprites2Client {
     handle: string,
     domain: string,
     verifyRegistration: boolean,
+    bloodGuest?: GuestStore,
   ): Promise<{ readonly relayHost: string }> {
     if (!/^[a-z0-9-]+$/.test(handle) || !/^[a-z0-9.-]+$/.test(domain)) {
       throw Error("Invalid standby target");
@@ -682,14 +695,17 @@ export class Sprites2Client {
     // Inspect existing services before modifying or deleting anything so customer services are never clobbered.
     const existingState = await this.#readIdlePolicyState(name);
     const existingIdle = existingState.services?.[STANDBY_SERVICE_NAME];
-    if (existingIdle) {
-      const idleArgv = existingIdle.process?.argv ?? [];
-      if (
-        !isManagedStandbyArgv(idleArgv, handle, domain) ||
-        existingIdle.endpoint?.port !== STANDBY_SERVICE_PORT
-      ) {
-        throw Error("Check custom idle service before updating");
-      }
+    const idleArgv = existingIdle?.process?.argv ?? [];
+    const hasBlood =
+      JSON.stringify(idleArgv) === JSON.stringify(["env", ...guestArgs(handle, domain)]);
+    if (
+      existingIdle &&
+      ((!isManagedStandbyArgv(idleArgv, handle, domain) && !hasBlood) ||
+        existingIdle.endpoint?.port !== STANDBY_SERVICE_PORT ||
+        existingIdle.exposure !== "authenticated" ||
+        (existingIdle.grants?.length ?? 0) > 0)
+    ) {
+      throw Error("Check custom idle service before updating");
     }
     const existingKeepalive = existingState.services?.[KEEPALIVE_SERVICE_NAME];
     if (existingKeepalive) {
@@ -710,56 +726,74 @@ export class Sprites2Client {
       }
     }
 
-    // Detect whether T3 listens behind host-proxy (3774) or on the fallback launcher port (3773).
-    const portProbe = await this.exec({
-      name,
-      cmd: ["bash", "-c", STANDBY_INSTALL_SPEC.portProbeScript],
-    });
-    const detectedPort = portProbe.stdout.trim();
-    const t3Port =
-      portProbe.exitCode === 0 &&
-      (detectedPort === String(T3_UPSTREAM_PORT) || detectedPort === String(T3_SERVICE_PORT))
-        ? Number(detectedPort)
-        : undefined;
-    if (t3Port === undefined) {
-      throw Error("Could not verify T3 upstream port for standby relay");
+    if (hasBlood) {
+      // An older standby rollout must never replace a live Blood proxy with the relay alone.
+      if (
+        JSON.stringify(existingState.services?.http?.process?.argv) !==
+        JSON.stringify(t3Launcher(domain))
+      )
+        throw Error("Check custom T3 launcher before updating");
+    } else if (bloodGuest) {
+      const current = existingState.services?.http?.process?.argv;
+      const managed = [
+        ["env", "TURBOSTART_BASE_DOMAIN=" + domain, "bash", REMOTE_RUN_T3_PATH],
+        ["bash", REMOTE_RUN_T3_PATH],
+        t3Launcher(domain),
+      ];
+      if (!managed.some((args) => JSON.stringify(current) === JSON.stringify(args)))
+        throw Error("Check custom T3 launcher before updating");
+      await installBloodGuest(this, name, handle, domain, bloodGuest);
+    } else {
+      // Detect whether T3 listens behind host-proxy (3774) or on the fallback launcher port (3773).
+      const portProbe = await this.exec({
+        name,
+        cmd: ["bash", "-c", STANDBY_INSTALL_SPEC.portProbeScript],
+      });
+      const detectedPort = portProbe.stdout.trim();
+      const t3Port =
+        portProbe.exitCode === 0 &&
+        (detectedPort === String(T3_UPSTREAM_PORT) || detectedPort === String(T3_SERVICE_PORT))
+          ? Number(detectedPort)
+          : undefined;
+      if (t3Port === undefined) {
+        throw Error("Could not verify T3 upstream port for standby relay");
+      }
+
+      await this.writeFile({
+        name,
+        path: REMOTE_STANDBY_SRC,
+        content: STANDBY_RELAY_GO,
+        mode: "0644",
+      });
+      if (!(await this.#runDetachedBuild(name, STANDBY_INSTALL_SPEC.buildScript))) {
+        throw Error("Standby relay build failed");
+      }
+
+      const check = await this.exec({
+        name,
+        cmd: verifyRegistration ? STANDBY_INSTALL_SPEC.verifyArgs : STANDBY_INSTALL_SPEC.checkArgs,
+        env: [
+          "HOME=/home/sprite",
+          `TURBOSTART_WAKE_HANDLE=${handle}`,
+          `TURBOSTART_WAKE_DOMAIN=${domain}`,
+        ],
+      });
+      if (check.exitCode !== 0) {
+        throw Error(
+          `Standby relay check failed (${check.exitCode}): ${(check.stderr || check.stdout).slice(-200)}`,
+        );
+      }
+
+      await this.putService({
+        name,
+        serviceName: STANDBY_INSTALL_SPEC.serviceName,
+        cmd: STANDBY_INSTALL_SPEC.serviceCmd,
+        args: standbyServiceArgs(handle, domain, t3Port),
+        dir: STANDBY_INSTALL_SPEC.serviceDir,
+        httpPort: STANDBY_INSTALL_SPEC.servicePort,
+      });
+      await this.restartService(name, STANDBY_SERVICE_NAME);
     }
-
-    await this.writeFile({
-      name,
-      path: REMOTE_STANDBY_SRC,
-      content: STANDBY_RELAY_GO,
-      mode: "0644",
-    });
-    if (!(await this.#runDetachedBuild(name, STANDBY_INSTALL_SPEC.buildScript))) {
-      throw Error("Standby relay build failed");
-    }
-
-    const check = await this.exec({
-      name,
-      cmd: verifyRegistration ? STANDBY_INSTALL_SPEC.verifyArgs : STANDBY_INSTALL_SPEC.checkArgs,
-      env: [
-        "HOME=/home/sprite",
-        `TURBOSTART_WAKE_HANDLE=${handle}`,
-        `TURBOSTART_WAKE_DOMAIN=${domain}`,
-      ],
-    });
-    if (check.exitCode !== 0) {
-      throw Error(
-        `Standby relay check failed (${check.exitCode}): ${(check.stderr || check.stdout).slice(-200)}`,
-      );
-    }
-
-    await this.putService({
-      name,
-      serviceName: STANDBY_INSTALL_SPEC.serviceName,
-      cmd: STANDBY_INSTALL_SPEC.serviceCmd,
-      args: standbyServiceArgs(handle, domain, t3Port),
-      dir: STANDBY_INSTALL_SPEC.serviceDir,
-      httpPort: STANDBY_INSTALL_SPEC.servicePort,
-    });
-    await this.restartService(name, STANDBY_SERVICE_NAME);
-
     const ready = await this.exec({
       name,
       cmd: ["bash", "-c", STANDBY_INSTALL_SPEC.readyCheckScript],
@@ -785,7 +819,7 @@ export class Sprites2Client {
       throw Error("Fly returned an unexpected standby hostname");
     }
 
-    // The unified Go standby binary replaces the separate Python keepalive service.
+    // The standby service now owns the keep-awake lease.
     await this.deleteService(name, KEEPALIVE_SERVICE_NAME);
     await this.#applyIdlePolicy(name);
     return { relayHost };
@@ -833,7 +867,7 @@ export class Sprites2Client {
   async writeFile(input: {
     readonly name: string;
     readonly path: string;
-    readonly content: string;
+    readonly content: string | Uint8Array<ArrayBuffer>;
     readonly mode?: string;
   }): Promise<void> {
     const params = new URLSearchParams({
@@ -848,7 +882,9 @@ export class Sprites2Client {
       {
         method: "PUT",
         headers: { "content-type": "application/octet-stream" },
-        body: new TextEncoder().encode(input.content),
+        body: Predicate.isString(input.content)
+          ? new TextEncoder().encode(input.content)
+          : input.content,
       },
     );
     if (!res.ok) {

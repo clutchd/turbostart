@@ -1,0 +1,10 @@
+namespace turbostart
+
+@export("turbostart_commerce")
+pub fn turbostart_commerce(input:[u8],mut out:[u8]) -> i64 {
+    let raw=std.text.from_utf8_slice(input) ?? return -1
+    let request=std.json.decode<CommerceRequest>(raw) ?? return -1
+    let body=commerce(request)
+    if body.is_empty() || body.len()>out.len() {return -1}
+    std.slice.copy_bytes(mut out,body).to_i64()
+}

@@ -1,0 +1,538 @@
+namespace turbostart
+
+priv const WEB_USD: str = "$"
+priv const WEB_CSS: str = "
+:root{color-scheme:light dark;--bg:#fbfbfc;--ink:#141419;--dim:#565660;--line:#dedee5;--paper:#fff;--shade:#f0f0f5;--violet:#7240dd;--green:#117550;--red:#a22732;--halo:#9169ff20}
+@media(prefers-color-scheme:dark){:root{--bg:#0a0a0c;--ink:#f9f9fb;--dim:#aeacba;--line:#2a2931;--paper:#151518;--shade:#1d1c22;--violet:#af92ff;--green:#7cdaa3;--red:#ff9b92;--halo:#906cff26}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 Inter,system-ui,sans-serif;letter-spacing:-.015em}
+a{color:inherit;text-decoration:none}a:hover,summary:hover{color:var(--violet)}
+:focus-visible{outline:3px solid var(--violet);outline-offset:3px}
+p,h1,h2,h3{margin:0}p,small,.muted,footer,nav{color:var(--dim)}small,.small{font-size:13px}
+h1,h2,h3{line-height:1.14;text-wrap:balance}h1{font-size:clamp(30px,4vw,46px);letter-spacing:-.056em}
+h2{font-size:clamp(23px,3vw,34px);letter-spacing:-.045em}h3{font-size:18px;letter-spacing:-.03em}
+em{font-family:Georgia,serif;color:var(--violet);font-weight:400}
+code,.code,.kicker{font:13px/1.45 ui-monospace,monospace;overflow-wrap:anywhere}
+.kicker{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--violet);font-weight:600}
+.preview{font-size:13px;text-align:center;padding:7px 16px;background:var(--halo)}
+.wrap{width:min(1080px,92%);margin-inline:auto}
+.row,nav,.brand,.btn,button{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.row>*{min-width:0;max-width:100%;overflow-wrap:anywhere}
+.between{justify-content:space-between}
+.brand{color:var(--ink);font-size:22px;letter-spacing:-.065em;line-height:1;font-weight:700;gap:7px}
+.brand svg{width:28px}
+nav{min-height:76px;gap:25px;font-size:14px}
+.grow{flex:1 1 175px}.push{margin-left:auto}
+.btn,button,select,input{min-height:42px;border:1px solid var(--line);border-radius:8px;padding:9px 13px;background:var(--paper);font:inherit;color:inherit}
+.btn,button,summary,select{cursor:pointer}
+.btn,button{justify-content:center;font-weight:560;font-size:14px;text-align:center;line-height:1.3}
+.btn:hover,button:hover{border-color:var(--dim);color:var(--ink);background:var(--shade)}
+.primary{color:var(--bg);background:var(--ink);border-color:var(--ink)}
+.primary:hover{background:var(--ink);color:var(--bg);opacity:.84}
+select,input{width:100%;font-size:16px}
+label{display:grid;gap:6px;font-size:14px;font-weight:530}
+.box{border:1px solid var(--line);border-radius:16px;padding:clamp(16px,3vw,26px);background:var(--paper)}
+.online{color:var(--green);display:inline-flex;gap:7px;align-items:center;font-size:13px}
+.online:before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor}
+footer{padding-block:26px 40px;border-top:1px solid var(--line);font-size:13px}
+footer p{margin-top:14px;font-size:12px}
+@media(max-width:660px){nav{gap:12px;min-height:64px}.brand{font-size:20px}.desk{display:none}.wrap{width:91%}.preview{font-size:12px}}
+"
+
+priv const WEB_DASHBOARD_CSS: str = "
+.danger{color:var(--red)}
+.stack{display:grid;gap:18px;min-width:0}.stack>*{min-width:0}
+.sheet{width:min(100%,485px);margin:clamp(28px,7vw,88px) auto}
+.sheet h1{font-size:32px}
+.stack .btn,.stack button{min-height:44px}
+.note{background:var(--halo);border-radius:10px;padding:14px;color:var(--ink);overflow-wrap:anywhere}
+.error{color:var(--red);border:1px solid currentColor;border-radius:10px;padding:14px;overflow-wrap:anywhere}
+.code{color:var(--violet);font-size:28px;letter-spacing:.15em;display:block;margin-top:6px;user-select:all}
+.dashboard{margin:40px auto 88px;display:grid;gap:28px}
+.action{align-items:end}.compact{gap:7px}.compact button,.compact .btn{min-height:36px;font-size:13px;padding:8px 12px}
+details{border-top:1px solid var(--line);padding:15px 0}details:last-child{padding-bottom:0}summary{font-weight:560}
+details[open]>summary{margin-bottom:16px}
+.item{padding:16px 0;border-top:1px solid var(--line)}
+.check{display:flex;gap:9px;align-items:center;font-weight:400}
+.check input{min-height:18px;width:18px;accent-color:var(--violet);margin:0}
+.badge{font-size:12px;padding:4px 9px;line-height:1.4;color:var(--dim);border-radius:6px;background:var(--shade)}
+@media(max-width:660px){.dashboard{margin-top:22px}.row.action>*{width:100%}.compact .btn,.compact button{min-height:42px}}
+"
+
+priv const WEB_LANDING_CSS: str = "
+.hero{text-align:center;position:relative;isolation:isolate;padding-block:clamp(50px,7vw,100px) 52px}
+.hero h1{font-size:clamp(46px,6.8vw,82px);letter-spacing:-.066em}
+.hero-copy{max-width:545px;margin:20px auto 27px;text-wrap:balance;font-size:clamp(16px,2vw,18px)}
+.canopy{position:absolute;pointer-events:none;z-index:-1;top:0;left:50%;transform:translateX(-50%);width:min(100vw - 18px,1560px);height:min(85vw,725px);color:var(--violet)}
+.claim{width:min(100%,515px);display:flex;align-items:center;padding:6px;border-radius:14px;background:var(--paper);box-shadow:0 8px 22px #0001;border:1px solid var(--line);margin:0 auto 12px;gap:6px}
+.claim label{flex:1;display:flex;align-items:center;min-width:0;font-size:16px;color:var(--dim);padding:0 8px}
+.claim input{background:none;min-width:0;padding:6px;border:0;color:var(--ink);font-weight:480}
+.claim .primary{min-height:46px;padding-inline:19px;font-size:15px}
+.product{max-width:850px;margin:60px auto 0;text-align:left;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--paper);box-shadow:0 0 0 7px var(--halo),0 16px 36px #1310170e}
+.bar{padding:13px 20px;border-bottom:1px solid var(--line);background:var(--bg)}
+.dots{display:flex;gap:5px}
+.dots i{width:9px;height:9px;border-radius:50%;background:var(--line)}
+.product-grid{display:grid;grid-template-columns:26% 1fr}
+.sidebar{background:var(--bg);border-right:1px solid var(--line);padding:22px 12px}
+.sidebar div{padding:8px 13px;border-radius:7px;color:var(--dim);font-size:14px}
+.sidebar .active{background:var(--halo);color:var(--violet)}
+.sidebar strong{display:block;font-size:16px;margin:0 12px 14px}
+.thread{padding:24px clamp(20px,5vw,40px) 34px}
+.bubble{width:fit-content;background:var(--shade);border-radius:12px 12px 3px 12px;padding:9px 14px;margin-left:auto;font-size:14px}
+.thread p{margin:20px 0 15px;font-size:14px}
+.chart{padding:18px;border:1px solid var(--line);border-radius:12px}
+.chart strong{font-size:28px;letter-spacing:-.055em}.chart svg{display:block;width:100%;height:94px;color:var(--violet)}
+.sub{padding:55px 0;border-top:1px solid var(--line);text-align:center}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:30px;text-align:left}
+.grid article{display:grid;grid-template-rows:auto auto 1fr auto auto;gap:16px}
+.grid h3{font-size:20px}
+.price{font-size:36px;letter-spacing:-.06em;line-height:1.1}
+@media(max-width:660px){.grid,.product-grid{grid-template-columns:1fr}.hero h1{max-width:380px;margin:auto}.claim{flex-direction:column;padding:8px}.claim>*{width:100%}.claim label{padding:0 3px}.canopy{top:155px;height:410px}.product{margin-top:38px}.bar{padding:12px}.thread{padding:20px 15px}.chart svg{height:76px}.sub{padding:36px 0}.grid{gap:15px;margin-top:22px}}
+"
+
+priv fn web_document(title: str, content: str, signed_in: bool, home: bool) -> str {
+    web_layout(title,content,signed_in,home,"<div class='preview'>Blood preview · <a href='https://blood.canary.turbostart.dev/dashboard' rel='noreferrer'>Open Canary ↗</a> · Stripe test mode, real Fly servers</div>")
+}
+
+priv fn web_layout(title:str,content:str,signed_in:bool,home:bool,banner:str) -> str {
+    let account_link = if signed_in {
+        "<a class='btn' href='/dashboard'>Dashboard</a>"
+    } else { "<a class='btn' href='/login'>Sign in</a>" }
+    let css = if home { WEB_LANDING_CSS } else { WEB_DASHBOARD_CSS }
+    let brand = "<a class='brand' href='/'><svg aria-hidden='true' viewBox='0 0 32 32' fill='currentColor'><path d='M5 4h26l-3.5 7H1.5zM11 13h8l-7.5 15h-8zM21 13h5.5l-2.75 5.5h-5.5z'/></svg>turbostart</a>"
+    "<!doctype html><html lang='en'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex'>
+<title>${title} · turbostart</title><style>${WEB_CSS}${css}</style></head>
+<body><div id=\"root\">${banner}
+<nav class='wrap' aria-label='Main'>${brand}<a class='push desk' href='/#setup'>How it works</a><a class='desk' href='/#pricing'>Pricing</a>
+<a class='desk' href='https://github.com/clutchd/turbostart' rel='noreferrer'>GitHub ↗</a><span class='push'>${account_link}</span></nav>
+<main class='wrap'>${content}</main>
+<footer class='wrap'><div class='row between'>${brand}<div class='row'><span>By Clutchd, LLC</span><a href='https://github.com/clutchd/turbostart' rel='noreferrer'>GitHub ↗</a><a href='https://status.turbostart.dev' rel='noreferrer'>Status ↗</a></div></div>
+<p>Turbostart is an independent host for the MIT-licensed T3 Code project. T3 Tools, Inc. does not maintain or endorse this service.</p>
+</footer></div></body></html>"
+}
+
+priv fn web_canopy() -> str {
+    let svg = std.bytes.Bytes.new()
+    svg.push_str("<svg class='canopy' viewBox='0 0 1600 900' fill='none' preserveAspectRatio='none' aria-hidden='true'>
+    <defs><linearGradient id='metal' x2='.5' y2='1'><stop stop-color='currentColor' stop-opacity='0'/>
+    <stop offset='.45' stop-color='currentColor' stop-opacity='.38'/><stop offset='.65' stop-color='currentColor' stop-opacity='.08'/>
+    <stop offset='.9' stop-color='currentColor' stop-opacity='.35'/></linearGradient><path id='ribs' stroke='url(#metal)' stroke-width='1.4' d='")
+    let i = 0u64
+    while i < 72u64 {
+        svg.push_str("M-40 ${i*10u64} C${286u64-i*2u64} ${540u64+i} ${330u64+i*2u64} ${110u64+i*9u64} 835 ${690u64+i*2u64}")
+        i += 2u64
+    }
+    svg.push_str("'/></defs><use href='#ribs'/><use href='#ribs' transform='translate(1600 0) scale(-1 1)'/></svg>")
+    svg.to_str() ?? ""
+}
+
+priv const WEB_WORKSPACE: str = "
+<figure class='product' aria-label='Example T3 Code workspace'>
+<div class='bar row between'><span class='dots desk' aria-hidden='true'><i></i><i></i><i></i></span><code>studio.turbostart.dev</code><span class='online'>Connected</span></div>
+<div class='product-grid'>
+<div class='sidebar desk'><strong>T3 Code</strong><div>Inbox digest</div><div class='active'>Revenue report</div><div>Product signups</div><div>Website traffic</div></div>
+<div class='thread'><div class='bubble'>Chart our revenue for the last 7 days.</div>
+<p>Friday was your biggest day. Revenue rose 24.6% over last week.</p>
+<div class='chart'><small>Total revenue · Example</small><div class='row'><strong>$48,250</strong><span class='online'>+24.6%</span></div>
+<svg viewBox='0 0 400 100' role='img' aria-label='Example daily revenue rising over one week' preserveAspectRatio='none'>
+<defs><linearGradient id='wash' x2='0' y2='1'><stop stop-color='currentColor' stop-opacity='.24'/><stop offset='1' stop-color='currentColor' stop-opacity='.02'/></linearGradient></defs>
+<path d='M0 90H400M0 50H400M0 10H400' fill='none' stroke='currentColor' stroke-opacity='.16' stroke-dasharray='3 5'/>
+<path id='trend' fill='none' d='M0 84L18 77 26 82 44 67 51 72 64 55 80 59 98 46 115 56 131 60 151 55 170 65 191 61 211 45 224 37 246 30 264 43 279 37 291 39 304 29 318 26 339 33 354 16 365 21 381 17 400 5'/>
+<path fill='url(#wash)' d='M0 84L18 77 26 82 44 67 51 72 64 55 80 59 98 46 115 56 131 60 151 55 170 65 191 61 211 45 224 37 246 30 264 43 279 37 291 39 304 29 318 26 339 33 354 16 365 21 381 17 400 5V100H0Z'/>
+<use href='#trend' stroke='currentColor' stroke-width='2.5' stroke-linejoin='round' fill='none'/></svg>
+<div class='row between'><small>Saturday</small><small>Friday</small></div></div></div></div></figure>"
+
+
+priv fn web_tier(tier: str) -> str {
+    if tier == "pro" { "Power" } else if tier == "standard" { "Developer" } else { "Agent" }
+}
+
+priv fn web_price(tier: str) -> u64 {
+    if tier == "pro" { 64u64 } else if tier == "standard" { 32u64 } else { 12u64 }
+}
+
+priv fn web_plan(tier: str, capacity: str, description: str) -> str {
+    let name = web_tier(tier)
+    let usd = web_price(tier)
+    "<article class='box'><h3>${name}</h3><p><strong class='price'>${WEB_USD}${usd}</strong> / month</p>
+    <p>${description}</p><small>Up to ${capacity}</small><a href='/signup?tier=${tier}' class='btn'>Choose ${name} →</a></article>"
+}
+
+priv fn web_home() -> str {
+    let canopy = web_canopy()
+    let agent = web_plan("starter", "4 CPUs · 4 GB RAM", "Connect your tools and run daily reports from your phone.")
+    let dev = web_plan("standard", "8 CPUs · 16 GB RAM", "Run a development server and test changes alongside your agent.")
+    let power = web_plan("pro", "16 CPUs · 32 GB RAM", "Build large projects and work with multiple agents at once.")
+    "<section class='hero'>${canopy}<h1>Your AI agent, <em>anywhere.</em></h1>
+    <p class='hero-copy'>Check sales or draft a reply from your phone, even with your laptop closed. Connect your tools to T3 Code through MCP.</p>
+    <form class='claim' method='get' action='/signup'><label><input name='handle' aria-label='Server address' placeholder='mystudio' maxlength='32' pattern='[a-z0-9]{3,32}' title='3 to 32 lowercase letters or digits' autocapitalize='none' spellcheck='false'>.turbostart.dev</label>
+    <button class='primary'>Get started →</button></form>
+    <small>From $12/month per server · Cancel anytime · AI usage separate</small>${WEB_WORKSPACE}</section>
+    <section id='setup' class='sub'><h2>From signup to <em>first task.</em></h2>
+    <div class='grid'>
+    <article><span class='kicker'>01 · Server</span><h3>Pick your address</h3><p>Choose a name and confirm your email. Turbostart installs official T3 Code on a private server.</p></article>
+    <article><span class='kicker'>02 · Devices</span><h3>Open T3 Code</h3><p>Use your browser or paste a pairing link into T3 Code on your phone. Your conversations follow you.</p></article>
+    <article><span class='kicker'>03 · Tools</span><h3>Connect your apps</h3><p>Sign in with your own Claude, Codex or Gemini account. Choose which apps your agent can access.</p></article>
+    </div></section>
+    <section id='pricing' class='sub'><h2>Choose your <em>server.</em></h2><p>All plans include private T3 Code hosting, mobile access, snapshots and MCP support.</p>
+    <div class='grid'>${agent}${dev}${power}</div></section>"
+}
+
+priv fn web_hidden(name: str, value: str) -> str {
+    let v = escape_html(value)
+    "<input type='hidden' name='${name}' value='${v}'>"
+}
+
+priv fn web_form(action: str, fields: str) -> str {
+    "<form class='stack' method='post' action='/form'><input type='hidden' name='action' value='${action}'>${fields}</form>"
+}
+
+priv fn web_button(action: str, text: str, fields: str) -> str {
+    "<form method='post' action='/form'><input type='hidden' name='action' value='${action}'>${fields}<button>${text}</button></form>"
+}
+
+priv fn web_error(error: str) -> str {
+    if error.is_empty() { return "" }
+    let message = escape_html(error)
+    "<div class='error' role='alert'>${message}</div>"
+}
+
+priv fn web_sheet(title: str, content: str) -> str {
+    "<section class='sheet stack box'><h1>${title}</h1>${content}</section>"
+}
+
+// Move only a validated address and plan across the sandbox boundary.
+priv fn canary_setup(params: str) -> str {
+    let choice = panel_arg(params, "tier")
+    let tier = if choice == "standard" || choice == "pro" { choice } else { "starter" }
+    let label = web_tier(tier)
+    let raw = panel_arg(params, "handle")
+    let handle = if matches_strict_handle(raw) { "&amp;handle=${raw}" } else { "" }
+    "<p>Canary uses Stripe test mode and creates a real Fly server. Sign in with your approved account. Remove the server after testing to stop hosting costs.</p><a class='btn primary' rel='noreferrer' href='https://blood.canary.turbostart.dev/?start=1&amp;tier=${tier}${handle}'>Set up ${label} on Canary →</a>"
+}
+
+priv fn web_login(params: str, challenge: bool, code: str, error: str) -> str {
+    let handle = web_hidden("handle",panel_arg(params,"handle"))
+    let tier = web_hidden("tier",panel_arg(params,"tier"))
+    let flow = web_hidden("flow",panel_arg(params,"flow"))
+    let notice = web_error(error)
+    let email = escape_html(panel_arg(params,"email"))
+    if challenge {
+        let shown = if code.is_empty() { "" } else {
+            let digits = escape_html(code)
+            "<div class='note' role='status'>Your preview code <b class='code'>${digits}</b></div>"
+        }
+        let action = web_form("verify","${handle}${tier}${flow}<input type='hidden' name='email' value='${email}'>
+        <label>Six-digit code<input type='text' inputmode='numeric' name='code' autocomplete='one-time-code' pattern='[0-9]{6}' maxlength='6' required></label>
+        <button class='primary'>Verify and continue →</button>")
+        let resend = web_button("request","Get a new code","${handle}${tier}${flow}<input type='hidden' name='email' value='${email}'>")
+        return web_sheet("Verify your email","${notice}<p>Signing in as <b>${email}</b>. This preview shows your code here instead of sending email.</p>${shown}${action}<div class='row between'>${resend}<a href='/login'>Change email</a></div>")
+    }
+    let user = if email.is_empty() { "owner@example.invalid" } else { email }
+    let action = web_form("request","${handle}${tier}${flow}<label>Email address<input type='email' name='email' value='${user}' autocomplete='off' maxlength='128' required></label><button class='primary'>Get a preview code →</button>")
+    if panel_arg(params,"flow") == "signup" {
+        let canary = canary_setup(params)
+        return web_sheet("Set up your server","${notice}${canary}<details><summary>Try a simulated server instead</summary><p>Use the sample email. The code appears here and no server is created.</p>${action}</details>")
+    }
+    web_sheet("Sign in to the sandbox","${notice}<p>Use the sample address below. Your code will appear on the next screen.</p>${action}<small>Simulated workspace · No charges · No real email or API keys</small>")
+}
+
+priv fn web_option(key:str, value:str, text:str) -> str {
+    let chosen = if key == value { " selected" } else { "" }
+    let v = escape_html(value)
+    let label = escape_html(text)
+    "<option value='${v}'${chosen}>${label}</option>"
+}
+
+priv fn web_signup(state: PanelState, actor: PanelActor, params: str, error: str) -> str {
+    let notice = web_error(error)
+    let handle = escape_html(panel_arg(params,"handle"))
+    let tier = panel_arg(params,"tier")
+    let slug = panel_arg(params,"team")
+    let plans = std.bytes.Bytes.new()
+    for size in ["starter", "standard", "pro"] {
+        let title = web_tier(size)
+        let amount = web_price(size)
+        plans.push_str(web_option(tier,size,"${title} · ${WEB_USD}${amount}/month"))
+    }
+    let sizes = plans.to_str() ?? ""
+    let teams = std.bytes.Bytes.new()
+    for team in state.teams {
+        if !panel_can_provision(state,actor,team.slug) { continue }
+        teams.push_str(web_option(slug,team.slug,team.name))
+    }
+    let options = teams.to_str() ?? ""
+    if options.is_empty() { return web_sheet("No workspace available","<a class='btn' href='/dashboard'>Manage workspaces</a>") }
+    let form = web_form("signup","<label>Server address<input name='handle' value='${handle}' autocomplete='off' autocapitalize='none' spellcheck='false' required maxlength='32' pattern='[a-z0-9]{3,32}' placeholder='mystudio'><small>3 to 32 lowercase letters or digits before .turbostart.dev</small></label>
+    <label>Workspace<select name='team'>${options}</select></label><label>Machine size<select name='tier'>${sizes}</select></label>
+    <button class='primary'>Review checkout →</button>")
+    let canary = canary_setup(params)
+    web_sheet("Create a server","${notice}${canary}<details open><summary>Simulated server</summary>${form}</details><a href='/dashboard'>← Dashboard</a>")
+}
+
+
+priv fn web_check(name: str, label: str, enabled: bool) -> str {
+    let checked = if enabled { " checked" } else { "" }
+    "<label class='check'><input name='${name}' type='checkbox'${checked}>${label}</label>"
+}
+
+priv fn web_team(team: PanelTeam, role: str, now: u64) -> str {
+    let fields = web_hidden("team",team.slug)
+    let owner = role == "owner"
+    if !owner && role != "admin" { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<details><summary>Team &amp; permissions</summary><div class='stack'>")
+    for member in team.members {
+        let email = escape_html(member.email)
+        let kind = escape_html(member.role)
+        let id = web_hidden("id",member.id)
+        let remove = if owner && member.role != "owner" { web_button("removeMember","Remove","${fields}${id}") } else { "" }
+        out.push_str("<div class='row compact'><span class='grow'>${email}</span><span class='badge'>${kind}</span>${remove}</div>")
+    }
+    if owner || team.admins_invite {
+        let admin = if owner { "<option value='admin'>Admin</option>" } else { "" }
+        out.push_str(web_form("invite","${fields}<div class='row action'><label class='grow'>Teammate email<input name='email' type='email' placeholder='alex@example.invalid' required></label><label>Role<select name='role'><option value='member'>Member</option>${admin}</select></label><button>Add member</button></div>"))
+    }
+    if owner {
+        let name = escape_html(team.name)
+        let see = web_check("see","Members can access everyone’s servers",team.see_all)
+        let provision = web_check("create","Members can create servers",team.can_provision)
+        let remove = web_check("delete","Members can delete their servers",team.can_delete)
+        let invite = web_check("invite","Admins can add teammates",team.admins_invite)
+        out.push_str(web_form("settings","${fields}<label>Workspace name<input name='name' value='${name}' maxlength='48' required></label>${see}${provision}${remove}${invite}<div><button>Save changes</button></div>"))
+    }
+    out.push_str("</div></details>")
+    if owner {
+        out.push_str("<details><summary>Agent keys</summary><div class='stack'><p>Let an agent check on servers or request a new one. You approve each purchase.</p>")
+        for key in team.keys {
+            let name = escape_html(key.name)
+            let suffix = escape_html(key.suffix)
+            let scope = if now >= key.expires { "Expired" } else if key.scopes.contains("provision") { "Can request servers" } else { "Read only" }
+            let id = web_hidden("id",key.id)
+            let revoke = web_button("revokeKey","Revoke","${fields}${id}")
+            out.push_str("<div class='row compact'><span class='grow'>${name} · <code>…${suffix}</code></span><span class='badge'>${scope}</span>${revoke}</div>")
+        }
+        out.push_str(web_form("key","${fields}<div class='row action'><label class='grow'>Key name<input name='name' placeholder='My assistant' required maxlength='48'></label><label>Access<select name='scope'><option value='read'>Read only</option><option value='provision'>Read and request servers</option></select></label><button>Create 7-day key</button></div>"))
+        out.push_str("</div></details><details><summary>Shared credentials</summary><div class='stack'><p>Test sharing a sample API key across your managed servers. No real secrets are stored.</p>")
+        let version = web_hidden("version","${team.version}")
+        if team.credential_names.contains("DEMO_API_KEY") {
+            out.push_str(web_button("removeSecret","Remove DEMO_API_KEY","${fields}${version}"))
+        } else {
+            out.push_str(web_button("saveSecret","Share DEMO_API_KEY","${fields}${version}"))
+        }
+        out.push_str("</div></details>")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn web_order(order: PanelOrder) -> str {
+    let out = std.bytes.Bytes.new()
+    let price = web_price(order.tier) * order.servers.len()
+    let tier = web_tier(order.tier)
+    let title = if order.status == "pending" { "Agent request" } else { "Review checkout" }
+    out.push_str("<section class='box stack'><div class='row between'><h2>${title}</h2><b>${WEB_USD}${price}/month</b></div>")
+    for server in order.servers {
+        let handle = escape_html(server.handle)
+        let email = escape_html(server.owner)
+        out.push_str("<div class='row'><strong>${handle}.turbostart.dev</strong><span class='badge'>${tier}</span><small>${email}</small></div>")
+    }
+    if order.status == "pending" {
+        let id = web_hidden("id",order.id)
+        let approve = web_button("approve","Approve request",id)
+        let reject = web_button("reject","Decline",id)
+        out.push_str("<p>Approval takes you to a simulated checkout.</p><div class='row'>${approve}${reject}</div>")
+    } else {
+        let payment = web_hidden("sessionId",order.session)
+        out.push_str("<p>Preview only. No card required and no payment will be taken.</p>")
+        out.push_str(web_form("checkout","${payment}<div><button class='primary'>Complete simulated checkout →</button></div>"))
+    }
+    out.push_str("</section>")
+    out.to_str() ?? ""
+}
+
+priv fn web_server(server: PanelServer, now: u64) -> str {
+    let handle = escape_html(server.handle)
+    let owner = escape_html(server.owner)
+    let tier = web_tier(server.tier)
+    let version = escape_html(server.version)
+    let fields = web_hidden("handle",server.handle)
+    let running = server.status == "running"
+    let status = if running { "<span class='online'>Running</span>" } else { "<span class='badge'>Sleeping</span>" }
+    let power = if running { web_button("suspend","Sleep",fields) } else { web_button("start","Wake",fields) }
+    let restart = web_button("restart","Restart",fields)
+    let link = web_button("pair","New pairing link",fields)
+    let pairing = if server.pair_expiry > now && !server.pair_token.is_empty() {
+        let token = escape_html(server.pair_token)
+        let id = web_hidden("id",server.id)
+        let revoke = web_button("revokePair","Revoke link","${fields}${id}")
+        "<div class='note stack'><b>Sample pairing link</b><code>https://${handle}.example.invalid/#token=${token}</code><small>Simulated link only. It cannot connect a real T3 Code app.</small>${revoke}</div>"
+    } else { "" }
+    "<article class='stack item'><div class='row between'><div class='grow'><div class='row'><h3>${handle}.turbostart.dev</h3>${status}</div>
+    <small>${tier} · T3 Code ${version} · ${owner}</small></div><div class='row compact'>${power}${restart}${link}</div></div>${pairing}</article>"
+}
+
+priv fn web_dashboard(state: PanelState, actor: PanelActor, now: u64, notice: str) -> str {
+    let email = escape_html(actor.email)
+    let logout = web_button("logout","Sign out","")
+    let out = std.bytes.Bytes.new()
+    out.push_str("<section class='dashboard'><div class='row between'><h1>Workspaces</h1><div class='row compact'><small>${email}</small>${logout}</div></div>${notice}")
+    for order in state.orders {
+        if order.expires <= now || order.actor != actor.email { continue }
+        let role = panel_role(state,actor,order.team)
+        if role.is_empty() { continue }
+        if order.status == "checkout" || (order.status == "pending" && role == "owner") { out.push_str(web_order(order)) }
+    }
+    for team in state.teams {
+        let role = panel_role(state,actor,team.slug)
+        if role.is_empty() { continue }
+        let name = escape_html(team.name)
+        let slug = escape_html(team.slug)
+        let create = if panel_can_provision(state,actor,team.slug) { "<a class='btn primary' href='/signup?team=${slug}'>+ New server</a>" } else { "" }
+        out.push_str("<section class='box stack'><div class='row between'><div class='grow'><span class='kicker'>${role}</span><h2>${name}</h2></div>${create}</div>")
+        let count = 0u64
+        for server in state.servers {
+            if server.team == team.slug && server.status != "deleted" && panel_can_read(state,actor,team.slug,server.owner) {
+                out.push_str(web_server(server,now))
+                count += 1u64
+            }
+        }
+        if count == 0u64 { out.push_str("<p>No servers yet. Your T3 Code servers will appear here.</p>") }
+        out.push_str(web_team(team,role,now))
+        out.push_str("</section>")
+    }
+    let form = web_form("team","<div class='row action'><label class='grow'>Workspace name<input name='name' required maxlength='48' placeholder='My team'></label><label class='grow'>Address<input name='slug' required pattern='[a-z0-9]{2,32}' placeholder='myteam'></label><button>Create workspace</button></div>")
+    out.push_str("<details><summary>New workspace</summary>${form}</details></section>")
+    out.to_str() ?? ""
+}
+
+// Forms share exactly the same authorization, validation and state changes as API clients.
+priv fn web_field(params: str, name: str) -> str {
+    std.json.encode<str>(panel_arg(params,name))
+}
+
+priv fn web_segment(value: str) -> bool {
+    if value.len() > 64u64 { return false }
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if !is_ascii_lower_alnum(c) && c != 45u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn web_dispatch(mut state: PanelState, req: PanelRequest, actor: PanelActor, action: str) -> PanelReply {
+    let params = req.body
+    let slug = panel_arg(params,"team")
+    let id = panel_arg(params,"id")
+    let handle = panel_arg(params,"handle")
+    if !web_segment(slug) || !web_segment(id) { return panel_error(400u16,"Invalid address.") }
+    let path = "/api/teams/${slug}"
+    let method = "POST"
+    let body = "{}"
+    if action == "request" || action == "verify" {
+        path = "/api/auth/${action}-code"
+        let email = web_field(params,"email")
+        let code = web_field(params,"code")
+        body = "{\"email\":${email},\"code\":${code}}"
+    } else if action == "logout" {
+        path = "/api/auth/logout"
+    } else if action == "signup" {
+        path = "${path}/servers"
+        let address = web_field(params,"handle")
+        let tier = web_field(params,"tier")
+        body = "{\"handle\":${address},\"machineTier\":${tier}}"
+    } else if action == "checkout" {
+        path = "/api/billing/checkout-complete"
+        let payment = web_field(params,"sessionId")
+        body = "{\"sessionId\":${payment}}"
+    } else if action == "approve" || action == "reject" {
+        path = "/api/agent/approvals/${id}/${action}"
+    } else if action == "team" {
+        path = "/api/teams"
+        let name = web_field(params,"name")
+        let team = web_field(params,"slug")
+        body = "{\"name\":${name},\"slug\":${team},\"membersCanProvision\":false}"
+    } else if action == "invite" {
+        path = "${path}/members"
+        let email = web_field(params,"email")
+        let role = web_field(params,"role")
+        body = "{\"email\":${email},\"role\":${role}}"
+    } else if action == "settings" {
+        path = "${path}/settings"
+        method = "PATCH"
+        let name = web_field(params,"name")
+        let provision = panel_arg(params,"create") == "on"
+        let see = panel_arg(params,"see") == "on"
+        let remove = panel_arg(params,"delete") == "on"
+        let invite = panel_arg(params,"invite") == "on"
+        body = "{\"name\":${name},\"membersCanProvision\":${provision},\"membersSeeAll\":${see},\"membersCanDelete\":${remove},\"adminsCanInvite\":${invite}}"
+    } else if action == "key" {
+        path = "${path}/keys"
+        let name = web_field(params,"name")
+        let scope = if panel_arg(params,"scope") == "provision" { "\"read\",\"provision\"" } else { "\"read\"" }
+        body = "{\"name\":${name},\"days\":7,\"scopes\":[${scope}]}"
+    } else if action == "revokeKey" || action == "removeMember" {
+        let group = if action == "revokeKey" { "keys" } else { "members" }
+        path = "${path}/${group}/${id}"
+        method = "DELETE"
+    } else if action == "saveSecret" || action == "removeSecret" {
+        path = "${path}/credentials"
+        let change = if action == "saveSecret" { "save" } else { "remove" }
+        let version = std.num.parse_u64(panel_arg(params,"version")) ?? return panel_error(400u16,"Invalid version.")
+        body = "{\"name\":\"DEMO_API_KEY\",\"value\":\"demo-key-not-a-secret\",\"action\":\"${change}\",\"version\":${version}}"
+    } else if web_segment(handle) && (action == "pair" || action == "start" || action == "suspend" || action == "restart") {
+        path = "/api/servers/${handle}/actions"
+        body = "{\"action\":\"${action}\"}"
+    } else if web_segment(handle) && action == "revokePair" {
+        path = "/api/servers/${handle}/connections"
+        body = "{\"serverId\":\"${id}\",\"revokeAll\":\"true\"}"
+    } else { return panel_error(400u16,"Unknown form action.") }
+    let call = PanelRequest {
+        method, path, body, now:req.now, random:req.random.clone(), session:req.session.clone(),
+        taken:req.taken, origin:req.origin.clone(),
+    }
+    panel_api(mut state,call,actor)
+}
+
+pub fn panel_web(mut state: PanelState, req: PanelRequest, actor: PanelActor) -> PanelReply {
+    if !req.bearer.is_empty() || actor.agent { return panel_error(403u16,"Use browser sign-in.") }
+    let posting = req.path == "/form"
+    if (posting && req.method != "POST") || (!posting && req.method != "GET" && req.method != "HEAD") {
+        return panel_error(405u16,"Unsupported method.")
+    }
+    if req.path == "/" {
+        return PanelReply { html:true, body:web_document("Managed T3 Code",web_home(),!actor.email.is_empty(),true) }
+    }
+    let params = if posting { req.body.clone() } else if req.path == "/signup" { "flow=signup&${req.query}" } else { req.query.clone() }
+    let action = if posting { panel_arg(params,"action") } else { "" }
+    let reply = if posting { web_dispatch(mut state,req,actor,action) } else { PanelReply {} }
+    let user = if reply.session.is_empty() { actor.clone() } else {
+        panel_actor(state,PanelRequest { now:req.now, session:reply.session.clone() })
+    }
+    let signed_in = !user.email.is_empty()
+    let error = if reply.status >= 400u16 { panel_field(reply.body,"error") } else { "" }
+    let title = "Dashboard"
+    let page = ""
+    if action == "request" || !signed_in {
+        title = "Sign in"
+        page = web_login(params, action == "verify" || !reply.code.is_empty(),reply.code,error)
+    } else if req.path == "/signup" || (action == "verify" && panel_arg(params,"flow") == "signup") || (action == "signup" && !error.is_empty()) {
+        title = "Create a server"
+        page = web_signup(state,user,params,error)
+    } else {
+        let notice = web_error(error)
+        if action == "key" && !reply.token.is_empty() {
+            let token = escape_html(reply.token)
+            notice = "<div class='note' role='status'>Copy this preview key now. It will only appear once.<br><code>${token}</code></div>"
+        } else if action == "checkout" && error.is_empty() {
+            notice = "<div class='note' role='status'><strong>Your workspace is ready.</strong> Try the pairing and power controls on your simulated server.</div>"
+        } else if posting && error.is_empty() && action != "verify" && action != "signup" {
+            notice = "<div class='note' role='status'>Workspace updated.</div>"
+        }
+        page = web_dashboard(state,user,req.now,notice)
+    }
+    reply.html = true
+    reply.body = web_document(title,page,signed_in,false)
+    reply
+}

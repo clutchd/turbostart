@@ -92,6 +92,7 @@ type MuxControlOut =
       readonly h: Record<string, string>;
     }
   | { readonly t: "close"; readonly id: string }
+  | { readonly t: "resident"; readonly id: string; readonly until: number }
   | { readonly t: "park" };
 
 interface Peer {
@@ -100,6 +101,8 @@ interface Peer {
   hibernated: boolean;
   hiddenSince?: number;
   recentUntil?: number;
+  interaction?: { id: string; at: number };
+  residentUntil?: number;
   pending: Set<string>;
   pendingConfigReads: Map<string, number>;
   pendingMutations: Set<string>;
@@ -111,6 +114,7 @@ interface Peer {
 }
 
 const RELAY_LOCATION_HINT: DurableObjectLocationHint = "enam";
+const RESIDENT_WINDOW_MS = 5 * 60_000;
 const ROUTE_CACHE_TTL_MS = 30_000;
 const EDGE_READ_CACHE_TTL_MS = 60_000;
 const MAX_CACHE_ENTRY_BYTES = 256 * 1024;
@@ -146,6 +150,7 @@ const RpcCacheableExit = Schema.TaggedStruct("Exit", {
 const GuestControlFrame = Schema.Union([
   Schema.Struct({
     t: Schema.Literal("attached"),
+    resident: Schema.optionalKey(Schema.Boolean),
     ids: Schema.optionalKey(Schema.Array(Schema.String)),
     gone: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
@@ -212,6 +217,7 @@ export class MachineRelay {
   private peersById = new Map<string, { ws: Socket; peer: Peer }>();
   private tunnel?: Socket;
   private tunnelReady = false;
+  private supportsResidence = false;
   private openingTunnel?: Promise<boolean>;
   private parking?: Promise<void>;
   private parkResolve?: (ok: boolean) => void;
@@ -494,8 +500,24 @@ export class MachineRelay {
             this.activeMutations = Math.max(0, this.activeMutations - 1);
           }
         }
-        if (peer.pending.delete(reqId) && peer.first?.id === reqId) {
-          this.measured(peer, true);
+        if (peer.pending.delete(reqId)) {
+          if (peer.first?.id === reqId) this.measured(peer, true);
+          if (peer.interaction?.id === reqId) {
+            // Only T3 can confirm a foreground interaction. Never extend it for a delayed reply.
+            const deadline = peer.interaction.at + RESIDENT_WINDOW_MS;
+            peer.interaction = undefined;
+            if (deadline > Date.now() && Schema.is(RpcCacheableExit)(parsed)) {
+              peer.residentUntil = deadline;
+              // Legacy guests disconnect on unknown controls. Negotiate on every attach.
+              if (this.supportsResidence && peer.attached) {
+                this.sendMuxControl({
+                  t: "resident",
+                  id: peer.key.id,
+                  until: Math.floor(deadline / 1000),
+                });
+              }
+            }
+          }
         }
       }
     }
@@ -558,6 +580,7 @@ export class MachineRelay {
 
       switch (ctrl.t) {
         case "attached": {
+          this.supportsResidence = ctrl.resident === true;
           this.tunnelReady = true;
           for (const id of ctrl.ids ?? []) {
             const entry = this.peersById.get(id);
@@ -821,9 +844,11 @@ export class MachineRelay {
   }
 
   private parkAt() {
-    let deadline = this.lastUse;
-    for (const peer of this.peers.values()) deadline = Math.max(deadline, peer.recentUntil ?? 0);
-    return deadline + graceMs;
+    let deadline = this.lastUse + graceMs;
+    for (const peer of this.peers.values()) {
+      deadline = Math.max(deadline, (peer.recentUntil ?? 0) + graceMs, peer.residentUntil ?? 0);
+    }
+    return deadline;
   }
 
   private schedule() {
@@ -944,7 +969,10 @@ export class MachineRelay {
       if (isClientActivityReport(msg)) {
         peer.hiddenSince = hidden ? (away ?? now) : undefined;
         const windowMs = interactionWindow(msg);
-        if (windowMs) peer.recentUntil = now + windowMs;
+        if (windowMs && msg.id && !peer.pending.has(msg.id)) {
+          peer.recentUntil = now + windowMs;
+          peer.interaction = { id: msg.id, at: now };
+        }
       }
 
       if (isConfigSubscription(msg) && msg.id) {

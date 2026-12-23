@@ -47,6 +47,7 @@ import {
   REMOTE_WRAPPER_PATH,
   T3_HEALTH_PATH,
   T3_SERVICE_NAME,
+  T3_LOCAL_PORT,
   T3_SERVICE_PORT,
   T3_SETUP_SCRIPT,
   TURBOSTART_HOST_PROXY_GO,
@@ -73,6 +74,7 @@ export type OnboardingSessionRow = DatabaseRow<typeof onboardingSessions>;
 export type OnboardingStatus = OnboardingSessionRow["status"];
 
 export interface OnboardingDeps {
+  readonly commerce?: import("./commerce.ts").BloodCommerce;
   readonly credentialsKey?: string;
   readonly kv: cf.KVNamespace;
   readonly db: Database;
@@ -648,10 +650,27 @@ export async function runFullProvisioning(
       const golden =
         (await publishedGoldenCheckpoint(deps.db, "t3code")) ??
         (await ensureGoldenSprites2Checkpoint(deps.db, sprites));
+      const plan = deps.commerce?.fork({
+        id: initial.id,
+        handle: initial.handle,
+        org: initial.org_slug,
+        tier: initial.machine_tier,
+        checkpoint: golden.checkpointId,
+      });
       const targetName =
-        initial.sprite_name ?? sprites2NameForSession(initial.handle, initial.id, canary);
-
-      const labels = [
+        initial.sprite_name ??
+        plan?.name ??
+        sprites2NameForSession(initial.handle, initial.id, canary);
+      if (
+        plan &&
+        (!canary ||
+          targetName !== plan.name ||
+          !plan.name.startsWith("ts-canary-") ||
+          plan.checkpoint !== golden.checkpointId)
+      ) {
+        throw new Error("Invalid Canary provisioning plan.");
+      }
+      const labels = plan?.labels ?? [
         "turbostart",
         "org-" + initial.org_slug,
         "handle-" + initial.handle,
@@ -661,10 +680,10 @@ export async function runFullProvisioning(
         (await sprites.getSprite(targetName)) ??
         (await sprites.forkFromCheckpoint({
           sourceName: golden.spriteName,
-          checkpointId: golden.checkpointId,
+          checkpointId: plan?.checkpoint ?? golden.checkpointId,
           newSpriteName: targetName,
           labels,
-          publicUrl: true,
+          publicUrl: plan?.publicUrl ?? true,
         }));
 
       // Persist the fork before configuration so cleanup can remove a partially set up VM.
@@ -713,11 +732,22 @@ export async function runFullProvisioning(
         writeOriginSecretFile(sprites, forked.name, originSecret),
       ]);
 
-      // Install the unified Go standby relay + 60s idle policy; legacy oversized retry names fall back to legacy sleep.
+      // Install the standby relay + 60s idle policy; legacy oversized retry names fall back to legacy sleep.
       let relayHost: string | undefined;
       if (forked.name.length <= MAX_STANDBY_SPRITE_NAME_LENGTH) {
         relayHost = (
-          await sprites.configureStandby(forked.name, initial.handle, tenantDomain, false)
+          await sprites.configureStandby(
+            forked.name,
+            initial.handle,
+            tenantDomain,
+            false,
+            plan ||
+              ((deps.stage === "prod" || deps.stage === "production") &&
+                tenantDomain === "turbostart.dev" &&
+                forked.name === sprites2NameForSession(initial.handle, initial.id, false))
+              ? deps.kv
+              : undefined,
+          )
         ).relayHost;
       } else {
         await sprites.configureSleep(forked.name, initial.handle, tenantDomain, false);
@@ -927,11 +957,11 @@ export async function runFullProvisioning(
       cmd: [
         "bash",
         "-c",
-        `for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.5; done; exit 1`,
+        `for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_LOCAL_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.5; done; exit 1`,
       ],
     });
     if (healthWait.exitCode !== 0) {
-      return markFailed(deps.db, sessionId, "T3 Code service did not become healthy on port 3773.");
+      return markFailed(deps.db, sessionId, "T3 Code service did not become healthy.");
     }
 
     const originSecret = randomHex(32);
@@ -1055,7 +1085,7 @@ export async function runOnboardingAction(
       cmd: [
         "bash",
         "-c",
-        `curl -fsS --max-time 3 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
+        `curl -fsS --max-time 3 http://127.0.0.1:${T3_LOCAL_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
       ],
     });
     const ok = probe.exitCode === 0;

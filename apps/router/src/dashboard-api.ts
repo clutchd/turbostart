@@ -62,7 +62,7 @@ import {
   sendServerReadyEmail,
   withSessionCookies,
 } from "./auth.ts";
-import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_SERVICE_PORT, shellQuote } from "./blueprint.ts";
+import { T3_HEALTH_PATH, T3_SERVICE_NAME, T3_LOCAL_PORT, shellQuote } from "./blueprint.ts";
 import {
   checkoutEnabled,
   fulfillCheckout,
@@ -1944,7 +1944,7 @@ export async function handleDashboardRequest(
           cmd: [
             "bash",
             "-c",
-            `curl -fsS --max-time 3 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
+            `curl -fsS --max-time 3 http://127.0.0.1:${T3_LOCAL_PORT}${T3_HEALTH_PATH} >/dev/null && echo ok`,
           ],
         });
         const ok = probe.exitCode === 0;
@@ -2570,11 +2570,13 @@ export async function handleDashboardRequest(
         authorization: `Bearer ${deps.stripeApiKey}`,
         "content-type": "application/x-www-form-urlencoded",
       },
-      body: new URLSearchParams({
-        customer: team.stripe_customer_id,
-        configuration: deps.stripePortalConfigId,
-        return_url: `https://${appHost}/dashboard`,
-      }),
+      body: deps.commerce
+        ? deps.commerce.portal(team.stripe_customer_id, deps.stripePortalConfigId ?? "")
+        : new URLSearchParams({
+            customer: team.stripe_customer_id,
+            configuration: deps.stripePortalConfigId,
+            return_url: `https://${appHost}/dashboard`,
+          }),
     });
     if (!res.ok) {
       return jsonWithCors(

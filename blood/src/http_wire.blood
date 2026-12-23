@@ -1,0 +1,1689 @@
+namespace turbostart
+
+pub const MAX_HTTP_HEAD_BYTES: u64 = 16_384u64
+pub const MAX_HTTP_HEADERS: u64 = 64u64
+pub const MAX_HTTP_BODY_BYTES: u64 = 4_194_304u64
+pub const MAX_WS_FRAME_BYTES: u64 = 16_777_216u64
+
+pub const HTTP_HEAD_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const HTTP_BODY_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const HTTP_KEEPALIVE_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const UPSTREAM_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const WS_IDLE_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const STOP_POLL_SLICE_NS: u64 = 250_000_000u64
+pub const MUX_KEEPALIVE_PING_NS: u64 = 30_000_000_000u64
+
+@derive(std.Eq, std.Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Show)
+pub struct IncomingHttp {
+    pub method: str,
+    pub target: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub keep_alive: bool,
+}
+
+@derive(std.Show)
+pub struct SimpleHttpResponse {
+    pub status: u16,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+}
+
+@derive(std.Show)
+pub struct WsMessage {
+    pub opcode: u8,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Show)
+pub enum WireError {
+    Eof,
+    TimedOut,
+    TooLarge,
+    Malformed,
+    UnsupportedTransferEncoding,
+    Truncated,
+    ProtocolViolation,
+    Io { message: str },
+}
+
+pub fn IncomingHttp.header(req: IncomingHttp, want: str) -> str {
+    let i: u64 = 0u64
+    while i < req.headers.len() {
+        if req.headers[i].name.eq_ignore_ascii_case(want) {
+            return req.headers[i].value.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn IncomingHttp.header_contains_token(req: IncomingHttp, want: str, tok: str) -> bool {
+    let i: u64 = 0u64
+    while i < req.headers.len() {
+        if req.headers[i].name.eq_ignore_ascii_case(want) {
+            if header_value_has_token(req.headers[i].value, tok) { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn IncomingHttp.is_ws_upgrade(req: IncomingHttp) -> bool {
+    req.header_contains_token("upgrade", "websocket") &&
+    req.header_contains_token("connection", "upgrade") &&
+    !req.header("sec-websocket-key").trim_view().is_empty()
+}
+
+pub fn status_reason(status: u16) -> str {
+    if status == 101u16 { "Switching Protocols" }
+    else if status == 200u16 { "OK" }
+    else if status == 201u16 { "Created" }
+    else if status == 204u16 { "No Content" }
+    else if status == 302u16 { "Found" }
+    else if status == 304u16 { "Not Modified" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 401u16 { "Unauthorized" }
+    else if status == 402u16 { "Payment Required" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 409u16 { "Conflict" }
+    else if status == 413u16 { "Content Too Large" }
+    else if status == 421u16 { "Misdirected Request" }
+    else if status == 426u16 { "Upgrade Required" }
+    else if status == 429u16 { "Too Many Requests" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 501u16 { "Not Implemented" }
+    else if status == 502u16 { "Bad Gateway" }
+    else if status == 503u16 { "Service Unavailable" }
+    else if status == 504u16 { "Gateway Timeout" }
+    else { "Status" }
+}
+
+// --- Non-blocking deadline-enforced socket I/O via std.sys.Poll ---
+
+pub fn poll_wait_fd_stop(
+    fd: std.os.Fd,
+    writable: bool,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        err => fail WireError.Io { message: std.text.show(err) },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let interest: std.sys.Interest = if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)? } catch {
+        err => fail WireError.Io { message: std.text.show(err) },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { fail WireError.Eof }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { fail WireError.TimedOut }
+        let rem: u64 = deadline_ns - now
+        let slice: u64 = if rem > STOP_POLL_SLICE_NS { STOP_POLL_SLICE_NS } else { rem }
+        let ready: u64 = try { std.sys.Poll.wait(mut poller, mut events, Option.Some(slice))? } catch {
+            err => fail WireError.Io { message: std.text.show(err) },
+        }
+        if ready > 0u64 { return }
+    }
+}
+
+pub fn poll_wait_fd(
+    fd: std.os.Fd,
+    writable: bool,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    poll_wait_fd_stop(fd, writable, deadline_ns, never)?
+}
+
+pub fn recv_deadline_stop(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { fail WireError.Eof }
+        match (try std.sys.Net.recv_upto(fd, mut rx, max_bytes)) {
+            .Ok(n) => break n,
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    poll_wait_fd_stop(fd, false, deadline_ns, stop)?
+                    continue
+                }
+                fail WireError.Io { message: std.text.show(err) }
+            },
+        }
+    }
+}
+
+pub fn recv_deadline(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    recv_deadline_stop(fd, mut rx, max_bytes, deadline_ns, never)?
+}
+
+pub fn send_deadline(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    send_pair_deadline_stop(fd, data, "", deadline_ns, std.sync.Atomic.new<bool>(false))?
+}
+
+// A partial write may stop on either side of the header/body boundary.
+priv fn send_pair_deadline_stop(
+    fd: std.os.Fd,
+    head: [u8],
+    body: [u8],
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let head_off: u64 = 0u64
+    let body_off: u64 = 0u64
+    while head_off < head.len() || body_off < body.len() {
+        if stop.load(std.sync.Ordering.Acquire) { fail WireError.Eof }
+        match (try std.sys.Net.send_vectored2(fd, head[head_off..head.len()], body[body_off..body.len()])) {
+            .Ok(0u64) => fail WireError.Eof,
+            .Ok(n) => {
+                let head_left: u64 = head.len() - head_off
+                if n < head_left {
+                    head_off += n
+                } else {
+                    head_off = head.len()
+                    body_off += n - head_left
+                }
+            },
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    poll_wait_fd_stop(fd, true, deadline_ns, stop)?
+                    continue
+                }
+                fail WireError.Io { message: std.text.show(err) }
+            },
+        }
+    }
+}
+
+pub fn accept_poll_once(
+    listener: std.os.Fd,
+    timeout_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    match (try std.sys.Net.accept_nonblocking(listener)) {
+        .Ok(conn) => return Option.Some(move conn),
+        .Err(err) => {
+            if !(err.kind is std.sys.IoKind.WouldBlock) {
+                fail err
+            }
+        },
+    }
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let ready: u64 = std.sys.Poll.wait(mut poller, mut events, Option.Some(timeout_ns))?
+    if ready == 0u64 { return Option.None }
+    match (try std.sys.Net.accept_nonblocking(listener)) {
+        .Ok(conn) => Option.Some(move conn),
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.WouldBlock { Option.None } else { fail err }
+        },
+    }
+}
+
+// --- Strict RFC 9110/9112 HTTP/1.1 validation helpers ---
+
+priv fn find_crlfcrlf_from(buf: [u8], start_at: u64) -> Option<u64> {
+    if buf.len() < 4u64 { return Option.None }
+    let start: u64 = if start_at > 3u64 { start_at - 3u64 } else { 0u64 }
+    let end: u64 = std.bytes.find(buf, start, buf.len(), "\r\n\r\n")
+    if end == buf.len() { Option.None } else { Option.Some(end) }
+}
+
+priv fn find_crlf_from(buf: [u8], start_at: u64) -> Option<u64> {
+    if buf.len() < start_at + 2u64 { return Option.None }
+    let end: u64 = std.bytes.find(buf, start_at, buf.len(), "\r\n")
+    if end == buf.len() { Option.None } else { Option.Some(end) }
+}
+
+// RFC 9110 tchar: ! # $ % & ' * + - . ^ _ ` | ~ DIGIT ALPHA
+priv fn is_http_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 ||
+    b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 ||
+    b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn is_valid_http_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_http_token_byte(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Reject bare CR, bare LF, or NUL anywhere in a raw HTTP head section (stops header smuggling).
+priv fn head_has_bare_ctl(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        i = std.bytes.find_byte3(raw, i, raw.len(), 0u8, 10u8, 13u8)
+        if i == raw.len() { return false }
+        if raw[i] != 13u8 || (i + 1u64) >= raw.len() || raw[i + 1u64] != 10u8 { return true }
+        i += 2u64
+    }
+    false
+}
+
+pub fn header_value_is_safe(val: str) -> bool {
+    std.bytes.find_byte3(val, 0u64, val.len(), 0u8, 10u8, 13u8) == val.len()
+}
+
+pub fn parse_target_parts(target: str) -> (str, str) {
+    match (try target.find("?")) {
+        .Ok(q) => (target[0u64..q].clone(), target[(q + 1u64)..target.len()].clone()),
+        .Err(_) => (target.clone(), ""),
+    }
+}
+
+pub fn query_param_value(query: str, name: str) -> str {
+    first_query_param(query, name) ?? ""
+}
+
+priv fn parse_hex_chunk_size(line: str) -> u64 fails { WireError } {
+    let size_part: str = match (try line.find(";")) {
+        .Ok(idx) => line[0u64..idx].trim(),
+        .Err(_) => line.trim(),
+    }
+    if size_part.is_empty() || size_part.len() > 8u64 { fail WireError.Malformed }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < size_part.len() {
+        let c: u8 = size_part.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else { fail WireError.Malformed }
+        acc = (acc << 4u64) | d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn read_chunked_body_deadline(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    start_off: u64,
+    max_bytes: u64,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> (Vec<u8>, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = start_off
+    let max_wire: u64 = start_off + max_bytes + (MAX_HTTP_HEAD_BYTES * 8u64)
+    loop {
+        let line_end: u64 = loop {
+            match find_crlf_from(rx.view_of(), pos) {
+                .Some(e) => break e,
+                .None => {
+                    if (rx.len() - pos) > 1024u64 || rx.len() > max_wire { fail WireError.TooLarge }
+                    let n: u64 = recv_deadline_stop(fd, mut rx, 8192u64, deadline_ns, stop)?
+                    if n == 0u64 { fail WireError.Truncated }
+                },
+            }
+        }
+        let line_bytes: [u8] = rx.view_of()[pos..line_end]
+        if head_has_bare_ctl(line_bytes) { fail WireError.Malformed }
+        let line_str: str = try { std.text.from_utf8_slice(line_bytes)? } catch {
+            std.Malformed { .. } => fail WireError.Malformed,
+        }
+        let chunk_len: u64 = parse_hex_chunk_size(line_str)?
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            // Consume trailers ending with CRLF with strict total byte + line caps (stops trailer OOM DoS).
+            let trailer_start: u64 = pos
+            let trailer_lines: u64 = 0u64
+            loop {
+                if (pos - trailer_start) > MAX_HTTP_HEAD_BYTES || trailer_lines > MAX_HTTP_HEADERS {
+                    fail WireError.TooLarge
+                }
+                let tr_end: u64 = loop {
+                    if (rx.len() - trailer_start) > MAX_HTTP_HEAD_BYTES { fail WireError.TooLarge }
+                    match find_crlf_from(rx.view_of(), pos) {
+                        .Some(e) => break e,
+                        .None => {
+                            let rem_budget: u64 = MAX_HTTP_HEAD_BYTES - (rx.len() - trailer_start)
+                            let want: u64 = if rem_budget == 0u64 { fail WireError.TooLarge } else if rem_budget > 4096u64 { 4096u64 } else { rem_budget }
+                            let n: u64 = recv_deadline_stop(fd, mut rx, want, deadline_ns, stop)?
+                            if n == 0u64 { fail WireError.Truncated }
+                        },
+                    }
+                }
+                if (tr_end - trailer_start) > MAX_HTTP_HEAD_BYTES { fail WireError.TooLarge }
+                if tr_end == pos {
+                    pos = tr_end + 2u64
+                    break
+                }
+                trailer_lines += 1u64
+                pos = tr_end + 2u64
+            }
+            break (std.bytes.Bytes.into_vec(move out), pos)
+        }
+        if chunk_len > max_bytes || (out.len() + chunk_len) > max_bytes {
+            fail WireError.TooLarge
+        }
+        let need: u64 = pos + chunk_len + 2u64
+        if need > max_wire { fail WireError.TooLarge }
+        while rx.len() < need {
+            let rem: u64 = need - rx.len()
+            let want: u64 = if rem > 16384u64 { 16384u64 } else { rem }
+            let n: u64 = recv_deadline_stop(fd, mut rx, want, deadline_ns, stop)?
+            if n == 0u64 { fail WireError.Truncated }
+        }
+        let sv: [u8] = rx.view_of()
+        if sv[pos + chunk_len] != 13u8 || sv[pos + chunk_len + 1u64] != 10u8 {
+            fail WireError.Malformed
+        }
+        let end_i: u64 = pos + chunk_len
+        out.push_bytes(sv[pos..end_i])
+        pos = end_i + 2u64
+    }
+}
+
+// Only copy bytes already read with the head. Read the rest directly into the returned body,
+// without consuming a pipelined request or reserving a large, untrusted length up front.
+priv fn read_fixed_body(
+    fd: std.os.Fd,
+    buffered: [u8],
+    count: u64,
+    deadline: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    read_bounded_body(fd, buffered, count, MAX_HTTP_BODY_BYTES, deadline, stop)?
+}
+
+priv fn read_bounded_body(
+    fd: std.os.Fd,
+    buffered: [u8],
+    count: u64,
+    limit: u64,
+    deadline: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if count > limit { fail WireError.TooLarge }
+    if count == 0u64 { return [] }
+    let cap: u64 = if count > 65536u64 { 65536u64 } else { count }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let initial: u64 = if buffered.len() < count { buffered.len() } else { count }
+    out.push_bytes(buffered[0u64..initial])
+    while out.len() < count {
+        let remain: u64 = count - out.len()
+        let want: u64 = if remain > 65536u64 { 65536u64 } else { remain }
+        let n: u64 = recv_deadline_stop(fd, mut out, want, deadline, stop)?
+        if n == 0u64 { fail WireError.Truncated }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Keep small read buffers between messages, but release oversized ones on idle connections.
+priv fn consume_wire_bytes(mut rx: std.bytes.Bytes, count: u64) {
+    if rx.cap() <= 32768u64 || rx.len() - count > 32768u64 {
+        rx.consume(count)
+    } else {
+        let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+        tail.push_bytes(rx.view_of()[count..rx.len()])
+        rx = move tail
+    }
+}
+
+// Only signed T3 attachments use the larger streaming budget. Buffered and
+// control requests retain the 4 MiB cap. This marker can never be a valid size.
+priv const MAX_ATTACHMENT_BYTES: u64 = 104_857_600u64
+priv const DEFERRED_CHUNKS: u64 = 18_446_744_073_709_551_615u64
+priv const STREAM_THRESHOLD: u64 = 32768u64
+priv const STREAM_BUFFER_BYTES: u64 = 32768u64
+
+pub fn read_http_request_stop(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    head_timeout_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> IncomingHttp needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let (req, _): (IncomingHttp, u64) = read_request(fd, mut rx, head_timeout_ns, stop, false)?
+    move req
+}
+
+// Large, fixed-length guest requests leave the body in rx and on the socket until authentication.
+pub fn read_guest_request(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    head_timeout_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> (IncomingHttp, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    read_request(fd, mut rx, head_timeout_ns, stop, true)?
+}
+
+priv fn read_request(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    head_timeout_ns: u64,
+    stop: std.sync.Atomic<bool>,
+    stream: bool,
+) -> (IncomingHttp, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let head_deadline: u64 = std.sys.Clock.now() + head_timeout_ns
+    let scanned: u64 = 0u64
+    let head_end: u64 = loop {
+        match find_crlfcrlf_from(rx.view_of(), scanned) {
+            .Some(pos) => break pos,
+            .None => {
+                scanned = rx.len()
+                if rx.len() >= MAX_HTTP_HEAD_BYTES { fail WireError.TooLarge }
+                let n: u64 = recv_deadline_stop(fd, mut rx, 8192u64, head_deadline, stop)?
+                if n == 0u64 { fail WireError.Eof }
+            },
+        }
+    }
+    if head_end + 4u64 > MAX_HTTP_HEAD_BYTES { fail WireError.TooLarge }
+    let head_raw: [u8] = rx.view_of()[0u64..head_end]
+    if head_has_bare_ctl(head_raw) { fail WireError.Malformed }
+    let head_str: str = try { std.text.from_utf8_slice(head_raw)? } catch {
+        std.Malformed { .. } => fail WireError.Malformed,
+    }
+    let first_end: u64 = std.text.find_byte_in(head_str, 0u64, head_end, 13u8)
+    let method_end: u64 = std.text.find_byte_in(head_str, 0u64, first_end, 32u8)
+    if method_end == first_end { fail WireError.Malformed }
+    let target_end: u64 = std.text.find_byte_in(head_str, method_end + 1u64, first_end, 32u8)
+    if target_end == first_end { fail WireError.Malformed }
+    let method: str = head_str[0u64..method_end].clone()
+    let target: str = head_str[(method_end + 1u64)..target_end].clone()
+    let version: view str = head_str[(target_end + 1u64)..first_end]
+    if !is_valid_http_token(method) || target.is_empty() || !(version == "HTTP/1.1" || version == "HTTP/1.0") {
+        fail WireError.Malformed
+    }
+    let (path, query): (str, str) = parse_target_parts(target)
+    let upload = stream && method == "POST" && is_t3_upload_path(path)
+
+    let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(4u64)
+    let content_len_opt: Option<u64> = Option.None
+    let is_chunked: bool = false
+    let has_te: bool = false
+    let close: bool = false
+    let persistent: bool = version == "HTTP/1.1"
+    let host_count: u64 = 0u64
+    let has_upgrade_ws: bool = false
+    let expect_continue: bool = false
+    let pos: u64 = first_end + 2u64
+    while pos < head_end {
+        if headers.len() >= MAX_HTTP_HEADERS { fail WireError.Malformed }
+        let line_end: u64 = std.text.find_byte_in(head_str, pos, head_end, 13u8)
+        let colon: u64 = std.text.find_byte_in(head_str, pos, line_end, 58u8)
+        if colon == line_end { fail WireError.Malformed }
+        let raw_name: str = head_str[pos..colon].clone()
+        // RFC 9112: no whitespace allowed between header name and colon.
+        if !is_valid_http_token(raw_name) { fail WireError.Malformed }
+        let value: str = head_str[(colon + 1u64)..line_end].trim()
+        if raw_name.eq_ignore_ascii_case("host") {
+            host_count += 1u64
+        } else if raw_name.eq_ignore_ascii_case("upgrade") && header_value_has_token(value, "websocket") {
+            has_upgrade_ws = true
+        } else if raw_name.eq_ignore_ascii_case("expect") && header_value_has_token(value, "100-continue") {
+            expect_continue = true
+        } else if raw_name.eq_ignore_ascii_case("content-length") {
+            if content_len_opt is .Some(_) { fail WireError.Malformed }
+            if !is_all_ascii_digits(value) { fail WireError.Malformed }
+            let cl_val: u64 = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail WireError.Malformed,
+            }
+            if cl_val > MAX_HTTP_BODY_BYTES && (!upload || cl_val > MAX_ATTACHMENT_BYTES) { fail WireError.TooLarge }
+            content_len_opt = Option.Some(cl_val)
+        } else if raw_name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_te { fail WireError.Malformed }
+            has_te = true
+            if value.eq_ignore_ascii_case("chunked") {
+                is_chunked = true
+            } else {
+                fail WireError.UnsupportedTransferEncoding
+            }
+        } else if raw_name.eq_ignore_ascii_case("connection") {
+            if header_value_has_token(value, "close") { close = true }
+            if !persistent && header_value_has_token(value, "keep-alive") { persistent = true }
+        }
+        headers.push(HttpHeader { name: raw_name, value })
+        pos = line_end + 2u64
+    }
+    if version == "HTTP/1.1" && host_count != 1u64 {
+        fail WireError.Malformed
+    }
+    if has_te && (content_len_opt is .Some(_)) {
+        fail WireError.Malformed
+    }
+    // Reject WebSocket upgrade requests carrying a request body before reading any body bytes.
+    if has_upgrade_ws && (has_te || (content_len_opt is .Some(n) && n > 0u64)) {
+        fail WireError.Malformed
+    }
+
+    let body_start: u64 = head_end + 4u64
+    let body_deadline: u64 = std.sys.Clock.now() + HTTP_BODY_TIMEOUT_NS
+    let body: Vec<u8> = []
+    let consumed_end: u64 = body_start
+    let deferred_len: u64 = 0u64
+
+    if is_chunked && upload {
+        deferred_len = DEFERRED_CHUNKS
+    } else if is_chunked {
+        let (decoded, end_pos): (Vec<u8>, u64) = read_chunked_body_deadline(
+            fd, mut rx, body_start, MAX_HTTP_BODY_BYTES, body_deadline, stop,
+        )?
+        body = move decoded
+        consumed_end = end_pos
+    } else if content_len_opt is .Some(cl) {
+        if stream && (cl >= STREAM_THRESHOLD || (cl > 0u64 && expect_continue)) {
+            deferred_len = cl
+        } else {
+            body = read_fixed_body(fd, rx.view_of()[body_start..rx.len()], cl, body_deadline, stop)?
+            consumed_end = if rx.len() < body_start + cl { rx.len() } else { body_start + cl }
+        }
+    }
+
+    consume_wire_bytes(mut rx, consumed_end)
+
+    let keep_alive: bool = persistent && !close
+    (IncomingHttp { method, target, path, query, headers, body: move body, keep_alive }, deferred_len)
+}
+
+pub fn read_http_request(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    head_timeout_ns: u64,
+) -> IncomingHttp needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    read_http_request_stop(fd, mut rx, head_timeout_ns, never)?
+}
+
+priv fn forward_http_header(header: HttpHeader) -> bool {
+    !header.name.eq_ignore_ascii_case("content-length") &&
+    !header.name.eq_ignore_ascii_case("transfer-encoding") &&
+    !header.name.eq_ignore_ascii_case("connection") &&
+    !header.name.eq_ignore_ascii_case("expect") &&
+    !header.name.eq_ignore_ascii_case("trailer") &&
+    is_valid_http_token(header.name) && header_value_is_safe(header.value)
+}
+
+pub fn write_http_response_for(
+    fd: std.os.Fd,
+    req_method: str,
+    status: u16,
+    content_type: str,
+    extra_headers: [HttpHeader],
+    body: [u8],
+    keep_alive: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let tx = response_head(status, content_type, extra_headers, body.len(), keep_alive)
+    let deadline: u64 = std.sys.Clock.now() + HTTP_BODY_TIMEOUT_NS
+    if is_bodyless(req_method, status) {
+        send_deadline(fd, tx.view_of(), deadline)?
+    } else {
+        send_pair_deadline_stop(fd, tx.view_of(), body, deadline, std.sync.Atomic.new<bool>(false))?
+    }
+}
+
+priv fn is_bodyless(method: str, status: u16) -> bool {
+    method == "HEAD" || (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+}
+
+priv fn response_head(
+    status: u16,
+    content_type: str,
+    extra_headers: [HttpHeader],
+    body_len: u64,
+    keep_alive: bool,
+) -> std.bytes.Bytes {
+    let bodyless_status: bool = (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(32u8)
+    tx.push_str(status_reason(status))
+    tx.push_str("\r\n")
+    if !content_type.is_empty() && !bodyless_status {
+        tx.push_str("Content-Type: ")
+        tx.push_str(content_type)
+        tx.push_str("\r\n")
+    }
+    if !bodyless_status && body_len == DEFERRED_CHUNKS {
+        tx.push_str("Transfer-Encoding: chunked\r\n")
+    } else if !bodyless_status {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(body_len)
+        tx.push_str("\r\n")
+    }
+    if keep_alive {
+        tx.push_str("Connection: keep-alive\r\n")
+    } else {
+        tx.push_str("Connection: close\r\n")
+    }
+    let i: u64 = 0u64
+    while i < extra_headers.len() {
+        if forward_http_header(extra_headers[i]) {
+            tx.push_str(extra_headers[i].name)
+            tx.push_str(": ")
+            tx.push_str(extra_headers[i].value)
+            tx.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    tx.push_str("\r\n")
+    move tx
+}
+
+pub fn write_http_text(
+    fd: std.os.Fd,
+    req_method: str,
+    status: u16,
+    text: str,
+    keep_alive: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let empty: Vec<HttpHeader> = []
+    write_http_response_for(fd, req_method, status, "text/plain; charset=utf-8", empty.view_of(), text, keep_alive)?
+}
+
+pub fn write_http_json_raw(
+    fd: std.os.Fd,
+    req_method: str,
+    status: u16,
+    json_str: str,
+    keep_alive: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Cache-Control", value: "no-store" }]
+    write_http_response_for(fd, req_method, status, "application/json; charset=utf-8", hdrs.view_of(), json_str, keep_alive)?
+}
+
+pub fn write_http_html(
+    fd: std.os.Fd,
+    req_method: str,
+    status: u16,
+    html: str,
+    keep_alive: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Cache-Control", value: "no-store" }]
+    write_http_response_for(fd, req_method, status, "text/html; charset=utf-8", hdrs.view_of(), html, keep_alive)?
+}
+
+// Hardened single-exchange HTTP/1.1 upstream proxy:
+// Enforces deadlines, skips 1xx interim replies, validates 100..599, decodes chunked responses,
+// rejects truncated Content-Length or oversized responses with WireError.Truncated / TooLarge.
+pub fn proxy_http_once(
+    upstream_ip: std.sys.Ipv4Addr,
+    upstream_port: u16,
+    method: str,
+    target: str,
+    headers: [HttpHeader],
+    body: [u8],
+) -> SimpleHttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let deadline: u64 = std.sys.Clock.now() + UPSTREAM_TIMEOUT_NS
+    let fd = open_upstream(upstream_ip, upstream_port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = request_head(method, target, headers, body.len(), false)
+    send_pair_deadline_stop(fd, tx.view_of(), body, deadline, std.sync.Atomic.new<bool>(false))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let head = read_response_head(fd, mut rx, method, deadline, never)?
+    let out_body = read_response_body(fd, move rx, head, deadline, never)?
+    SimpleHttpResponse { status: head.status, headers: head.headers, body: move out_body }
+}
+
+priv fn open_upstream(
+    upstream_ip: std.sys.Ipv4Addr,
+    upstream_port: u16,
+) -> std.os.Fd needs { std.sys.Net } fails { WireError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(upstream_ip, upstream_port)
+    let fd: std.os.Fd = try { std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch {
+        err => fail WireError.Io { message: std.text.show(err) },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail WireError.Io { message: std.text.show(err) }
+    }
+    move fd
+}
+
+priv fn request_head(
+    method: str,
+    target: str,
+    headers: [HttpHeader],
+    body_len: u64,
+    persist: bool,
+) -> std.bytes.Bytes {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    tx.push_str(method)
+    tx.push_byte(32u8)
+    tx.push_str(target)
+    tx.push_str(" HTTP/1.1\r\n")
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if forward_http_header(headers[i]) {
+            tx.push_str(headers[i].name)
+            tx.push_str(": ")
+            tx.push_str(headers[i].value)
+            tx.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    if body_len == DEFERRED_CHUNKS {
+        tx.push_str("Transfer-Encoding: chunked\r\n")
+    } else if body_len > 0u64 || method == "POST" || method == "PUT" || method == "PATCH" {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(body_len)
+        tx.push_str("\r\n")
+    }
+    tx.push_str(if persist { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    move tx
+}
+
+priv struct ResponseHead {
+    persistent: bool,
+    status: u16,
+    headers: Vec<HttpHeader>,
+    body_start: u64,
+    chunked: bool,
+    length: Option<u64>,
+}
+
+priv fn read_response_head(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    method: str,
+    deadline: u64,
+    stop: std.sync.Atomic<bool>,
+) -> ResponseHead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let scan_off: u64 = 0u64
+
+    // Loop to skip any 1xx informational responses (e.g. 100 Continue).
+    loop {
+        let head_end: u64 = loop {
+            match find_crlfcrlf_from(rx.view_of(), scan_off) {
+                .Some(pos) => break pos,
+                .None => {
+                    scan_off = rx.len()
+                    if rx.len() >= MAX_HTTP_HEAD_BYTES { fail WireError.TooLarge }
+                    let n: u64 = recv_deadline_stop(fd, mut rx, 8192u64, deadline, stop)?
+                    if n == 0u64 { fail WireError.Eof }
+                },
+            }
+        }
+        if head_end + 4u64 > MAX_HTTP_HEAD_BYTES { fail WireError.TooLarge }
+        let head_raw: [u8] = rx.view_of()[0u64..head_end]
+        if head_has_bare_ctl(head_raw) { fail WireError.Malformed }
+        let head_str: str = try { std.text.from_utf8_slice(head_raw)? } catch {
+            std.Malformed { .. } => fail WireError.Malformed,
+        }
+        let first_end: u64 = std.text.find_byte_in(head_str, 0u64, head_end, 13u8)
+        let first_space: u64 = std.text.find_byte_in(head_str, 0u64, first_end, 32u8)
+        if first_space == first_end { fail WireError.Malformed }
+        let code_end: u64 = std.text.find_byte_in(head_str, first_space + 1u64, first_end, 32u8)
+        let code: view str = head_str[(first_space + 1u64)..code_end]
+        if !is_all_ascii_digits(code) { fail WireError.Malformed }
+        let status_u64: u64 = try { std.num.parse_u64(code)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail WireError.Malformed,
+        }
+        if status_u64 < 100u64 || status_u64 > 599u64 { fail WireError.Malformed }
+        let body_start: u64 = head_end + 4u64
+
+        if status_u64 >= 100u64 && status_u64 < 200u64 && status_u64 != 101u64 {
+            rx.consume(body_start)
+            scan_off = 0u64
+            continue
+        }
+
+        let persistent = head_str[0u64..first_space] == "HTTP/1.1"
+        let resp_headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(2u64)
+        let cl_opt: Option<u64> = Option.None
+        let is_chunked: bool = false
+        let pos: u64 = first_end + 2u64
+        while pos < head_end {
+            let line_end: u64 = std.text.find_byte_in(head_str, pos, head_end, 13u8)
+            let colon: u64 = std.text.find_byte_in(head_str, pos, line_end, 58u8)
+            if colon == line_end { fail WireError.Malformed }
+            let name: view str = head_str[pos..colon]
+            if !is_valid_http_token(name) { fail WireError.Malformed }
+            let value: view str = head_str[(colon + 1u64)..line_end].trim_view()
+            if name.eq_ignore_ascii_case("content-length") {
+                if !is_all_ascii_digits(value) { fail WireError.Malformed }
+                let v: u64 = try { std.num.parse_u64(value)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail WireError.Malformed,
+                }
+                if cl_opt is .Some(prev) {
+                    if prev != v { fail WireError.Malformed }
+                } else {
+                    cl_opt = Option.Some(v)
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if is_chunked || !value.eq_ignore_ascii_case("chunked") { fail WireError.UnsupportedTransferEncoding }
+                is_chunked = true
+            } else if name.eq_ignore_ascii_case("connection") {
+                if !value.eq_ignore_ascii_case("keep-alive") { persistent = false }
+            } else {
+                resp_headers.push(HttpHeader { name: name.to_owned(), value: value.to_owned() })
+            }
+            pos = line_end + 2u64
+        }
+
+        if is_chunked && (cl_opt is .Some(_)) { fail WireError.Malformed }
+        let status: u16 = status_u64.to_u16()
+        if is_bodyless(method, status) {
+            is_chunked = false
+            cl_opt = Option.Some(0u64)
+        } else if cl_opt is .Some(count) && count > MAX_ATTACHMENT_BYTES {
+            fail WireError.TooLarge
+        }
+        break ResponseHead { persistent, status, headers: move resp_headers, body_start, chunked: is_chunked, length: cl_opt }
+    }
+}
+
+priv fn read_response_body(
+    fd: std.os.Fd,
+    move rx: std.bytes.Bytes,
+    head: ResponseHead,
+    deadline: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if head.chunked {
+        let (decoded, _): (Vec<u8>, u64) = read_chunked_body_deadline(
+            fd, mut rx, head.body_start, MAX_HTTP_BODY_BYTES, deadline, stop,
+        )?
+        return move decoded
+    }
+    if head.length is .Some(count) {
+        return read_fixed_body(fd, rx.view_of()[head.body_start..rx.len()], count, deadline, stop)?
+    }
+    while (rx.len() - head.body_start) <= MAX_HTTP_BODY_BYTES {
+        let n: u64 = recv_deadline_stop(fd, mut rx, 16384u64, deadline, stop)?
+        if n == 0u64 { break }
+    }
+    if (rx.len() - head.body_start) > MAX_HTTP_BODY_BYTES { fail WireError.TooLarge }
+    rx.consume(head.body_start)
+    std.bytes.Bytes.into_vec(move rx)
+}
+
+// A single bounded buffer couples reads to writes. No speculative read can steal bytes
+// from the next keep-alive request, even when a pipeline straddles a socket read.
+priv fn relay_fixed(
+    src: std.os.Fd,
+    dst: std.os.Fd,
+    head: [u8],
+    buffered: [u8],
+    count: u64,
+    deadline: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let initial = if buffered.len() < count { buffered.len() } else { count }
+    send_pair_deadline_stop(dst, head, buffered[0u64..initial], deadline, stop)?
+    let remaining = count - initial
+    let buf = std.bytes.Bytes.with_capacity(if remaining < STREAM_BUFFER_BYTES { remaining } else { STREAM_BUFFER_BYTES })
+    while remaining > 0u64 {
+        if std.sys.Clock.now() >= deadline { fail WireError.TimedOut }
+        buf.clear()
+        let want = if remaining < STREAM_BUFFER_BYTES { remaining } else { STREAM_BUFFER_BYTES }
+        let n = recv_deadline_stop(src, mut buf, want, deadline, stop)?
+        if n == 0u64 { fail WireError.Truncated }
+        send_pair_deadline_stop(dst, buf.view_of(), "", deadline, stop)?
+        remaining -= n
+    }
+}
+
+priv fn stream_line(
+    src: std.os.Fd, mut rx: std.bytes.Bytes, limit: u64, deadline: u64, stop: std.sync.Atomic<bool>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    loop {
+        if find_crlf_from(rx.view_of(), 0u64) is .Some(end) {
+            if end > limit { fail WireError.TooLarge }
+            let raw = rx.view_of()[0u64..end]
+            if head_has_bare_ctl(raw) { fail WireError.Malformed }
+            let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail WireError.Malformed }
+            rx.consume(end + 2u64)
+            break text
+        }
+        if rx.len() > limit + 1u64 { fail WireError.TooLarge }
+        if recv_deadline_stop(src, mut rx, 8192u64, deadline, stop)? == 0u64 { fail WireError.Truncated }
+    }
+}
+
+// Forward only validated chunk lengths and data. Ignore all extensions and trailers,
+// drain through the final CRLF and leave pipelined request bytes untouched.
+priv fn relay_chunks(
+    src: std.os.Fd, dst: std.os.Fd, mut rx: std.bytes.Bytes, deadline: u64, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let remaining = MAX_ATTACHMENT_BYTES
+    let metadata = 1_048_576u64
+    loop {
+        if std.sys.Clock.now() >= deadline { fail WireError.TimedOut }
+        let line = stream_line(src, mut rx, 1024u64, deadline, stop)?
+        let n = parse_hex_chunk_size(line)?
+        if n > remaining || line.len() + 4u64 > metadata { fail WireError.TooLarge }
+        remaining -= n
+        metadata -= line.len() + 4u64
+        if n == 0u64 {
+            let budget = MAX_HTTP_HEAD_BYTES
+            let lines = 0u64
+            loop {
+                let trailer = stream_line(src, mut rx, budget, deadline, stop)?
+                if trailer.is_empty() { break }
+                if lines >= MAX_HTTP_HEADERS || trailer.len() + 2u64 > budget { fail WireError.TooLarge }
+                budget -= trailer.len() + 2u64
+                lines += 1u64
+            }
+            send_deadline(dst, "0\r\n\r\n", deadline)?
+            break
+        }
+        let size = line.split(";")[0].trim()
+        relay_fixed(src, dst, "${size}\r\n", rx.view_of(), n, deadline, stop)?
+        rx.consume(std.num.min(n, rx.len()))
+        if !stream_line(src, mut rx, 0u64, deadline, stop)?.is_empty() { fail WireError.Malformed }
+        send_deadline(dst, "\r\n", deadline)?
+    }
+}
+
+pub fn proxy_guest_http(
+    client: std.os.Fd,
+    mut client_rx: std.bytes.Bytes,
+    req: IncomingHttp,
+    deferred_len: u64,
+    upstream_port: u16,
+    headers: [HttpHeader],
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let fd = open_upstream(std.sys.Ipv4Addr.LOCALHOST, upstream_port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let reusable = false
+    exchange_http(fd, mut reusable, false, client, mut client_rx, req, deferred_len, headers, stop)?
+}
+
+// A local connection belongs to just one authenticated client and one host.
+// Never replay a request if the server closes during an exchange.
+pub linear struct GuestConnection {
+    pub idle: Option<std.os.Fd>,
+    pub until: u64,
+    pub host: str,
+}
+
+pub fn GuestConnection.close(move c: GuestConnection) needs { std.sys.Net } {
+    let GuestConnection { idle, until: _, host: _ } = move c
+    match move idle {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+priv fn acquire_local(mut slot: GuestConnection, port: u16, host: str) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { WireError } {
+    let idle = std.mem.replace<Option<std.os.Fd>>(mut slot.idle, Option.None)
+    match move idle {
+        .Some(fd) => {
+            if slot.host == host && std.sys.Clock.now() < slot.until {
+                let pending = std.bytes.Bytes.new()
+                if (try std.sys.Net.recv_upto(fd, mut pending, 1u64)) is .Err(err) && err.kind is std.sys.IoKind.WouldBlock {
+                    return move fd
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => {},
+    }
+    open_upstream(std.sys.Ipv4Addr.LOCALHOST, port)?
+}
+
+pub fn proxy_local(
+    mut slot: GuestConnection,
+    client: std.os.Fd,
+    mut client_rx: std.bytes.Bytes,
+    req: IncomingHttp,
+    deferred_len: u64,
+    upstream_port: u16,
+    headers: [HttpHeader],
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let host = req.header("x-turbostart-host")
+    let fd = acquire_local(mut slot, upstream_port, host)?
+    let reusable = false
+    let persist = req.keep_alive && req.header("upgrade").is_empty() && req.method != "CONNECT"
+    let result = try exchange_http(fd, mut reusable, persist, client, mut client_rx, req, deferred_len, headers, stop)
+    if reusable && result is .Ok(true) {
+        slot.host = host
+        slot.until = std.sys.Clock.now() + 500_000_000u64
+        let old = std.mem.replace<Option<std.os.Fd>>(mut slot.idle, Option.Some(move fd))
+        match move old {
+            .Some(prev) => std.sys.Net.close_quiet(move prev),
+            .None => {},
+        }
+    } else { std.sys.Net.close_quiet(move fd) }
+    match move result {
+        .Ok(keep) => keep,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn exchange_http(
+    fd: std.os.Fd,
+    mut reusable: bool,
+    persist: bool,
+    client: std.os.Fd,
+    mut client_rx: std.bytes.Bytes,
+    req: IncomingHttp,
+    deferred_len: u64,
+    headers: [HttpHeader],
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let upload = req.method == "POST" && is_t3_upload_path(req.path)
+    let download = req.method == "GET" && is_t3_asset_path(req.path)
+    if deferred_len > MAX_HTTP_BODY_BYTES && (!upload || (deferred_len > MAX_ATTACHMENT_BYTES && deferred_len != DEFERRED_CHUNKS)) {
+        fail WireError.TooLarge
+    }
+    let deadline = std.sys.Clock.now() + if upload || download { 120_000_000_000u64 } else { UPSTREAM_TIMEOUT_NS }
+    let count = if deferred_len > 0u64 { deferred_len } else { req.body.len() }
+    let tx = request_head(req.method, req.target, headers, count, persist)
+    if deferred_len > 0u64 {
+        if req.header_contains_token("expect", "100-continue") {
+            send_deadline(client, "HTTP/1.1 100 Continue\r\n\r\n", deadline)?
+        }
+        if deferred_len == DEFERRED_CHUNKS {
+            send_deadline(fd, tx.view_of(), deadline)?
+            relay_chunks(client, fd, mut client_rx, deadline, stop)?
+        } else {
+            relay_fixed(client, fd, tx.view_of(), client_rx.view_of(), count, deadline, stop)?
+            consume_wire_bytes(mut client_rx, if client_rx.len() < count { client_rx.len() } else { count })
+        }
+    } else {
+        send_pair_deadline_stop(fd, tx.view_of(), req.body.view_of(), deadline, stop)?
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let head = read_response_head(fd, mut rx, req.method, deadline, stop)?
+    let ct: str = ""
+    let out_hdrs: Vec<HttpHeader> = []
+    let i: u64 = 0u64
+    while i < head.headers.len() {
+        if head.headers[i].name.eq_ignore_ascii_case("content-type") {
+            ct = head.headers[i].value.clone()
+        } else {
+            out_hdrs.push(HttpHeader { name: head.headers[i].name.clone(), value: head.headers[i].value.clone() })
+        }
+        i += 1u64
+    }
+    // Only self-delimiting HTTP/1.1 responses with no trailing bytes qualify.
+    reusable = persist && head.persistent && head.status >= 200u16 &&
+        !is_bodyless(req.method, head.status) && head.length is .Some(total) &&
+        rx.len() - head.body_start <= total
+    // After starting a response, abort on error instead of writing a second status.
+    if download && head.chunked {
+        let out = response_head(head.status, ct, out_hdrs.view_of(), DEFERRED_CHUNKS, req.keep_alive)
+        rx.consume(head.body_start)
+        if (try send_deadline(client, out.view_of(), deadline)) is .Err(_) { return false }
+        if (try relay_chunks(fd, client, mut rx, deadline, stop)) is .Err(_) { return false }
+    } else if head.length is .Some(n) && n >= STREAM_THRESHOLD {
+        if n > MAX_HTTP_BODY_BYTES && !download { fail WireError.TooLarge }
+        let out = response_head(head.status, ct, out_hdrs.view_of(), n, req.keep_alive)
+        let prefix = rx.view_of()[head.body_start..rx.len()]
+        if (try relay_fixed(fd, client, out.view_of(), prefix, n, deadline, stop)) is .Err(_) { return false }
+    } else {
+        let body = read_response_body(fd, move rx, head, deadline, stop)?
+        if (try write_http_response_for(client, req.method, head.status, ct, out_hdrs.view_of(), body.view_of(), req.keep_alive)) is .Err(_) { return false }
+    }
+    req.keep_alive
+}
+
+// --- Hardened RFC 6455 WebSocket helpers (CSPRNG key/mask, accept verification, fragmentation) ---
+
+pub fn ws_send_server_upgrade(
+    fd: std.os.Fd,
+    client_key: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let accept: str = http.websocket_accept_key(client_key)
+    if accept.is_empty() { fail WireError.Malformed }
+    let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+    send_deadline(fd, resp, std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS)?
+}
+
+priv fn header_value_has_token(val: str, want: str) -> bool {
+    let start: u64 = 0u64
+    loop {
+        let end: u64 = std.text.find_byte_in(val, start, val.len(), 44u8)
+        if val[start..end].trim_view().eq_ignore_ascii_case(want) { break true }
+        if end == val.len() { break false }
+        start = end + 1u64
+    }
+}
+
+pub fn verify_ws_upgrade_response(head_str: str, expected_accept: str) -> bool {
+    let lines: Vec<str> = head_str.split("\r\n")
+    if lines.is_empty() { return false }
+    let status_line: str = lines[0]
+    let status_ok: bool = status_line == "HTTP/1.1 101" || status_line.starts_with("HTTP/1.1 101 ")
+    if !status_ok { return false }
+    let seen_accept: bool = false
+    let got_accept: str = ""
+    let has_upg: bool = false
+    let has_conn: bool = false
+    let li: u64 = 1u64
+    while li < lines.len() {
+        match (try lines[li].find(":")) {
+            .Ok(c) => {
+                let raw_k: str = lines[li][0u64..c].clone()
+                if !is_valid_http_token(raw_k) { return false }
+                let v: str = lines[li][(c + 1u64)..lines[li].len()].trim()
+                if raw_k.eq_ignore_ascii_case("sec-websocket-accept") {
+                    if seen_accept { return false }
+                    seen_accept = true
+                    got_accept = v
+                } else if raw_k.eq_ignore_ascii_case("upgrade") && header_value_has_token(v, "websocket") {
+                    has_upg = true
+                } else if raw_k.eq_ignore_ascii_case("connection") && header_value_has_token(v, "upgrade") {
+                    has_conn = true
+                }
+            },
+            .Err(_) => return false,
+        }
+        li += 1u64
+    }
+    seen_accept && has_upg && has_conn && got_accept == expected_accept
+}
+
+pub fn ws_dial_addr(
+    ip: std.sys.Ipv4Addr,
+    port: u16,
+    target: str,
+    host_header: str,
+    extra_headers: [HttpHeader],
+    mut rx: std.bytes.Bytes,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WireError } {
+    let deadline: u64 = std.sys.Clock.now() + UPSTREAM_TIMEOUT_NS
+    let key: str = try { random_ws_key()? } catch {
+        err => fail WireError.Io { message: std.text.show(err) },
+    }
+    let expected_accept: str = http.websocket_accept_key(key)
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, port)
+    let fd: std.os.Fd = try { std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch {
+        err => fail WireError.Io { message: std.text.show(err) },
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    tx.push_str("GET ")
+    tx.push_str(target)
+    tx.push_str(" HTTP/1.1\r\nHost: ")
+    tx.push_str(host_header)
+    tx.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+    tx.push_str(key)
+    tx.push_str("\r\n")
+    let i: u64 = 0u64
+    while i < extra_headers.len() {
+        if is_valid_http_token(extra_headers[i].name) && header_value_is_safe(extra_headers[i].value) {
+            tx.push_str(extra_headers[i].name)
+            tx.push_str(": ")
+            tx.push_str(extra_headers[i].value)
+            tx.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    tx.push_str("\r\n")
+    match (try send_deadline(fd, tx.view_of(), deadline)) {
+        .Ok(()) => {},
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err.clone()
+        },
+    }
+
+    let scanned: u64 = 0u64
+    let head_end: u64 = loop {
+        match find_crlfcrlf_from(rx.view_of(), scanned) {
+            .Some(pos) => break pos,
+            .None => {
+                scanned = rx.len()
+                if rx.len() >= MAX_HTTP_HEAD_BYTES {
+                    std.sys.Net.close_quiet(move fd)
+                    fail WireError.TooLarge
+                }
+                match (try recv_deadline(fd, mut rx, 4096u64, deadline)) {
+                    .Ok(0u64) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail WireError.Eof
+                    },
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail err.clone()
+                    },
+                }
+            },
+        }
+    }
+    let head_raw: [u8] = rx.view_of()[0u64..head_end]
+    if head_has_bare_ctl(head_raw) {
+        std.sys.Net.close_quiet(move fd)
+        fail WireError.Malformed
+    }
+    let head_str: str = match (try std.text.from_utf8_slice(head_raw)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail WireError.Malformed
+        },
+    }
+    if !verify_ws_upgrade_response(head_str, expected_accept) {
+        std.sys.Net.close_quiet(move fd)
+        fail WireError.ProtocolViolation
+    }
+    let after: u64 = head_end + 4u64
+    consume_wire_bytes(mut rx, after)
+    move fd
+}
+
+pub fn ws_dial_loopback(
+    port: u16,
+    target: str,
+    host_header: str,
+    extra_headers: [HttpHeader],
+    mut rx: std.bytes.Bytes,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WireError } {
+    ws_dial_addr(std.sys.Ipv4Addr.LOCALHOST, port, target, host_header, extra_headers, mut rx)?
+}
+
+pub fn ws_write_frame(
+    fd: std.os.Fd,
+    opcode: u8,
+    payload: [u8],
+    masked: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WireError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 16u64)
+    let mask_opt: Option<[u8; 4]> = if masked {
+        let m: [u8; 4] = try { random_ws_mask()? } catch {
+            err => fail WireError.Io { message: std.text.show(err) },
+        }
+        Option.Some(m)
+    } else {
+        Option.None
+    }
+    http.ws_encode_frame_into(mut out, true, opcode, payload, mask_opt)
+    send_deadline(fd, out.view_of(), std.sys.Clock.now() + HTTP_BODY_TIMEOUT_NS)?
+}
+
+// Non-blocking try to decode one complete WS frame already buffered in `rx`.
+pub fn ws_try_pop_frame(mut rx: std.bytes.Bytes, require_masked: bool) -> Option<http.WsFrame> fails { WireError } {
+    match http.ws_decode_frame(rx.view_of(), MAX_WS_FRAME_BYTES) {
+        http.WsDecoded.Frame { frame, consumed } => {
+            consume_wire_bytes(mut rx, consumed)
+            if frame.masked != require_masked {
+                fail WireError.ProtocolViolation
+            }
+            Option.Some(move frame)
+        },
+        http.WsDecoded.Incomplete => Option.None,
+        http.WsDecoded.TooLarge { .. } => fail WireError.TooLarge,
+        http.WsDecoded.Malformed => fail WireError.Malformed,
+    }
+}
+
+// Read one complete RFC 6455 message (reassembling fragmented frames, handling PING/PONG inline,
+// enforcing role-specific masking and total deadline).
+pub fn ws_read_message_deadline(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    require_masked: bool,
+    deadline_ns: u64,
+) -> WsMessage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WireError } {
+    let frag_op: u8 = 0u8
+    let frag_buf: Vec<u8> = []
+    loop {
+        match ws_try_pop_frame(mut rx, require_masked)? {
+            .Some(frame) => {
+                if frame.opcode == http.WS_OPCODE_PING {
+                    if !frame.fin || frame.payload.len() > 125u64 { fail WireError.ProtocolViolation }
+                    ws_write_frame(fd, http.WS_OPCODE_PONG, frame.payload.view_of(), !require_masked)?
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_PONG {
+                    if !frame.fin || frame.payload.len() > 125u64 { fail WireError.ProtocolViolation }
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    if !frame.fin || frame.payload.len() > 125u64 { fail WireError.ProtocolViolation }
+                    break WsMessage { opcode: http.WS_OPCODE_CLOSE, payload: move frame.payload }
+                }
+                if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if frag_op == 0u8 { fail WireError.ProtocolViolation }
+                    if (frag_buf.len() + frame.payload.len()) > MAX_WS_FRAME_BYTES { fail WireError.TooLarge }
+                    let i: u64 = 0u64
+                    while i < frame.payload.len() {
+                        frag_buf.push(frame.payload[i])
+                        i += 1u64
+                    }
+                    if frame.fin {
+                        break WsMessage { opcode: frag_op, payload: move frag_buf }
+                    }
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+                    if frag_op != 0u8 { fail WireError.ProtocolViolation }
+                    if frame.fin {
+                        break WsMessage { opcode: frame.opcode, payload: move frame.payload }
+                    }
+                    frag_op = frame.opcode
+                    frag_buf = move frame.payload
+                    continue
+                }
+                fail WireError.ProtocolViolation
+            },
+            .None => {
+                let n: u64 = recv_deadline(fd, mut rx, 16384u64, deadline_ns)?
+                if n == 0u64 { fail WireError.Eof }
+            },
+        }
+    }
+}
+
+pub fn ws_read_message(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    require_masked: bool,
+) -> WsMessage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WireError } {
+    ws_read_message_deadline(fd, mut rx, require_masked, std.sys.Clock.now() + WS_IDLE_TIMEOUT_NS)?
+}
+
+// Stateful RFC 6455 fragmented-message reassembler for non-blocking poll loops.
+pub struct WsFragmentAssembler {
+    pub frag_op: u8,
+    pub frag_buf: Vec<u8>,
+}
+
+pub fn WsFragmentAssembler.new() -> WsFragmentAssembler {
+    WsFragmentAssembler { frag_op: 0u8, frag_buf: [] }
+}
+
+pub fn WsFragmentAssembler.push(mut a: WsFragmentAssembler, move frame: http.WsFrame) -> Option<WsMessage> fails { WireError } {
+    if frame.opcode == http.WS_OPCODE_PING || frame.opcode == http.WS_OPCODE_PONG || frame.opcode == http.WS_OPCODE_CLOSE {
+        if !frame.fin || frame.payload.len() > 125u64 { fail WireError.ProtocolViolation }
+        return Option.Some(WsMessage { opcode: frame.opcode, payload: move frame.payload })
+    }
+    if frame.opcode == http.WS_OPCODE_CONTINUATION {
+        if a.frag_op == 0u8 { fail WireError.ProtocolViolation }
+        if (a.frag_buf.len() + frame.payload.len()) > MAX_WS_FRAME_BYTES { fail WireError.TooLarge }
+        let i: u64 = 0u64
+        while i < frame.payload.len() {
+            a.frag_buf.push(frame.payload[i])
+            i += 1u64
+        }
+        if frame.fin {
+            let op: u8 = a.frag_op
+            let done_buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut a.frag_buf, [])
+            a.frag_op = 0u8
+            return Option.Some(WsMessage { opcode: op, payload: move done_buf })
+        }
+        return Option.None
+    }
+    if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+        if a.frag_op != 0u8 { fail WireError.ProtocolViolation }
+        if frame.fin {
+            return Option.Some(WsMessage { opcode: frame.opcode, payload: move frame.payload })
+        }
+        a.frag_op = frame.opcode
+        a.frag_buf = move frame.payload
+        return Option.None
+    }
+    fail WireError.ProtocolViolation
+}
+
+// Raw bidirectional TCP WebSocket proxy (used by guest :3773 host-proxy AND direct edge fallback).
+// Forwards the client's upgrade request to upstream, streams the upstream 101 response (or full rejection body),
+// and pumps both directions simultaneously via a single std.sys.Poller with SIGTERM responsiveness.
+pub fn proxy_ws_upgrade_raw(
+    client_fd: std.os.Fd,
+    mut client_rx: std.bytes.Bytes,
+    req: IncomingHttp,
+    upstream_ip: std.sys.Ipv4Addr,
+    upstream_port: u16,
+    fwd_headers: [HttpHeader],
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + UPSTREAM_TIMEOUT_NS
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(upstream_ip, upstream_port)
+    let up_fd: std.os.Fd = match (try std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))) {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            let _ = try write_http_text(client_fd, req.method, 502u16, "upstream unavailable", false)
+            return
+        },
+    }
+    defer std.sys.Net.close_quiet(move up_fd)
+    let _ = try std.sys.Net.set_nonblocking(up_fd, true)
+
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    tx.push_str(req.method)
+    tx.push_byte(32u8)
+    tx.push_str(req.target)
+    tx.push_str(" HTTP/1.1\r\n")
+    let i: u64 = 0u64
+    while i < fwd_headers.len() {
+        if is_valid_http_token(fwd_headers[i].name) && header_value_is_safe(fwd_headers[i].value) {
+            tx.push_str(fwd_headers[i].name)
+            tx.push_str(": ")
+            tx.push_str(fwd_headers[i].value)
+            tx.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    tx.push_str("\r\n")
+    if (try send_deadline(up_fd, tx.view_of(), deadline)) is .Err(_) {
+        let _ = try write_http_text(client_fd, req.method, 502u16, "upstream send failed", false)
+        return
+    }
+
+    let up_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let scan_off: u64 = 0u64
+    let head_end: u64 = loop {
+        match find_crlfcrlf_from(up_rx.view_of(), scan_off) {
+            .Some(pos) => break pos,
+            .None => {
+                scan_off = up_rx.len()
+                if up_rx.len() >= MAX_HTTP_HEAD_BYTES {
+                    let _ = try write_http_text(client_fd, req.method, 502u16, "upstream bad upgrade", false)
+                    return
+                }
+                match (try recv_deadline_stop(up_fd, mut up_rx, 4096u64, deadline, stop)) {
+                    .Ok(0u64) => {
+                        let _ = try write_http_text(client_fd, req.method, 502u16, "upstream eof", false)
+                        return
+                    },
+                    .Ok(_) => {},
+                    .Err(_) => {
+                        let _ = try write_http_text(client_fd, req.method, 504u16, "upstream timeout", false)
+                        return
+                    },
+                }
+            },
+        }
+    }
+    // Forward the upstream handshake response (101 or full rejection response with body) to the client.
+    let head_str: str = try { std.text.from_utf8_slice(up_rx.view_of()[0u64..head_end])? } catch { std.Malformed { .. } => "" }
+    let first_line: str = match (try head_str.find("\r\n")) {
+        .Ok(nl) => head_str[0u64..nl].clone(),
+        .Err(_) => head_str.clone(),
+    }
+    let is_101: bool = first_line == "HTTP/1.1 101" || first_line.starts_with("HTTP/1.1 101 ")
+    if !is_101 {
+        let rej_cl_opt: Option<u64> = Option.None
+        let hlines: Vec<str> = head_str.split("\r\n")
+        let hli: u64 = 1u64
+        while hli < hlines.len() {
+            match (try hlines[hli].find(":")) {
+                .Ok(c) => {
+                    if hlines[hli][0u64..c].trim().eq_ignore_ascii_case("content-length") {
+                        let v: str = hlines[hli][(c + 1u64)..hlines[hli].len()].trim()
+                        if is_all_ascii_digits(v) {
+                            let parsed_opt: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch {
+                                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+                            }
+                            if parsed_opt is .Some(n) {
+                                rej_cl_opt = Option.Some(n)
+                            }
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+            hli += 1u64
+        }
+        // Reject oversized upstream error responses cleanly BEFORE writing headers (never mismatch Content-Length!).
+        match rej_cl_opt {
+            .Some(cl) if cl > MAX_HTTP_BODY_BYTES => {
+                let _ = try write_http_text(client_fd, req.method, 502u16, "upstream response too large", false)
+                return
+            },
+            _ => {},
+        }
+        if (try send_deadline(client_fd, up_rx.view_of(), deadline)) is .Err(_) { return }
+        let sent_body: u64 = up_rx.len() - (head_end + 4u64)
+        let target_len: u64 = match rej_cl_opt {
+            .Some(cl) => cl,
+            .None => MAX_HTTP_BODY_BYTES,
+        }
+        let rej_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+        while sent_body < target_len {
+            rej_buf.clear()
+            let want: u64 = target_len - sent_body
+            let chunk: u64 = if want > 16384u64 { 16384u64 } else { want }
+            match (try recv_deadline_stop(up_fd, mut rej_buf, chunk, deadline, stop)) {
+                .Ok(0u64) => break,
+                .Ok(_) => {
+                    if (try send_deadline(client_fd, rej_buf.view_of(), deadline)) is .Err(_) { break }
+                    sent_body += rej_buf.len()
+                },
+                .Err(_) => break,
+            }
+        }
+        return
+    }
+    // Include any early frames already buffered after the handshake.
+    if (try send_deadline(client_fd, up_rx.view_of(), deadline)) is .Err(_) { return }
+    if client_rx.len() > 0u64 {
+        if (try send_deadline(up_fd, client_rx.view_of(), deadline)) is .Err(_) { return }
+        client_rx.clear()
+    }
+
+    // Bidirectional non-blocking poll bridge between client_fd and up_fd (SIGTERM-responsive).
+    let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(_) => return,
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, client_fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) { return }
+    if (try std.sys.Poll.register_fd(mut poller, up_fd.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))) is .Err(_) { return }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    let last_activity: u64 = std.sys.Clock.now()
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= last_activity && (now - last_activity) >= WS_IDLE_TIMEOUT_NS { break }
+        let ready: u64 = match (try std.sys.Poll.wait(mut poller, mut events, Option.Some(STOP_POLL_SLICE_NS))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if ready == 0u64 { continue }
+        last_activity = std.sys.Clock.now()
+        let closed: bool = false
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            let ev: std.sys.PollEvent = events[ei]
+            let io_deadline: u64 = std.sys.Clock.now() + HTTP_BODY_TIMEOUT_NS
+            if ev.token.raw == 1u64 {
+                buf.clear()
+                match (try std.sys.Net.recv_upto(client_fd, mut buf, 16384u64)) {
+                    .Ok(0u64) => { closed = true; break },
+                    .Ok(_) => {
+                        if (try send_deadline(up_fd, buf.view_of(), io_deadline)) is .Err(_) { closed = true; break }
+                    },
+                    .Err(err) => {
+                        if !(err.kind is std.sys.IoKind.WouldBlock) { closed = true; break }
+                    },
+                }
+            } else if ev.token.raw == 2u64 {
+                buf.clear()
+                match (try std.sys.Net.recv_upto(up_fd, mut buf, 16384u64)) {
+                    .Ok(0u64) => { closed = true; break },
+                    .Ok(_) => {
+                        if (try send_deadline(client_fd, buf.view_of(), io_deadline)) is .Err(_) { closed = true; break }
+                    },
+                    .Err(err) => {
+                        if !(err.kind is std.sys.IoKind.WouldBlock) { closed = true; break }
+                    },
+                }
+            }
+            if ev.error { closed = true; break }
+            ei += 1u64
+        }
+        if closed { break }
+    }
+}
+
+// Stop-aware HTTP GET /.well-known/t3/environment -> 200 readiness probe (1.5s cap, SIGTERM-responsive).
+pub fn http_probe_t3_ready_stop(
+    port: u16,
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop.load(std.sync.Ordering.Acquire) { return false }
+    let deadline: u64 = std.sys.Clock.now() + 1_500_000_000u64
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))) {
+        .Ok(f) => move f,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let req_s: str = "GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    if (try send_deadline(fd, req_s, deadline)) is .Err(_) { return false }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { return false }
+        match find_crlf_from(rx.view_of(), 0u64) {
+            .Some(line_end) => {
+                let first: str = try { std.text.from_utf8_slice(rx.view_of()[0u64..line_end])? } catch { std.Malformed { .. } => "" }
+                return first == "HTTP/1.1 200" || first.starts_with("HTTP/1.1 200 ") || first == "HTTP/1.0 200" || first.starts_with("HTTP/1.0 200 ")
+            },
+            .None => {
+                if rx.len() >= 1024u64 { return false }
+                match (try recv_deadline_stop(fd, mut rx, 512u64, deadline, stop)) {
+                    .Ok(0u64) => return false,
+                    .Ok(_) => {},
+                    .Err(_) => return false,
+                }
+            },
+        }
+    }
+}
+
+pub fn http_probe_t3_ready(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    http_probe_t3_ready_stop(port, never)
+}

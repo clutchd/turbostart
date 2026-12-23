@@ -1,0 +1,46 @@
+namespace turbostart
+
+@derive(std.Json)
+pub struct Invocation {
+    pub state: PanelState = PanelState {},
+    pub request: PanelRequest,
+    pub prepare: bool = false,
+    pub cookies: str = "",
+    pub authorization: str = "",
+    pub source: str = "",
+}
+
+@derive(std.Json)
+pub struct Prepared {
+    pub access: PanelAccess,
+    pub request: PanelRequest,
+}
+
+@derive(std.Json)
+pub struct Outcome {
+    pub state: PanelState,
+    pub reply: PanelReply,
+    pub csp: str,
+}
+
+// Match the native HTTP preflight before consulting the directory or storage.
+priv fn process_call(mut call: Invocation) -> str {
+    if call.prepare {
+        let access = panel_access(mut call.request,call.cookies,call.authorization,call.source)
+        if !access.allowed || !access.handles.is_empty() || !access.box.is_empty() || access.fresh || !call.request.bearer.is_empty() {
+            return std.json.encode<Prepared>(Prepared { access,request:call.request.clone() })
+        }
+    }
+    let reply = panel_handle(mut call.state,call.request)
+    let result = Outcome { state:call.state.clone(),reply:move reply,csp:PANEL_CSP }
+    std.json.encode<Outcome>(result)
+}
+
+@export("turbostart_public")
+pub fn turbostart_public(input: [u8], mut out: [u8]) -> i64 {
+    let text = std.text.from_utf8_slice(input) ?? return -1
+    let call = std.json.decode<Invocation>(text) ?? return -1
+    let body = process_call(mut call)
+    if body.len()>out.len() {return -1}
+    std.slice.copy_bytes(mut out,body).to_i64()
+}

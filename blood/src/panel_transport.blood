@@ -1,0 +1,67 @@
+namespace turbostart
+
+priv const PANEL_SESSION: str = "__Host-turbostart_session_preview="
+priv const PANEL_BOX: str = "__Host-turbostart_sandbox_preview="
+
+priv fn panel_cookie(cookies:str,prefix:str) -> str {
+    for part in cookies.split(";") {
+        let cookie = part.trim()
+        if cookie.starts_with(prefix) {
+            let value = cookie[prefix.len()..cookie.len()].clone()
+            if is_hex64(value) { return value }
+            return ""
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+pub struct PanelAccess {
+    pub allowed: bool = true,
+    pub box: str = "",
+    pub fresh: bool = false,
+    pub handles: Vec<str> = [],
+}
+
+priv fn panel_lookup(mut names: Vec<str>, raw:str) {
+    if validate_handle(raw,false) is .Ok { handle } { names.push(handle.clone()) }
+}
+
+// The transport supplies trusted site metadata. Browser and agent sessions
+// are disjoint, even if a request includes both credentials.
+pub fn panel_access(mut req:PanelRequest, cookies:str, auth:str, origin:str) -> PanelAccess {
+    let access = PanelAccess {}
+    let write = req.method != "GET" && req.method != "HEAD"
+    if !auth.is_empty() {
+        if !auth.starts_with("Bearer ts_agent_") || auth.len()!=80u64 || !is_hex64(auth[16u64..80u64].clone()) {
+            return PanelAccess { allowed:false }
+        }
+        req.bearer = auth[7u64..80u64].clone()
+    } else {
+        if write && req.origin != origin {return PanelAccess { allowed:false }}
+        access.box = panel_cookie(cookies,PANEL_BOX)
+        req.session = panel_cookie(cookies,PANEL_SESSION)
+        access.fresh = req.method == "POST" && (req.path == "/api/auth/request-code" || req.path == "/form")
+    }
+    if !write && (req.path == "/api/public/availability" || req.path == "/api/public/handles/check") {
+        panel_lookup(mut access.handles,panel_arg(req.query,"handle"))
+    } else if req.method == "POST" {
+        if req.path == "/form" && panel_arg(req.body,"action") == "signup" {
+            panel_lookup(mut access.handles,panel_arg(req.body,"handle"))
+        } else if req.path == "/api/public/signup" || (req.path.starts_with("/api/teams/") && req.path.ends_with("/servers")) {
+            let data = std.json.decode_value_bytes(req.body,16u64) ?? std.json.Value.Null
+            if (try data.get("servers")) is .Ok(.List { items }) {
+                if items.len() <= 10u64 {
+                    let i = 0u64
+                    while i < items.len() {
+                        if (try items.get(i).get("handle")) is .Ok(.Str {value}) { panel_lookup(mut access.handles,value) }
+                        i += 1u64
+                    }
+                }
+            } else {
+                panel_lookup(mut access.handles,panel_field(req.body,"handle"))
+            }
+        }
+    }
+    access
+}

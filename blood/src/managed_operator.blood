@@ -1,0 +1,399 @@
+namespace turbostart
+
+// Project operational fields only. Never return raw provider metadata, KV
+// records, free-form error text, files, tokens, request URLs or client headers.
+priv const OP_SERVERS:str="SELECT i.id,i.handle,i.sprite_name,i.provider,i.status,i.t3_version,i.machine_tier,
+    i.last_checkpoint_id,i.owner_email,i.created_at,i.updated_at,o.id AS org_id,o.slug,o.name,o.kind,
+    o.owner_email AS org_owner_email,o.subscription_status,o.members_see_all,w.reported_at,w.due_at
+    FROM instances i JOIN organizations o ON i.org_id=o.id
+    LEFT JOIN scheduled_wakes w ON w.instance_id=i.id AND w.sprite_name=i.sprite_name
+    WHERE i.status!='deleted' ORDER BY i.created_at DESC LIMIT 500"
+
+priv const OP_ROLLOUTS:str="SELECT r.id,r.release,r.pilot,r.state,r.wake,r.updated_at,count(t.instance) AS total,
+    sum(CASE WHEN t.state='verified' THEN 1 ELSE 0 END) AS verified,
+    sum(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed
+    FROM fleet_rollouts r LEFT JOIN fleet_targets t ON r.id=t.rollout
+    GROUP BY r.id
+    UNION ALL SELECT r.id,r.release,r.pilot,r.state,r.wake,r.updated_at,count(t.instance) AS total,
+    sum(CASE WHEN t.state='verified' THEN 1 ELSE 0 END) AS verified,
+    sum(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed
+    FROM blood_fleet_rollouts r LEFT JOIN blood_fleet_targets t ON r.id=t.rollout
+    GROUP BY r.id ORDER BY updated_at DESC LIMIT 10"
+
+priv const OP_ACTIVITY:str="SELECT instance_id,client,operation,step,source,status_code,latency_ms,observed_at,success,total FROM (
+    SELECT instance_id,client,operation,step,source,status_code,latency_ms,observed_at,success,
+        count(*) OVER (PARTITION BY instance_id,client,operation,success) AS total,
+        row_number() OVER (PARTITION BY instance_id,client,operation,success ORDER BY observed_at DESC,id DESC) AS position
+    FROM operator_activity WHERE observed_at>=CAST(? AS INTEGER)
+    ) ranked WHERE position=1 ORDER BY observed_at DESC"
+
+priv const OP_EVENTS:str="SELECT id,event_type,status_code,latency_ms,created_at,
+    CASE WHEN detail IN ('Scheduled wake failed. Retrying while the task is due.',
+        'Confirmed server running for scheduled work.','The standby session ended before T3 replied.',
+        'Returned to an open session. Time to the first T3 reply.',
+        'Standby ended. Time from the edge receiving a request to the first T3 reply.') THEN detail ELSE NULL END AS note
+    FROM health_events WHERE instance_handle=? ORDER BY created_at DESC LIMIT 20"
+
+@derive(std.Json)
+priv struct OpServer {
+    id:str,handle:str,spriteName:str,publicUrl:str,provider:str,status:str,machineTier:str,
+    t3Version:std.json.Value,baselineCheckpointId:std.json.Value,ownerEmail:std.json.Value,
+    orgId:str,orgSlug:str,orgName:str,orgKind:str,orgOwnerEmail:str,subscriptionStatus:std.json.Value,
+    membersSeeAll:bool,createdAt:str,updatedAt:str,hasKvRoute:bool,originHardened:bool,
+    routeStatus:std.json.Value,publicDemo:bool,routeMatchesSprite:bool,routeUpdatedAt:std.json.Value,
+    liveSpriteStatus:std.json.Value=std.json.Value.Null,idleSeconds:std.json.Value=std.json.Value.Null,
+    scheduledWake:std.json.Value=std.json.Value.Null,
+}
+
+@derive(std.Json)
+priv struct OpRollout {
+    id:str,release:str,pilot:str,state:str,wake:bool,reason:std.json.Value=std.json.Value.Null,
+    verified:u64,total:u64,failed:u64,updatedAt:u64,
+}
+
+@derive(std.Json)
+priv struct OpSummary {
+    totalInstances:u64=0u64,running:u64=0u64,sleeping:u64=0u64,routeDrift:u64=0u64,workspaces:u64=0u64,
+}
+
+@derive(std.Json)
+priv struct OpOverview {
+    stage:str="canary",tenantDomain:str,checkedAt:str,summary:OpSummary=OpSummary{},
+    instances:Vec<OpServer> = [],rollouts:Vec<OpRollout> = [],
+}
+
+@derive(std.Json)
+priv struct OpOutcome {
+    instanceId:str,client:str,operation:str,step:str,source:str,statusCode:u64,latencyMs:u64,
+    observedAt:u64,count:u64,success:bool,
+}
+
+@derive(std.Json)
+priv struct OpEvent {
+    id:str,eventType:str,statusCode:std.json.Value,latencyMs:std.json.Value,createdAt:str,detail:std.json.Value,
+}
+
+priv fn op_live(mut io:ManagedIO,mut server:OpServer) fails {ManagedError} {
+    let sprite=server.spriteName
+    let result=match (try io.fetch(ManagedFetch{provider:"sprites",path:"/v1/sprites/${sprite}",timeout_ms:1200u64})) {
+        .Err(.Pending)=>fail ManagedError.Pending,
+        .Err(_)=>return,
+        .Ok(response)=>fly_metadata(response),
+    }
+    if managed_str(result,"name")!=sprite {return}
+    let state=managed_str(result,"status")
+    if state=="warm" || state=="warm_stopped" {state="suspended"}
+    if state=="stopped" {state="cold"}
+    if state!="running" && state!="cold" && state!="suspended" {return}
+    server.liveSpriteStatus=std.json.Value.Str{value:state.clone()}
+    if server.status=="running" || server.status=="sleeping" {
+        server.status=if state=="running" {"running"} else {"sleeping"}
+    }
+    let config=result.get("config") ?? return
+    let idle=managed_int(config,"idle_timeout_ms")
+    if managed_str(config,"auto_idle")=="suspend" && idle>0u64 {
+        server.idleSeconds=workos_json("${idle/1000u64}")
+    }
+}
+
+priv fn op_server(mut io:ManagedIO,row:std.json.Value,handle:str) -> OpServer fails {ManagedError} {
+    let sprite=managed_str(row,"sprite_name")
+    let raw=io.kv_get("route:${handle}")?
+    let route=workos_json(raw)
+    let matches=managed_str(route,"spriteName")==sprite && managed_str(route,"handle")==handle
+    let tier=managed_str(row,"machine_tier")
+    let server=OpServer {
+        id:managed_str(row,"id"),handle:handle.clone(),spriteName:sprite.clone(),publicUrl:"https://${handle}.${io.env.domain}",
+        provider:managed_str(row,"provider"),status:managed_str(row,"status"),
+        machineTier:if tier=="standard" || tier=="pro" {tier} else {"starter"},
+        t3Version:field(row,"t3_version"),baselineCheckpointId:field(row,"last_checkpoint_id"),
+        ownerEmail:field(row,"owner_email"),orgId:managed_str(row,"org_id"),
+        orgSlug:managed_str(row,"slug"),orgName:managed_str(row,"name"),orgKind:managed_str(row,"kind"),
+        orgOwnerEmail:managed_str(row,"org_owner_email"),subscriptionStatus:field(row,"subscription_status"),
+        membersSeeAll:managed_int(row,"members_see_all")==1u64,hasKvRoute:!raw.is_empty(),
+        originHardened:!managed_str(route,"originSecret").is_empty(),routeMatchesSprite:matches,
+        routeStatus:field(route,"status"),routeUpdatedAt:field(route,"updatedAt"),
+        publicDemo:(try route.get("publicDemo")) is .Ok(.Bool {value:true}),
+        createdAt:managed_str(row,"created_at"),updatedAt:managed_str(row,"updated_at"),
+    }
+    let reported=managed_int(row,"reported_at")
+    if reported>0u64 {
+        let due=managed_int(row,"due_at")
+        let deadline=if due==0u64 {"null"} else {"${due}"}
+        server.scheduledWake=workos_json("{\"reportedAt\":${reported},\"dueAt\":${deadline}}")
+    }
+    server
+}
+
+priv fn op_overview(mut io:ManagedIO) -> OpOverview fails {ManagedError} {
+    let data=io.batch([ManagedSql{sql:OP_SERVERS},ManagedSql{sql:OP_ROLLOUTS}])?
+    let result=OpOverview{tenantDomain:io.env.domain.clone(),checkedAt:fly_time(io.now)}
+    let teams:Vec<str> = []
+    // Metadata only. Never probe a tenant URL or start a sleeping Sprite.
+    let remaining=8u64
+    for row in data[0].rows {
+        let handle=managed_str(row,"handle")
+        if !is_valid_dns_label(handle) {continue}
+        let server=op_server(mut io,row,handle)?
+        if remaining>0u64 && !server.publicDemo && fly_tenant(io.env.domain,handle,server.spriteName) {
+            remaining-=1u64
+            op_live(mut io,mut server)?
+        }
+        result.summary.totalInstances+=1u64
+        if !teams.contains(server.orgId) {teams.push(server.orgId.clone())}
+        if server.status=="running" {result.summary.running+=1u64}
+        if server.status=="sleeping" {result.summary.sleeping+=1u64}
+        if !server.routeMatchesSprite {result.summary.routeDrift+=1u64}
+        result.instances.push(move server)
+    }
+    result.summary.workspaces=teams.len()
+    for row in data[1].rows {
+        result.rollouts.push(OpRollout{id:managed_str(row,"id"),release:managed_str(row,"release"),
+            pilot:managed_str(row,"pilot"),state:managed_str(row,"state"),wake:managed_int(row,"wake")==1u64,
+            verified:managed_int(row,"verified"),failed:managed_int(row,"failed"),total:managed_int(row,"total"),
+            updatedAt:managed_int(row,"updated_at")})
+    }
+    result
+}
+
+priv fn op_client(client:str) -> str {
+    let systems:Vec<str> = ["iOS","Android","macOS","Windows","Linux"]
+    let apps:Vec<str> = ["T3 desktop","T3 Code","Edge","Firefox","Chrome","Safari","curl"]
+    if systems.contains(client) || apps.contains(client) {return client.clone()}
+    let parts=client.split(" on ")
+    if parts.len()==2u64 && apps.contains(parts[0]) && systems.contains(parts[1]) {return client.clone()}
+    "Unknown client"
+}
+
+priv fn op_activity(mut io:ManagedIO) -> Vec<OpOutcome> fails {ManagedError} {
+    let cutoff=if io.now>86400u64 {io.now-86400u64} else {0u64}
+    let data=io.query(OP_ACTIVITY,["${cutoff*1000u64}"])?
+    let outcomes:Vec<OpOutcome> = []
+    for row in data.rows {
+        outcomes.push(OpOutcome{instanceId:managed_str(row,"instance_id"),client:op_client(managed_str(row,"client")),
+            operation:managed_str(row,"operation"),step:managed_str(row,"step"),source:managed_str(row,"source"),
+            statusCode:managed_int(row,"status_code"),latencyMs:managed_int(row,"latency_ms"),
+            observedAt:managed_int(row,"observed_at"),count:managed_int(row,"total"),success:managed_int(row,"success")==1u64})
+    }
+    outcomes
+}
+
+priv fn op_events(mut io:ManagedIO,handle:str) -> Vec<OpEvent> fails {ManagedError} {
+    let result=io.query(OP_EVENTS,[handle.clone()])?
+    let events:Vec<OpEvent> = []
+    for row in result.rows {
+        events.push(OpEvent{id:managed_str(row,"id"),eventType:managed_str(row,"event_type"),
+            statusCode:field(row,"status_code"),latencyMs:field(row,"latency_ms"),
+            createdAt:managed_str(row,"created_at"),detail:field(row,"note")})
+    }
+    events
+}
+
+priv fn op_events_page(handle:str,events:Vec<OpEvent>) -> ManagedReply {
+    let body="<section class='stack'><a href='/operator'>← Fleet overview</a><h1>${handle} events</h1><p>Latest 20 health checks and server operations</p>"
+    if events.is_empty() {body.push("<p>No events recorded.</p>")}
+    for event in events {
+        let status=if event.statusCode is .Null {""} else {" · HTTP ${std.json.encode<std.json.Value>(event.statusCode)}"}
+        let elapsed=if event.latencyMs is .Null {""} else {" · ${std.json.encode<std.json.Value>(event.latencyMs)} ms"}
+        body.push("<article class='box stack'><b>${escape_html(event.eventType)}${escape_html(status)}${escape_html(elapsed)}</b>")
+        if event.detail is .Str {value} {body.push("<p>${escape_html(value)}</p>")}
+        body.push("<small>${escape_html(event.createdAt)}</small></article>")
+    }
+    body.push("</section>")
+    live_page("Server events",body,true)
+}
+
+priv fn op_page(view:OpOverview,activity:Vec<OpOutcome>) -> ManagedReply {
+    let total=view.summary
+    let body="<section class='stack'><div class='row between'><h1>Canary fleet</h1><a class='btn' href='/operator'>Refresh</a></div>
+        <p>${total.totalInstances} servers · ${total.running} running · ${total.sleeping} sleeping · ${total.routeDrift} route mismatches</p>
+        <small>Checked ${escape_html(view.checkedAt)} · Most recent successes and failures in the last 24 hours</small>"
+    if view.instances.is_empty() {body.push("<p>No servers found.</p>")}
+    for server in view.instances {
+        let name=escape_html(server.orgName)
+        let state=escape_html(server.status)
+        let freshness=if server.liveSpriteStatus is .Null {" (last known)"} else {""}
+        let handle=server.handle
+        body.push("<article class='box stack'><div class='row between'><h2>${handle}</h2><a class='btn' href='/operator?handle=${handle}'>Health events</a></div>")
+        body.push("<div class='row'><b>${state}${freshness}</b> · ${name} · ${server.machineTier}")
+        if server.t3Version is .Str {value} {body.push(" · ${escape_html(value)}")}
+        body.push("</div>")
+        if !server.hasKvRoute {body.push("<b>Missing route</b>")}
+        else if !server.routeMatchesSprite {body.push("<b>Route points to a different server</b>")}
+        else if server.routeStatus is .Str {value:"suspended"} {body.push("<b>Route suspended</b>")}
+        let due=managed_int(server.scheduledWake,"dueAt")
+        if due>0u64 && due<9200000000u64 {body.push("<small>Next wake · ${fly_time(due)}</small>")}
+        let seen=false
+        for outcome in activity {
+            if outcome.instanceId!=server.id {continue}
+            seen=true
+            let status=if outcome.success {"Succeeded"} else {"Failed"}
+            let when=outcome.observedAt/1000u64
+            if when>=9200000000u64 {continue}
+            body.push("<div><b>${outcome.client} · ${escape_html(outcome.operation)} · ${status} (${outcome.count})</b>
+                <br><small>${escape_html(outcome.source)} · ${escape_html(outcome.step)} · HTTP ${outcome.statusCode} · ${outcome.latencyMs} ms · ${fly_time(when)}</small></div>")
+        }
+        if !seen {body.push("<small>No connection or upload results recorded in the last 24 hours.</small>")}
+        body.push("</article>")
+    }
+    if !view.rollouts.is_empty() {body.push("<h2>Recent releases</h2>")}
+    for release in view.rollouts {
+        body.push("<p>${escape_html(release.release)} · ${escape_html(release.state)} · ${release.verified}/${release.total} verified · ${release.failed} failed</p>")
+    }
+    body.push("</section>")
+    live_page("Fleet overview",body,true)
+}
+
+pub fn managed_operator(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let hidden=managed_error(404u16,"Not found")
+    if user.id.is_empty() || !req.authorization.is_empty() || auth_cookie(req.cookie).is_empty() ||
+        !user.operator || !user.key_id.is_empty() || user.workos_user_id.is_empty() || user.method!="MagicAuth" ||
+        io.env.domain!="canary.turbostart.dev" {return hidden}
+    if req.method=="POST" {return op_command(mut io,req,user)?}
+    if req.method!="GET" {return hidden}
+    if req.path=="/api/operator/activity" {
+        let outcomes=op_activity(mut io)?
+        return ManagedReply{body:"{\"checkedAt\":${io.now*1000u64},\"outcomes\":${std.json.encode<Vec<OpOutcome>>(outcomes)} }"}
+    }
+    let html=req.path=="/operator"
+    let parts=req.path.split("/")
+    let endpoint=parts.len()==6u64 && req.path.starts_with("/api/operator/instances/") && parts[5]=="events"
+    let handle=if endpoint {parts[4].clone()} else if html {panel_arg(req.query,"handle")} else {""}
+    if endpoint || !handle.is_empty() {
+        if !is_valid_dns_label(handle) {return hidden}
+        let events=op_events(mut io,handle)?
+        if html {return op_events_page(handle,events)}
+        return ManagedReply{body:"{\"events\":${std.json.encode<Vec<OpEvent>>(events)} }"}
+    }
+    if !html && req.path!="/api/operator/overview" {return hidden}
+    let view=op_overview(mut io)?
+    if html {return op_page(view,op_activity(mut io)?)}
+    ManagedReply{body:std.json.encode<OpOverview>(view)}
+}
+
+priv const OP_TARGET:str="SELECT i.id AS instance_id,i.handle,i.sprite_name,i.status,i.provider,o.id,o.slug,
+    o.owner_email,'admin' AS role,CASE WHEN o.stripe_subscription_id IS NULL AND o.subscription_status='inactive'
+        THEN 'active' ELSE o.subscription_status END AS subscription_status
+    FROM instances i JOIN organizations o ON o.id=i.org_id
+    WHERE i.handle=? AND i.status!='deleted' ORDER BY i.created_at DESC LIMIT 1"
+
+priv fn op_elapsed(io:ManagedIO,start:u64) -> u64 {
+    let total=0u64
+    let i=start
+    while i<io.cursor {total+=io.responses[i].elapsed_ms; i+=1u64}
+    total
+}
+
+priv fn op_audit(mut io:ManagedIO,user:ManagedUser,handle:str,action:str,status:u16,ms:u64) fails {ManagedError} {
+    let event=if action=="wake" || action=="restart" {action.clone()} else if action=="health" {"health_check"} else {"update"}
+    let detail="Operator ${action} · account ${user.id}"
+    let saved=try io.query("INSERT INTO health_events(id,instance_handle,event_type,status_code,latency_ms,detail,created_at)
+        VALUES(?,?,?,?,?,?,?)",[panel_id("op/${io.random}"),handle.clone(),event,"${status}","${ms}",detail,fly_time(io.now)])
+    if saved is .Err(.Pending) {fail ManagedError.Pending}
+}
+
+priv fn op_action(mut io:ManagedIO,row:std.json.Value,action:str,start:u64) -> ManagedReply fails {ManagedError} {
+    let handle=managed_str(row,"handle")
+    let sprite=managed_str(row,"sprite_name")
+    let status=managed_str(row,"status")
+    let message=""
+    let extra=""
+    let version=""
+    if action=="suspend" || action=="reactivate" {
+        let enable=action=="reactivate"
+        if !managed_fly_billing(mut io,handle,sprite,enable)? {return managed_error(502,"Could not confirm the server access change.")}
+        if !enable {status="sleeping"}
+        let route=if enable {"active"} else {"suspended"}
+        extra=",\"routeStatus\":\"${route}\""
+        message=if enable {"Server access restored."} else {"Route locked and server suspended."}
+    } else {
+        let running=if action=="wake" {fly_start(mut io,sprite)?} else {fly_awake(mut io,sprite)?}
+        if !running {return managed_error(502,"Fly did not confirm the server is running.")}
+        if action=="restart" && !fly_stream_ok(fly_api(mut io,sprite,"POST","/services/http/restart","")?) {
+            return managed_error(502,"Could not restart T3 Code.")
+        }
+        let probe="for i in {1..20}; do
+    if result=$$(curl -fsS --max-time 2 http://127.0.0.1:3774/.well-known/t3/environment); then
+        printf '%s' \"$$result\"
+        exit 0
+    fi
+    sleep 0.5
+done
+exit 1"
+        let response=fly_exec(mut io,sprite,probe,[])?
+        let number=panel_field(response,"serverVersion").trim()
+        if number.starts_with("v") {number=number[1u64..number.len()].clone()}
+        if !maintenance_version(number) {return managed_error(502,"T3 Code did not answer the local health check.")}
+        version="t3 v${number}"
+        extra=",\"t3Version\":\"${version}\""
+        message=if action=="restart" {"T3 Code restarted and passed its health check."} else {"T3 Code is awake and healthy."}
+        status="running"
+    }
+    if action!="reactivate" {
+        let saved=io.query("UPDATE instances SET status=?,t3_version=COALESCE(NULLIF(?,''),t3_version),updated_at=?
+            WHERE id=? AND handle=? AND sprite_name=? AND status IN ('running','sleeping')",
+            [status.clone(),version,fly_time(io.now),managed_str(row,"instance_id"),handle.clone(),sprite.clone()])?
+        if saved.changes!=1u64 {return managed_error(409,"This server changed. Reload the fleet overview.")}
+    }
+    if action=="wake" || action=="restart" {
+        if (try wake_notify(mut io,sprite,handle)) is .Err(.Pending) {fail ManagedError.Pending}
+    }
+    ManagedReply{body:"{\"ok\":true,\"action\":\"${action}\",\"status\":\"${status}\",\"latencyMs\":${op_elapsed(io,start)},\"message\":\"${message}\"${extra}}"}
+}
+
+priv fn op_command(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    if req.origin!="https://${io.env.app_domain}" {return managed_error(403,"Unexpected origin.")}
+    let path=req.path.split("/")
+    let hidden=managed_error(404,"Server not found.")
+    if path.len()!=6u64 || !req.path.starts_with("/api/operator/instances/") ||
+        (path[5]!="connections" && path[5]!="action") || !is_valid_dns_label(path[4]) {return hidden}
+    let handle=path[4]
+    if is_public_demo_handle(handle) {return managed_error(403,"Cannot target a public demo.")}
+    let invalid=managed_error(400,"Invalid operator request.")
+    let input=std.json.decode_value_bytes(req.body,8u64) ?? return invalid
+    let id=managed_str(input,"serverId")
+    if id.is_empty() || !is_hex64(io.random) {return invalid}
+    let connections=path[5]=="connections"
+    let action=managed_str(input,"action")
+    let target=AccessTarget{}
+    let wake=false
+    if connections {
+        target=access_target(input) ?? return invalid
+        wake=field(input,"wake").as_bool() ?? return invalid
+        action=if target.kind.is_empty() {"inspect"} else {"revoke ${target.kind}"}
+    } else if action!="health" && action!="wake" && action!="restart" && action!="suspend" && action!="reactivate" {return invalid}
+    let start=io.cursor
+    let found=io.query(OP_TARGET,[handle.clone()])?
+    if found.rows.len()!=1u64 {return hidden}
+    let row=found.rows[0]
+    if managed_str(row,"instance_id")!=id {return managed_error(409,"This server changed. Reload the fleet overview.")}
+    let sprite=managed_str(row,"sprite_name")
+    let status=managed_str(row,"status")
+    if !fly_tenant(io.env.domain,handle,sprite) || managed_str(row,"handle")!=handle ||
+        managed_str(row,"provider")!="fly-sprite-v2" || (status!="running" && status!="sleeping") {
+        return managed_error(403,"This server is outside the managed Canary fleet.")
+    }
+    if action!="suspend" && !billing_entitled(managed_str(row,"subscription_status")) {
+        return managed_error(402,"Check the workspace subscription before restoring access.")
+    }
+    let route=std.json.decode<FlyRoute>(io.kv_get("route:${handle}")?) ?? return hidden
+    if route.handle!=handle || route.spriteName!=sprite || route.orgSlug!=managed_str(row,"slug") ||
+        route.publicDemo || route.originSecret.len()<32u64 || fly_origin(route.spriteUrl).is_empty() ||
+        (route.status!="active" && route.status!="suspended") {
+        return managed_error(409,"This server’s route changed. Reload the fleet overview.")
+    }
+    if route.status=="suspended" && action!="suspend" && action!="reactivate" {
+        return managed_error(409,"Reactivate this server before connecting.")
+    }
+    let result=if connections {try access_checked(mut io,user,row,id,wake,target)} else {try op_action(mut io,row,action,start)}
+    let reply=match result {
+        .Ok(value)=>value.clone(),
+        .Err(.Pending)=>fail ManagedError.Pending,
+        .Err(_)=>managed_error(502,"Could not confirm the operation. Refresh before retrying."),
+    }
+    if action!="inspect" {
+        let elapsed=op_elapsed(io,start)
+        op_audit(mut io,user,handle,action,reply.status,elapsed)?
+    }
+    reply
+}

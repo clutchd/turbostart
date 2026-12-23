@@ -1,0 +1,170 @@
+namespace turbostart
+
+@derive(std.Json)
+pub struct NativeControl {
+    pub env:ManagedEnv,
+    pub credentials:NativeCredentials,
+    pub database:str="",
+    pub schema:str="",
+    pub routes_file:str="",
+    pub router_budget:bool=false,
+    pub resident_sprite:str="",
+    pub stock_dir:str="",
+}
+
+// The first put stages the relay address. The second commits both keys
+// through the same indexed transaction used by native tenant routing.
+priv fn native_kv(mut store:KvRouteStore,op:ManagedEffect,standby:str) -> ManagedResponse
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let error=ManagedResponse{}
+    if op.kind=="notify" {
+        let handle=op.key.split(".")[0]
+        if !is_valid_dns_label(handle) || op.key!="${handle}.canary.turbostart.dev" {return error}
+        let current=store.get_route(handle) ?? return error
+        if current is .Some(r) && r.handle==handle && !r.public_demo && r.status=="active" &&
+            fly_tenant("canary.turbostart.dev",handle,r.sprite_name) && is_valid_relay_host(r.relay_host,r.sprite_name) {
+            let generation=store.wake_generation.get(handle) ?? 0u64
+            store.wake_generation.insert(handle.clone(),generation+1u64)
+            return ManagedResponse{status:204u16}
+        }
+        return ManagedResponse{status:404u16}
+    }
+    if op.kind=="kv_get" && op.key.starts_with("standby:") {
+        let sprite=op.key[8u64..op.key.len()].clone()
+        let result=store.routes.get(op.key) ?? return error
+        if result is .Some(raw) {
+            let relay=std.text.from_utf8_slice(raw.view_of()) ?? return error
+            if !is_valid_relay_host(relay,sprite) {return error}
+            return ManagedResponse{status:200u16,body:"{\"spriteName\":\"${sprite}\",\"relayHost\":\"${relay}\"}"}
+        }
+        return ManagedResponse{status:404u16}
+    }
+    if op.kind=="kv_delete" && op.key.starts_with("standby:") {
+        let batch=kv.WriteBatch.new()
+        batch.delete(op.key)
+        if (try indexed_write(mut store.routes,batch)) is .Err(_) {return error}
+        return ManagedResponse{status:200u16}
+    }
+    if !op.key.starts_with("route:") {return error}
+    let handle=op.key[6u64..op.key.len()].clone()
+    if !is_valid_dns_label(handle) {return error}
+    let existing=store.get_route(handle) ?? return error
+    if op.kind=="kv_delete" {
+        if (try store.delete_route(handle)) is .Err(_) {return error}
+        let _=store.wake_generation.remove(handle)
+        return ManagedResponse{status:200u16}
+    }
+    if op.kind=="kv_get" {
+        if existing is .Some(row) {
+            let value=FlyRoute{handle:handle.clone(),spriteName:row.sprite_name.clone(),spriteUrl:row.sprite_url.clone(),
+                orgSlug:row.org_slug.clone(),originSecret:row.origin_secret.clone(),status:row.status.clone(),updatedAt:"",
+                publicDemo:row.public_demo}
+            return ManagedResponse{status:200u16,body:std.json.encode<FlyRoute>(value)}
+        }
+        return ManagedResponse{status:404u16}
+    }
+    let row=std.json.decode<FlyRoute>(op.value) ?? return error
+    if row.handle!=handle || op.kind!="kv_put" {return error}
+    let relay=""
+    if existing is .Some(prior) {
+        if prior.public_demo || prior.sprite_name!=row.spriteName || prior.org_slug!=row.orgSlug {return error}
+        relay=prior.relay_host.clone()
+    }
+    if !standby.is_empty() {
+        if panel_field(standby,"spriteName")!=row.spriteName {return error}
+        relay=panel_field(standby,"relayHost")
+    }
+    let record=native_route(row,relay) ?? return error
+    if (try store.put_route(record)) is .Err(_) {return error}
+    ManagedResponse{status:200u16}
+}
+
+priv fn native_control_call(cfg:NativeControl,req:ManagedRequest,kv_mu:std.sync.Mutex<KvRouteStore>,
+    sql_mu:std.sync.Mutex<SqlStore>,scheduled:bool) -> ManagedReply
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let io=ManagedIO{env:cfg.env.clone(),now:req.now,random:req.random.clone()}
+    let standby=""
+    let cloud=native_cloud_enabled(cfg.credentials)
+    let total=0u64
+    while io.responses.len()<512u64 && total<4194304u64 {
+        let reply=managed_step(mut io,req,scheduled)
+        if reply.status!=0u16 {return reply}
+        let op=io.next.clone()
+        let start=std.sys.Clock.now()
+        let result=if op.kind=="fetch" {native_send(cfg.env,op.request,cfg.credentials)}
+            else if op.kind=="email" {native_email(cfg.credentials,op)}
+            else if op.kind=="sql" && cloud {native_cloud_sql(cfg.credentials,op.statements)}
+            else if op.kind=="sql" {
+                sql_mu.with { mut store => native_sql(cfg.database,op.statements) }
+            } else if op.kind=="sleep" && op.ms<=10000u64 {
+                std.sys.Clock.sleep(std.time.millis(op.ms.to_i64()))
+                ManagedResponse{status:200u16}
+            } else if op.kind=="kv_put" && op.key.starts_with("standby:") {
+                standby=op.value.clone()
+                ManagedResponse{status:200u16}
+            } else if cloud && (op.kind=="kv_get" || op.kind=="kv_put" || op.kind=="kv_delete") {
+                native_cloud_managed(cfg.credentials,op,standby,kv_mu)
+            } else if op.kind=="notify" || op.kind=="kv_get" || op.kind=="kv_put" || op.kind=="kv_delete" {
+                kv_mu.with { mut store => native_kv(mut store,op,standby) }
+            } else {ManagedResponse{}}
+        if op.kind=="kv_put" && op.key.starts_with("route:") {standby=""}
+        result.elapsed_ms=(std.sys.Clock.now()-start)/1000000u64
+        total+=result.body.len()
+        io.responses.push(move result)
+    }
+    managed_error(503u16,"Request exceeded the service limits.")
+}
+
+priv fn serve_managed(fd:std.os.Fd,req:IncomingHttp,cfg:NativeControl,
+    kv_mu:std.sync.Mutex<KvRouteStore>,sql_mu:std.sync.Mutex<SqlStore>)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let method=if req.method=="HEAD" {"GET"} else {req.method.clone()}
+    let expected=if req.path=="/form" {"application/x-www-form-urlencoded"} else {"application/json"}
+    if !req.body.is_empty() && method!="GET" && ascii_lower(req.header("content-type").split(";")[0].trim())!=expected {
+        let _=try write_http_json_raw(fd,req.method,415u16,"{}",req.keep_alive)
+        return
+    }
+    if req.body.len()>262144u64 || req.query.len()>4096u64 {
+        let _=try write_http_json_raw(fd,req.method,413u16,"{}",req.keep_alive)
+        return
+    }
+    let body=std.text.from_utf8_slice(req.body.view_of()) ?? ""
+    let request=ManagedRequest{method,path:req.path.clone(),body,query:req.query.clone(),origin:req.header("origin"),
+        ip:req.header("cf-connecting-ip"),agent:req.header("user-agent"),cookie:req.header("cookie"),
+        authorization:req.header("authorization"),signature:req.header(if req.path=="/api/hosting/next-wake" {"x-turbostart-wake"} else {"stripe-signature"}),
+        now:(std.sys.Clock.wall().ns/1000000000i64).to_u64(),random:random_hex(32u64) ?? ""}
+    let reply=native_control_call(cfg,request,kv_mu,sql_mu,false)
+    let headers:Vec<HttpHeader> = [
+        HttpHeader{name:"Cache-Control",value:"no-store"},
+        HttpHeader{name:"X-Turbostart-Runtime",value:"blood"},
+        HttpHeader{name:"X-Turbostart-Host-Mode",value:"native"},
+        HttpHeader{name:"Content-Security-Policy",value:"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; frame-ancestors 'none'; base-uri 'none'"},
+        HttpHeader{name:"X-Content-Type-Options",value:"nosniff"},
+        HttpHeader{name:"Referrer-Policy",value:"no-referrer"},
+    ]
+    if !reply.cookie.is_empty() {headers.push(HttpHeader{name:"Set-Cookie",value:reply.cookie.clone()})}
+    if !reply.location.is_empty() && !reply.location.contains("\r") && !reply.location.contains("\n") {
+        headers.push(HttpHeader{name:"Location",value:reply.location.clone()})
+    }
+    let mime=if reply.html {"text/html; charset=utf-8"} else {"application/json; charset=utf-8"}
+    let _=try write_http_response_for(fd,req.method,reply.status,mime,headers.view_of(),reply.body,req.keep_alive)
+}
+
+priv fn native_timer(cfg:EdgeConfig,path:str,kv_mu:std.sync.Mutex<KvRouteStore>,sql_mu:std.sync.Mutex<SqlStore>,
+    finished:std.sync.Atomic<bool>,stop:std.sync.Atomic<bool>)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    if cfg.managed is .Some(setup) {
+        if path=="/sync" && setup.credentials.workos.is_empty() {return}
+        if (path=="/wake" || path=="/fleet") && setup.credentials.sprites.is_empty() {return}
+        let next=0u64
+        while !finished.load(std.sync.Ordering.Acquire) && !stop.load(std.sync.Ordering.Acquire) {
+            let now=(std.sys.Clock.wall().ns/1000000000i64).to_u64()
+            if now>=next {
+                let tick=ManagedRequest{now,path:path.clone(),random:random_hex(32u64) ?? ""}
+                let _=native_control_call(setup,tick,kv_mu,sql_mu,true)
+                next=now+60u64
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+}

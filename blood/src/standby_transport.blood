@@ -1,0 +1,157 @@
+namespace turbostart
+
+// A relay credential is valid only for the configured Fly organization.
+// Loopback fixtures share the mux protocol but never receive that credential.
+priv fn standby_authorized(route:RouteRecord, org:str, token:str) -> bool {
+    let host=route.relay_host
+    fly_tenant("canary.turbostart.dev",route.handle,route.sprite_name) &&
+        is_valid_dns_label(org) && is_valid_relay_host(host,route.sprite_name) &&
+        host=="idle--${route.sprite_name}--default--${org}.sprites.app" &&
+        !ws_sprite_host(route).is_empty() && !token.trim().is_empty() && header_value_is_safe(token)
+}
+
+priv linear enum StandbyLink {
+    Parked,
+    Local {fd:std.os.Fd},
+    Remote {stream:http.TlsStream,raw:i32},
+}
+
+priv fn standby_close(move link:StandbyLink) needs {std.sys.Net,http.Tls} {
+    match move link {
+        .Parked=>{},
+        .Local{fd}=>std.sys.Net.close_quiet(move fd),
+        .Remote{stream,..}=>http.Tls.close(move stream),
+    }
+}
+
+priv fn standby_raw(link:StandbyLink) -> i32 {
+    match link {
+        .Parked=>-1i32,
+        .Local{fd}=>fd.borrow().raw_fd(),
+        .Remote{raw,..}=>raw,
+    }
+}
+
+priv fn standby_write(link:StandbyLink,opcode:u8,data:[u8]) -> bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls} {
+    match link {
+        .Parked=>false,
+        .Local{fd}=>(try ws_write_frame(fd,opcode,data,true)) is .Ok(()),
+        .Remote{stream,..}=>{
+            let frame=std.bytes.Bytes.with_capacity(data.len()+16u64)
+            let mask=random_ws_mask() ?? return false
+            http.ws_encode_frame_into(mut frame,true,opcode,data,.Some(mask))
+            let offset=0u64
+            let deadline=std.sys.Clock.now()+HTTP_BODY_TIMEOUT_NS
+            // Flush pending ciphertext with an empty write before returning.
+            loop {
+                let now=std.sys.Clock.now()
+                if now>=deadline {return false}
+                let sent=http.Tls.write_some_within(stream,frame.view_of()[offset..frame.len()],.Some(deadline-now)) ?? return false
+                if sent is .Some(n) {
+                    if offset==frame.len() {return true}
+                    if n==0u64 || n>frame.len()-offset {return false}
+                    offset+=n
+                }
+            }
+        },
+    }
+}
+
+// Consume buffered TLS plaintext before polling the underlying socket.
+priv fn standby_read(link:StandbyLink,mut rx:std.bytes.Bytes,wait_ns:u64) -> bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,http.Tls} {
+    match link {
+        .Parked=>false,
+        .Local{fd}=>{
+            if wait_ns>0u64 {
+                return (recv_deadline(fd,mut rx,16384u64,std.sys.Clock.now()+wait_ns) ?? 0u64)>0u64
+            }
+            match (try std.sys.Net.recv_upto(fd,mut rx,16384u64)) {
+                .Ok(n)=>n>0u64,
+                .Err(e)=>e.kind is .WouldBlock,
+            }
+        },
+        .Remote{stream,..}=>{
+            let got=http.Tls.read_within(stream,16384u64,.Some(wait_ns)) ?? return false
+            if got is .Some(chunk) {
+                if chunk.is_empty() {return false}
+                rx.push_bytes(chunk.view_of())
+            }
+            true
+        },
+    }
+}
+
+priv fn standby_dial(route:RouteRecord,tenant:str,peer:str,cfg:EdgeConfig,mut rx:std.bytes.Bytes,
+    stop:std.sync.Atomic<bool>) -> Option<StandbyLink>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls,http.HostLookup} {
+    if !is_hex64(peer) || !header_value_is_safe(tenant) || !header_value_is_safe(route.origin_secret) {return .None}
+    let headers:Vec<HttpHeader> = [
+        HttpHeader{name:"X-Turbostart-Origin-Secret",value:route.origin_secret.clone()},
+        HttpHeader{name:"X-Turbostart-Host",value:tenant.clone()},
+        HttpHeader{name:"X-Turbostart-Peer",value:peer.clone()},
+    ]
+    if parse_upstream_ipv4_port(route.relay_host) is .Some((ip,port)) {
+        if !cfg.allow_loopback_upstreams || ip!=std.sys.Ipv4Addr.LOCALHOST {return .None}
+        let fd=ws_dial_addr(ip,port,"/mux","${ip.text()}:${port}",headers.view_of(),mut rx) ?? return .None
+        return .Some(StandbyLink.Local{fd})
+    }
+    let control=cfg.managed ?? return .None
+    let token=control.credentials.relay_token
+    if !standby_authorized(route,control.credentials.relay_org,token) {return .None}
+    let host=route.relay_host
+    let key=random_ws_key() ?? return .None
+    let req=IncomingHttp{method:"GET",target:"/mux",path:"/mux",query:"",body:[],keep_alive:false,
+        headers:[HttpHeader{name:"sec-websocket-key",value:key.clone()}]}
+    let request="GET /mux HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n"
+    for h in headers {request.push("${h.name}: ${h.value}\r\n")}
+    request.push("Authorization: Bearer ${token}\r\n\r\n")
+    let deadline=std.sys.Clock.now()+UPSTREAM_TIMEOUT_NS
+    let addresses=http.HostLookup.resolve(host) ?? return .None
+    if !ws_public_addresses(addresses) {return .None}
+    for address in addresses {
+        if http.parse_ip(address) is .Some(.V4 {addr}) {
+            if ws_tls_budget(stop,deadline)==0u64 {return .None}
+            let target=std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr),443u16)
+            let fd=std.sys.Net.connect(target,.Some(std.os.Timespec{sec:5i64,nsec:0i64})) ?? continue
+            let raw=std.os.into_raw(move fd)
+            let config=http.TlsConnectConfig{server_name:host.clone(),alpn_h2:false,timeout_ms:5000u64}
+            let stream=http.Tls.connect_start(raw.to_u64(),config) ?? {
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                return .None
+            }
+            // Authenticate the remote certificate and WebSocket upgrade.
+            let response=std.bytes.Bytes.new()
+            if ws_tls_negotiate(stream,host,request,req,mut response,deadline,stop)!=101u16 {
+                http.Tls.close(move stream)
+                return .None
+            }
+            let end=find_crlfcrlf_from(response.view_of(),0u64) ?? {
+                http.Tls.close(move stream)
+                return .None
+            }
+            rx.push_bytes(response.view_of()[end+4u64..response.len()])
+            return .Some(StandbyLink.Remote{stream,raw})
+        }
+    }
+    .None
+}
+
+priv fn standby_control(link:StandbyLink,mut rx:std.bytes.Bytes,expected:str) -> bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,http.Tls} {
+    let deadline=std.sys.Clock.now()+HTTP_HEAD_TIMEOUT_NS
+    loop {
+        let now=std.sys.Clock.now()
+        if now>=deadline {return false}
+        let frame=ws_try_pop_frame(mut rx,false) ?? return false
+        if frame is .Some(f) {
+            if f.opcode==http.WS_OPCODE_PING {
+                if !standby_write(link,http.WS_OPCODE_PONG,f.payload.view_of()) {return false}
+                continue
+            }
+            return f.opcode==http.WS_OPCODE_TEXT && f.fin && std.bytes.eq(f.payload.view_of(),expected)
+        }
+        if rx.len()>MAX_HTTP_HEAD_BYTES || !standby_read(link,mut rx,deadline-now) {return false}
+    }
+}
