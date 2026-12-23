@@ -1,0 +1,48 @@
+namespace turbostart
+
+test "idle, partial and pipelined clients share a small edge worker pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("turbostart-edge-poll-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let kv_mu = std.sync.Mutex.new<KvRouteStore>(KvRouteStore.open(tmp.path())?)
+        defer KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+        let sql_mu = std.sync.Mutex.new<SqlStore>(SqlStore.open(tmp.path())?)
+        defer SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+        let metrics = EdgeMetrics.new(std.sys.Clock.now(), 0u64)
+        let limiter = ratelimit.ShardedKeyedLimiter.new<str>(ratelimit.KeyedConfig.per_second(200u64, 400u64))?
+        defer ratelimit.ShardedKeyedLimiter.release(move limiter)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = EdgeConfig { port, workers: 1u64, data_dir: tmp.path() }
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let _ = try serve_edge(listener, cfg, kv_mu, sql_mu, metrics, limiter, stop)
+            }
+            defer std.tasks.Task.join_ok(move server)
+            {
+                defer stop.store(true, std.sync.Ordering.Release)
+                let addr = std.sys.SocketAddr.localhost(port)
+                let idle = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move idle)
+                let partial = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move partial)
+                std.sys.Net.send(partial, b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r")?
+                let live = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move live)
+                std.sys.Net.set_nonblocking(live, true)?
+                let deadline = std.sys.Clock.now() + 2_000_000_000u64
+                let rx = std.bytes.Bytes.new()
+                send_deadline(live, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n", deadline)?
+                assert recv_deadline(live, mut rx, 4096u64, deadline)? > 0u64
+                rx.clear()
+                std.sys.Net.set_nonblocking(partial, true)?
+                send_deadline(partial, "\nGET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", deadline)?
+                while recv_deadline(partial, mut rx, 4096u64, deadline)? > 0u64 {}
+                assert (rx.to_str() ?? "").split("HTTP/1.1 200").len() == 3u64
+                assert metrics.total_requests.load(std.sync.Ordering.Relaxed) == 3u64
+            }
+        }
+    }
+}

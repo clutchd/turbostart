@@ -1,0 +1,22 @@
+# Supply a dedicated app name and the prebuilt registry image at deploy time.
+[http_service]
+internal_port = 8080
+force_https = true
+auto_stop_machines = "suspend"
+auto_start_machines = true
+min_machines_running = 0
+
+[[http_service.checks]]
+method = "GET"
+path = "/api/health"
+interval = "30s"
+timeout = "3s"
+grace_period = "5s"
+
+[http_service.checks.headers]
+Host = "localhost"
+
+[[vm]]
+cpu_kind = "shared"
+cpus = 1
+memory = "256mb"

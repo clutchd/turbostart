@@ -1,0 +1,487 @@
+namespace turbostart
+
+priv const CHECKOUT_PATH:str = "/v1/checkout/sessions"
+priv const BILLING_FAILURE:str = "We couldn’t confirm your payment yet. Refresh your dashboard in a moment."
+priv const CHECKOUT_CONFLICT:str = "This address or workspace is already in use. Check your dashboard before trying again."
+
+pub struct BillingTeam {
+    pub id:str, pub slug:str, pub kind:str, pub owner:str, pub customer:str, pub subscription:str, pub status:str,
+    pub role:str, pub can_create:bool,
+}
+
+priv struct BillingItem {
+    id:str, token:str, handle:str, name:str, email:str,
+}
+
+priv struct BillingOrder {
+    team:BillingTeam, tier:str, price:str, items:Vec<BillingItem>,
+    home:bool, now:u64,
+}
+
+priv fn billing_iso(now:u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns:now.to_i64() * 1_000_000_000i64 })
+}
+
+priv fn billing_entitled(status:str) -> bool {
+    status=="active" || status=="trialing"
+}
+
+priv fn billing_allowed(emails:str,email:str) -> bool {
+    if email.is_empty() { return false }
+    for address in emails.split(",") {
+        if address.trim()==email { return true }
+    }
+    false
+}
+
+priv fn billing_identifier(id:str,prefix:str) -> bool {
+    if id.len()<=prefix.len() || id.len()>255u64 || !id.starts_with(prefix) { return false }
+    let i=prefix.len()
+    while i<id.len() {
+        let b=id.byte(i)
+        if !is_ascii_lower_alnum(ascii_lower_byte(b)) && b!=95u8 { return false }
+        i+=1u64
+    }
+    true
+}
+
+pub fn billing_team(row:std.json.Value,user:ManagedUser) -> BillingTeam {
+    let owner=ascii_lower(managed_str(row,"owner_email"))
+    let role=if owner==user.email {"owner"} else if managed_str(row,"role")=="admin" {"admin"} else {"member"}
+    BillingTeam {
+        id:managed_str(row,"id"), slug:managed_str(row,"slug"), kind:managed_str(row,"kind"),
+        owner, role:role.clone(), customer:managed_str(row,"stripe_customer_id"),
+        subscription:managed_str(row,"stripe_subscription_id"), status:managed_str(row,"subscription_status"),
+        can_create:role!="member" || managed_int(row,"can_provision")==1u64,
+    }
+}
+
+pub fn billing_visible(row:std.json.Value,user:ManagedUser) -> bool {
+    if user.email.is_empty() || managed_str(row,"id").is_empty() { return false }
+    let org=managed_str(row,"workos_org_id")
+    let owner=ascii_lower(managed_str(row,"owner_email"))==user.email
+    if !user.key_id.is_empty() {
+        return owner && !user.key_team_id.is_empty() && user.key_team_id==managed_str(row,"id")
+    }
+    if !user.org_id.is_empty() && user.org_id!=org { return false }
+    if org.is_empty() { return owner }
+    if user.workos_user_id.is_empty() || managed_str(row,"linked_user_id")!=user.workos_user_id ||
+       !user.active_org_ids.contains(org) { return false }
+    if owner { return true }
+    let policy=managed_str(row,"login_policy")
+    let scope=managed_str(row,"login_scope")
+    let role=if managed_str(row,"role")=="admin" {"admins"} else {"members"}
+    if policy=="optional" || (scope!="everyone" && scope!=role) { return true }
+    user.org_id==org && (policy!="sso" || user.method=="SSO")
+}
+
+priv fn billing_workspace(mut io:ManagedIO,user:ManagedUser,slug:str) -> Option<BillingTeam> fails {ManagedError} {
+    let rows=io.query("SELECT o.id,o.kind,o.slug,o.owner_email,o.stripe_customer_id,o.stripe_subscription_id,o.subscription_status,o.workos_org_id,o.login_policy,o.login_scope,m.workos_user_id AS linked_user_id,m.role,COALESCE(m.provision_override,o.members_can_provision) AS can_provision FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=? WHERE (o.slug=? OR (?='' AND o.kind='personal' AND lower(o.owner_email)=?)) ORDER BY o.created_at",
+        [user.email.clone(),slug.clone(),slug.clone(),user.email.clone()])?
+    for row in rows.rows {
+        if billing_visible(row,user) { return Option.Some(billing_team(row,user)) }
+    }
+    Option.None
+}
+
+priv fn billing_portal(mut io:ManagedIO,team:BillingTeam,seed:str) -> ManagedReply fails {ManagedError} {
+    if team.role!="owner" { return managed_error(403u16,"Only the workspace owner can manage billing.") }
+    let form=commerce_at(io.env.app_domain,CommerceRequest{action:"portal",customer:team.customer.clone(),portal:io.env.portal.clone()})
+    if form.is_empty() { return managed_error(400u16,"No Stripe billing profile is attached to this team yet.") }
+    let response=io.fetch(ManagedFetch{provider:"stripe",method:"POST",path:"/v1/billing_portal/sessions",
+        body:form,idempotency:panel_id("portal:${seed}")})?
+    let url=panel_field(response.body,"url")
+    if response.status!=200u16 || !url.starts_with("https://billing.stripe.com/") {
+        return managed_error(502u16,"Could not open Stripe billing. Please try again.")
+    }
+    ManagedReply{body:"{\"url\":${std.json.encode<str>(url)}}"}
+}
+
+priv fn billing_release(mut io:ManagedIO,session:str,now:u64) fails {ManagedError} {
+    let _=io.batch([
+        ManagedSql{sql:"UPDATE subscription_checkouts SET expired_at=? WHERE stripe_session_id=? AND expired_at IS NULL AND paid_at IS NULL",params:[billing_iso(now),session.clone()]},
+        ManagedSql{sql:"DELETE FROM onboarding_sessions WHERE stripe_session_id=? AND status='awaiting_payment' AND EXISTS (SELECT 1 FROM subscription_checkouts WHERE stripe_session_id=? AND expired_at IS NOT NULL AND paid_at IS NULL)",params:[session.clone(),session.clone()]},
+    ])?
+}
+
+priv fn billing_redirect(status:u16,url:str,id:str,count:u64) -> ManagedReply {
+    if !url.starts_with("https://checkout.stripe.com/") { return managed_error(502u16,"Could not open Stripe Checkout.") }
+    ManagedReply{status,body:"{\"mode\":\"checkout\",\"count\":${count},\"onboardingId\":${std.json.encode<str>(id)},\"checkoutUrl\":${std.json.encode<str>(url)}}"}
+}
+
+priv fn billing_matches(order:BillingOrder,pending:ManagedRows) -> bool {
+    if order.items.len()!=pending.rows.len() { return false }
+    for row in pending.rows {
+        if managed_str(row,"machine_tier")!=order.tier || managed_str(row,"status")!="awaiting_payment" { return false }
+        let found=false
+        for item in order.items {
+            if managed_str(row,"handle")==item.handle && managed_str(row,"owner_email")==item.email { found=true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn billing_resume(mut io:ManagedIO,order:BillingOrder) -> Option<ManagedReply> fails {ManagedError} {
+    let result=io.query("SELECT id,stripe_session_id FROM subscription_checkouts WHERE org_id=? AND paid_at IS NULL AND expired_at IS NULL LIMIT 1",[order.team.id.clone()])?
+    if result.rows.is_empty() { return Option.None }
+    let id=managed_str(result.rows[0],"id")
+    let session=managed_str(result.rows[0],"stripe_session_id")
+    if !billing_identifier(session,"cs_test_") { fail ManagedError.Invalid }
+    let path="${CHECKOUT_PATH}/${session}"
+    let current=io.fetch(ManagedFetch{provider:"stripe",path:path.clone()})?
+    if current.status!=200u16 || panel_field(current.body,"id")!=session { return Option.Some(managed_error(502u16,BILLING_FAILURE)) }
+    let state=panel_field(current.body,"status")
+    if state=="open" {
+        let pending=io.query("SELECT handle,owner_email,machine_tier,status FROM onboarding_sessions WHERE stripe_session_id=?",[session.clone()])?
+        if billing_matches(order,pending) {
+            return Option.Some(billing_redirect(200u16,panel_field(current.body,"url"),id,order.items.len()))
+        }
+        let closed=io.fetch(ManagedFetch{provider:"stripe",method:"POST",path:"${path}/expire",idempotency:"expire-${id}"})?
+        if closed.status!=200u16 || panel_field(closed.body,"status")!="expired" {
+            return Option.Some(managed_error(409u16,CHECKOUT_CONFLICT))
+        }
+    } else if state!="expired" { return Option.Some(managed_error(409u16,CHECKOUT_CONFLICT)) }
+    billing_release(mut io,session,order.now)?
+    Option.None
+}
+
+priv fn billing_reservations(order:BillingOrder,session:str) -> Vec<ManagedSql> {
+    let statements:Vec<ManagedSql> = []
+    let now=billing_iso(order.now)
+    if !session.is_empty() {
+        statements.push(ManagedSql{sql:"INSERT INTO subscription_checkouts (id,org_id,stripe_session_id,created_at)
+            SELECT ?,id,?,? FROM organizations WHERE id=? AND stripe_subscription_id IS NULL AND lower(owner_email)=?",
+            params:[order.items[0].id.clone(),session.clone(),now.clone(),order.team.id.clone(),order.team.owner.clone()]})
+    }
+    for item in order.items {
+        let params:Vec<str> = [item.id.clone(),item.token.clone(),item.handle.clone(),item.name.clone(),item.email.clone(),
+            order.team.slug.clone(),order.team.kind.clone(),order.tier.clone(),session.clone(),now.clone(),now.clone()]
+        let source=if session.is_empty() {"VALUES (?,?,?,?,?,?,?,?,NULLIF(?,''),'awaiting_payment',?,?)"} else {
+            params.push(order.items[0].id.clone())
+            params.push(session.clone())
+            "SELECT ?,?,?,?,?,?,?,?,?,'awaiting_payment',?,? FROM subscription_checkouts WHERE id=? AND stripe_session_id=?"
+        }
+        statements.push(ManagedSql{sql:"INSERT INTO onboarding_sessions (id,access_token,handle,display_name,
+            owner_email,org_slug,plan,machine_tier,stripe_session_id,status,created_at,updated_at) ${source}",params})
+    }
+    statements
+}
+
+priv fn billing_checkout(mut io:ManagedIO,order:BillingOrder) -> ManagedReply fails {ManagedError} {
+    if order.team.role!="owner" { return managed_error(403u16,"Only the workspace owner can start a subscription.") }
+    if billing_resume(mut io,order)? is .Some(reply) { return reply }
+    let id=order.items[0].id.clone()
+    let form=commerce_at(io.env.app_domain,CommerceRequest{action:"checkout",id:id.clone(),org:order.team.slug.clone(),tier:order.tier.clone(),
+        price:order.price.clone(),handle:order.items[0].handle.clone(),quantity:order.items.len(),home:order.home,
+        customer:order.team.customer.clone(),email:order.team.owner.clone(),now:order.now})
+    if form.is_empty() { return managed_error(503u16,"Subscriptions are temporarily unavailable.") }
+    let response=io.fetch(ManagedFetch{provider:"stripe",method:"POST",path:CHECKOUT_PATH,body:form,idempotency:id.clone()})?
+    let session=panel_field(response.body,"id")
+    let url=panel_field(response.body,"url")
+    if response.status!=200u16 || !billing_identifier(session,"cs_test_") || !url.starts_with("https://checkout.stripe.com/") {
+        return managed_error(502u16,"We couldn’t open Stripe Checkout. Try again in a moment.")
+    }
+    // Expire only on a confirmed rollback. A transport error may hide a successful commit.
+    let reserved=match (try io.batch(billing_reservations(order,session))) {
+        .Ok(results)=>results[0].changes==1u64,
+        .Err(ManagedError.Constraint)=>false,
+        .Err(err)=>fail err,
+    }
+    if !reserved {
+        let _=io.fetch(ManagedFetch{provider:"stripe",method:"POST",path:"${CHECKOUT_PATH}/${session}/expire",idempotency:"expire-${id}"})?
+        return managed_error(409u16,CHECKOUT_CONFLICT)
+    }
+    billing_redirect(201u16,url,id,order.items.len())
+}
+
+priv fn billing_nested(row:std.json.Value,key:str) -> std.json.Value {
+    if (try row.get(key)) is .Ok(value) { return value.clone() }
+    std.json.Value.Null
+}
+
+priv fn billing_confirm(mut io:ManagedIO,team:BillingTeam,session:str,id:str,tier:str,quantity:u64,now:u64)
+    -> bool fails {ManagedError} {
+    let receipt=io.fetch(ManagedFetch{provider:"stripe",path:"${CHECKOUT_PATH}/${session}?expand[]=line_items&expand[]=subscription"})?
+    if receipt.status!=200u16 { fail ManagedError.Invalid }
+    let verified=commerce(CommerceRequest{action:"verify",session:session.clone(),id:id.clone(),org:team.slug.clone(),tier:tier.clone(),
+        price:io.price(tier,team.kind=="business"),quantity,customer:team.customer.clone(),subscription:team.subscription.clone(),paid:receipt.body.clone()})
+    if verified!="accept" { return false }
+    let result=std.json.decode_value_bytes(receipt.body,64u64) ?? fail ManagedError.Invalid
+    let customer=managed_str(result,"customer")
+    let subscription=billing_nested(result,"subscription")
+    let sub=managed_str(subscription,"id")
+    let status=managed_str(subscription,"status")
+    let date=billing_iso(now)
+    // Only a verified order can create a provisioning job. Redirects, expiry, and
+    // webhooks compete for the same unpaid checkout in one D1 transaction.
+    let writes=io.batch([
+        ManagedSql{sql:"UPDATE organizations SET stripe_customer_id=?,stripe_subscription_id=?,subscription_status=?,default_machine_tier=?,updated_at=? WHERE id=? AND stripe_subscription_id IS NULL AND (stripe_customer_id IS NULL OR stripe_customer_id=?) AND EXISTS (SELECT 1 FROM subscription_checkouts c WHERE c.id=? AND c.org_id=organizations.id AND c.paid_at IS NULL AND c.expired_at IS NULL)",
+            params:[customer.clone(),sub.clone(),status,tier.clone(),date.clone(),team.id.clone(),customer.clone(),id.clone()]},
+        ManagedSql{sql:"UPDATE subscription_checkouts SET paid_at=? WHERE id=? AND paid_at IS NULL AND expired_at IS NULL AND EXISTS (SELECT 1 FROM organizations o WHERE o.id=subscription_checkouts.org_id AND o.stripe_subscription_id=? AND o.stripe_customer_id=? AND o.subscription_status IN ('active','trialing'))",
+            params:[date.clone(),id.clone(),sub.clone(),customer.clone()]},
+        ManagedSql{sql:"UPDATE onboarding_sessions SET status='creating_sprite',updated_at=? WHERE stripe_session_id=? AND status='awaiting_payment' AND org_slug=? AND machine_tier=? AND EXISTS (SELECT 1 FROM subscription_checkouts WHERE id=? AND paid_at IS NOT NULL AND expired_at IS NULL)",
+            params:[date,session.clone(),team.slug.clone(),tier.clone(),id.clone()]},
+    ])?
+    if writes.len()!=3u64 { fail ManagedError.Invalid }
+    if writes[1].changes==1u64 { return writes[2].changes==quantity }
+    // A different delivery may have completed the same transaction first.
+    let concurrent=io.query("SELECT c.id FROM subscription_checkouts c JOIN organizations o ON o.id=c.org_id WHERE c.id=? AND c.paid_at IS NOT NULL AND c.expired_at IS NULL AND o.stripe_subscription_id=? AND o.subscription_status IN ('active','trialing')",[id.clone(),sub])?
+    !concurrent.rows.is_empty()
+}
+
+priv fn billing_fulfill(mut io:ManagedIO,session:str,now:u64,user:ManagedUser,webhook:bool)
+    -> ManagedReply fails {ManagedError} {
+    let denied=managed_error(402u16,"Payment hasn’t been confirmed for this account. Check your dashboard before paying again.")
+    if !billing_identifier(session,"cs_test_") { return denied }
+    let orders=io.query("SELECT c.id AS checkout_id,c.paid_at,o.id,o.kind,o.slug,o.owner_email,o.stripe_customer_id,o.stripe_subscription_id,o.subscription_status,o.workos_org_id,m.workos_user_id AS linked_user_id FROM subscription_checkouts c JOIN organizations o ON o.id=c.org_id LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=? WHERE c.stripe_session_id=? AND c.expired_at IS NULL LIMIT 1",[user.email.clone(),session.clone()])?
+    if orders.rows.is_empty() { return denied }
+    let row=orders.rows[0]
+    let team=billing_team(row,user)
+    if !billing_allowed(io.env.test_emails,team.owner) { return denied }
+    if !webhook && (team.role!="owner" || !billing_visible(row,user)) { return denied }
+    let id=managed_str(row,"checkout_id")
+    let pending=io.query("SELECT id,org_slug,machine_tier,handle,owner_email,status,access_token FROM onboarding_sessions WHERE stripe_session_id=? ORDER BY rowid",[session.clone()])?
+    if pending.rows.is_empty() || pending.rows.len()>10u64 { return denied }
+    let first=pending.rows[0].clone()
+    let tier=managed_str(first,"machine_tier")
+    let handles:Vec<str> = []
+    for item in pending.rows {
+        if managed_str(item,"org_slug")!=team.slug || managed_str(item,"machine_tier")!=tier { return denied }
+        handles.push(managed_str(item,"handle"))
+    }
+    if managed_str(row,"paid_at").is_empty() {
+        if !billing_confirm(mut io,team,session,id,tier,pending.rows.len(),now)? { return denied }
+    } else if !billing_entitled(team.status) { return denied }
+
+    // Replay an interrupted handoff. The provisioner owns the per-job lease.
+    for item in pending.rows {
+        let state=managed_str(item,"status")
+        if state=="awaiting_payment" || state=="creating_sprite" || state=="starting_t3" || state=="failed" {
+            let result=managed_provision(mut io,managed_str(item,"id"))?
+            if result.status>=500u16 { return managed_error(503u16,"Setup is still pending. Check your dashboard in a moment.") }
+        }
+    }
+    if webhook { return ManagedReply{} }
+    let setup=if handles.len()==1u64 && managed_str(first,"owner_email")==user.email {
+        let token=std.json.encode<str>(managed_str(first,"access_token"))
+        let ref_id=std.json.encode<str>(managed_str(first,"id"))
+        ",\"setup\":{\"id\":${ref_id},\"token\":${token}}"
+    } else {""}
+    ManagedReply{body:"{\"ok\":true,\"count\":${handles.len()},\"handles\":${std.json.encode<Vec<str>>(handles)},\"teamSlug\":${std.json.encode<str>(team.slug)}${setup}}"}
+}
+
+priv fn billing_valid_signature(raw:str,header:str,secret:str,now:u64) -> bool {
+    if secret.is_empty() || header.is_empty() || header.len()>4096u64 { return false }
+    let stamp=""
+    let signatures:Vec<str> = []
+    for part in header.split(",") {
+        let fields=part.split("=")
+        if fields.len()!=2u64 { continue }
+        if fields[0].trim()=="t" {
+            if !stamp.is_empty() { return false }
+            stamp=fields[1].trim()
+        } else if fields[0].trim()=="v1" && is_hex64(fields[1].trim()) {
+            signatures.push(fields[1].trim())
+        }
+    }
+    if stamp.is_empty() || !is_all_ascii_digits(stamp) || signatures.is_empty() { return false }
+    let at=std.num.parse_u64(stamp) ?? return false
+    let skew=if now>=at {now-at} else {at-now}
+    if skew>300u64 { return false }
+    let expected=hex_encode(std.crypto.hmac_sha256(secret,"${stamp}.${raw}"))
+    for sig in signatures {
+        if std.crypto.ct_eq(expected,sig) { return true }
+    }
+    false
+}
+
+priv fn billing_status(status:str) -> str {
+    if billing_entitled(status) { return status.clone() }
+    if status=="past_due" || status=="unpaid" { return "past_due" }
+    if status=="canceled" || status=="incomplete_expired" { return "canceled" }
+    "inactive"
+}
+
+priv fn billing_subscription(mut io:ManagedIO,event:str,data:std.json.Value,now:u64) fails {ManagedError} {
+    let customer=managed_str(data,"customer")
+    let nested=billing_nested(billing_nested(data,"parent"),"subscription_details")
+    let sub=if event.starts_with("customer.subscription.") {managed_str(data,"id")}
+        else if !managed_str(nested,"subscription").is_empty() {managed_str(nested,"subscription")}
+        else {managed_str(data,"subscription")}
+    if !billing_identifier(customer,"cus_") || !billing_identifier(sub,"sub_") { return }
+    let orgs=io.query("SELECT id,owner_email FROM organizations WHERE stripe_customer_id=? AND stripe_subscription_id=? LIMIT 1",[customer.clone(),sub.clone()])?
+    if orgs.rows.is_empty() || !billing_allowed(io.env.test_emails,managed_str(orgs.rows[0],"owner_email")) { return }
+    let org=managed_str(orgs.rows[0],"id")
+    let status="canceled"
+    if event!="customer.subscription.deleted" {
+        // Invoice notifications are not ordered. Refresh rather than trusting the payload's status.
+        let response=io.fetch(ManagedFetch{provider:"stripe",path:"/v1/subscriptions/${sub}"})?
+        if response.status!=200u16 { fail ManagedError.Invalid }
+        let latest=std.json.decode_value_bytes(response.body,64u64) ?? fail ManagedError.Invalid
+        if managed_str(latest,"customer")!=customer || managed_str(latest,"id")!=sub ||
+            managed_str(latest,"status").is_empty() || !((try latest.get("livemode")) is .Ok(.Bool{value:false})) {
+            fail ManagedError.Invalid
+        }
+        status=billing_status(managed_str(latest,"status"))
+    }
+    let changed=io.query("UPDATE organizations SET subscription_status=?,updated_at=? WHERE id=? AND stripe_customer_id=? AND stripe_subscription_id=? AND (subscription_status!='canceled' OR ?='canceled')",
+        [status.clone(),billing_iso(now),org.clone(),customer,sub,status.clone()])?
+    if changed.changes==0u64 { return }
+    let machines=io.query("SELECT i.handle,i.sprite_name FROM instances i WHERE i.org_id=? AND i.status!='deleted' AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.handle=i.handle AND (s.promo_code IS NOT NULL OR s.status='deleting'))",[org])?
+    for machine in machines.rows {
+        if !managed_fly_billing(mut io,managed_str(machine,"handle"),managed_str(machine,"sprite_name"),billing_entitled(status))? {
+            fail ManagedError.Invalid
+        }
+    }
+}
+
+priv fn billing_webhook(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails {ManagedError} {
+    if !billing_valid_signature(req.body,req.signature,io.env.webhook_secret,req.now) {
+        return managed_error(401u16,"Invalid Stripe signature")
+    }
+    let invalid=managed_error(400u16,"Malformed Stripe payload")
+    let event=std.json.decode_value_bytes(req.body,64u64) ?? return invalid
+    let kind=managed_str(event,"type")
+    if kind.is_empty() || !((try event.get("livemode")) is .Ok(.Bool{value:false})) { return invalid }
+    let data=billing_nested(billing_nested(event,"data"),"object")
+    let session=managed_str(data,"id")
+    if kind=="checkout.session.expired" || kind=="checkout.session.async_payment_failed" {
+        if billing_identifier(session,"cs_test_") { billing_release(mut io,session,req.now)? }
+    } else if kind=="checkout.session.completed" || kind=="checkout.session.async_payment_succeeded" {
+        let result=billing_fulfill(mut io,session,req.now,ManagedUser{},true)?
+        if result.status>=500u16 { return managed_error(503u16,"Could not confirm checkout.") }
+    } else if kind=="customer.subscription.updated" || kind=="customer.subscription.deleted" ||
+              kind=="invoice.paid" || kind=="invoice.payment_failed" {
+        billing_subscription(mut io,kind,data,req.now)?
+    }
+    ManagedReply{body:"{\"received\":true,\"type\":${std.json.encode<str>(kind)}}"}
+}
+
+@derive(std.Json)
+priv struct BillingRequestItem {
+    handle:str, displayName:str="", assigneeEmail:str="",
+}
+
+@derive(std.Json)
+priv struct BillingRequestBody {
+    email:str="", plan:str="", machineTier:str="starter", confirmProration:bool=false, sendInvite:bool=false,
+    servers:Vec<BillingRequestItem> = [],
+}
+
+priv fn billing_signup(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,slug:str,approved:Option<BillingQuote>) -> ManagedReply fails {ManagedError} {
+    let invalid=managed_error(400u16,"Invalid signup request.")
+    let data=std.json.decode_value_bytes(req.body,16u64) ?? return invalid
+    if (try data.get("promoCode")) is .Ok(_) || (try data.get("useInvite")) is .Ok(_) ||
+        (try data.get("inviteCode")) is .Ok(_) { return invalid }
+    let input=std.json.decode<BillingRequestBody>(req.body) ?? return invalid
+    let home=req.path=="/api/public/signup"
+    if home {
+        if !user.org_id.is_empty() { return managed_error(403u16,"Create a server from your workspace dashboard.") }
+        if !input.servers.is_empty() || (input.plan!="" && input.plan!="personal" && input.plan!="business") { return invalid }
+        if ascii_lower(input.email.trim())!=user.email { return managed_error(401u16,"Sign in with this email before starting checkout.") }
+    } else if slug.is_empty() { return managed_error(404u16,"Team not found.") }
+    let team=match billing_workspace(mut io,user,slug)? {
+        .Some(found)=>found,
+        .None=>return managed_error(404u16,"Choose a workspace in your dashboard to add a server."),
+    }
+    if approved is .Some(quote) {
+        let target=if quote.subscriptionId is .Str{value} {value.clone()} else {""}
+        if team.owner!=user.email || target!=team.subscription || quote.subscriptionStatus!=team.status ||
+            quote.slug!=team.slug || quote.priceId!=io.price(quote.tier,team.kind=="business") {
+            return managed_error(409u16,STALE_APPROVAL)
+        }
+    }
+    if !team.can_create { return managed_error(403u16,"Your team admin manages server provisioning.") }
+    if !billing_allowed(io.env.test_emails,team.owner) { return managed_error(403u16,"Test payments are unavailable for this workspace.") }
+    if home && !team.subscription.is_empty() {
+        return managed_error(409u16,"This workspace already has a subscription. Manage it from your dashboard.")
+    }
+    let tier=input.machineTier.clone()
+    if tier!="starter" && tier!="standard" && tier!="pro" { return managed_error(400u16,"Unknown machine tier.") }
+    let price=io.price(tier,team.kind=="business")
+    if !billing_identifier(price,"price_") || io.env.webhook_secret.is_empty() || io.env.portal.is_empty() {
+        return managed_error(503u16,"Subscriptions are temporarily unavailable.")
+    }
+    if input.servers.is_empty() {
+        let item=std.json.decode<BillingRequestItem>(req.body) ?? return invalid
+        input.servers.push(move item)
+    }
+    if input.servers.len()>10u64 { return managed_error(400u16,"Spin up at most 10 servers per checkout.") }
+    let items:Vec<BillingItem> = []
+    let handles:Vec<str> = []
+    for raw in input.servers {
+        let handle=match validate_handle_for(raw.handle,true,user.reserved,user.reserved_legacy) {
+            .Invalid{reason,requires_verification}=>{
+                if requires_verification {
+                    return ManagedReply{status:403u16,body:"{\"error\":${std.json.encode<str>(reason)},\"requiresVerification\":true}"}
+                }
+                return managed_error(400u16,reason)
+            },
+            .Ok{handle:h}=>h.clone(),
+        }
+        if handle=="blood" {return managed_error(409u16,CHECKOUT_CONFLICT)}
+        if handles.contains(handle) { return managed_error(400u16,"Duplicate server address.") }
+        let email=if home || raw.assigneeEmail.trim().is_empty() {user.email.clone()} else {ascii_lower(raw.assigneeEmail.trim())}
+        if email!=user.email {
+            if team.role=="member" || !billing_allowed(io.env.test_emails,email) { return managed_error(403u16,"You may not assign a server to this account.") }
+            if team.role=="admin" || (!user.key_id.is_empty() && !user.scopes.contains("members")) {
+                let grant=io.query("SELECT o.id FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?3 WHERE o.id=?1 AND ((o.admins_can_invite=1 AND ?2='') OR m.id IS NOT NULL)",[team.id.clone(),user.key_id.clone(),email.clone()])?
+                if grant.rows.is_empty() { return managed_error(403u16,"You may assign servers to existing members only.") }
+            }
+        }
+        let taken=io.query("SELECT handle FROM instances WHERE handle=?1 AND status!='deleted'
+            UNION ALL SELECT handle FROM onboarding_sessions WHERE handle=?1 AND NOT (
+                org_slug=?2 AND status='awaiting_payment' AND (
+                    (stripe_session_id IS NOT NULL AND ?3='') OR
+                    (stripe_session_id IS NULL AND ?3!='' AND owner_email=?4 AND machine_tier=?5)
+                )
+            ) LIMIT 1",[handle.clone(),team.slug.clone(),team.subscription.clone(),email.clone(),tier.clone()])?
+        if !taken.rows.is_empty() || !io.kv_get("route:${handle}")?.is_empty() {
+            return managed_error(409u16,"${handle}.${io.env.domain} is already taken.")
+        }
+        let name=if raw.displayName.trim().is_empty() {handle.clone()} else {raw.displayName.trim()}
+        if name.len()>128u64 || name.contains("\n") || name.contains("\r") { return invalid }
+        let seed="${req.random}:${handle}"
+        let token=panel_hash("setup:${seed}")
+        items.push(BillingItem{id:panel_id("order:${seed}"),token:token[0u64..48u64].clone(),handle:handle.clone(),name,email})
+        handles.push(move handle)
+    }
+    let order=BillingOrder{team,tier,price,items,home,now:req.now}
+    if !user.key_id.is_empty() { return billing_quote(mut io,user,order,input.sendInvite)? }
+    if order.team.subscription.is_empty() { return billing_checkout(mut io,order)? }
+    if !input.confirmProration || !billing_entitled(order.team.status) {
+        return managed_error(409u16,"Check your subscription and confirm the additional monthly charge before adding a server.")
+    }
+    billing_prorate(mut io,order)?
+}
+
+pub fn managed_billing(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    if req.method!="POST" { return managed_error(405u16,"Method not allowed.") }
+    if req.path=="/api/webhooks/stripe" { return billing_webhook(mut io,req)? }
+    let workspace=req.path.starts_with("/api/teams/") && req.path.ends_with("/servers")
+    if user.email.is_empty() || (!user.key_id.is_empty() && (!workspace || !user.scopes.contains("provision"))) || (user.key_id.is_empty() && req.authorization.starts_with("Bearer ts_agent_")) {
+        return managed_error(401u16,"Sign in required.")
+    }
+    if !billing_allowed(io.env.test_emails,user.email) {
+        return managed_error(403u16,"This preview uses test payments. Visit turbostart.dev to subscribe.")
+    }
+    if req.path=="/api/billing/checkout-complete" {
+        return billing_fulfill(mut io,panel_field(req.body,"sessionId"),req.now,user,false)?
+    }
+    if !is_hex64(req.random) { fail ManagedError.Invalid }
+    if req.path=="/api/public/signup" { return billing_signup(mut io,req,user,"",.None)? }
+    let parts=req.path.split("/")
+    if parts.len()==5u64 && req.path.starts_with("/api/teams/") && parts[4]=="servers" {
+        return billing_signup(mut io,req,user,parts[3],.None)?
+    }
+    if req.path=="/api/billing/portal" {
+        let slug=panel_field(req.body,"teamSlug")
+        if slug.is_empty() { return managed_error(400u16,"Choose a workspace.") }
+        if billing_workspace(mut io,user,slug)? is .Some(team) {
+            if team.owner!=user.email { return managed_error(403u16,"Only the workspace owner can manage billing.") }
+            return billing_portal(mut io,team,req.random)?
+        }
+    }
+    managed_error(404u16,"Not found.")
+}

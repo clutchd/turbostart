@@ -1,0 +1,411 @@
+namespace turbostart
+
+@derive(std.Json)
+priv struct AccessSnapshot {
+    live:bool, sessions:Vec<std.json.Value>, pairings:Vec<std.json.Value>, devices:Vec<std.json.Value>,
+    revocation:str="",
+}
+
+priv struct AccessTarget {kind:str="",fingerprint:str="",expire:bool=false}
+
+priv fn access_target(input:std.json.Value) -> Option<AccessTarget> {
+    let single=(try input.get("revoke")) is .Ok(_)
+    let all=(try input.get("revokeAll")) is .Ok(_)
+    if all && single {return .None}
+    if !all && !single {return .Some(AccessTarget{})}
+    let item=input.get(if all {"revokeAll"} else {"revoke"}) ?? return .None
+    if !(item is .Object {..}) {return .None}
+    let expire=false
+    if (try item.get("expireSetup")) is .Ok(v) {
+        if v is .Bool {value} {expire=value} else {return .None}
+    }
+    if all {return .Some(AccessTarget {kind:"all",expire})}
+    let kind=managed_str(item,"kind")
+    let fingerprint=managed_str(item,"id")
+    if !is_hex64(fingerprint) || (kind!="session" && kind!="pairing" && kind!="device") {return .None}
+    .Some(AccessTarget {kind,fingerprint,expire})
+}
+
+priv fn access_text(raw:str) -> str {
+    let text=""
+    let n=0u64
+    for cp in std.text.chars(raw) {
+        if cp<32u32 || (cp>=127u32 && cp<=159u32) || (cp>=8203u32 && cp<=8207u32) ||
+            (cp>=8234u32 && cp<=8238u32) || (cp>=8288u32 && cp<=8303u32) || cp==65279u32 {continue}
+        std.text.push_char(mut text,cp)
+        n+=1u64
+        if n==120u64 {break}
+    }
+    text
+}
+
+priv fn access_ip(value:str) -> bool {
+    if value.len()<2u64 || value.len()>45u64 {return false}
+    let i=0u64
+    while i<value.len() {
+        let b=value.byte(i)
+        if !is_ascii_hex_lower(ascii_lower_byte(b)) && b!=46u8 && b!=58u8 {return false}
+        i+=1u64
+    }
+    true
+}
+
+// Same field allowlist on both sides of the VM boundary. Session IDs, link
+// credentials, verification codes and any claimed identity stay off the wire.
+priv fn access_row(row:std.json.Value,kind:str,id:str,origin:str,live:bool) -> std.json.Value {
+    let result=std.json.object()
+    result.push("id",.Str {value:id.clone()})
+    let client=row.get("client") ?? row.clone()
+    let labels:Vec<str> = ["label","deviceType","os","browser","ipAddress"]
+    for name in labels {
+        let text=access_text(managed_str(client,name))
+        if !text.is_empty() && (name!="ipAddress" || access_ip(text)) {
+            result.push(name,.Str {value:text})
+        }
+    }
+    if kind=="device" {
+        result.push("approvedAt",.Str {value:managed_str(row,"approvedAt")})
+    } else {
+        let issued=managed_str(row,"issuedAt")
+        let created=if issued.is_empty() {managed_str(row,"createdAt")} else {issued.clone()}
+        result.push("createdAt",.Str {value:created})
+        result.push("expiresAt",.Str {value:managed_str(row,"expiresAt")})
+        let scopes=row.get("permissions") ?? row.get("scopes") ?? std.json.Value.Null
+        let allowed=std.buf.new<std.json.Value>()
+        if scopes is .List {items} {
+            let i=0u64
+            while i<items.len() {
+                if items.get(i) is .Str {value} && value.contains(":") && value.len()<100u64 {
+                    allowed.push(.Str {value:value.clone()})
+                }
+                i+=1u64
+            }
+        }
+        result.push("permissions",.List {items:move allowed})
+        if kind=="session" {
+            result.push("method",.Str {value:access_text(managed_str(row,"method"))})
+            let connected=row.get("connected") ?? std.json.Value.Null
+            if live && connected is .Bool {..} {result.push("connected",connected.clone())}
+            else {result.push("connected",.Null)}
+            let last=managed_str(row,"lastConnectedAt")
+            if last.is_empty() {result.push("lastConnectedAt",.Null)}
+            else {result.push("lastConnectedAt",.Str {value:last})}
+            if is_hex64(origin) {result.push("pairingFingerprint",.Str {value:origin.clone()})}
+        } else {
+            let pending=(try row.get("approvalPending")) is .Ok(.Bool {value:true}) ||
+                (try row.get("connectDeviceRequest")) is .Ok(.Object {..})
+            result.push("approvalPending",.Bool {value:pending})
+        }
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn access_rows(rows:Vec<std.json.Value>,kind:str,live:bool,target:AccessTarget) -> Option<Vec<std.json.Value>> {
+    let clean:Vec<std.json.Value> = []
+    for row in rows {
+        let id=managed_str(row,"id")
+        if !is_hex64(id) || target.kind=="all" || (target.kind==kind && target.fingerprint==id) {return .None}
+        let dates:Vec<str> = if kind=="device" {["approvedAt"]} else {["createdAt","expiresAt"]}
+        for key in dates {
+            if (try std.time.parse_rfc3339(managed_str(row,key))) is .Err(_) {return .None}
+        }
+        clean.push(access_row(row,kind,id,managed_str(row,"pairingFingerprint"),live))
+    }
+    .Some(clean)
+}
+
+priv fn access_snapshot(raw:str,target:AccessTarget) -> Option<AccessSnapshot> {
+    let snap=std.json.decode<AccessSnapshot>(raw) ?? return .None
+    let mode=snap.revocation
+    if !target.kind.is_empty() && mode!="gone" && mode!=(if target.kind=="all" {"revoked_all"} else {"revoked"}) {return .None}
+    if target.kind.is_empty() && !mode.is_empty() {return .None}
+    let sessions=access_rows(snap.sessions,"session",snap.live,target) ?? return .None
+    let pairings=access_rows(snap.pairings,"pairing",snap.live,target) ?? return .None
+    let devices=access_rows(snap.devices,"device",snap.live,target) ?? return .None
+    .Some(AccessSnapshot {live:snap.live,sessions,pairings,devices,revocation:mode.clone()})
+}
+
+priv fn access_role(row:std.json.Value,user:ManagedUser) -> str {
+    if ascii_lower(managed_str(row,"owner_email"))==user.email {return "owner"}
+    if managed_str(row,"role")=="admin" {return "admin"}
+    "member"
+}
+
+priv fn access_origins(mut io:ManagedIO,row:std.json.Value,user:ManagedUser,snap:AccessSnapshot) -> std.json.Value fails {ManagedError} {
+    let ids:Vec<str> = []
+    for link in snap.pairings {ids.push(managed_str(link,"id"))}
+    for session in snap.sessions {
+        ids.push(managed_str(session,"id"))
+        let source=managed_str(session,"pairingFingerprint")
+        if !source.is_empty() {ids.push(source.clone())}
+    }
+    let origins=std.json.object()
+    if !ids.is_empty() {
+        let records=io.query("SELECT c.fingerprint,c.source,c.role,a.id,a.email FROM connection_origins c
+            JOIN accounts a ON a.id=c.account_id WHERE c.instance_id=? AND c.org_id=?
+            AND instr(?,c.fingerprint)>0 ORDER BY c.source",
+            [managed_str(row,"instance_id"),managed_str(row,"id"),std.json.encode<Vec<str>>(ids)])?
+        let seen:Vec<str> = []
+        for entry in records.rows {
+            let hash=managed_str(entry,"fingerprint")
+            let source=managed_str(entry,"source")
+            let id=""
+            let matches=0u64
+            if source=="link" {
+                for link in snap.pairings {
+                    if managed_str(link,"id")==hash {id=hash.clone();matches+=1u64}
+                }
+            }
+            let field=if source=="confirmed" {"id"} else {"pairingFingerprint"}
+            for session in snap.sessions {
+                if managed_str(session,field)==hash {id=managed_str(session,"id");matches+=1u64}
+            }
+            if matches!=1u64 || seen.contains(id) {continue}
+            let item=std.json.object()
+            let own=managed_str(entry,"id")==user.id
+            item.push("source",.Str {value:source.clone()})
+            item.push("role",.Str {value:managed_str(entry,"role")})
+            item.push("self",.Bool {value:own})
+            if own || access_role(row,user)!="member" {item.push("email",.Str {value:managed_str(entry,"email")})}
+            origins.push(id,std.json.ObjectBuilder.finish(move item))
+            seen.push(id.clone())
+        }
+    }
+    std.json.ObjectBuilder.finish(move origins)
+}
+
+pub fn managed_dashboard_pair(mut io:ManagedIO,user:ManagedUser,row:std.json.Value) -> ManagedReply fails {ManagedError} {
+    let handle=managed_str(row,"handle")
+    let sprite=managed_str(row,"sprite_name")
+    let state=managed_str(row,"status")
+    if !fly_tenant(io.env.domain,handle,sprite) || !is_hex64(io.random) || !user.key_id.is_empty() ||
+        user.id.is_empty() || (state!="running" && state!="sleeping") ||
+        !billing_entitled(managed_str(row,"subscription_status")) {return managed_error(403,"Pairing unavailable.")}
+    let base="https://${handle}.${io.env.domain}"
+    let label="Turbostart dashboard · ${io.random[0u64..16u64]}"
+    let raw=fly_pair_raw(mut io,sprite,base,label)?
+    let id=panel_field(raw,"id")
+    if !id.is_empty() && fly_pair_output(raw,base) is .Some(pair) {
+        let _=io.query("INSERT INTO connection_origins (instance_id,org_id,fingerprint,source,account_id,role,recorded_by)
+            VALUES (?,?,?,'link',?,?,?)",[managed_str(row,"instance_id"),managed_str(row,"id"),panel_hash(id),
+            user.id.clone(),access_role(row,user),user.id.clone()])?
+        return ManagedReply {body:std.json.encode<FlyPair>(pair)}
+    }
+    managed_error(502,"T3 Code did not return a pairing link.")
+}
+
+pub fn managed_connections(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let path=req.path.split("/")
+    if path.len()!=5u64 || path[1]!="api" || path[2]!="servers" || path[4]!="connections" {
+        return managed_error(404,"Server unavailable.")
+    }
+    if req.method!="POST" || req.origin!="https://${io.env.app_domain}" || !user.key_id.is_empty() || user.id.is_empty() {
+        return managed_error(403,"Sign in to your dashboard to manage connections.")
+    }
+    let handle=path[3]
+    let invalid=managed_error(400,"Invalid access check.")
+    let input=std.json.decode_value_bytes(req.body,8u64) ?? return invalid
+    let wake=match input.get("wake") ?? std.json.Value.Null {.Bool {value}=>value,_=>return invalid}
+    let target=access_target(input) ?? return invalid
+    let missing=managed_error(404,"Server unavailable.")
+    let row=live_instance(mut io,user,handle)? ?? return missing
+    access_checked(mut io,user,row,managed_str(input,"serverId"),wake,target)?
+}
+
+// Both the dashboard and operator API supply a freshly authorized instance.
+// Never select a Sprite, role or organization from request fields.
+priv fn access_checked(mut io:ManagedIO,user:ManagedUser,row:std.json.Value,server_id:str,wake:bool,target:AccessTarget) -> ManagedReply fails {ManagedError} {
+    let handle=managed_str(row,"handle")
+    let missing=managed_error(404,"Server unavailable.")
+    let sprite=managed_str(row,"sprite_name")
+    let state=managed_str(row,"status")
+    if !fly_tenant(io.env.domain,handle,sprite) || (state!="running" && state!="sleeping") ||
+        (access_role(row,user)=="member" && ascii_lower(managed_str(row,"assigned_email"))!=user.email) {return missing}
+    if !billing_entitled(managed_str(row,"subscription_status")) {return managed_error(402,"Check your subscription to resume access.")}
+    if server_id.is_empty() || server_id!=managed_str(row,"instance_id") {return managed_error(409,"This server changed. Reload the dashboard.")}
+    let activity=io.query("SELECT id,event_type AS eventType,client_ip AS clientIp,country,city,asn,as_organization AS asOrganization,
+        client_summary AS clientSummary,created_at AS createdAt FROM connection_events WHERE instance_handle=? ORDER BY created_at DESC LIMIT 20",
+        [handle.clone()])?
+    let recent=std.json.encode<Vec<std.json.Value>>(activity.rows)
+    let failed=managed_error(502,"Could not verify server access. Refresh connections before retrying.")
+    if !wake && target.kind!="all" {
+        let machine=fly_metadata(fly_api(mut io,sprite,"GET","","")?)
+        if managed_str(machine,"name")!=sprite {return failed}
+        if managed_str(machine,"status")!="running" {
+            return ManagedReply {body:"{\"connections\":null,\"recentActivity\":${recent}}"}
+        }
+    }
+    if !is_hex64(io.env.guest_hash) {return failed}
+    let binary="/home/sprite/.turbostart/turbostart-${io.env.guest_hash[0u64..12u64]}"
+    let script="export HOME=/home/sprite; export PATH=\"$$HOME/.local/bin:$$HOME/.bun/bin:/usr/local/share/mise/shims:/usr/local/bin:$$PATH\"; exec \"$$1\" inspect-connections \"$$2\" \"$$3\""
+    let raw=fly_exec(mut io,sprite,script,[binary,target.kind.clone(),target.fingerprint.clone()])?
+    let snap=access_snapshot(raw,target) ?? return failed
+    let origins=access_origins(mut io,row,user,snap)?
+    let extra=""
+    if target.expire {
+        if !is_hex64(io.random) {fail ManagedError.Invalid}
+        let rotated=io.query("UPDATE onboarding_sessions SET access_token=?,pair_url=NULL,mobile_app_link=NULL,pair_expires_at=NULL,
+            updated_at=? WHERE handle=? AND sprite_name=? AND status='ready' AND org_slug=(SELECT slug FROM organizations WHERE id=?)",
+            [panel_hash("expire/${io.random}"),fly_time(io.now),handle.clone(),sprite.clone(),managed_str(row,"id")])?
+        extra=",\"setupLinksExpired\":${rotated.changes==1u64}"
+    }
+    let changed=if snap.revocation.is_empty() {"null"} else {std.json.encode<str>(snap.revocation)}
+    let sessions=std.json.encode<Vec<std.json.Value>>(snap.sessions)
+    let pairings=std.json.encode<Vec<std.json.Value>>(snap.pairings)
+    let devices=std.json.encode<Vec<std.json.Value>>(snap.devices)
+    let access="{\"live\":${snap.live},\"revocation\":${changed},\"checkedAt\":\"${fly_time(io.now)}\",\"sessions\":${sessions},\"pairings\":${pairings},\"devices\":${devices},\"origins\":${std.json.encode<std.json.Value>(origins)}${extra}}"
+    ManagedReply {body:"{\"connections\":${access},\"recentActivity\":${recent}}"}
+}
+
+priv fn access_caption(row:std.json.Value,kind:str) -> str {
+    let browser=managed_str(row,"browser")
+    let os=managed_str(row,"os")
+    let device=managed_str(row,"deviceType")
+    let label=managed_str(row,"label")
+    if !browser.is_empty() && !os.is_empty() {return "${browser} on ${os}"}
+    if !device.is_empty() && !os.is_empty() {return "${device} · ${os}"}
+    if !browser.is_empty() {return browser}
+    if !os.is_empty() {return os}
+    if !device.is_empty() {return device}
+    if label.starts_with("Turbostart dashboard · ") {return "Turbostart dashboard"}
+    if !label.is_empty() {return label}
+    if kind=="pairing" {return "Pairing link"}
+    if kind=="device" {return "Trusted device"}
+    "T3 Code session"
+}
+
+priv fn access_timestamp(row:std.json.Value,field:str) -> str {
+    let raw=managed_str(row,field)
+    let stamp=std.time.parse_rfc3339(raw) ?? return ""
+    let iso=std.time.format_rfc3339(stamp)
+    if iso.len()<16u64 {return ""}
+    "<time datetime='${escape_html(iso)}'>${iso[0u64..10u64]} · ${iso[11u64..16u64]} UTC</time>"
+}
+
+priv fn access_creator(origins:std.json.Value,id:str) -> str {
+    let origin=origins.get(id) ?? return "Creator unknown"
+    let name=if (try origin.get("self")) is .Ok(.Bool {value:true}) {"you"}
+        else if managed_str(origin,"email").is_empty() {"a workspace ${managed_str(origin,"role")}"}
+        else {managed_str(origin,"email")}
+    if managed_str(origin,"source")=="confirmed" {return "Confirmed for ${escape_html(name)}"}
+    "Link created by ${escape_html(name)}"
+}
+
+priv fn access_list(data:std.json.Value,key:str,kind:str,title:str,fields:str) -> str {
+    let list=data.get(key) ?? return ""
+    let origins=data.get("origins") ?? std.json.Value.Null
+    if list is .List {items} {
+        let section="<section class='box'><div class='row between'><h3>${title}</h3><span class='badge'>${items.len()}</span></div>"
+        if items.len()==0u64 {section.push("<p class='item'>None on this server.</p>")}
+        let i=0u64
+        while i<items.len() {
+            let row=items.get(i)
+            let id=managed_str(row,"id")
+            i+=1u64
+            if !is_hex64(id) {continue}
+            let caption=escape_html(access_caption(row,kind))
+            let state=if kind=="pairing" {
+                if (try row.get("approvalPending")) is .Ok(.Bool {value:true}) {"Awaiting approval"} else {"Unused"}
+            } else if kind=="device" {"Trusted"}
+            else if (try row.get("connected")) is .Ok(.Bool {value:true}) {"Connected"}
+            else if (try row.get("connected")) is .Ok(.Bool {value:false}) {"Offline"}
+            else {"Status unavailable"}
+            let badge=if state=="Connected" {"online"} else {"badge"}
+            let created=if kind=="device" {"Approved ${access_timestamp(row,"approvedAt")}"}
+                else if kind=="pairing" {"Expires ${access_timestamp(row,"expiresAt")}"}
+                else {"Since ${access_timestamp(row,"createdAt")}"}
+            let creator=if kind=="device" {""} else {"<small>${access_creator(origins,id)}</small>"}
+            let ip=managed_str(row,"ipAddress")
+            let network=if ip.is_empty() {""} else {" · ${escape_html(ip)}"}
+            let args="${fields}${web_hidden("kind",kind)}${web_hidden("fingerprint",id)}"
+            let confirm=web_form("connections","${args}<button class='danger' name='confirm' value='yes'>Revoke this ${kind}</button>")
+            section.push("<details><summary><span class='row between'><span>${caption}</span><span class='${badge}'>${state}</span></span>
+                <span class='row between'>${creator}<small>${created}</small></span></summary>
+                <div class='stack'><small>Reference ${id[0u64..8u64]}${network}</small>")
+            if (try row.get("permissions")) is .Ok(.List {items:permissions}) && permissions.len()>0u64 {
+                let labels:Vec<str> = []
+                let p=0u64
+                while p<permissions.len() {
+                    if permissions.get(p) is .Str {value} {labels.push(escape_html(value))}
+                    p+=1u64
+                }
+                section.push("<p>Permissions · ${std.text.join(labels,", ")}</p>")
+            }
+            section.push("${confirm}</div></details>")
+        }
+        section.push("</section>")
+        return section
+    }
+    ""
+}
+
+priv fn access_recent(data:std.json.Value) -> str {
+    if (try data.get("recentActivity")) is .Ok(.List {items}) && items.len()>0u64 {
+        let section="<section class='box'><h3>Recent activity</h3><p>Recent sign-ins and connections can outlast an active session.</p>"
+        let i=0u64
+        while i<items.len() {
+            let item=items.get(i)
+            let event=managed_str(item,"eventType")
+            let title=if event=="ws_connect" {"Connected"} else if event=="browser_pair" {"Browser paired"} else {"Signed in"}
+            let summary=escape_html(managed_str(item,"clientSummary"))
+            let keys:Vec<str> = ["city","country","clientIp"]
+            let location:Vec<str> = []
+            for key in keys {
+                let value=managed_str(item,key)
+                if !value.is_empty() {location.push(escape_html(value))}
+            }
+            section.push("<div class='item row between'><div><strong>${title}</strong> ${summary}<br><small>${std.text.join(location," · ")}</small></div><small>${access_timestamp(item,"createdAt")}</small></div>")
+            i+=1u64
+        }
+        section.push("</section>")
+        return section
+    }
+    ""
+}
+
+pub fn managed_connections_page(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let handle=panel_arg(req.body,"handle")
+    let id=panel_arg(req.body,"serverId")
+    if !is_valid_dns_label(handle) || id.is_empty() {return live_message(managed_error(400,"Choose a server from your dashboard."))}
+    let kind=panel_arg(req.body,"kind")
+    let target=panel_arg(req.body,"fingerprint")
+    let wake=panel_arg(req.body,"wake")=="yes" || !kind.is_empty()
+    let revoke=""
+    if !kind.is_empty() {
+        if panel_arg(req.body,"confirm")!="yes" {return live_message(managed_error(400,"Confirm which access to revoke."))}
+        if kind=="all" {revoke=",\"revokeAll\":{\"expireSetup\":true}"}
+        else {revoke=",\"revoke\":{\"kind\":${std.json.encode<str>(kind)},\"id\":${std.json.encode<str>(target)}}"}
+    }
+    let api=req.clone()
+    api.path="/api/servers/${handle}/connections"
+    api.body="{\"serverId\":${std.json.encode<str>(id)},\"wake\":${wake}${revoke}}"
+    let result=managed_connections(mut io,api,user)?
+    if result.status!=200u16 {return live_message(result)}
+    let data=std.json.decode_value_bytes(result.body,24u64) ?? fail ManagedError.Invalid
+    let access=data.get("connections") ?? fail ManagedError.Invalid
+    let fields="${web_hidden("serverId",id)}${web_hidden("handle",handle)}"
+    let refresh=web_button("connections","Refresh",fields)
+    let page="<section class='dashboard'><div class='row between'><div><a href='/dashboard'>← Dashboard</a>
+        <h1>Server connections</h1><p>${handle}.${io.env.domain}</p></div>${refresh}</div>"
+    if access is .Null {
+        let start=web_button("connections","Wake and check","${fields}${web_hidden("wake","yes")}")
+        page.push("<div class='box stack'><h3>Your server is asleep</h3><p>Checking connected devices will wake it.</p>${start}</div>")
+    } else {
+        let state=managed_str(access,"revocation")
+        if !state.is_empty() {
+            let message=if state=="gone" {"That access was already removed."} else {"Access revoked."}
+            page.push("<p class='note' role='status'>${message}</p>")
+        }
+        let live=(try access.get("live")) is .Ok(.Bool {value:true})
+        let status=if live {"Connected devices are shown as of the last check."} else {"Live status is unavailable. These devices still have permission to connect."}
+        page.push("<div><small>Checked ${access_timestamp(access,"checkedAt")}</small><p>${status} A device can have multiple sessions. Offline sessions can reconnect.</p></div>")
+        page.push(access_list(access,"sessions","session","Sessions",fields))
+        page.push(access_list(access,"pairings","pairing","Pairing links",fields))
+        page.push(access_list(access,"devices","device","Trusted devices",fields))
+        let all=web_form("connections","${fields}${web_hidden("kind","all")}<label class='check'><input type='checkbox' name='confirm' value='yes' required>Disconnect every device and expire all pairing and setup links.</label><button class='danger'>Revoke all access</button>")
+        page.push("<div class='box'><details><summary class='danger'>Sign out every device</summary>${all}</details></div>")
+    }
+    page.push(access_recent(data))
+    page.push("</section>")
+    live_page("Server connections",page,true)
+}

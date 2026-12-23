@@ -1,0 +1,143 @@
+namespace turbostart
+
+test "handle validation, account-aware reserved check, and 30-char Sprites 2 cap" {
+    assert validate_managed_handle("acme", false) is HandleCheck.Ok { handle: "acme" }
+    assert validate_managed_handle("canary", false) is HandleCheck.Invalid { .. }
+    assert validate_managed_handle("api-beta", false) is HandleCheck.Invalid { .. }
+
+    // Anonymous caller on owner handle gets requires_verification = true.
+    assert validate_handle_for("clutchd", false, false, false) is HandleCheck.Invalid { requires_verification: true, .. }
+    // Signed-in caller WITHOUT reserved permission gets requires_verification = false (Sol parity fix).
+    assert validate_handle_for("clutchd", true, false, false) is HandleCheck.Invalid { requires_verification: false, .. }
+    // Authorized caller passes.
+    assert validate_handle_for("clutchd", true, true, false) is HandleCheck.Ok { handle: "clutchd" }
+
+    let prod_name: str = sprites2_name_for_session("abcdefghijklmnopqrstuvwxyz1234", "a1b2c3d4e5f6", false)
+    assert prod_name.len() <= 30u64
+    assert is_valid_relay_host("idle--${prod_name}--default--prod.sprites.app", prod_name)
+    // Mismatched sprite name or uppercase or > 63 label rejected strictly.
+    assert !is_valid_relay_host("idle--other-sprite--default--prod.sprites.app", prod_name)
+    assert !is_valid_relay_host("IDLE--${prod_name}--default--prod.sprites.app", prod_name)
+
+    let canary_name: str = sprites2_name_for_session("abcdefghijklmnopqrstuvwxyz1234", "a1b2c3d4e5f6", true)
+    assert canary_name.len() <= 30u64
+    assert is_valid_relay_host("idle--${canary_name}--default--canary.sprites.app", canary_name)
+}
+
+test "host classification, exact T3 signed path gate, HTML escaping, and cookie scrubbing" {
+    assert classify_host("turbostart.dev", "turbostart.dev") is HostClass.Control
+    assert classify_host("canary.turbostart.dev", "turbostart.dev") is HostClass.Control
+    assert classify_host("studio.turbostart.dev", "turbostart.dev") is HostClass.Tenant { handle: "studio", public_demo: true }
+    assert classify_host("clutchd.turbostart.dev:443", "turbostart.dev") is HostClass.Tenant { handle: "clutchd", public_demo: false }
+    // Unknown host or XSS payload in Host MUST return HostClass.Unknown (Opus S15 + S7).
+    assert classify_host("evil.example.com", "turbostart.dev") is HostClass.Unknown
+    assert classify_host("<img src=x>.turbostart.dev", "turbostart.dev") is HostClass.Unknown
+    assert escape_html("<img src=\"x\">") == "&lt;img src=&quot;x&quot;&gt;"
+
+    // Exact signed upload/asset path shapes (Sol #9): prefix-only bypass must fail!
+    assert !is_t3_upload_path("/api/attachments/upload/eyJshort")
+    assert !is_t3_asset_path("/api/assets/eyJshort/file.png")
+    let valid_tok: str = "eyJaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert is_t3_upload_path("/api/attachments/upload/${valid_tok}")
+    assert !is_t3_upload_path("/api/attachments/upload/${valid_tok}/extra")
+    assert is_t3_asset_path("/api/assets/${valid_tok}/shot.png")
+    assert !is_t3_asset_path("/api/assets/${valid_tok}/a/b.png")
+
+    assert !should_allow_tenant_request("GET", "/", "", "", "", "", "", "")
+    assert should_allow_tenant_request("GET", "/", "", "t3_session_abc=0123456789abcdef0123", "", "", "", "")
+    assert should_allow_tenant_request("POST", "/api/attachments/upload/${valid_tok}", "", "", "", "", "", "")
+    assert !should_allow_tenant_request("GET", "/api/attachments/upload/${valid_tok}", "", "", "", "", "", "")
+    assert should_allow_tenant_request("OPTIONS", "/api/auth/websocket-ticket", "", "", "", "", "", "POST")
+    // Case-sensitive preflight check (Sol #9): lowercase "post" rejected.
+    assert !should_allow_tenant_request("OPTIONS", "/api/auth/websocket-ticket", "", "", "", "", "", "post")
+
+    // Exact standby socket gate (Sol #2).
+    assert is_t3_standby_socket("GET", "/ws", "orchestrationProtocol=2&wsTicket=abc12345", "websocket", "", "https://clutchd.turbostart.dev", "")
+    assert !is_t3_standby_socket("GET", "/ws", "wsTicket=abc12345", "websocket", "", "https://clutchd.turbostart.dev", "")
+    assert !is_t3_standby_socket("GET", "/ws/media", "orchestrationProtocol=2&wsTicket=abc12345", "websocket", "", "https://clutchd.turbostart.dev", "")
+
+    let scrubbed: str = scrub_tenant_cookies("CF_Authorization=abc; t3_session=keepme1234567890; __Host-turbostart_session=drop")
+    assert scrubbed == "t3_session=keepme1234567890"
+}
+
+test "wake-v1 HMAC-SHA256 raw field verification and base64 CSPRNG helpers" {
+    provide { std.sys.Host } {
+        let secret: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assert verify_origin_secret(secret, secret)
+        assert !verify_origin_secret(secret, "wrong")
+
+        let hdr: str = sign_wake_header("clutchd", 1766000000u64, 1766003600u64, secret)
+        let claim: WakeClaim = verify_wake_header(hdr, 1766000050u64, secret)?
+        assert claim.handle == "clutchd"
+        assert claim.reported_at == 1766000000u64
+        assert claim.due_at == 1766003600u64
+
+        // Non-canonical "+1766000000" or leading spaces rejected strictly (Sol/Astra should-fix).
+        assert (try verify_wake_header("clutchd +176600000 0 ${hex_encode([0u8; 32])}", 1766000050u64, secret)) is .Err(WakeAuthError.MalformedHeader)
+        assert (try verify_wake_header(hdr, 1766000500u64, secret)) is .Err(WakeAuthError.TimestampOutOfWindow)
+
+        // RFC 4648 base64 sanity + random WS key length (24 chars for 16 bytes).
+        assert base64_encode("the sample nonce") == "dGhlIHNhbXBsZSBub25jZQ=="
+        let wk: str = random_ws_key()?
+        assert wk.len() == 24u64
+        let rh: str = random_hex(32u64)?
+        assert is_hex64(rh)
+    }
+}
+
+test "atomic KvRouteStore WriteBatch, PublicRoute redaction, ISO schedules, and fail-closed bsqlite" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turbostart-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let kv_s: KvRouteStore = KvRouteStore.open(tmp.path())?
+        defer KvRouteStore.close(move kv_s)
+
+        let secret: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        kv_s.put_route(RouteRecord {
+            handle: "clutchd",
+            sprite_name: "ts-clutchd-01234567",
+            sprite_url: "http://127.0.0.1:3773",
+            relay_host: "idle--ts-clutchd-01234567--default--prod.sprites.app",
+            origin_secret: secret.clone(),
+        })?
+
+        // PublicRoute MUST NOT contain origin_secret!
+        let pubs: Vec<PublicRoute> = kv_s.list_public_routes()?
+        assert pubs.len() == 1u64
+        assert preview_names(mut kv_s.routes)? == "clutchd"
+        let pub_json: str = std.json.encode<Vec<PublicRoute>>(pubs)
+        assert !pub_json.contains(secret)
+        assert pub_json.contains("\"has_origin_secret\":true")
+
+        // Atomic delete removes BOTH route:<h> and standby:<sprite_name>!
+        assert (kv_s.routes.get("standby:ts-clutchd-01234567")?) is .Some(_)
+        kv_s.delete_route("clutchd")?
+        assert preview_names(mut kv_s.routes)? == ""
+        assert (kv_s.routes.get("standby:ts-clutchd-01234567")?) is .None
+
+        // Test atomic BEGIN..COMMIT T3 bsqlite inspection with ISO next_run_at + pending webhook ms!
+        let t3_path: str = std.path.join(tmp.path(), "statev2.sqlite")
+        let t3: bsqlite.Database = bsqlite.Database.open_rw(t3_path)?
+        defer bsqlite.Database.close(move t3)
+        let _ = t3.exec("CREATE TABLE orchestration_v2_projection_runs (id TEXT PRIMARY KEY, status TEXT); CREATE TABLE orchestration_v2_projection_threads (id TEXT PRIMARY KEY, deleted_at TEXT, archived_at TEXT, payload_json TEXT); CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, ended_at TEXT, status TEXT); CREATE TABLE scheduled_tasks (id TEXT PRIMARY KEY, enabled INTEGER, last_run_status TEXT, next_run_at TEXT); CREATE TABLE scheduled_task_webhook_pending (id TEXT PRIMARY KEY, state TEXT, due_at INTEGER);")?
+        // 2026-12-23T06:00:00Z == 1798005600
+        let _ = t3.exec("INSERT INTO scheduled_tasks VALUES ('s1', 1, 'idle', '2026-12-23T06:00:00Z')")?
+        let snap_iso: T3BusySnapshot = inspect_t3_database_at(mut t3, 1798000000u64)?
+        assert !snap_iso.busy
+        assert snap_iso.next_wake_epoch == 1798005600u64
+
+        // Pending webhook due sooner (1798000050s -> within 105s near-due busy window!).
+        let _ = t3.exec("INSERT INTO scheduled_task_webhook_pending VALUES ('w1', 'pending', 1798000050000)")?
+        let snap_near: T3BusySnapshot = inspect_t3_database_at(mut t3, 1798000000u64)?
+        assert snap_near.next_wake_epoch == 1798000050u64
+        assert snap_near.near_due_busy
+        assert snap_near.busy
+
+        // Corrupt SQLite file MUST fail closed as busy = true (Opus S3 + Astra B3)!
+        let bad_path: str = std.path.join(tmp.path(), "corrupt.sqlite")
+        std.sys.write_text(bad_path, "not a real sqlite database")?
+        let (bad_busy, _, _, _): (bool, u64, u64, u64) = guest_check_busy(bad_path)
+        assert bad_busy
+    }
+}

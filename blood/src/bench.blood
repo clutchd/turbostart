@@ -1,0 +1,358 @@
+namespace turbostart
+
+@derive(std.Json, std.Show)
+pub struct BenchMetric {
+    pub name: str,
+    pub iterations: u64,
+    pub total_us: u64,
+    pub avg_ns: u64,
+    pub ops_per_sec: u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct BenchReport {
+    pub runtime: str,
+    pub version: str,
+    pub metrics: Vec<BenchMetric>,
+}
+
+priv fn make_metric(name: str, iterations: u64, elapsed_ns: u64) -> BenchMetric {
+    let safe_ns: u64 = if elapsed_ns == 0u64 { 1u64 } else { elapsed_ns }
+    let avg_ns: u64 = safe_ns / iterations
+    let ops_per_sec: u64 = (iterations * 1_000_000_000u64) / safe_ns
+    BenchMetric {
+        name: name.clone(),
+        iterations,
+        total_us: safe_ns / 1000u64,
+        avg_ns,
+        ops_per_sec,
+    }
+}
+
+pub fn run_bench_suite(sqlite_override: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("turbostart-bench-")) {
+        .Ok(d) => move d,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bench tempdir failed: ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let metrics: Vec<BenchMetric> = []
+
+    // 1. Domain wake-protection gate + handle validation (50,000 iterations)
+    let gate_iters: u64 = 50_000u64
+    let t0: u64 = std.sys.Clock.now()
+    let allowed_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < gate_iters {
+        let ok1: bool = should_allow_tenant_request("GET", "/", "", "t3_session_abc=0123456789abcdef0123", "", "", "", "")
+        let ok2: bool = should_allow_tenant_request("GET", "/", "", "", "", "", "", "")
+        let hc: HandleCheck = validate_handle("acme", false)
+        if ok1 && !ok2 && (hc is HandleCheck.Ok { .. }) {
+            allowed_cnt += 1u64
+        }
+        i += 1u64
+    }
+    let t1: u64 = std.sys.Clock.now()
+    if allowed_cnt != gate_iters {
+        std.sys.Stdio.eprintln("gate sanity mismatch")
+        return 1u8
+    }
+    metrics.push(make_metric("domain_wake_gate_and_handle", gate_iters, t1 - t0))
+
+    // 2. HMAC-SHA256 wake-v1 sign + verify (10,000 iterations)
+    let secret: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let hmac_iters: u64 = 10_000u64
+    let h0: u64 = std.sys.Clock.now()
+    let h_ok: u64 = 0u64
+    let hi: u64 = 0u64
+    while hi < hmac_iters {
+        let hdr: str = sign_wake_header("clutchd", 1766000000u64, 1766003600u64, secret)
+        if (try verify_wake_header(hdr, 1766000010u64, secret)) is .Ok(_) {
+            h_ok += 1u64
+        }
+        hi += 1u64
+    }
+    let h1: u64 = std.sys.Clock.now()
+    if h_ok != hmac_iters {
+        std.sys.Stdio.eprintln("hmac sanity mismatch")
+        return 1u8
+    }
+    metrics.push(make_metric("crypto_wake_v1_sign_verify", hmac_iters, h1 - h0))
+
+    // 3. Production C/D/64-hex /mux framing + warm server.getConfig edge cache hit (50,000 iterations)
+    let mux_iters: u64 = 50_000u64
+    let peer_hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let st: PeerStandbyState = PeerStandbyState.new()
+    let _ = st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r0\",\"tag\":\"server.getConfig\"}", 1000u64, true)
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"r0\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"version\":1}}}", 1000u64)
+    let m0: u64 = std.sys.Clock.now()
+    let m_ok: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mux_iters {
+        let enc: Result<str, MuxFrameError> = try encode_mux_text_data(peer_hex, "{\"_tag\":\"Request\",\"id\":\"r9\",\"tag\":\"server.getConfig\"}")
+        match enc {
+            .Ok(wire) => {
+                if (try decode_mux_text_frame(wire)) is .Ok(MuxTextDecoded.Data { .. }) {
+                    if st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r9\",\"tag\":\"server.getConfig\"}", 2000u64, true) is EdgeClientIntercept.ReplyLocal { .. } {
+                        m_ok += 1u64
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+        mi += 1u64
+    }
+    let m1: u64 = std.sys.Clock.now()
+    if m_ok != mux_iters {
+        std.sys.Stdio.eprintln("mux sanity mismatch")
+        return 1u8
+    }
+    metrics.push(make_metric("mux_frame_and_edge_cache_hit", mux_iters, m1 - m0))
+
+    // 4. Embedded kv LSM route lookups (10,000 iterations)
+    let kv_dir: str = std.path.join(tmp.path(), "edge-store")
+    match (try KvRouteStore.open(kv_dir)) {
+        .Ok(store) => {
+            defer KvRouteStore.close(move store)
+            let _ = try store.put_route(RouteRecord {
+                handle: "clutchd",
+                sprite_name: "ts-clutchd-01234567",
+                sprite_url: "http://127.0.0.1:3773",
+                relay_host: "http://127.0.0.1:3792",
+                origin_secret: secret.clone(),
+            })
+            let kv_iters: u64 = 10_000u64
+            let k0: u64 = std.sys.Clock.now()
+            let k_ok: u64 = 0u64
+            let ki: u64 = 0u64
+            while ki < kv_iters {
+                if (try store.get_route("clutchd")) is .Ok(.Some(_)) {
+                    k_ok += 1u64
+                }
+                ki += 1u64
+            }
+            let k1: u64 = std.sys.Clock.now()
+            if k_ok != kv_iters {
+                std.sys.Stdio.eprintln("kv sanity mismatch")
+                return 1u8
+            }
+            metrics.push(make_metric("kv_route_lookup", kv_iters, k1 - k0))
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("kv bench open failed: ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+
+    // 5. Atomic BEGIN..COMMIT bsqlite T3 busy + ISO schedule inspection (200 cold open+query+close cycles)
+    let t3_db_path: str = if !sqlite_override.is_empty() {
+        sqlite_override.clone()
+    } else {
+        let p: str = std.path.join(tmp.path(), "statev2.sqlite")
+        match (try bsqlite.Database.open_rw(p)) {
+            .Ok(db) => {
+                defer bsqlite.Database.close(move db)
+                let _ = try db.exec("PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_runs (id TEXT PRIMARY KEY, status TEXT); CREATE TABLE orchestration_v2_projection_threads (id TEXT PRIMARY KEY, deleted_at TEXT, archived_at TEXT, payload_json TEXT); CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, ended_at TEXT, status TEXT); CREATE TABLE scheduled_tasks (id TEXT PRIMARY KEY, enabled INTEGER, last_run_status TEXT, next_run_at TEXT); CREATE TABLE scheduled_task_webhook_pending (id TEXT PRIMARY KEY, state TEXT, due_at INTEGER); INSERT INTO orchestration_v2_projection_threads VALUES ('t1', NULL, NULL, '{\"pullRequests\":[{\"source\":\"pr\",\"watch\":{\"checksPending\":false}}]}'); INSERT INTO scheduled_tasks VALUES ('s1', 1, 'idle', '2026-12-23T06:00:00Z');")
+            },
+            .Err(_) => {},
+        }
+        p
+    }
+    let sql_iters: u64 = 200u64
+    let s0: u64 = std.sys.Clock.now()
+    let s_ok: u64 = 0u64
+    let si: u64 = 0u64
+    while si < sql_iters {
+        if (try inspect_t3_sqlite_path(t3_db_path)) is .Ok(_) {
+            s_ok += 1u64
+        }
+        si += 1u64
+    }
+    let s1: u64 = std.sys.Clock.now()
+    if s_ok != sql_iters {
+        std.sys.Stdio.eprintln("bsqlite sanity mismatch")
+        return 1u8
+    }
+    metrics.push(make_metric("bsqlite_t3_busy_open_query_close", sql_iters, s1 - s0))
+
+    // 6. Live TCP loopback 3-hop proxy roundtrip with hardened nonblocking Poll I/O (500 requests)
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 }
+    let mock_l: std.os.Fd = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)) {
+        .Ok(fd) => move fd,
+        .Err(_) => return 1u8,
+    }
+    defer std.sys.Net.close_quiet(move mock_l)
+    let mock_port: u16 = try { std.sys.Net.local_port(mock_l)? } catch { _ => return 1u8 }
+
+    let proxy_l: std.os.Fd = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)) {
+        .Ok(fd) => move fd,
+        .Err(_) => return 1u8,
+    }
+    defer std.sys.Net.close_quiet(move proxy_l)
+    let proxy_port: u16 = try { std.sys.Net.local_port(proxy_l)? } catch { _ => return 1u8 }
+
+    let edge_l: std.os.Fd = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)) {
+        .Ok(fd) => move fd,
+        .Err(_) => return 1u8,
+    }
+    defer std.sys.Net.close_quiet(move edge_l)
+    let edge_port: u16 = try { std.sys.Net.local_port(edge_l)? } catch { _ => return 1u8 }
+
+    if (try std.sys.Net.set_nonblocking(mock_l, true)) is .Err(_) ||
+       (try std.sys.Net.set_nonblocking(proxy_l, true)) is .Err(_) ||
+       (try std.sys.Net.set_nonblocking(edge_l, true)) is .Err(_) { return 1u8 }
+
+    let edge_dir: str = std.path.join(tmp.path(), "loopback-edge")
+    let e_kv: KvRouteStore = match (try KvRouteStore.open(edge_dir)) {
+        .Ok(s) => move s,
+        .Err(_) => return 1u8,
+    }
+    let _ = try e_kv.put_route(RouteRecord {
+        handle: "bench",
+        sprite_name: "ts-bench-12345678",
+        sprite_url: "http://127.0.0.1:${proxy_port}",
+        relay_host: "",
+        origin_secret: secret.clone(),
+    })
+    let e_sql: SqlStore = match (try SqlStore.open(edge_dir)) {
+        .Ok(s) => move s,
+        .Err(_) => {
+            KvRouteStore.close(move e_kv)
+            return 1u8
+        },
+    }
+    let kv_mu: std.sync.Mutex<KvRouteStore> = std.sync.Mutex.new<KvRouteStore>(move e_kv)
+    let sql_mu: std.sync.Mutex<SqlStore> = std.sync.Mutex.new<SqlStore>(move e_sql)
+    let e_metrics: EdgeMetrics = EdgeMetrics.new(std.sys.Clock.now(), 1u64)
+    let rl_cfg: ratelimit.KeyedConfig = ratelimit.KeyedConfig.per_second(1_000_000u64, 100_000u64)
+    let e_limiter: ratelimit.ShardedKeyedLimiter<str> = match (try ratelimit.ShardedKeyedLimiter.new<str>(rl_cfg)) {
+        .Ok(l) => move l,
+        .Err(_) => {
+            KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+            SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+            return 1u8
+        },
+    }
+    let g_secret_mu: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(SecretCache.new("", secret.clone()))
+    let g_cfg: GuestConfig = GuestConfig {
+        proxy_port,
+        relay_port: 0u16,
+        upstream_port: mock_port,
+        base_domain: "turbostart.dev",
+        origin_secret: secret.clone(),
+        workers: 1u64,
+    }
+    let e_cfg: EdgeConfig = EdgeConfig {
+        port: edge_port,
+        base_domain: "turbostart.dev",
+        data_dir: edge_dir,
+        admin_token: secret.clone(),
+        workers: 1u64,
+        allow_loopback_upstreams: true,
+    }
+
+    let http_iters: u64 = 500u64
+    let http_elapsed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let bench_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    let expected: str = "{\"ok\":true,\"from\":\"t3\"}"
+    scope {
+        let t_mock: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let k: u64 = 0u64
+            while k < http_iters {
+                match (try accept_poll_once(mock_l, HTTP_HEAD_TIMEOUT_NS)) {
+                    .Ok(.Some(cfd)) => {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+                        if (try read_http_request(cfd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(_) {
+                            let _ = try write_http_json_raw(cfd, "GET", 200u16, "{\"ok\":true,\"from\":\"t3\"}", false)
+                        }
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => break,
+                }
+                k += 1u64
+            }
+        }
+        let t_proxy: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let k: u64 = 0u64
+            while k < http_iters {
+                match (try accept_poll_once(proxy_l, HTTP_HEAD_TIMEOUT_NS)) {
+                    .Ok(.Some(cfd)) => handle_host_proxy_conn(move cfd, g_cfg, g_secret_mu, bench_stop),
+                    .Ok(.None) => break,
+                    .Err(_) => break,
+                }
+                k += 1u64
+            }
+        }
+        let t_edge: std.tasks.Task<(), std.tasks.NoError> = fork {
+            match (try accept_poll_once(edge_l, HTTP_HEAD_TIMEOUT_NS)) {
+                .Ok(.Some(cfd)) => handle_edge_conn(move cfd, e_cfg, kv_mu, sql_mu, e_metrics, e_limiter, bench_stop),
+                .Ok(.None) => {},
+                .Err(_) => {},
+            }
+        }
+        let t_client: std.tasks.Task<(), std.tasks.NoError> = fork {
+            match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))) {
+                .Ok(client_fd) => {
+                    defer std.sys.Net.close_quiet(move client_fd)
+                    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+                    let req_raw: str = "GET /api/ping HTTP/1.1\r\nHost: bench.turbostart.dev\r\nAuthorization: Bearer 0123456789abcdef0123\r\nConnection: keep-alive\r\n\r\n"
+                    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                    let start: u64 = std.sys.Clock.now()
+                    let k: u64 = 0u64
+                    while k < http_iters {
+                        let deadline = std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS
+                        if (try send_deadline(client_fd, req_raw, deadline)) is .Err(_) { break }
+                        rx.clear()
+                        let valid: bool = loop {
+                            if rx.len() >= 4096u64 { break false }
+                            match (try recv_deadline(client_fd, mut rx, 4096u64, deadline)) {
+                                .Ok(0u64) | .Err(_) => break false,
+                                .Ok(_) => {},
+                            }
+                            let text = try { std.text.from_utf8_slice(rx.view_of())? } catch { std.Malformed { .. } => "" }
+                            if text.ends_with(expected) {
+                                break text.starts_with("HTTP/1.1 200 ") && text.ends_with("\r\n\r\n${expected}")
+                            }
+                        }
+                        if !valid { break }
+                        k += 1u64
+                    }
+                    let end: u64 = std.sys.Clock.now()
+                    if k == http_iters { http_elapsed.store(end - start, std.sync.Ordering.Release) }
+                },
+                .Err(_) => {},
+            }
+        }
+        std.tasks.Task.join_ok(move t_client)
+        std.tasks.Task.join_ok(move t_edge)
+        std.tasks.Task.join_ok(move t_proxy)
+        std.tasks.Task.join_ok(move t_mock)
+    }
+
+    ratelimit.ShardedKeyedLimiter.release(move e_limiter)
+    let _ = std.sync.Mutex.into_inner<SecretCache>(move g_secret_mu)
+    KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+    SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+
+    let http_ns: u64 = http_elapsed.load(std.sync.Ordering.Acquire)
+    if http_ns == 0u64 {
+        std.sys.Stdio.eprintln("incomplete HTTP benchmark or invalid response")
+        return 1u8
+    }
+    metrics.push(make_metric("live_tcp_edge_to_guest_to_t3_roundtrip", http_iters, http_ns))
+
+    let report: BenchReport = BenchReport {
+        runtime: "blood-0.0.19",
+        version: TURBOSTART_VERSION,
+        metrics: move metrics,
+    }
+    let out: str = "${std.json.encode<BenchReport>(report)}\n"
+    let _ = try std.sys.Stdio.write_out(out)
+    0u8
+}

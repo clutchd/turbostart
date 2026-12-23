@@ -1,0 +1,126 @@
+namespace turbostart
+
+test "a scoped read key can project every dashboard-backed CLI and MCP response" {
+    let token="ts_agent_${panel_hash("read only")}"
+    let req=ManagedRequest{path:"/api/dashboard",authorization:"Bearer ${token}",random:panel_hash("dashboard"),now:1798022827u64}
+    let io=ManagedIO{env:ManagedEnv{test_emails:"owner@example.org",client_id:"client_example"}}
+    io.responses=[
+        ManagedResponse{status:200u16,body:"[{\"rows\":[{\"id\":\"key\",\"org_id\":\"team\",\"account_id\":\"acct\",\"email\":\"owner@example.org\",\"scopes\":\"[\\\"read\\\"]\"}]}]"},
+        ManagedResponse{status:200u16,body:"[{}]"},
+        ManagedResponse{status:200u16,body:"[{\"rows\":[
+            {\"id\":\"unrelated\",\"slug\":\"wrong\",\"owner_email\":\"owner@example.org\"},
+            {\"id\":\"team\",\"slug\":\"acme\",\"name\":\"Acme\",\"kind\":\"business\",\"owner_email\":\"owner@example.org\",
+             \"stripe_subscription_id\":\"sub_private\",\"subscription_status\":\"active\",\"members_can_provision\":1,
+             \"admins_can_invite\":1,\"login_policy\":\"optional\",\"login_scope\":\"everyone\",\"login_hours\":12,\"workos_org_id\":\"org_private\"}]}]"},
+        ManagedResponse{status:200u16,body:"[
+            {\"rows\":[{\"id\":\"instance\",\"handle\":\"demoone\",\"display_name\":\"Demo\",\"owner_email\":\"member@example.org\",
+                \"machine_tier\":\"pro\",\"status\":\"sleeping\",\"t3_version\":\"0.1.16\",\"created_at\":\"today\"}]},
+            {\"rows\":[{\"id\":\"member\",\"email\":\"Member@example.org\",\"role\":\"member\",\"created_at\":\"today\",
+                \"provision_override\":0,\"workos_user_id\":\"user_private\"}]},
+            {\"rows\":[{\"handle\":\"demoone\",\"status\":\"starting_t3\"},
+                {\"id\":\"session\",\"handle\":\"other\",\"display_name\":\"Other\",\"machine_tier\":\"starter\",\"status\":\"deleting\",\"access_token\":\"hidden\"}]},
+            {\"rows\":[{\"machine_tier\":\"pro\",\"total\":1}]}]"},
+    ]
+    let response=managed_dispatch(mut io,req)?
+    assert response.status==200u16 && !response.body.contains("wrong") && !response.body.contains("private") && !response.body.contains("hidden")
+    assert !response.body.contains(token) && response.body.contains("\"canInvite\":false") && response.body.contains("\"canDeleteOwn\":false")
+    let ctx=AgentContext{canary:true,token}
+    let args=agent_parse("{\"workspace\":\"acme\",\"handle\":\"demoone\"}",BAD_ARGUMENTS)?
+    for name in ["list_workspaces","get_access","list_members","list_servers","get_server"] {
+        let out=agent_response(ctx,agent_operation(name,true)?,args,response.status,response.body)?
+        if name=="list_workspaces" {
+            assert out.contains("\"canProvision\":false") && out.contains("\"monthlyUsd\":64") && out.contains("\"billableServers\":1")
+        } else if name=="get_access" {
+            assert out.contains("\"agentScopes\":[\"read\"]") && out.contains("\"linked\":true") && out.contains("\"method\":null")
+        } else if name=="list_members" {
+            assert out.contains("owner@example.org") && out.contains("member@example.org") && out.contains("\"serverCount\":1")
+            assert out.contains("\"provisionOverride\":false") && !out.contains("demoone")
+        } else if name=="list_servers" {
+            assert out.contains("\"deletionPending\":true") && out.split("displayName").len()==3u64
+        } else {
+            assert out.contains("\"cpus\":16") && out.contains("\"status\":\"sleeping\"") && !out.contains("other")
+        }
+    }
+}
+
+test "regular members request only their assignments and receive no billing summary" {
+    let user=ManagedUser{id:"account",email:"member@example.org",workos_user_id:"user_member",active_org_ids:["org_team"]}
+    let io=ManagedIO{responses:[ManagedResponse{status:200u16,body:"[{\"rows\":[{\"id\":\"team\",\"slug\":\"acme\",
+        \"name\":\"Acme\",\"owner_email\":\"owner@example.org\",\"workos_org_id\":\"org_team\",\"linked_user_id\":\"user_member\",
+        \"role\":\"member\",\"stripe_subscription_id\":\"sub_private\",\"subscription_status\":\"active\",\"login_policy\":\"optional\"}]}]"}]}
+    assert (try live_teams(mut io,user)) is .Err(ManagedError.Pending)
+    assert io.next.statements.len()==3u64
+    for statement in io.next.statements {
+        assert statement.params[1]=="0" && statement.params[2]==user.email
+    }
+    io.responses.push(ManagedResponse{status:200u16,body:"[{},{\"rows\":[{\"id\":\"me\",\"email\":\"member@example.org\",\"role\":\"member\"}]},{}]"})
+    io.cursor=0u64
+    let teams=live_teams(mut io,user)?
+    assert teams.len()==1u64 && !teams[0].canSeeAll && teams[0].members.len()==1u64
+    assert teams[0].members[0].email==user.email && teams[0].monthlyUsd==0u64
+}
+
+test "dashboard reads bounded, authorized Fly metadata without waking servers" {
+    let row=workos_json("{\"handle\":\"demoone\",\"sprite_name\":\"ts-canary-demoone\",\"provider\":\"fly-sprite-v2\"}")
+    let io=ManagedIO{}
+    let budget=LiveRefresh{}
+    assert (try live_status(mut io,mut budget,row,"demoone")) is .Err(ManagedError.Pending)
+    assert io.next.request.method=="GET" && io.next.request.path=="/v1/sprites/ts-canary-demoone"
+    assert io.next.request.timeout_ms==1200u64
+    budget=LiveRefresh{}
+    io.responses=[
+        ManagedResponse{status:200u16,body:"{\"name\":\"ts-canary-demoone\",\"status\":\"suspended\"}"},
+        ManagedResponse{status:200u16,body:"{\"data\":{\"name\":\"ts-canary-demoone\",\"status\":\"active\"}}"},
+        ManagedResponse{status:200u16,body:"{\"name\":\"other\",\"status\":\"running\"}"},
+        ManagedResponse{},
+    ]
+    assert live_status(mut io,mut budget,row,"studio")?==""
+    assert live_status(mut io,mut budget,row,"demoone")?=="sleeping"
+    assert live_status(mut io,mut budget,row,"demoone")?=="running"
+    assert live_status(mut io,mut budget,row,"demoone")?==""
+    assert live_status(mut io,mut budget,row,"demoone")?=="" && io.cursor==3u64
+    budget=LiveRefresh{}
+    assert live_status(mut io,mut budget,row,"demoone")?=="" && budget.remaining==0u64
+}
+
+test "agent mutation preflight and action scopes are separate from read and pairing access" {
+    let request=ManagedRequest{path:"/api/servers/lab/target"}
+    assert agent_route(request,["operate"]) && agent_route(request,["delete"])
+    assert !agent_route(request,["read"]) && !agent_route(request,["members"])
+    request.method="POST"
+    assert !agent_route(request,["operate"])
+    request.path="/api/servers/lab"
+    request.method="PATCH"
+    assert agent_route(request,["operate","members"]) && !agent_route(request,["operate"])
+    request.method="DELETE"
+    assert agent_route(request,["delete"]) && !agent_route(request,["operate","members"])
+    request.path="/api/servers/lab/actions"
+    request.method="POST"
+    assert agent_route(request,["operate"]) && !agent_route(request,["read"])
+    let user=ManagedUser{email:"owner@example.org",key_id:"key",key_team_id:"team",scopes:["operate"]}
+    let io=ManagedIO{}
+    assert managed_action(mut io,user,"lab","pair")?.status==403u16 && io.cursor==0u64
+    user.scopes=["read"]
+    assert managed_action(mut io,user,"lab","metrics")?.status==403u16 && io.cursor==0u64
+}
+
+test "managed health and metrics round-trip through the native CLI and MCP schema" {
+    let user=ManagedUser{email:"owner@example.org",key_id:"key",key_team_id:"team",scopes:["operate"]}
+    let ctx=AgentContext{canary:true}
+    let args=agent_parse("{\"handle\":\"lab\",\"action\":\"metrics\",\"confirm\":true}",BAD_ARGUMENTS)?
+    let row=ManagedResponse{status:200,body:"[{\"rows\":[{\"id\":\"team\",\"owner_email\":\"owner@example.org\",\"handle\":\"lab\",
+        \"sprite_name\":\"ts-canary-lab\",\"provider\":\"fly-sprite-v2\",\"status\":\"running\",\"subscription_status\":\"active\"}]}]"}
+    let io=ManagedIO{responses:[row.clone(),ManagedResponse{status:200,elapsed_ms:41u64,
+        body:"{\"type\":\"exec\",\"stdout\":\"4|4012 700 3312|1025|20G 6G 30%|0.10 0.05 0.01|125\",\"exit_status\":0}"}]}
+    let metrics=managed_action(mut io,user,"lab","metrics")?
+    let op=agent_operation("manage_server",false)?
+    let data=agent_response(ctx,op,args,metrics.status,metrics.body)?
+    assert data.contains("\"t3RssMb\":1") && data.contains("\"diskUsedPercent\":\"30%\"") && data.contains("\"latencyMs\":41")
+    assert dashboard_metrics("4|4012 700 3312|1025|20G unexpected 30%|0.10 0.05 0.01|125") is .None
+    io.cursor=0u64
+    io.responses=[row,ManagedResponse{status:200,body:"[{\"rows\":[{\"status\":\"running\"}]}]"},
+        ManagedResponse{status:200,body:"{\"name\":\"ts-canary-lab\",\"status\":\"running\"}"},
+        ManagedResponse{status:200,body:"{\"type\":\"exec\",\"stdout\":\"{\\\"t3Ready\\\":true,\\\"busy\\\":false}\",\"exit_status\":0}"}]
+    let check=managed_action(mut io,user,"lab","health")?
+    assert agent_response(ctx,op,args,check.status,check.body)?.contains("\"ok\":true")
+}

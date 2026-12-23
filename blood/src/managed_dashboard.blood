@@ -1,0 +1,251 @@
+namespace turbostart
+
+// Project only dashboard data. Provider IDs, pairing links and onboarding
+// tokens must never enter browser listings or CLI/MCP responses.
+@derive(std.Json)
+priv struct LiveServer {
+    id:str, handle:str, displayName:str, ownerEmail:str, status:str, machineTier:str,
+    publicUrl:str, t3Version:str, createdAt:str, specs:std.json.Value=std.json.Value.Null,
+    deletionPending:bool=false, statusStale:bool=false,
+}
+@derive(std.Json)
+priv struct LiveMember {
+    id:str, email:str, role:str, createdAt:str, serverCount:u64,
+    provisionOverride:std.json.Value=std.json.Value.Null, workosLinked:bool=false,
+}
+@derive(std.Json)
+priv struct LiveIdentity {
+    configured:bool, linked:bool, verified:bool, ssoVerified:bool, enterpriseEnabled:bool=false,
+    method:std.json.Value=std.json.Value.Null,
+}
+@derive(std.Json)
+priv struct LiveTeam {
+    id:str, slug:str, name:str, kind:str, role:str, subscriptionStatus:str,
+    hasStripeCustomer:bool, hasStripeSubscription:bool, canProvision:bool, canSeeAll:bool,
+    canInvite:bool, canDeleteOwn:bool, membersCanProvision:bool, membersSeeAll:bool,
+    membersCanDelete:bool, adminsCanInvite:bool, loginPolicy:str, loginScope:str, loginHours:u64,
+    identity:LiveIdentity, agentScopes:Vec<str> = [], billableServers:u64=0u64, monthlyUsd:u64=0u64,
+    members:Vec<LiveMember> = [], servers:Vec<LiveServer> = [],
+}
+
+priv fn live_policy(env:ManagedEnv,user:ManagedUser,team:BillingTeam,row:std.json.Value) -> LiveTeam {
+    let agent=!user.key_id.is_empty()
+    let invite=managed_int(row,"admins_can_invite")==1u64
+    let see=managed_int(row,"members_see_all")==1u64
+    let remove=managed_int(row,"members_can_delete")==1u64
+    let identity=LiveIdentity{configured:!env.client_id.is_empty(),linked:!managed_str(row,"workos_org_id").is_empty(),
+        verified:!managed_str(row,"workos_verified_at").is_empty(),ssoVerified:!managed_str(row,"sso_verified_at").is_empty()}
+    if !user.method.is_empty() {identity.method=std.json.Value.Str{value:user.method.clone()}}
+    LiveTeam{id:team.id.clone(),slug:team.slug.clone(),name:managed_str(row,"name"),kind:team.kind.clone(),
+        role:team.role.clone(),subscriptionStatus:team.status.clone(),hasStripeCustomer:!team.customer.is_empty(),
+        hasStripeSubscription:!team.subscription.is_empty(),membersCanProvision:managed_int(row,"members_can_provision")==1u64,
+        membersSeeAll:see,membersCanDelete:remove,adminsCanInvite:invite,loginPolicy:managed_str(row,"login_policy"),
+        loginScope:managed_str(row,"login_scope"),loginHours:managed_int(row,"login_hours"),identity,
+        agentScopes:user.scopes.clone(),canProvision:if agent {user.scopes.contains("provision")} else {team.can_create},
+        canInvite:if agent {user.scopes.contains("members")} else {team.role=="owner" || (team.role=="admin" && invite)},
+        canDeleteOwn:if agent {user.scopes.contains("delete")} else {team.role!="member" || remove},
+        canSeeAll:team.role!="member" || see}
+}
+
+// Read the control plane only. A probe of the public URL would wake idle servers.
+priv struct LiveRefresh { remaining:u64=3u64 }
+priv fn live_status(mut io:ManagedIO,mut budget:LiveRefresh,row:std.json.Value,handle:str) -> str fails {ManagedError} {
+    let sprite=managed_str(row,"sprite_name")
+    if budget.remaining==0u64 || managed_str(row,"provider")!="fly-sprite-v2" || !fly_tenant(io.env.domain,handle,sprite) {return ""}
+    budget.remaining-=1u64
+    let result=try io.fetch(ManagedFetch{provider:"sprites",method:"GET",path:"/v1/sprites/${sprite}",timeout_ms:1200u64})
+    let metadata=match result {
+        .Err(ManagedError.Pending)=>fail ManagedError.Pending,
+        .Err(_)=>{budget.remaining=0u64; return ""},
+        .Ok(response)=>fly_metadata(response),
+    }
+    if managed_str(metadata,"name")!=sprite {return ""}
+    let state=managed_str(metadata,"status")
+    if state=="suspended" || state=="stopped" {return "sleeping"}
+    if state=="active" || state=="running" {return "running"}
+    ""
+}
+
+priv fn live_servers(mut io:ManagedIO,mut budget:LiveRefresh,mut team:LiveTeam,rows:Vec<std.json.Value>,pending:bool) fails {ManagedError} {
+    let domain=io.env.domain
+    for row in rows {
+        let handle=managed_str(row,"handle")
+        if !is_valid_dns_label(handle) {continue}
+        let status=managed_str(row,"status")
+        let deleting=status=="deleting"
+        if pending {
+            let repeated=false
+            for existing in team.servers {
+                if existing.handle==handle {repeated=true;break}
+            }
+            if repeated {continue}
+            status=if deleting || status=="failed" {"error"} else {"provisioning"}
+        }
+        let stale=false
+        if !pending && (status=="sleeping" || status=="running") {
+            let fresh=live_status(mut io,mut budget,row,handle)?
+            stale=fresh.is_empty()
+            if !stale {status=fresh.clone()}
+        }
+        let tier=managed_str(row,"machine_tier")
+        team.servers.push(LiveServer{id:managed_str(row,"id"),handle:handle.clone(),displayName:managed_str(row,"display_name"),
+            ownerEmail:managed_str(row,"owner_email"),machineTier:tier.clone(),status,publicUrl:"https://${handle}.${domain}",
+            t3Version:managed_str(row,"t3_version"),createdAt:managed_str(row,"created_at"),deletionPending:deleting,statusStale:stale,
+            specs:std.json.decode_value_bytes(vm_specs(tier),4u64) ?? std.json.Value.Null})
+    }
+}
+
+priv fn live_members(mut team:LiveTeam,rows:Vec<std.json.Value>,owner:str,created:str) {
+    let counts=Map.new<str,u64>()
+    for server in team.servers {
+        let key=ascii_lower(server.ownerEmail)
+        let count=counts.get(key) ?? 0u64
+        counts.insert(key,count+1u64)
+    }
+    let seen=Map.new<str,bool>()
+    for row in rows {
+        let email=ascii_lower(managed_str(row,"email").trim())
+        if email.is_empty() || seen.contains(email) {continue}
+        seen.insert(email.clone(),true)
+        let role=if email==owner {"owner"} else if managed_str(row,"role")=="admin" {"admin"} else {"member"}
+        let member=LiveMember{id:managed_str(row,"id"),email:email.clone(),role,createdAt:managed_str(row,"created_at"),
+            serverCount:counts.get(email) ?? 0u64,workosLinked:!managed_str(row,"workos_user_id").is_empty()}
+        if !(row.get("provision_override") ?? std.json.Value.Null).is_null() {
+            member.provisionOverride=std.json.Value.Bool{value:managed_int(row,"provision_override")==1u64}
+        }
+        team.members.push(move member)
+    }
+    if team.canSeeAll && !seen.contains(owner) {
+        team.members.push(LiveMember{id:"owner-${team.id}",email:owner.clone(),role:"owner",createdAt:created.clone(),
+            serverCount:counts.get(owner) ?? 0u64})
+    }
+}
+
+priv fn live_teams(mut io:ManagedIO,user:ManagedUser) -> Vec<LiveTeam> fails {ManagedError} {
+    let teams:Vec<LiveTeam> = []
+    if user.email.is_empty() || (!user.key_id.is_empty() && !user.scopes.contains("read")) {return teams}
+    let orgs=io.query("SELECT o.id,o.name,o.slug,o.kind,o.created_at,o.owner_email,o.stripe_customer_id,o.stripe_subscription_id,o.subscription_status,
+        o.workos_org_id,o.workos_verified_at,o.sso_verified_at,o.login_policy,o.login_scope,o.login_hours,m.workos_user_id AS linked_user_id,m.role,
+        COALESCE(m.provision_override,o.members_can_provision) AS can_provision,o.members_can_provision,o.members_see_all,o.members_can_delete,o.admins_can_invite
+        FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?1
+        WHERE (lower(o.owner_email)=?1 OR m.id IS NOT NULL) AND (?2='' OR o.id=?2)
+        ORDER BY o.created_at",[user.email.clone(),user.key_team_id.clone()])?
+    let budget=LiveRefresh{}
+    for row in orgs.rows {
+        if !billing_visible(row,user) {continue}
+        let team=billing_team(row,user)
+        let group=live_policy(io.env,user,team,row)
+        let all=if group.canSeeAll {"1"} else {"0"}
+        let queries:Vec<ManagedSql> = [
+            ManagedSql{sql:"SELECT id,handle,display_name,owner_email,machine_tier,status,t3_version,created_at,provider,sprite_name
+                FROM instances WHERE org_id=?1 AND status!='deleted' AND (?2='1' OR lower(owner_email)=?3)
+                ORDER BY created_at DESC",params:[team.id.clone(),all.clone(),user.email.clone()]},
+            ManagedSql{sql:"SELECT id,email,role,created_at,provision_override,workos_user_id FROM members
+                WHERE org_id=?1 AND (?2='1' OR lower(email)=?3) ORDER BY created_at",params:[team.id.clone(),all.clone(),user.email.clone()]},
+            ManagedSql{sql:"SELECT id,handle,display_name,owner_email,machine_tier,status,t3_version,created_at
+                FROM onboarding_sessions WHERE org_slug=?1 AND status NOT IN ('ready','awaiting_payment')
+                AND (?2='1' OR lower(owner_email)=?3) ORDER BY created_at DESC LIMIT 20",params:[team.slug.clone(),all,user.email.clone()]},
+        ]
+        if group.canSeeAll && group.hasStripeSubscription && team.status!="canceled" {
+            queries.push(ManagedSql{sql:"SELECT machine_tier,COUNT(*) AS total FROM onboarding_sessions
+                WHERE org_slug=? AND promo_code IS NULL AND status NOT IN ('awaiting_payment','deleting')
+                GROUP BY machine_tier",params:[team.slug.clone()]})
+        }
+        let data=io.batch(queries)?
+        live_servers(mut io,mut budget,mut group,data[0].rows,false)?
+        live_members(mut group,data[1].rows,team.owner,managed_str(row,"created_at"))
+        live_servers(mut io,mut budget,mut group,data[2].rows,true)?
+        if data.len()==4u64 {
+            for tier in data[3].rows {
+                let count=managed_int(tier,"total")
+                group.billableServers+=count
+                group.monthlyUsd+=count*(tier_cents(managed_str(tier,"machine_tier"))/100u64)
+            }
+        }
+        teams.push(move group)
+    }
+    teams
+}
+
+priv fn live_instance(mut io:ManagedIO,user:ManagedUser,handle:str) -> Option<std.json.Value> fails {ManagedError} {
+    if user.email.is_empty() || !is_valid_dns_label(handle) {return .None}
+    let result=io.query("SELECT o.id,o.owner_email,o.workos_org_id,o.login_policy,o.login_scope,m.workos_user_id AS linked_user_id,
+        o.subscription_status,m.role,i.id AS instance_id,i.owner_email AS assigned_email,i.sprite_name,i.provider,i.status,i.handle,i.t3_version FROM instances i JOIN organizations o ON o.id=i.org_id
+        LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?1
+        WHERE i.handle=?2 AND (?3='' OR o.id=?3) AND
+        (lower(o.owner_email)=?1 OR (m.id IS NOT NULL AND (m.role='admin' OR lower(i.owner_email)=?1)))",
+        [user.email.clone(),handle.clone(),user.key_team_id.clone()])?
+    if result.rows.len()!=1u64 || !billing_visible(result.rows[0],user) {return .None}
+    .Some(result.rows[0].clone())
+}
+
+priv fn managed_action(mut io:ManagedIO,user:ManagedUser,handle:str,action:str) -> ManagedReply fails {ManagedError} {
+    let hidden=managed_error(404u16,"Server unavailable.")
+    if !is_valid_dns_label(handle) || user.email.is_empty() {return hidden}
+    if !user.key_id.is_empty() && (!user.scopes.contains("operate") ||
+       (action!="wake" && action!="start" && action!="restart" && action!="sleep" && action!="suspend" && action!="health" && action!="metrics")) {
+        return managed_error(403u16,"This key cannot perform that action.")
+    }
+    let row=match live_instance(mut io,user,handle)? {
+        .None=>return hidden,
+        .Some(item)=>item,
+    }
+    if action=="health" {return live_health(mut io,handle,managed_str(row,"sprite_name"))?}
+    if action=="metrics" {return live_metrics(mut io,row)?}
+    let reply=if action=="pair" || action=="pairing" || action=="refresh-pairing" {
+        managed_dashboard_pair(mut io,user,row)?
+    } else {managed_power(mut io,handle,managed_str(row,"sprite_name"),action)?}
+    if reply.status==200u16 && action=="pair" {
+        return ManagedReply { body:"{\"ok\":true,\"pairing\":${reply.body}}" }
+    }
+    reply
+}
+
+priv fn live_dashboard(teams:Vec<LiveTeam>,user:ManagedUser,notice:str) -> str {
+    let logout=web_button("logout","Sign out","")
+    let page="<section class='stack'><div class='row between'><h1>Your servers</h1>${logout}</div><small>${escape_html(user.email)}</small>${notice}"
+    for team in teams {
+        let label=escape_html(team.name)
+        let role=escape_html(team.role)
+        let fields=web_hidden("teamSlug",team.slug)
+        page.push("<article class='box stack'><div class='row between'><h2>${label}</h2><span>${role}</span></div>")
+        if team.servers.is_empty() {page.push("<p>No servers assigned to you yet.</p>")}
+        for server in team.servers {
+            let handle=server.handle
+            let host=escape_html(server.publicUrl)
+            let state=escape_html(server.status)
+            let version=escape_html(server.t3Version)
+            let freshness=if server.statusStale {" (last known)"} else {""}
+            let field=web_hidden("handle",handle)
+            page.push("<div class='stack'><div class='row between'><a class='btn' href='${host}' rel='noreferrer'>${handle} ↗</a><small>${state}${freshness} · T3 Code ${version}</small></div>")
+            if (team.role!="member" || ascii_lower(server.ownerEmail)==user.email) && (state=="running" || state=="sleeping") {
+                page.push("<div class='row'>")
+                page.push(web_button("pairing","Pair a device",field))
+                let machine="${field}${web_hidden("serverId",server.id)}"
+                page.push(web_button("connections","Connections",machine))
+                if version=="0.1.15" || version=="t3 v0.1.15" {
+                    page.push(web_button("update","Update to 0.1.16",machine))
+                }
+                if state=="running" {
+                    page.push(web_button("sleep","Sleep",field))
+                    page.push(web_button("restart","Restart T3 Code",field))
+                } else {page.push(web_button("wake","Wake",field))}
+                page.push("</div>")
+            }
+            if team.role=="owner" || team.role=="admin" {page.push(live_server_changes(server,team.role))}
+            page.push("</div>")
+        }
+        page.push("<div class='row'>")
+        if team.canProvision {
+            page.push("<a class='btn primary' href='/signup?teamSlug=${stripe_value(team.slug)}'>New server</a>")
+        }
+        if team.role=="owner" || team.role=="admin" {page.push(web_button("team-admin","Team settings",fields))}
+        if team.role=="owner" && team.hasStripeCustomer {
+            page.push(web_button("portal","Manage billing",fields))
+        }
+        page.push("</div></article>")
+    }
+    if teams.is_empty() {page.push("<p>No available workspaces. Check that you signed in with the right account.</p>")}
+    page.push("</section>")
+    page
+}

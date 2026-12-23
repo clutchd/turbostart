@@ -1,0 +1,178 @@
+namespace turbostart
+
+// The optional hosted backend uses D1 and Workers KV directly. Never fall
+// back to a local account or payment ledger when a remote call fails.
+pub fn native_cloud_enabled(c:NativeCredentials) -> bool {
+    !c.cf_token.is_empty() || !c.cf_account.is_empty() || !c.cf_database.is_empty() || !c.cf_namespace.is_empty()
+}
+
+priv fn native_cloud_id(s:str) -> bool {
+    if s.len()!=32u64 {return false}
+    for i in 0u64..s.len() {
+        if !is_ascii_hex_lower(s.byte(i)) {return false}
+    }
+    true
+}
+
+pub fn native_cloud_valid(c:NativeCredentials) -> bool {
+    if !native_cloud_enabled(c) {return true}
+    if c.cf_token.is_empty() || !native_cloud_id(c.cf_account) || !native_cloud_id(c.cf_namespace) {return false}
+    let id=c.cf_database
+    id.len()==36u64 && id.byte(8)==45u8 && id.byte(13)==45u8 && id.byte(18)==45u8 &&
+        id.byte(23)==45u8 && native_cloud_id(id.replace("-",""))
+}
+
+priv fn native_cloud_call(c:NativeCredentials,op:ManagedEffect) -> Option<http.ClientRequest> {
+    if !native_cloud_enabled(c) || !native_cloud_valid(c) {return .None}
+    let base="https://api.cloudflare.com/client/v4/accounts/${c.cf_account}"
+    if op.kind=="sql" {
+        if op.statements.is_empty() {return .None}
+        let call=http.ClientRequest.post("${base}/d1/database/${c.cf_database}/query").with_bearer(c.cf_token) ?? return .None
+        let batch=std.json.encode<Vec<ManagedSql>>(op.statements)
+        return .Some(call.with_json_body("{\"batch\":${batch}}"))
+    }
+    let key=op.key.split(":")
+    if key.len()!=2u64 || (key[0]!="route" && key[0]!="standby") || !is_valid_dns_label(key[1]) {return .None}
+    let url="${base}/storage/kv/namespaces/${c.cf_namespace}/values/${stripe_value(op.key)}"
+    if op.kind=="kv_get" {return .Some(http.ClientRequest.get(url).with_bearer(c.cf_token) ?? return .None)}
+    if key[0]=="route" {
+        if key[1]=="blood" || is_reserved_handle(key[1]) {return .None}
+    } else if !key[1].starts_with("ts-canary-") {return .None}
+    if op.kind=="kv_delete" {
+        return .Some(http.ClientRequest.new(http.Method.Delete,url).with_bearer(c.cf_token) ?? return .None)
+    }
+    if op.kind!="kv_put" || op.value.is_empty() {return .None}
+    let call=http.ClientRequest.new(http.Method.Put,url).with_bearer(c.cf_token) ?? return .None
+    call=call.with_header("Content-Type","application/octet-stream") ?? return .None
+    .Some(call.with_bytes_body(std.bytes.of_str(op.value)))
+}
+
+priv fn native_cloud_ok(envelope:std.json.Value) -> bool {
+    if !((try envelope.get("success")) is .Ok(.Bool{value:true})) {return false}
+    let errors=envelope.get("errors") ?? return false
+    errors.is_array() && errors.len()==0u64
+}
+
+priv fn native_cloud_sql_result(reply:ManagedResponse,count:u64) -> ManagedResponse {
+    let error=ManagedResponse{status:503u16}
+    let envelope=std.json.decode_value_bytes(reply.body,64u64) ?? return error
+    if reply.status!=200u16 || !native_cloud_ok(envelope) {
+        if reply.status==400u16 || reply.status==409u16 {
+            if (try envelope.get("errors")) is .Ok(.List{items}) && items.len()>0u64 {
+                let message=managed_str(items.get(0),"message")
+                if message.contains("SQLITE_CONSTRAINT") || message.contains("UNIQUE constraint failed") {
+                    return ManagedResponse{status:409u16}
+                }
+            }
+        }
+        return error
+    }
+    let result=envelope.get("result") ?? return error
+    if result is .List{items} {
+        if items.len()!=count {return error}
+        let batch:Vec<ManagedRows> = []
+        for i in 0u64..count {
+            let statement=items.get(i)
+            if !((try statement.get("success")) is .Ok(.Bool{value:true})) {return error}
+            let meta=statement.get("meta") ?? return error
+            let changes=(meta.get("changes") ?? return error).as_u64() ?? return error
+            let list=statement.get("results") ?? return error
+            let rows:Vec<std.json.Value> = []
+            if list is .List{items:results} {
+                for j in 0u64..results.len() {
+                    let row=results.get(j)
+                    if !(row is .Object{..}) {return error}
+                    rows.push(row.clone())
+                }
+            } else {return error}
+            batch.push(ManagedRows{rows,changes})
+        }
+        return ManagedResponse{status:200u16,body:std.json.encode<Vec<ManagedRows>>(batch)}
+    }
+    error
+}
+
+pub fn native_cloud_sql(c:NativeCredentials,statements:Vec<ManagedSql>) -> ManagedResponse
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let op=ManagedEffect{kind:"sql",statements:statements.clone()}
+    let call=native_cloud_call(c,op) ?? return ManagedResponse{status:503u16}
+    native_cloud_sql_result(native_exchange(move call,15000u64),statements.len())
+}
+
+priv fn native_cloud_kv_result(op:ManagedEffect,reply:ManagedResponse) -> ManagedResponse {
+    let error=ManagedResponse{status:503u16}
+    let value=std.json.decode_value_bytes(reply.body,16u64) ?? return error
+    if reply.status==404u16 && op.kind!="kv_put" && (try value.get("success")) is .Ok(.Bool{value:false}) &&
+        (try value.get("errors")) is .Ok(.List{items}) && items.len()==1u64 && managed_int(items.get(0),"code")==10009u64 {
+        return ManagedResponse{status:if op.kind=="kv_get" {404u16} else {200u16}}
+    }
+    if reply.status!=200u16 {return error}
+    if op.kind=="kv_get" {
+        if op.key.starts_with("route:") {
+            if op.key!="route:${managed_str(value,"handle")}" || managed_str(value,"spriteName").is_empty() {return error}
+        } else {
+            let sprite=managed_str(value,"spriteName")
+            if op.key!="standby:${sprite}" || !is_valid_relay_host(managed_str(value,"relayHost"),sprite) {return error}
+        }
+        return reply.clone()
+    }
+    if !native_cloud_ok(value) {return error}
+    ManagedResponse{status:200u16}
+}
+
+pub fn native_cloud_get(c:NativeCredentials,key:str) -> ManagedResponse
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let op=ManagedEffect{kind:"kv_get",key:key.clone()}
+    let call=native_cloud_call(c,op) ?? return ManagedResponse{status:503u16}
+    native_cloud_kv_result(op,native_exchange(move call,5000u64))
+}
+
+priv fn native_cloud_write(c:NativeCredentials,op:ManagedEffect) -> ManagedResponse
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let call=native_cloud_call(c,op) ?? return ManagedResponse{status:503u16}
+    native_cloud_kv_result(op,native_exchange(move call,10000u64))
+}
+
+// Keep tenant reads local. Network calls never hold the ingress mutex. Close
+// access before a remote revocation and publish active routes only after KV.
+priv fn native_cloud_managed(c:NativeCredentials,op:ManagedEffect,staged:str,kv_mu:std.sync.Mutex<KvRouteStore>)
+    -> ManagedResponse needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    if op.kind=="kv_get" {return native_cloud_get(c,op.key)}
+    let error=ManagedResponse{status:503u16}
+    if op.kind=="kv_delete" {
+        let local=kv_mu.with {mut store=>native_kv(mut store,op,"")}
+        let remote=native_cloud_write(c,op)
+        if !fly_ok(local) || !fly_ok(remote) {return error}
+        return local
+    }
+    if op.kind!="kv_put" {return error}
+    let row=std.json.decode<FlyRoute>(op.value) ?? return error
+    if op.key!=route_kv_key(row.handle) || !is_valid_dns_label(c.relay_org) || !fly_tenant("canary.turbostart.dev",row.handle,row.spriteName) {return error}
+    let expected="idle--${row.spriteName}--default--${c.relay_org}.sprites.app"
+    let record=native_route(row,expected) ?? return error
+    let standby_key=standby_kv_key(row.spriteName)
+    let known=kv_mu.with {mut store=>try store.get_route(row.handle)}
+    if known is .Err(_) {return error}
+    if known is .Ok(.Some(prior)) && (prior.handle!=record.handle || prior.sprite_name!=record.sprite_name ||
+        prior.org_slug!=record.org_slug || prior.public_demo ||
+        (record.status=="active" && (prior.origin_secret!=record.origin_secret || prior.sprite_url!=record.sprite_url))) {return error}
+    if record.status=="suspended" {
+        // Persist the denial even if no local entry exists yet. The periodic
+        // directory refresh must not reactivate a route from stale cloud KV.
+        let blocked="{\"spriteName\":\"${row.spriteName}\",\"relayHost\":\"${expected}\"}"
+        let local=kv_mu.with {mut store=>native_kv(mut store,op,blocked)}
+        let remote=native_cloud_write(c,op)
+        if !fly_ok(local) || !fly_ok(remote) {return error}
+        return local
+    }
+    let relay=staged.clone()
+    if relay.is_empty() {
+        let read=native_cloud_get(c,standby_key)
+        if read.status!=200u16 {return error}
+        relay=read.body.clone()
+    }
+    if panel_field(relay,"spriteName")!=row.spriteName || panel_field(relay,"relayHost")!=expected {return error}
+    if !staged.is_empty() && !fly_ok(native_cloud_write(c,ManagedEffect{kind:"kv_put",key:standby_key,value:staged.clone()})) {return error}
+    if !fly_ok(native_cloud_write(c,op)) {return error}
+    kv_mu.with {mut store=>native_kv(mut store,op,relay)}
+}

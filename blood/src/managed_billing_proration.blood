@@ -1,0 +1,126 @@
+namespace turbostart
+
+@derive(std.Json)
+priv struct BillingLine {
+    id:str, quantity:u64, price:PaidPrice,
+}
+
+@derive(std.Json)
+priv struct BillingLines {
+    data:Vec<BillingLine>, has_more:bool,
+}
+
+@derive(std.Json)
+priv struct BillingSubscription {
+    id:str, customer:str, livemode:bool, status:str, items:BillingLines,
+}
+
+priv fn billing_line(response:ManagedResponse,order:BillingOrder) -> BillingLine fails {ManagedError} {
+    if response.status!=200u16 { fail ManagedError.Unavailable }
+    let sub=std.json.decode<BillingSubscription>(response.body) ?? fail ManagedError.Invalid
+    if sub.livemode || sub.id!=order.team.subscription || sub.customer!=order.team.customer ||
+        !billing_entitled(sub.status) || sub.items.has_more { fail ManagedError.Invalid }
+    let found=BillingLine{id:"",quantity:0u64,price:PaidPrice{id:"",currency:"",unit_amount:0u64}}
+    for line in sub.items.data {
+        if line.price.id!=order.price { continue }
+        if !found.id.is_empty() || !billing_identifier(line.id,"si_") || line.price.currency!="usd" ||
+            line.price.unit_amount!=tier_cents(order.tier) { fail ManagedError.Invalid }
+        found=line.clone()
+    }
+    found
+}
+
+priv fn billing_adjust(mut io:ManagedIO,order:BillingOrder,target:u64) -> bool fails {ManagedError} {
+    let path="/v1/subscriptions/${order.team.subscription}"
+    let initial=io.fetch(ManagedFetch{provider:"stripe",path:path.clone()})?
+    let line=billing_line(initial,order)?
+    if line.quantity==target { return true }
+    if line.quantity!=target-order.items.len() { return false }
+    let selector=if line.id.is_empty() {"items[0][price]=${order.price}"} else {"items[0][id]=${line.id}"}
+    let form="proration_behavior=create_prorations&${selector}&items[0][quantity]=${target}"
+    let response=io.fetch(ManagedFetch{provider:"stripe",method:"POST",path:path.clone(),body:form,
+        idempotency:"prorate-${order.items[0].id}"})?
+    if response.status==200u16 { return billing_line(response,order)?.quantity==target }
+    let latest=io.fetch(ManagedFetch{provider:"stripe",path})?
+    billing_line(latest,order)?.quantity==target
+}
+
+priv fn billing_prorate(mut io:ManagedIO,order:BillingOrder) -> ManagedReply fails {ManagedError} {
+    if !billing_identifier(order.team.subscription,"sub_") || !billing_identifier(order.team.customer,"cus_") {
+        fail ManagedError.Invalid
+    }
+    let org=order.team.id
+    let token=order.items[0].id
+    let busy=managed_error(409u16,"A billing change is in progress. Please try again in a moment.")
+    let lease=io.query("INSERT INTO billing_locks (org_id,token,expires_at) SELECT id,?,unixepoch()+120 FROM organizations WHERE id=? AND stripe_subscription_id=? AND subscription_status=? ON CONFLICT(org_id) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at WHERE billing_locks.expires_at<=unixepoch()",
+        [token.clone(),org.clone(),order.team.subscription.clone(),order.team.status.clone()])?
+    if lease.changes!=1u64 { return busy }
+    let unlock=ManagedSql{sql:"DELETE FROM billing_locks WHERE org_id=? AND token=?",params:[org.clone(),token.clone()]}
+    // Recover the same reservations and Stripe idempotency key after a lost response.
+    // The lease prevents another order from claiming an in-flight quantity.
+    let pending=io.query("SELECT id,access_token,handle,display_name,owner_email,machine_tier,status
+        FROM onboarding_sessions WHERE org_slug=? AND status='awaiting_payment'
+        AND stripe_session_id IS NULL AND promo_code IS NULL ORDER BY rowid",[order.team.slug.clone()])?
+    let resumed=order.clone()
+    if !pending.rows.is_empty() {
+        if !billing_matches(order,pending) {
+            let _=io.batch([unlock])?
+            return managed_error(409u16,"Retry the previous billing request before adding more servers.")
+        }
+        resumed.items=[]
+        for row in pending.rows {
+            resumed.items.push(BillingItem{id:managed_str(row,"id"),token:managed_str(row,"access_token"),
+                handle:managed_str(row,"handle"),name:managed_str(row,"display_name"),email:managed_str(row,"owner_email")})
+        }
+    } else if (try io.batch(billing_reservations(order,""))) is .Err(err) {
+        if !(err is ManagedError.Constraint) { fail err }
+        let _=io.batch([unlock])?
+        return managed_error(409u16,CHECKOUT_CONFLICT)
+    }
+    billing_apply_quantity(mut io,resumed,token,unlock)?
+}
+
+priv fn billing_apply_quantity(mut io:ManagedIO,order:BillingOrder,token:str,unlock:ManagedSql)
+    -> ManagedReply fails {ManagedError} {
+    let org=order.team.id
+    let counts=io.query("SELECT COUNT(*) AS total,COUNT(CASE WHEN machine_tier=? THEN 1 END) AS tier_count FROM onboarding_sessions WHERE org_slug=? AND promo_code IS NULL AND status NOT IN ('awaiting_payment','deleting')",
+        [order.tier.clone(),order.team.slug.clone()])?
+    if counts.rows.is_empty() { fail ManagedError.Invalid }
+    let total=managed_int(counts.rows[0],"total")+order.items.len()
+    let target=managed_int(counts.rows[0],"tier_count")+order.items.len()
+    let confirmed=billing_adjust(mut io,order,target)?
+    let writes:Vec<ManagedSql> = []
+    for item in order.items {
+        if confirmed {
+            writes.push(ManagedSql{sql:"UPDATE onboarding_sessions SET status='creating_sprite' WHERE id=? AND stripe_session_id IS NULL AND status='awaiting_payment' AND EXISTS (SELECT 1 FROM billing_locks b JOIN organizations o ON o.id=b.org_id WHERE b.org_id=? AND b.token=? AND o.stripe_subscription_id=? AND o.subscription_status IN ('trialing','active'))",
+                params:[item.id.clone(),org.clone(),token.clone(),order.team.subscription.clone()]})
+        } else {
+            writes.push(ManagedSql{sql:"DELETE FROM onboarding_sessions WHERE id=? AND stripe_session_id IS NULL AND status='awaiting_payment'",params:[item.id.clone()]})
+        }
+    }
+    writes.push(unlock.clone())
+    let changes=io.batch(writes)?
+    if !confirmed { return managed_error(502u16,"We couldn’t confirm the billing update. Check Billing before retrying.") }
+    for result in changes {
+        if result.changes!=1u64 { return managed_error(409u16,CHECKOUT_CONFLICT) }
+    }
+    let invited=false
+    let servers=""
+    let onboarding=""
+    for item in order.items {
+        let url="https://${io.env.app_domain}/onboarding?id=${item.id}&token=${item.token}"
+        if onboarding.is_empty() { onboarding=url.clone() }
+        let email=std.json.encode<str>(item.email)
+        let public_url="https://${item.handle}.${io.env.domain}"
+        if !servers.is_empty() { servers.push(",") }
+        servers.push("{\"id\":\"${item.id}\",\"accessToken\":\"${item.token}\",\"handle\":\"${item.handle}\",\"ownerEmail\":${email},\"publicUrl\":\"${public_url}\",\"onboardingUrl\":\"${url}\",\"shouldInvite\":${item.email!=order.team.owner}}")
+        let result=managed_provision(mut io,item.id)?
+        if item.email!=order.team.owner && result.status==200u16 {
+            let ready=std.json.decode_value_bytes(result.body,8u64) ?? fail ManagedError.Invalid
+            if field(ready,"notified") is .Bool{value:true} {invited=true}
+        }
+    }
+    let first=order.items[0]
+    let summary="{\"action\":\"incremented\",\"quantity\":${total},\"detail\":\"Updated Stripe subscription to ${total} servers with proration.\"}"
+    ManagedReply{status:201u16,body:"{\"mode\":\"prorated\",\"count\":${order.items.len()},\"onboardingId\":\"${first.id}\",\"accessToken\":\"${first.token}\",\"onboardingUrl\":\"${onboarding}\",\"assigneeEmail\":${std.json.encode<str>(first.email)},\"inviteEmailQueued\":${invited},\"servers\":[${servers}],\"proration\":${summary}}"}
+}

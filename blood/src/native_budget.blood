@@ -1,0 +1,119 @@
+namespace turbostart
+
+// Dedicated to the Canary control plane. Never derive these targets from a
+// client request, route record or customer's server name.
+priv enum RouterCall {Meter,Renew,Suspend}
+
+priv fn router_call(token:str,action:RouterCall,now:u64) -> ManagedResponse
+    needs {std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let path=match action {
+        .Meter=>"/usage/ts-blood-control?start=${stripe_value(fly_time(now-now%86400u64))}&end=${stripe_value(fly_time(now))}",
+        .Renew=>"/sprites/ts-blood-control/exec?cmd=/usr/bin/true",
+        .Suspend=>"/sprites/ts-blood-control/suspend",
+    }
+    let method=if action is .Meter {http.Method.Get} else {http.Method.Post}
+    let call=http.ClientRequest.new(method,"https://api.sprites.dev/v1${path}").with_bearer(token) ?? return ManagedResponse{}
+    call=call.with_header("Sprites-Api-Beta","2026-12-01") ?? return ManagedResponse{}
+    if action is .Renew {call=call.with_header("Content-Type","application/octet-stream") ?? return ManagedResponse{}}
+    native_exchange(move call,6000u64)
+}
+
+@derive(std.Json)
+priv struct RouterUsage {
+    sprite_ref:str, start:str, end:str, last_recorded_at:str,
+    cpu_time_sec:f64, reserved_memory_byte_sec:f64, storage_write_requests:f64,
+    hot_storage_byte_sec:f64, storage_byte_sec:f64,
+}
+
+@derive(std.Json)
+priv struct RouterDay {
+    start:str, end:str, partial:bool, usage:Vec<RouterUsage>,
+}
+
+priv fn router_cost(body:str,now:u64,cpu_seconds:Option<f64>) -> Option<f64> {
+    let day=std.json.decode<RouterDay>(body) ?? return .None
+    let start=now-now%86400u64
+    if day.usage.len()!=1u64 || day.start!=fly_time(start) || day.end!=fly_time(now) {return .None}
+    let row=day.usage[0]
+    if row.sprite_ref!="default/ts-blood-control" {return .None}
+    let first=std.time.parse_rfc3339(row.start) ?? return .None
+    let last=std.time.parse_rfc3339(row.end) ?? return .None
+    if first.ns!=start.to_i64()*1000000000i64 || last.ns!=now.to_i64()*1000000000i64 {return .None}
+    // Fly marks the open UTC day partial. Require recent metering even then.
+    let stamp=std.time.parse_rfc3339(row.last_recorded_at) ?? return .None
+    if stamp.ns<first.ns || stamp.ns>last.ns || last.ns-stamp.ns>=300000000000i64 {return .None}
+    for v in [row.cpu_time_sec,row.reserved_memory_byte_sec,row.storage_write_requests,
+              row.hot_storage_byte_sec,row.storage_byte_sec] {
+        if v<0.0 || std.f64.is_nan(v) || std.f64.is_infinite(v) {return .None}
+    }
+    // Fresh reports can initially show zero compute. For the one-CPU,
+    // one-GiB router, charge RAM since midnight and CPU since cgroup creation.
+    let elapsed=(now-start).to_f64()
+    let ram=if row.reserved_memory_byte_sec==0.0 {elapsed*1073741824.0} else {row.reserved_memory_byte_sec}
+    let cpu=if row.cpu_time_sec==0.0 {cpu_seconds ?? elapsed} else {row.cpu_time_sec}
+    // Match packages/core/src/sprites-usage.ts, in USD.
+    let gib_hour=1073741824.0*3600.0
+    .Some(cpu/3600.0*0.0385 + row.storage_write_requests/1000.0*0.005 +
+        (ram*0.021875 + row.hot_storage_byte_sec*0.000683 +
+         row.storage_byte_sec*0.000027)/gib_hour)
+}
+
+priv fn router_cpu() -> Option<f64> needs {std.sys.Fs} {
+    let stat=std.sys.Fs.read_text("/sys/fs/cgroup/cpu.stat") ?? return .None
+    for line in stat.split("\n") {
+        if (try line.strip_prefix("usage_usec ")) is .Ok(raw) {
+            let micros=std.num.parse_u64(raw.trim()) ?? return .None
+            if micros>0u64 {return .Some(micros.to_f64()/1000000.0)}
+        }
+    }
+    .None
+}
+
+pub fn native_budget(cfg:EdgeConfig,finished:std.sync.Atomic<bool>,stop:std.sync.Atomic<bool>)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let control=cfg.managed ?? return
+    if !control.router_budget || cfg.stage!="canary" || control.env.domain!="canary.turbostart.dev" ||
+       control.credentials.relay_org!="turbostart-578" || control.credentials.sprites.is_empty() {return}
+    let token=control.credentials.sprites
+    let next=0u64
+    let retry=false
+    while !finished.load(std.sync.Ordering.Acquire) && !stop.load(std.sync.Ordering.Acquire) {
+        let tick=std.sys.Clock.now()
+        if tick>=next {
+            let now=(std.sys.Clock.wall().ns/1000000000i64).to_u64()
+            let report=router_call(token,.Meter,now)
+            if finished.load(std.sync.Ordering.Acquire) || stop.load(std.sync.Ordering.Acquire) {return}
+            let cost:Option<f64> = if report.status==200u16 {router_cost(report.body,now,router_cpu())} else {.None}
+            // A failed read gets a short retry, never a speculative renewal.
+            if cost is .None && !retry {
+                retry=true
+                next=tick+10000000000u64
+            } else if (cost ?? 1.0)>=0.85 {
+                let _=router_call(token,.Suspend,now)
+                return
+            } else {
+                retry=false
+                let _=router_call(token,.Renew,now)
+                next=tick+30000000000u64
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+test "Canary router uses a fresh, complete daily bucket and caps even partial reports" {
+    let now=1798041600u64
+    let start=fly_time(now-now%86400u64)
+    let end=fly_time(now)
+    let row="{\"sprite_ref\":\"default/ts-blood-control\",\"start\":\"${start}\",\"end\":\"${end}\",\"last_recorded_at\":\"${fly_time(now-15u64)}\",\"cpu_time_sec\":3600.0,\"reserved_memory_byte_sec\":3865470566400.0,\"hot_storage_byte_sec\":3865470566400.0,\"storage_byte_sec\":3865470566400.0,\"storage_write_requests\":1000.0,\"network_ingress_bytes\":100.0}"
+    let day="{\"start\":\"${start}\",\"end\":\"${end}\",\"interval\":null,\"partial\":true,\"usage\":[${row}]}"
+    let actual=router_cost(day,now,.None) ?? 0.0
+    assert actual>0.0660849 && actual<0.0660851
+    assert (router_cost(day.replace("1000.0","170000.0"),now,.None) ?? 0.0)>0.85
+    assert router_cost(day.replace("storage_write_requests","missing"),now,.None) is .None
+    assert router_cost(day.replace("1000.0","-1.0"),now,.None) is .None
+    assert router_cost(day.replace("ts-blood-control","ts-blood-preview"),now,.None) is .None
+    assert router_cost(day.replace(fly_time(now-15u64),fly_time(now-300u64)),now,.None) is .None
+    let zero=day.replace("3600.0","0.0").replace("3865470566400.0","0.0")
+    assert (router_cost(zero,now,.Some(3600.0)) ?? 0.0)>0.39
+}

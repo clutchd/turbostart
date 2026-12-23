@@ -1,0 +1,284 @@
+namespace turbostart
+
+pub fn team_date(now:u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp {ns:now.to_i64()*1000000000i64})
+}
+
+priv fn team_slug(name:str) -> str {
+    let bytes=std.bytes.Bytes.with_capacity(32u64)
+    let i=0u64
+    while i<name.len() && bytes.len()<32u64 {
+        let b=ascii_lower_byte(name.byte(i))
+        if is_ascii_lower_alnum(b) { bytes.push_byte(b) }
+        i+=1u64
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn team_bool(data:std.json.Value,key:str) -> str {
+    let value=data.get(key) ?? return ""
+    if !value.is_bool() {return "invalid"}
+    if value.as_bool() ?? false {"1"} else {"0"}
+}
+
+priv fn team_create(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,data:std.json.Value) -> ManagedReply fails {ManagedError} {
+    if !user.org_id.is_empty() || !user.key_id.is_empty() {
+        return managed_error(403u16,"Use email sign-in to create another workspace.")
+    }
+    let name=managed_str(data,"name").trim()
+    if name.len()<2u64 || name.len()>48u64 {return managed_error(400u16,"Team name must be between 2 and 48 characters.")}
+    let slug=if data.get_view("slug").is_some() {managed_str(data,"slug")} else {team_slug(name)}
+    if slug.len()<2u64 || slug.len()>32u64 || team_slug(slug)!=slug {
+        return managed_error(400u16,"Use 2 to 32 lowercase letters or digits.")
+    }
+    if is_reserved_handle(slug) || is_owner_address(slug) {return managed_error(400u16,"This team address is reserved.")}
+    let flag=team_bool(data,"membersCanProvision")
+    if flag=="invalid" {return managed_error(400u16,"Choose who can create servers.")}
+    let can_create=flag!="0"
+    let id=panel_id("team:${req.random}")
+    let suffix=id[0u64..8u64].clone()
+    let member=panel_id("member:${req.random}")
+    let now=team_date(req.now)
+    let created=io.batch([
+        ManagedSql{sql:"INSERT INTO organizations(id,slug,name,kind,owner_email,members_can_provision,created_at,updated_at)
+            SELECT ?1,CASE WHEN EXISTS(SELECT 1 FROM organizations WHERE slug=?2) THEN substr(?2,1,24)||?3 ELSE ?2 END,
+            ?4,'business',?5,?6,?7,?7 RETURNING slug",params:[id.clone(),slug,suffix,name.clone(),user.email.clone(),if can_create {"1"} else {"0"},now.clone()]},
+        ManagedSql{sql:"INSERT INTO members(id,org_id,email,role,created_at) VALUES(?,?,?,'owner',?)",
+            params:[member.clone(),id.clone(),user.email.clone(),now.clone()]},
+    ])?
+    if created[0].rows.is_empty() {fail ManagedError.Invalid}
+    let address=managed_str(created[0].rows[0],"slug")
+    let owner="{\"id\":\"${member}\",\"email\":${std.json.encode<str>(user.email)},\"role\":\"owner\",\"serverCount\":0,\"createdAt\":\"${now}\"}"
+    ManagedReply {status:201u16,body:"{\"team\":{\"id\":\"${id}\",\"slug\":${std.json.encode<str>(address)},\"name\":${std.json.encode<str>(name)},\"role\":\"owner\",\"membersCanProvision\":${can_create},\"canProvision\":true,\"subscriptionStatus\":\"inactive\",\"hasStripeCustomer\":false,\"hasStripeSubscription\":false,\"members\":[${owner}],\"servers\":[]}}"}
+}
+
+priv fn team_delete(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,row:std.json.Value,others:Vec<str>) -> ManagedReply fails {ManagedError} {
+    if others.is_empty() {return managed_error(400u16,"You need at least one workspace on your account.")}
+    let slug=managed_str(row,"slug")
+    if !managed_str(row,"stripe_subscription_id").is_empty() && managed_str(row,"subscription_status")!="canceled" {
+        return managed_error(409u16,"Cancel the subscription in Billing before deleting this workspace.")
+    }
+    // Repeat the last-workspace and usage checks inside the delete transaction.
+    let result=io.batch([
+        ManagedSql{sql:"DELETE FROM organizations WHERE id=?1 AND slug=?2 AND LOWER(owner_email)=?3
+            AND (stripe_subscription_id IS NULL OR subscription_status='canceled')
+            AND EXISTS(SELECT 1 FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND LOWER(m.email)=?3
+                WHERE o.id=?4 AND (LOWER(o.owner_email)=?3 OR m.id IS NOT NULL))
+            AND NOT EXISTS(SELECT 1 FROM instances WHERE org_id=?1 AND status!='deleted')
+            AND NOT EXISTS(SELECT 1 FROM onboarding_sessions WHERE org_slug=?2 AND status!='ready')
+            AND NOT EXISTS(SELECT 1 FROM subscription_checkouts WHERE org_id=?1 AND paid_at IS NULL AND expired_at IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM billing_locks WHERE org_id=?1 AND expires_at>CAST(?5 AS INTEGER)) RETURNING id",
+            params:[managed_str(row,"id"),slug.clone(),user.email.clone(),others[0].clone(),"${req.now}"]},
+        ManagedSql{sql:"DELETE FROM onboarding_sessions WHERE org_slug=?1 AND status='ready'
+            AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=?1)",params:[slug.clone()]},
+    ])?
+    if result[0].rows.is_empty() {return managed_error(409u16,"Remove active servers and finish checkout or setup before deleting this workspace.")}
+    ManagedReply{body:"{\"ok\":true,\"deleted\":true,\"slug\":${std.json.encode<str>(slug)}}"}
+}
+
+priv fn team_settings(mut io:ManagedIO,req:ManagedRequest,data:std.json.Value,id:str,owner:bool) -> ManagedReply fails {ManagedError} {
+    if !owner && (data.len()!=1u64 || !data.get_view("name").is_some()) {
+        return managed_error(403u16,"Only the workspace owner can change permissions and sign-in.")
+    }
+    let name=managed_str(data,"name").trim()
+    if data.get_view("name").is_some() && (name.len()<2u64 || name.len()>48u64) {
+        return managed_error(400u16,"Team name must be between 2 and 48 characters.")
+    }
+    let provision=team_bool(data,"membersCanProvision")
+    let see=team_bool(data,"membersSeeAll")
+    let remove=team_bool(data,"membersCanDelete")
+    let invite=team_bool(data,"adminsCanInvite")
+    let policy=managed_str(data,"loginPolicy")
+    let scope=managed_str(data,"loginScope")
+    let hours=(data.get("loginHours") ?? std.json.Value.Null).as_u64() ?? 0u64
+    if data.get_view("loginPolicy").is_some() && policy!="optional" {
+        return managed_error(409u16,"Email codes are the only sign-in method.")
+    }
+    if provision=="invalid" || see=="invalid" || remove=="invalid" || invite=="invalid" ||
+       (data.get_view("loginScope").is_some() && scope!="admins" && scope!="everyone" && scope!="members") ||
+       (data.get_view("loginHours").is_some() && hours!=4u64 && hours!=12u64 && hours!=24u64) {
+        return managed_error(400u16,"Choose valid workspace settings.")
+    }
+    let result=io.query("UPDATE organizations SET name=COALESCE(NULLIF(?1,''),name),
+        members_can_provision=COALESCE(NULLIF(?2,''),members_can_provision),
+        members_see_all=COALESCE(NULLIF(?3,''),members_see_all),
+        members_can_delete=COALESCE(NULLIF(?4,''),members_can_delete),
+        admins_can_invite=COALESCE(NULLIF(?5,''),admins_can_invite),
+        login_policy=COALESCE(NULLIF(?6,''),login_policy),login_scope=COALESCE(NULLIF(?7,''),login_scope),
+        login_hours=COALESCE(NULLIF(?8,'0'),login_hours),updated_at=?9 WHERE id=?10 RETURNING name,members_can_provision",
+        [name,provision,see,remove,invite,policy,scope,"${hours}",team_date(req.now),id.clone()])?
+    if result.rows.is_empty() {return managed_error(404u16,"Team not found.")}
+    let updated=std.json.encode<str>(managed_str(result.rows[0],"name"))
+    let enabled=managed_int(result.rows[0],"members_can_provision")==1u64
+    ManagedReply{body:"{\"ok\":true,\"name\":${updated},\"membersCanProvision\":${enabled}}"}
+}
+
+priv fn team_keys(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,id:str,key:str,data:std.json.Value) -> ManagedReply fails {ManagedError} {
+    if req.method=="GET" && key.is_empty() {
+        let keys=io.query("SELECT id,name,suffix,scopes,expires_at AS expiresAt,last_used_at AS lastUsedAt
+            FROM agent_keys WHERE org_id=? AND revoked_at IS NULL AND expires_at>CAST(? AS INTEGER) ORDER BY created_at DESC",
+            [id.clone(),"${req.now}"])?
+        let items:Vec<std.json.Value> = []
+        for row in keys.rows {
+            let scopes=std.json.decode<Vec<str>>(managed_str(row,"scopes")) ?? fail ManagedError.Invalid
+            let entry=std.json.object()
+            for field in ["id","name","suffix","expiresAt","lastUsedAt"] {
+                entry.push(field,row.get(field) ?? std.json.Value.Null)
+            }
+            entry.push("scopes",workos_json(std.json.encode<Vec<str>>(scopes)))
+            items.push(entry.finish())
+        }
+        return ManagedReply{body:"{\"keys\":${std.json.encode<Vec<std.json.Value>>(items)}}"}
+    }
+    if req.method=="DELETE" && !key.is_empty() {
+        let _=io.query("UPDATE agent_keys SET revoked_at=? WHERE id=? AND org_id=? AND revoked_at IS NULL",
+            ["${req.now}",key.clone(),id.clone()])?
+        return ManagedReply{body:"{\"ok\":true}"}
+    }
+    if req.method!="POST" || !key.is_empty() {return managed_error(405u16,"Unsupported operation.")}
+    let name=managed_str(data,"name").trim()
+    let days=(data.get("days") ?? std.json.Value.Null).as_u64() ?? 0u64
+    let invalid=managed_error(400u16,"Choose a key name, expiry, and valid permissions.")
+    if name.is_empty() || name.len()>48u64 || (days!=1u64 && days!=7u64 && days!=30u64 && days!=90u64) {return invalid}
+    let scopes:Vec<str> = ["read"]
+    let requested=std.json.decode<Vec<str>>((data.get("scopes") ?? std.json.Value.Null).encode()) ?? return invalid
+    for scope in requested {
+        if scope!="read" && scope!="provision" && scope!="operate" && scope!="members" && scope!="delete" {return invalid}
+        if !scopes.contains(scope) {scopes.push(scope.clone())}
+    }
+    let token="ts_agent_${req.random}"
+    let key_id=panel_id("key:${req.random}")
+    let expires=req.now+days*86400u64
+    let _=io.query("INSERT INTO agent_keys(id,org_id,account_id,name,token_hash,suffix,scopes,created_at,expires_at)
+        VALUES(?,?,?,?,?,?,?,?,?)",[key_id.clone(),id.clone(),user.id.clone(),name,panel_hash(token),
+        req.random[58u64..64u64].clone(),std.json.encode<Vec<str>>(scopes),"${req.now}","${expires}"])?
+    ManagedReply{status:201u16,body:"{\"id\":\"${key_id}\",\"token\":\"${token}\"}"}
+}
+
+priv fn team_invite(mut io:ManagedIO,req:ManagedRequest,row:std.json.Value,data:std.json.Value,owner:bool) -> ManagedReply fails {ManagedError} {
+    let email=ascii_lower(managed_str(data,"email").trim())
+    let role=if data.get_view("role").is_some() {managed_str(data,"role")} else {"member"}
+    if !auth_address(email) {return managed_error(400u16,"Enter a valid email address.")}
+    if role!="admin" && role!="member" {return managed_error(400u16,"Choose a valid role.")}
+    if role=="admin" && !owner {return managed_error(403u16,"Only the owner can add admins.")}
+    if !auth_allowed(io.env.test_emails,email) {return managed_error(403u16,"Use an approved Canary email address.")}
+    let member=panel_id("member:${req.random}")
+    let account=panel_id("account:${req.random}")
+    let now=team_date(req.now)
+    let result=io.batch([
+        ManagedSql {sql:"INSERT INTO accounts(id,email,created_at,updated_at) VALUES(?1,?2,?3,?3) ON CONFLICT(email) DO NOTHING",
+            params:[account,email.clone(),now.clone()]},
+        ManagedSql {sql:"INSERT INTO members(id,org_id,email,role,created_at)
+            SELECT ?1,o.id,?2,?3,?4 FROM organizations o WHERE o.id=?5 AND LOWER(o.owner_email)!=?2
+            AND NOT EXISTS(SELECT 1 FROM members m WHERE m.org_id=o.id AND LOWER(m.email)=?2)
+            ON CONFLICT(org_id,email) DO NOTHING RETURNING id",
+            params:[member.clone(),email.clone(),role.clone(),now.clone(),managed_str(row,"id")]},
+    ])?
+    if result[1].rows.is_empty() {return managed_error(409u16,"This person is already a member.")}
+    let name=managed_str(row,"name")
+    let link="https://${io.env.app_domain}/login?email="
+    std.enc.push_percent(mut link,email,.Component)
+    let line="You’ve been added to the ${name} team on Turbostart."
+    let text="${line}\nSign in with your email to open the workspace.\n${link}"
+    let html="<p>${escape_html(line)}</p><p><a href='${escape_html(link)}'>Open workspace</a></p>"
+    let sent=match (try io.email(email,"You’ve been added to a Turbostart workspace",html,text)) {
+        .Ok(ok)=>ok,
+        .Err(.Pending)=>fail ManagedError.Pending,
+        .Err(_)=>false,
+    }
+    let person="{\"id\":\"${member}\",\"email\":${std.json.encode<str>(email)},\"role\":\"${role}\",\"serverCount\":0,\"createdAt\":\"${now}\"}"
+    ManagedReply{status:201u16,body:"{\"ok\":true,\"member\":${person},\"emailed\":${sent},\"shareText\":${std.json.encode<str>(text)}}"}
+}
+
+priv fn team_member(mut io:ManagedIO,req:ManagedRequest,row:std.json.Value,data:std.json.Value,member:str,owner:bool) -> ManagedReply fails {ManagedError} {
+    let id=managed_str(row,"id")
+    let found=io.query("SELECT email,role FROM members WHERE id=? AND org_id=?",[member.clone(),id.clone()])?
+    if found.rows.is_empty() {return managed_error(404u16,"Member not found.")}
+    let email=ascii_lower(managed_str(found.rows[0],"email"))
+    let role=managed_str(found.rows[0],"role")
+    if role=="owner" || email==ascii_lower(managed_str(row,"owner_email")) {
+        return managed_error(400u16,"Team owner cannot be modified or removed.")
+    }
+    if !owner && (req.method!="DELETE" || role!="member") {
+        return managed_error(403u16,"Only the owner can change roles and individual permissions.")
+    }
+    let value=std.json.encode<str>(member)
+    if req.method=="DELETE" {
+        let removed=io.query("DELETE FROM members WHERE id=?1 AND org_id=?2 AND role=?3 AND LOWER(email)=?4
+            AND NOT EXISTS(SELECT 1 FROM instances WHERE org_id=?2 AND LOWER(owner_email)=?4 AND status!='deleted')
+            AND NOT EXISTS(SELECT 1 FROM onboarding_sessions WHERE org_slug=?5 AND LOWER(owner_email)=?4 AND status!='ready') RETURNING id",
+            [member.clone(),id,role,email,managed_str(row,"slug")])?
+        if removed.rows.is_empty() {return managed_error(409u16,"Reassign this member's servers and finish any pending checkout first.")}
+        return ManagedReply{body:"{\"ok\":true,\"deleted\":true,\"memberId\":${value}}"}
+    }
+    let next=if data.get_view("role").is_some() {managed_str(data,"role")} else {role.clone()}
+    if next!="admin" && next!="member" {return managed_error(400u16,"Choose a valid role.")}
+    let flag=team_bool(data,"provisionOverride")
+    if (try data.get("provisionOverride")) is .Ok(.Null) {flag="null"}
+    if flag=="invalid" {return managed_error(400u16,"Choose a valid server permission.")}
+    let changed=io.query("UPDATE members SET role=?1,provision_override=CASE
+        WHEN ?1!='member' OR ?2='null' THEN NULL WHEN ?2='' THEN provision_override ELSE CAST(?2 AS INTEGER) END
+        WHERE id=?3 AND org_id=?4 AND role=?5 AND LOWER(email)=?6 RETURNING provision_override",
+        [next.clone(),flag,member.clone(),id,role,email])?
+    if changed.rows.is_empty() {return managed_error(409u16,"Refresh the member list and try again.")}
+    let change=changed.rows[0].get("provision_override") ?? std.json.Value.Null
+    let display=if change.is_null() {"null"} else if managed_int(changed.rows[0],"provision_override")==1u64 {"true"} else {"false"}
+    ManagedReply{body:"{\"ok\":true,\"memberId\":${value},\"role\":\"${next}\",\"provisionOverride\":${display}}"}
+}
+
+pub fn managed_teams(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    if user.id.is_empty() || user.email.is_empty() {return managed_error(401u16,"Sign in required.")}
+    if req.now==0u64 || !is_hex64(req.random) {fail ManagedError.Invalid}
+    let data=workos_json(req.body)
+    if (req.method=="POST" || req.method=="PATCH") && !data.is_object() {return managed_error(400u16,"Enter valid workspace details.")}
+    if req.path=="/api/teams" && req.method=="POST" {return team_create(mut io,req,user,data)?}
+    let parts=req.path.split("/")
+    let missing=managed_error(404u16,"Team not found.")
+    if parts.len()<4u64 || parts.len()>6u64 || parts[3].is_empty() {return missing}
+    let slug=parts[3]
+    let deleting=parts.len()==4u64 && req.method=="DELETE"
+    let orgs=io.query("SELECT o.id,o.slug,o.name,o.owner_email,o.stripe_subscription_id,o.subscription_status,
+        o.admins_can_invite,o.workos_org_id,o.login_policy,o.login_scope,m.workos_user_id AS linked_user_id,m.role
+        FROM organizations o LEFT JOIN members m ON m.org_id=o.id AND LOWER(m.email)=?1
+        WHERE (LOWER(o.owner_email)=?1 OR m.id IS NOT NULL) AND (?2='' OR o.id=?2) AND (?3='' OR o.slug=?3)",
+        [user.email.clone(),user.key_team_id.clone(),if deleting {""} else {slug.clone()}])?
+    let row=std.json.Value.Null
+    let others:Vec<str> = []
+    for team in orgs.rows {
+        if !billing_visible(team,user) {continue}
+        if managed_str(team,"slug")==slug {row=team.clone()} else {others.push(managed_str(team,"id"))}
+    }
+    if row.is_null() {return missing}
+    let id=managed_str(row,"id")
+    let role=if ascii_lower(managed_str(row,"owner_email"))==user.email {"owner"} else if managed_str(row,"role")=="admin" {"admin"} else {"member"}
+    let owner=ascii_lower(managed_str(row,"owner_email"))==user.email && user.key_id.is_empty()
+    let denied=managed_error(403u16,"This action requires additional permissions.")
+    if deleting {
+        if !owner {return denied}
+        return team_delete(mut io,req,user,row,others)?
+    }
+    if parts.len()<5u64 {return missing}
+    let section=parts[4]
+    let item=if parts.len()==6u64 {parts[5].clone()} else {""}
+    if parts.len()==6u64 && item.is_empty() {return missing}
+    if section=="identity" {return managed_error(403u16,"Workspaces are linked automatically. Sign in by email.")}
+    if section=="credentials" {
+        if !owner || !req.authorization.is_empty() {return denied}
+        if !item.is_empty() {return missing}
+        return managed_workspace_credentials(mut io,id,slug,req.method,data)?
+    }
+    if section=="keys" {
+        if !owner {return denied}
+        return team_keys(mut io,req,user,id,item,data)?
+    }
+    if role!="owner" && role!="admin" {return denied}
+    if section=="settings" && req.method=="PATCH" && item.is_empty() {return team_settings(mut io,req,data,id,owner)?}
+    if section=="members" {
+        if role=="admin" && managed_int(row,"admins_can_invite")!=1u64 {return denied}
+        if req.method=="POST" && item.is_empty() {return team_invite(mut io,req,row,data,owner)?}
+        if (req.method=="PATCH" || req.method=="DELETE") && !item.is_empty() {
+            return team_member(mut io,req,row,data,item,owner)?
+        }
+    }
+    missing
+}

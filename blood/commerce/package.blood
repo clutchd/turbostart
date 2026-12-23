@@ -1,0 +1,6 @@
+Package {
+    name: "turbostart"
+    version: "0.3.0"
+    caps: []
+    ffi: Ffi { symbols: ["turbostart_*"] }
+}

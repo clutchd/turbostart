@@ -1,0 +1,133 @@
+namespace turbostart
+
+priv fn panel_set_cookie(name:str,value:str) -> HttpHeader {
+    let age = if value.is_empty() { "0" } else { "86400" }
+    HttpHeader { name:"Set-Cookie", value:"${name}${value}; Path=/; Max-Age=${age}; HttpOnly; SameSite=Lax; Secure" }
+}
+
+pub struct PanelResult {
+    pub reply:PanelReply,
+    pub cookie:str = "",
+}
+
+// The SQL mutex serializes a full read, transition and write. Only the digest
+// of a browser capability or bearer token is ever used as a database key.
+priv fn native_transition(mut db:bsqlite.Database, req:PanelRequest, box:str) -> PanelResult
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let now = req.now.to_i64()
+    let timer: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    let mutating = req.method != "GET" && req.method != "HEAD"
+    if mutating {
+        let _ = db.exec_params("DELETE FROM preview_boxes WHERE deadline<=?", timer.view_of())?
+        let _ = db.exec_params("DELETE FROM preview_tokens WHERE deadline<=?", timer.view_of())?
+    }
+    let id = if box.is_empty() { "" } else { panel_hash(box) }
+    if !req.bearer.is_empty() {
+        let args:Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(panel_hash(req.bearer)), bsqlite.OwnedVal.Int(now)]
+        let link = db.query_params("SELECT box FROM preview_tokens WHERE digest=? AND deadline>?",args.view_of())?
+        if link.len()==0u64 {return PanelResult {reply:panel_error(401u16,"Sign in required.")}}
+        id = row_str(link,0u64,0u64)
+    }
+    let params:Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(now)]
+    let rows = db.query_params("SELECT data FROM preview_boxes WHERE id=? AND deadline>?",params.view_of())?
+    let fresh = rows.len()==0u64
+    let state = if fresh { PanelState {} } else {
+        std.json.decode<PanelState>(row_str(rows,0u64,0u64)) ?? return PanelResult {reply:panel_error(503u16,"Preview state unavailable.")}
+    }
+    let reply = panel_handle(mut state,req)
+    let cookie = ""
+    if mutating && (!fresh || !reply.code.is_empty()) {
+        if fresh {
+            cookie = panel_hash("sandbox-${req.random}")
+            id = panel_hash(cookie)
+        }
+        let encoded = std.json.encode<PanelState>(state)
+        if encoded.len()>1048576u64 { return PanelResult {reply:panel_error(413u16,"Preview state limit reached.")} }
+        let update:Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(encoded),bsqlite.OwnedVal.Int(now+86400i64)]
+        let _ = db.exec_params("INSERT INTO preview_boxes(id,data,deadline) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",update.view_of())?
+        if !reply.token.is_empty() {
+            let key:Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(panel_hash(reply.token)),bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.Int(now+86400i64)]
+            let _ = db.exec_params("INSERT INTO preview_tokens(digest,box,deadline) VALUES(?,?,?)",key.view_of())?
+        }
+    }
+    PanelResult { reply: move reply, cookie }
+}
+
+priv fn panel_store(mut db:bsqlite.Database, req:PanelRequest, box:str) -> PanelResult
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    match (try native_transition(mut db,req,box)) {
+        .Ok(result) => {
+            if (try db.exec("COMMIT")) is .Err(err) {
+                let _ = try db.exec("ROLLBACK")
+                fail err
+            }
+            move result
+        },
+        .Err(err) => {
+            let _ = try db.exec("ROLLBACK")
+            fail err
+        },
+    }
+}
+
+priv fn native_panel(fd:std.os.Fd, req:IncomingHttp, sql_mu:std.sync.Mutex<SqlStore>,kv_mu:std.sync.Mutex<KvRouteStore>)
+    needs {std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Random} {
+    let host = ascii_lower(req.header("host"))
+    let origin = "https://${host}"
+    let local = strip_host_port(host)=="localhost" || strip_host_port(host)=="127.0.0.1"
+    if local { origin = "http://${host}" }
+    let unsafe_method = req.method != "GET" && req.method != "HEAD"
+    let body = if req.body.is_empty() {"{}"} else { std.text.from_utf8_slice(req.body.view_of()) ?? "" }
+    if body.len()>65536u64 || req.query.len()>4096u64 {
+        let _ = try write_http_json_raw(fd,req.method,413u16,"{}",req.keep_alive)
+        return
+    }
+    let request = PanelRequest {
+        method:req.method.clone(), path:req.path.clone(),query:req.query.clone(),body,origin,
+    }
+    let access = panel_access(mut request,req.header("cookie"),req.header("authorization"),req.header("origin"))
+    if !access.allowed {
+        let _ = try write_http_json_raw(fd,req.method,403u16,"{\"error\":\"Invalid preview request.\"}",req.keep_alive)
+        return
+    }
+    let box = access.box
+    for handle in access.handles {
+        if (kv_mu.with { mut kv => !((try kv.get_route(handle)) is .Ok(.None)) }) {
+            request.taken = true
+            break
+        }
+    }
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let random = if unsafe_method { random_hex(32u64) ?? "" } else { "" }
+    if unsafe_method && random.is_empty() {
+        let _ = try write_http_json_raw(fd,req.method,503u16,"{}",req.keep_alive)
+        return
+    }
+    request.now = now
+    request.random = random
+    let result = if box.is_empty() && request.bearer.is_empty() && !unsafe_method {
+        let state = PanelState {}
+        PanelResult { reply:panel_handle(mut state,request) }
+    } else {
+        sql_mu.with { mut store =>
+            panel_store(mut store.db,request,box) ?? PanelResult { reply:panel_error(503u16,"Preview database unavailable.") }
+        }
+    }
+    let reply = result.reply
+    let hdrs:Vec<HttpHeader> = [
+        HttpHeader {name:"Cache-Control",value:"no-store"},
+        HttpHeader {name:"X-Turbostart-Sandbox",value:"simulated"},
+        HttpHeader {name:"X-Content-Type-Options",value:"nosniff"},
+        HttpHeader {name:"Referrer-Policy",value:"no-referrer"},
+        HttpHeader {name:"Content-Security-Policy",value:PANEL_CSP},
+    ]
+    if !result.cookie.is_empty() {hdrs.push(panel_set_cookie(PANEL_BOX,result.cookie))}
+    if reply.session == "-" {hdrs.push(panel_set_cookie(PANEL_SESSION,""))}
+    else if is_hex64(reply.session) {hdrs.push(panel_set_cookie(PANEL_SESSION,reply.session))}
+    if reply.code.len()==6u64 && is_all_ascii_digits(reply.code) {
+        hdrs.push(HttpHeader{name:"X-Turbostart-Preview-Code", value:reply.code.clone()})
+    }
+    let mime = if reply.html {"text/html; charset=utf-8"} else {"application/json; charset=utf-8"}
+    let _ = try write_http_response_for(fd,req.method,reply.status,mime,hdrs.view_of(),reply.body,req.keep_alive)
+}

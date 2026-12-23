@@ -1,0 +1,95 @@
+namespace turbostart
+
+// Keep provider traffic out of the tenant request path. Read membership in
+// one D1 batch. Only a matching private KV entry can restore an active route.
+priv const NATIVE_DIRECTORY_SQL:str="SELECT i.handle,i.sprite_name,i.sprite_url,o.slug,i.t3_version FROM instances i
+    JOIN organizations o ON i.org_id=o.id WHERE i.provider='fly-sprite-v2'
+    AND substr(i.sprite_name,1,10)='ts-canary-' AND i.status IN ('running','sleeping')
+    AND (o.stripe_subscription_id IS NULL OR o.subscription_status IN ('active','trialing'))
+    AND NOT EXISTS (SELECT 1 FROM onboarding_sessions s WHERE s.sprite_name=i.sprite_name AND s.status='deleting')"
+
+priv fn directory_record(row:std.json.Value,raw:str,relay:str,org:str) -> Option<RouteRecord> {
+    let route=std.json.decode<FlyRoute>(raw) ?? return .None
+    if route.status!="active" || route.handle!=managed_str(row,"handle") || route.orgSlug!=managed_str(row,"slug") ||
+        route.spriteName!=managed_str(row,"sprite_name") || fly_origin(route.spriteUrl)!=fly_origin(managed_str(row,"sprite_url")) ||
+        !is_valid_dns_label(org) || relay!="idle--${route.spriteName}--default--${org}.sprites.app" {return .None}
+    native_route(route,relay)
+}
+
+priv fn directory_remote(c:NativeCredentials,row:std.json.Value) -> Option<RouteRecord>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let handle=managed_str(row,"handle")
+    let sprite=managed_str(row,"sprite_name")
+    if !fly_tenant("canary.turbostart.dev",handle,sprite) || handle=="blood" || is_reserved_handle(handle) {return .None}
+    let r=native_cloud_get(c,route_kv_key(handle))
+    if r.status!=200u16 {return .None}
+    let s=native_cloud_get(c,standby_kv_key(sprite))
+    if s.status!=200u16 || panel_field(s.body,"spriteName")!=sprite {return .None}
+    directory_record(row,r.body,panel_field(s.body,"relayHost"),c.relay_org)
+}
+
+priv fn directory_refresh(c:NativeCredentials,mu:std.sync.Mutex<KvRouteStore>) -> bool
+    needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let prior=match (mu.with {mut store=>try store.list_routes()}) {
+        .Ok(rows)=>move rows,
+        .Err(_)=>return false,
+    }
+    let reply=native_cloud_sql(c,[ManagedSql{sql:NATIVE_DIRECTORY_SQL}])
+    if reply.status!=200u16 {return false}
+    let batch=std.json.decode<Vec<ManagedRows>>(reply.body) ?? return false
+    if batch.len()!=1u64 {return false}
+    let pending=Map.new<str,RouteRecord>()
+    for route in prior {pending.insert(route.handle.clone(),route.clone())}
+    let stock=Map.new<str,str>()
+    for row in batch[0].rows {
+        let handle=managed_str(row,"handle")
+        let before:Option<RouteRecord> = match (try pending.get(handle)) {.Ok(r)=>.Some(r.clone()),.Err(_)=>.None,}
+        if before is .Some(saved) && saved.status=="suspended" && saved.sprite_name==managed_str(row,"sprite_name") {continue}
+        let next=directory_remote(c,row)
+        if next is .Some(route) {
+            let version=managed_str(row,"t3_version")
+            if version=="0.1.16" || version=="t3 v0.1.16" {stock.insert(handle.clone(),route.sprite_name.clone())}
+            let _=pending.remove(handle)
+            if next==before {continue}
+            // Don't undo a concurrent local suspension or deletion.
+            let ok=mu.with {mut store=>
+                let current=store.get_route(handle) ?? return false
+                if current!=before {return true}
+                (try store.put_route(route)) is .Ok(_)
+            }
+            if !ok {return false}
+        }
+    }
+    for old in prior {
+        if old.status=="suspended" || !pending.contains(old.handle) {continue}
+        let ok=mu.with {mut store=>
+            let current=store.get_route(old.handle) ?? return false
+            if current!=.Some(old.clone()) {return true}
+            (try store.delete_route(old.handle)) is .Ok(_)
+        }
+        if !ok {return false}
+    }
+    mu.with {mut store=>store.stock_clients=stock.clone()}
+    true
+}
+
+priv fn directory_timer(cfg:EdgeConfig,mu:std.sync.Mutex<KvRouteStore>,finished:std.sync.Atomic<bool>,stop:std.sync.Atomic<bool>)
+    needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,http.HostLookup,std.sys.Stdio} {
+    if cfg.managed is .Some(control) && native_cloud_enabled(control.credentials) {
+        let next=std.sys.Clock.now()+30_000_000_000u64
+        let last=std.sys.Clock.now()
+        while !finished.load(std.sync.Ordering.Acquire) && !stop.load(std.sync.Ordering.Acquire) {
+            let now=std.sys.Clock.now()
+            if now>=next {
+                if directory_refresh(control.credentials,mu) {last=now}
+                if now-last>=120_000_000_000u64 {
+                    std.sys.Stdio.eprintln("Stopping ingress because the tenant directory is stale.")
+                    stop.store(true,std.sync.Ordering.Release)
+                    return
+                }
+                next=std.sys.Clock.now()+30_000_000_000u64
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+}

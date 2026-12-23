@@ -1,0 +1,77 @@
+namespace contention
+
+priv const PERIOD: u64 = 10_000_000u64
+
+priv fn settings(args: Vec<str>) -> Option<(u64, u64)> {
+    if args.len() != 2u64 { return .None }
+    let seconds = std.num.parse_u64(args[0]) ?? return .None
+    let duty = std.num.parse_u64(args[1]) ?? return .None
+    if seconds == 0u64 || seconds > 120u64 || duty == 0u64 || duty > 100u64 { return .None }
+    .Some((seconds, duty))
+}
+
+priv fn single_cpu(status: str) -> Option<u64> {
+    for line in status.split("\n") {
+        if (try line.strip_prefix("Cpus_allowed_list:")) is .Ok(cpus) {
+            return .Some(std.num.parse_u64(cpus.trim()) ?? return .None)
+        }
+    }
+    .None
+}
+
+priv fn run(seconds: u64, duty: u64) needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let end = start + seconds * 1_000_000_000u64
+    let busy = PERIOD * duty / 100u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        // Missed CPU slices expire. Never repay them with a longer burst.
+        let frame = now - (now - start) % PERIOD
+        while std.sys.Clock.now() < frame + busy {}
+        let after = std.sys.Clock.now()
+        if after < frame + PERIOD {
+            std.sys.Clock.sleep(std.time.nanos(frame + PERIOD - after))
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.sys.HostTelemetry.Live } {
+        let (seconds, duty) = settings(std.os.args()) ?? {
+            std.sys.Stdio.eprintln("usage: taskset -c CPU cpu-load SECONDS (1–120) DUTY_PERCENT (1–100)")
+            return 2u8
+        }
+        let buf = std.bytes.Bytes.new()
+        std.os.read_file("/proc/self/status", mut buf) ?? return 1u8
+        let cpu = single_cpu(buf.to_str() ?? "") ?? {
+            std.sys.Stdio.eprintln("Pin this worker to one logical CPU with taskset -c CPU.")
+            return 2u8
+        }
+        std.sys.Stdio.eprintln("load start cpu=$cpu seconds=$seconds target_pct=$duty")
+        let before = std.sys.HostTelemetry.sample()
+        run(seconds, duty)
+        let after = std.sys.HostTelemetry.sample()
+        let wall = (after.now_ns - before.now_ns) / 1000u64
+        let used = (after.proc_cpu_ns - before.proc_cpu_ns) / 1000u64
+        std.sys.Stdio.eprintln("load end cpu=$cpu wall_us=$wall cpu_us=$used")
+        0u8
+    }
+}
+
+test "Reject invalid duration or duty before starting work" {
+    assert settings(["120", "100"]) is .Some(_)
+    assert settings(["1", "1"]) is .Some(_)
+    let invalid: Vec<Vec<str>> = [["0", "50"], ["121", "50"], ["20", "0"], ["20", "101"], ["5", "-1"], ["x", "20"]]
+    for args in invalid {
+        assert settings(args) is .None
+    }
+    assert settings([]) is .None
+}
+
+test "Require an unambiguous CPU pin" {
+    assert single_cpu("Cpus_allowed_list:\t12\n") is .Some(12u64)
+    assert single_cpu("Cpus_allowed_list:\t0-3\n") is .None
+    assert single_cpu("Cpus_allowed_list:\t2,5\n") is .None
+    assert single_cpu("") is .None
+}

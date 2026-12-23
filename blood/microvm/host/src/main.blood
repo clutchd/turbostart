@@ -1,0 +1,157 @@
+namespace wake
+
+priv struct Identity {
+    boot: str,
+    environment: str,
+    fresh: bool,
+}
+
+priv fn verify_reply(parts: Vec<str>, nonce: str, id: Identity) -> Option<u64> {
+    if parts.len() != 5u64 || parts[0] != "OK" || parts[1] != nonce || parts[2] != id.boot || parts[3] != id.environment {
+        return .None
+    }
+    .Some(std.num.parse_u64(parts[4]) ?? return .None)
+}
+
+priv fn probe(mut vm: std.sys.IoChild, nonce: str, id: Identity) -> u64
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = if id.fresh { "DIAL" } else { "PROBE" }
+    vm.write_all("$cmd ${nonce}\n")?
+    let reply = console(mut vm, "OK ")?
+    verify_reply(reply, nonce, id) ?? fail std.sys.io_of(std.os.EIO, "wrong guest or stale reply")
+}
+
+priv fn capture(dir: str, fresh: bool) -> Identity
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let vm = launch(dir, "")?
+    defer stop(dir, move vm)
+    api(dir, "/machine-config", "{\"vcpu_count\":1,\"mem_size_mib\":1024}")?
+    api(dir, "/boot-source", BOOT)?
+    api(dir, "/drives/rootfs", DRIVE)?
+    api(dir, "/actions", "{\"action_type\":\"InstanceStart\"}")?
+    let parts = console(mut vm, "READY ")?
+    if parts.len() != 5u64 || parts[1].len() != 16u64 || parts[2].len() != 16u64 || parts[3] != "0.1.16" || parts[4] != "rpc" {
+        fail std.sys.io_of(std.os.EIO, "expected official T3 0.1.16 in RPC mode")
+    }
+    let id = Identity { boot: parts[1].clone(), environment: parts[2].clone(), fresh }
+    let _ = probe(mut vm, "initial", id)?
+    let boot_us = (std.sys.Clock.now()-start)/1000u64
+    std.sys.Stdio.eprintln("Fresh boot through host challenge: ${boot_us} us")
+    std.sys.Clock.sleep(std.time.millis(500))
+    let pause = std.sys.Clock.now()
+    api(dir, "/vm", "{\"state\":\"Paused\"}")?
+    api(dir, "/snapshot/create", SAVE)?
+    let save_us = (std.sys.Clock.now()-pause)/1000u64
+    std.sys.Stdio.eprintln("Full snapshot: ${save_us} us")
+    id
+}
+
+priv fn restore(fd: std.os.Fd, mut vm: std.sys.IoChild, nonce: str, id: Identity) -> (u64, u64)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    send(fd, "PUT", "/snapshot/load", LOAD)?
+    let resumed = std.sys.Clock.now()
+    let rpc = probe(mut vm, nonce, id)?
+    (resumed, rpc)
+}
+
+priv fn measure(dir: str, cpu: str, id: Identity, nonce: str, ranges: Vec<Span>) -> Timing
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, Readahead, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let vm = launch(dir, cpu)?
+    defer stop(dir, move vm)
+    // Let the VMM load its executable before issuing competing snapshot I/O.
+    let fd = connect(dir)?
+    defer std.os.close_quiet(move fd)
+    let (resumed, rpc_us) = if ranges.is_empty() {
+        restore(fd, mut vm, nonce, id)?
+    } else {
+        scope {
+            let reads = fork { try prefetch(dir, ranges) }
+            let result = try restore(fd, mut vm, nonce, id)
+            let _ = std.tasks.Task.join_ok(move reads)?
+            result?
+        }
+    }
+    let done = std.sys.Clock.now()
+    Timing { start, resumed, rpc_us, done }
+}
+
+priv fn run(mode: str, count: u64, connection: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, Readahead, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    for file in ["firecracker", "vmlinux", "root.ext4"] {
+        if !(std.sys.Fs.stat(file)?.kind is .File) { fail std.sys.io_of(std.os.EINVAL, file) }
+    }
+    std.sys.Fs.create_dir_mode("trial", 448u32)?
+    defer {
+        if (try std.sys.Fs.remove_tree("trial")) is .Err(_) {
+            std.sys.Stdio.eprintln("WARNING: remove the private trial directory before leaving this host")
+        }
+    }
+    std.sys.write_text("trial/vmm.log", "")?
+    let id = capture(".", connection != "saved")?
+    if mode != "warm" { sync_files(".")? }
+    std.sys.Stdio.write_out("trial,mode,connection,resume_us,guest_rpc_us,total_us\n")?
+    // The checkpoint is still in the host page cache. Profile once before
+    // releasing it. All measured cold runs must pass the eviction check.
+    let use_profile = mode == "cold" || mode == "all"
+    let fresh = if use_profile && connection != "saved" { profile(".", id)? } else { [] }
+    id.fresh = false
+    let saved = if use_profile && connection != "fresh" { profile(".", id)? } else { [] }
+    for cache in ["warm", "cold", "lazy"] {
+        if mode != "all" && mode != cache { continue }
+        for path in ["fresh", "saved"] {
+            if connection != "both" && connection != path { continue }
+            id.fresh = path == "fresh"
+            if cache != "cold" { series(cache, count, path, id, [])? }
+            else if id.fresh { series(cache, count, path, id, fresh)? }
+            else { series(cache, count, path, id, saved)? }
+        }
+    }
+}
+
+priv fn percentile(sorted: Vec<u64>, p: u64) -> u64 {
+    sorted[(sorted.len()*p-1u64)/100u64]
+}
+
+priv fn series(mode: str, count: u64, connection: str, id: Identity, ranges: Vec<Span>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, Readahead, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    let totals: Vec<u64> = []
+    let hits = 0u64
+    for index in 0u64..count {
+        if mode != "warm" { evict(".")? }
+        let nonce = "r${index}t${std.sys.Clock.now()}"
+        let t = measure(".", "", id, nonce, ranges)?
+        let resume = (t.resumed-t.start)/1000u64
+        let total = (t.done-t.start)/1000u64
+        let rpc = t.rpc_us
+        totals.push(total)
+        if total<100000u64 { hits += 1u64 }
+        std.sys.Stdio.write_out("${index+1u64},${mode},${connection},${resume},${rpc},${total}\n")?
+    }
+    totals.sort_u64()
+    std.sys.Stdio.eprintln("$mode/$connection us: p50 ${percentile(totals,50u64)}, p95 ${percentile(totals,95u64)}, p99 ${percentile(totals,99u64)}, max ${totals[count-1u64]}, $hits/$count under 100 ms")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Readahead, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        std.sys.Process.ignore_sigpipe()
+        if !args.is_empty() && args[0] == "fleet" {
+            match (try fleet(args)) {
+                .Ok(_) => return 0u8,
+                .Err(err) => { std.sys.Stdio.eprintln("fleet: ${std.text.show(err)}"); return 1u8 },
+            }
+        }
+        let connection = if args.len() == 3u64 { args[2].clone() } else { "both" }
+        let count = if args.len() == 2u64 || args.len() == 3u64 { std.num.parse_u64(args[1]) ?? 0u64 } else { 0u64 }
+        if (connection != "both" && connection != "saved" && connection != "fresh") || count == 0u64 || count>250u64 || (args[0] != "all" && args[0] != "cold" && args[0] != "warm" && args[0] != "lazy") {
+            std.sys.Stdio.eprintln("usage: wake all|cold|warm|lazy ROUNDS [both|saved|fresh] (1-250) from the private VM directory")
+            return 2u8
+        }
+        match (try run(args[0], count, connection)) {
+            .Ok(_) => 0u8,
+            .Err(err) => { std.sys.Stdio.eprintln("wake: ${std.text.show(err)}"); 1u8 },
+        }
+    }
+}

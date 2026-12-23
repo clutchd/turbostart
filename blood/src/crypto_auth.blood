@@ -1,0 +1,211 @@
+namespace turbostart
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HexError {
+    OddLength,
+    BadChar,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WakeAuthError {
+    MalformedHeader,
+    TimestampOutOfWindow,
+    InvalidSecret,
+    BadSignature,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeClaim {
+    pub handle: str,
+    pub reported_at: u64,
+    pub due_at: u64,
+}
+
+priv fn hex_char_val(c: u8) -> u8 fails { HexError } {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 87u8
+    } else if c >= 65u8 && c <= 70u8 {
+        c - 55u8
+    } else {
+        fail HexError.BadChar
+    }
+}
+
+pub fn hex_decode(hex: str) -> Vec<u8> fails { HexError } {
+    if (hex.len() & 1u64) != 0u64 {
+        fail HexError.OddLength
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(hex.len() / 2u64)
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let hi: u8 = hex_char_val(hex.byte(i))?
+        let lo: u8 = hex_char_val(hex.byte(i + 1u64))?
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn base64_encode(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0: u32 = data[i].to_u32()
+        let has1: bool = (i + 1u64) < data.len()
+        let has2: bool = (i + 2u64) < data.len()
+        let b1: u32 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let n: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(B64_TABLE.byte(((n >> 18u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte(((n >> 12u32) & 63u32).to_u64()))
+        out.push_byte(if has1 { B64_TABLE.byte(((n >> 6u32) & 63u32).to_u64()) } else { 61u8 })
+        out.push_byte(if has2 { B64_TABLE.byte((n & 63u32).to_u64()) } else { 61u8 })
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn random_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n_bytes)?
+    hex_encode(raw.view_of())
+}
+
+pub fn random_ws_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64)?
+    base64_encode(raw.view_of())
+}
+
+pub fn random_ws_mask() -> [u8; 4] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4u64)?
+    [raw[0u64], raw[1u64], raw[2u64], raw[3u64]]
+}
+
+pub fn verify_origin_secret(expected: str, offered: str) -> bool {
+    let exp: str = expected.trim()
+    let got: str = offered.trim()
+    if exp.len() < 32u64 || exp.len() != got.len() {
+        return false
+    }
+    std.crypto.ct_eq(exp, got)
+}
+
+pub fn wake_signing_payload_raw(handle: str, at_s: str, due_s: str) -> str {
+    "wake-v1 ${handle} ${at_s} ${due_s}"
+}
+
+pub fn sign_wake_header(handle: str, reported_at: u64, due_at: u64, origin_secret: str) -> str {
+    let at_s: str = std.text.show(reported_at)
+    let due_s: str = std.text.show(due_at)
+    let payload: str = wake_signing_payload_raw(handle, at_s, due_s)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(origin_secret, payload)
+    let sig_hex: str = hex_encode(mac)
+    "${handle} ${at_s} ${due_s} ${sig_hex}"
+}
+
+pub struct RawWakeHeader {
+    pub handle: str,
+    pub at_raw: str,
+    pub due_raw: str,
+    pub reported_at: u64,
+    pub due_at: u64,
+    pub sig_hex: str,
+}
+
+pub fn parse_wake_header_raw(header: str) -> RawWakeHeader fails { WakeAuthError } {
+    let parts: Vec<str> = header.split(" ")
+    if parts.len() != 4u64 {
+        fail WakeAuthError.MalformedHeader
+    }
+    let handle: str = parts[0].clone()
+    let at_raw: str = parts[1].clone()
+    let due_raw: str = parts[2].clone()
+    let sig_hex: str = parts[3].clone()
+    if !is_valid_dns_label(handle) || at_raw.len() != 10u64 || !is_all_ascii_digits(at_raw) || !is_hex64(sig_hex) {
+        fail WakeAuthError.MalformedHeader
+    }
+    let due_shape_ok: bool = due_raw == "0" ||
+        ((due_raw.len() == 10u64 || due_raw.len() == 11u64) && is_all_ascii_digits(due_raw))
+    if !due_shape_ok {
+        fail WakeAuthError.MalformedHeader
+    }
+    let reported_at: u64 = try { std.num.parse_u64(at_raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail WakeAuthError.MalformedHeader,
+    }
+    let due_at: u64 = try { std.num.parse_u64(due_raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail WakeAuthError.MalformedHeader,
+    }
+    RawWakeHeader { handle, at_raw, due_raw, reported_at, due_at, sig_hex }
+}
+
+// Verify exact raw decimal fields and exact stored secret bytes (matching apps/router/src/scheduled-wakes.ts).
+pub fn verify_wake_header(header: str, now_sec: u64, origin_secret: str) -> WakeClaim fails { WakeAuthError } {
+    if origin_secret.len() < 32u64 {
+        fail WakeAuthError.InvalidSecret
+    }
+    let raw: RawWakeHeader = parse_wake_header_raw(header)?
+    let diff: u64 = if raw.reported_at >= now_sec { raw.reported_at - now_sec } else { now_sec - raw.reported_at }
+    if diff > 120u64 {
+        fail WakeAuthError.TimestampOutOfWindow
+    }
+    let mac: Vec<u8> = try { hex_decode(raw.sig_hex)? } catch {
+        HexError.OddLength | HexError.BadChar => fail WakeAuthError.BadSignature,
+    }
+    let payload: str = wake_signing_payload_raw(raw.handle, raw.at_raw, raw.due_raw)
+    if !std.crypto.hmac_sha256_verify(origin_secret, payload, mac.view_of()) {
+        fail WakeAuthError.BadSignature
+    }
+    WakeClaim { handle: raw.handle, reported_at: raw.reported_at, due_at: raw.due_at }
+}
+
+// Rotating secret-file cache (matching apps/router/relay/guest.go:secretStore, 5s stat TTL).
+pub struct SecretCache {
+    pub path: str,
+    pub fallback: str,
+    pub cached: str,
+    pub mod_ns: i64,
+    pub checked_ns: u64,
+}
+
+pub fn SecretCache.new(path: str, fallback: str) -> SecretCache {
+    SecretCache {
+        path: path.clone(),
+        fallback: fallback.trim(),
+        cached: fallback.trim(),
+        mod_ns: 0i64,
+        checked_ns: 0u64,
+    }
+}
+
+pub fn SecretCache.current(mut c: SecretCache, now_ns: u64) -> str needs { std.sys.Fs } {
+    if c.path.is_empty() {
+        return c.fallback.clone()
+    }
+    if !c.cached.is_empty() && now_ns >= c.checked_ns && (now_ns - c.checked_ns) < 5_000_000_000u64 {
+        return c.cached.clone()
+    }
+    c.checked_ns = now_ns
+    match (try std.sys.Fs.stat(c.path)) {
+        .Ok(st) => {
+            if c.cached.is_empty() || st.modified.ns != c.mod_ns {
+                let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(c.path)?) } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+                }
+                if raw_opt is .Some(raw) {
+                    c.cached = raw.trim()
+                    c.mod_ns = st.modified.ns
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.NotFound {
+                c.cached = c.fallback.clone()
+                c.mod_ns = 0i64
+            }
+        },
+    }
+    c.cached.clone()
+}

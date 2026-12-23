@@ -14,6 +14,7 @@ import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { T3_HEALTH_PATH } from "./blueprint.ts";
+import { bloodCommerce } from "./commerce.ts";
 import { handleControlRequest } from "./control-api.ts";
 import { classifyEdgeConnectionEvent, recordEdgeConnectionEvent } from "./edge-activity.ts";
 import { runFleetBatch } from "./fleet.ts";
@@ -98,40 +99,24 @@ export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
 
 export const layer = Router.make(
   StageSettings.pipe(
-    Effect.map(
-      ({
-        workerName,
-        hostedWeb,
-        apiDomain,
-        legacyApiDomain,
-        baseDomain,
-        attachCustomDomains,
-        canaryServers,
-      }) => {
-        const config: RouterWorkerConfig = {
-          name: workerName,
-          main: import.meta.filename,
-          compatibility: COMPATIBILITY,
+    Effect.map(({ workerName, hostedWeb, apiDomain, attachCustomDomains }) => {
+      const config: RouterWorkerConfig = {
+        name: workerName,
+        main: import.meta.filename,
+        compatibility: COMPATIBILITY,
+      };
+      if (hostedWeb !== "off") {
+        config.assets = {
+          directory: webAssetsDir,
+          runWorkerFirst: true,
+          htmlHandling: "none",
         };
-        if (hostedWeb !== "off") {
-          config.assets = {
-            directory: webAssetsDir,
-            runWorkerFirst: true,
-            htmlHandling: "none",
-          };
-        }
-        if (attachCustomDomains && apiDomain) {
-          config.domain = legacyApiDomain
-            ? {
-                name: apiDomain,
-                aliases: [legacyApiDomain, ...canaryServers.map((server) => server.hostname)],
-                zoneName: baseDomain,
-              }
-            : apiDomain;
-        }
-        return config;
-      },
-    ),
+      }
+      if (attachCustomDomains && apiDomain) {
+        config.domain = apiDomain;
+      }
+      return config;
+    }),
   ),
   Effect.gen(function* () {
     const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain, hostedWeb } =
@@ -169,28 +154,30 @@ export const layer = Router.make(
     const flyOrg = yield* Config.withDefault(Config.String("FLY_SPRITES_ORG"), "turbostart");
     const revision = yield* Config.withDefault(Config.String("DEPLOY_REVISION"), "local");
 
-    yield* Cloudflare.Workers.cron("* * * * *", () =>
-      Effect.gen(function* () {
-        if (Option.isNone(sprites2ApiTokenConfig)) return;
-        const db = drizzle(yield* controlDb.raw);
-        const kv = yield* routesKv.raw;
-        const sprites = new Sprites2Client(Redacted.value(sprites2ApiTokenConfig.value));
-        const runtime = yield* RuntimeContext;
-        const standby = yield* runtime.get<StandbyService>("STANDBY");
-        yield* Effect.promise(() =>
-          wakeScheduledServers({
-            db,
-            kv,
-            sprites,
-            production,
-            onWake: async (route) => {
-              if (standby && (await readStandbyRelayHost(kv, route, production)))
-                await notifyStandby(standby, route.handle + "." + tenantDomain);
-            },
-          }),
-        );
-      }),
-    );
+    // Native Canary owns its scheduled wakes and parked connections.
+    if (!legacyApiDomain)
+      yield* Cloudflare.Workers.cron("* * * * *", () =>
+        Effect.gen(function* () {
+          if (Option.isNone(sprites2ApiTokenConfig)) return;
+          const db = drizzle(yield* controlDb.raw);
+          const kv = yield* routesKv.raw;
+          const sprites = new Sprites2Client(Redacted.value(sprites2ApiTokenConfig.value));
+          const runtime = yield* RuntimeContext;
+          const standby = yield* runtime.get<StandbyService>("STANDBY");
+          yield* Effect.promise(() =>
+            wakeScheduledServers({
+              db,
+              kv,
+              sprites,
+              production,
+              onWake: async (route) => {
+                if (standby && (await readStandbyRelayHost(kv, route, production)))
+                  await notifyStandby(standby, route.handle + "." + tenantDomain);
+              },
+            }),
+          );
+        }),
+      );
 
     yield* Cloudflare.Workers.cron("*/2 * * * *", () =>
       Effect.gen(function* () {
@@ -242,11 +229,18 @@ export const layer = Router.make(
           : undefined;
 
         const incomingUrl = new URL(request.url);
+        // The machine has no human Access session. Only the signed wake endpoint
+        // and Stripe webhook are served directly on Canary's callback host.
+        const wakeCallback =
+          incomingUrl.hostname === legacyApiDomain &&
+          incomingUrl.pathname === WAKE_PATH &&
+          request.method === "POST";
         if (
           apiDomain &&
           legacyApiDomain &&
           ((incomingUrl.hostname === legacyApiDomain &&
-            incomingUrl.pathname !== "/api/webhooks/stripe") ||
+            incomingUrl.pathname !== "/api/webhooks/stripe" &&
+            !wakeCallback) ||
             incomingUrl.hostname.endsWith(".workers.dev"))
         ) {
           incomingUrl.hostname = apiDomain;
@@ -260,9 +254,17 @@ export const layer = Router.make(
         const target = classifyHost(incomingUrl.host, tenantDomain);
 
         if (target.kind === "control") {
+          // Reserved and nested names under Canary must never become extra API origins.
+          if (
+            legacyApiDomain &&
+            incomingUrl.hostname !== apiDomain &&
+            incomingUrl.hostname !== legacyApiDomain
+          ) {
+            return toEffectResponse(new Response(null, { status: 404 }));
+          }
           if (
             incomingUrl.pathname === WAKE_PATH &&
-            incomingUrl.hostname === apiDomain &&
+            (incomingUrl.hostname === apiDomain || wakeCallback) &&
             sprites2ApiToken
           ) {
             const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
@@ -302,6 +304,12 @@ export const layer = Router.make(
           const stripeWebhookSecret = readSecret(
             yield* runtime.get<string | Redacted.Redacted<string>>("STRIPE_WEBHOOK_SECRET"),
           );
+          const commerce =
+            stage === "staging" || stage === "canary"
+              ? yield* Effect.promise(async () =>
+                  bloodCommerce((await import("../../../blood/commerce/commerce.wasm")).default),
+                )
+              : undefined;
           const response = yield* Effect.promise(() =>
             handleControlRequest(request, {
               kv,
@@ -309,6 +317,7 @@ export const layer = Router.make(
               adminToken,
               credentialsKey,
               workos,
+              commerce,
               stripeWebhookSecret,
               stripeApiKey,
               testEmails,

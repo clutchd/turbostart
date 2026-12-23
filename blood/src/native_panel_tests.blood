@@ -1,0 +1,87 @@
+namespace turbostart
+
+priv fn panel_form_http(port: u16, cookie: str, body: str, origin: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cookies = if cookie.is_empty() { "" } else { "Cookie: ${cookie}\r\n" }
+    raw_http_exchange(port, "POST /form HTTP/1.1\r\nHost: localhost:${port}\r\nOrigin: ${origin}\r\n${cookies}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+}
+
+priv fn panel_dashboard_http(port: u16, cookie: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    raw_http_exchange(port, "GET /api/dashboard HTTP/1.1\r\nHost: localhost:${port}\r\nCookie: ${cookie}\r\nConnection: close\r\n\r\n")
+}
+
+priv fn panel_response_value(response: str, prefix: str, end: str) -> str {
+    let parts = response.split(prefix)
+    if parts.len() < 2u64 { return "" }
+    parts[1u64].split(end)[0u64].clone()
+}
+
+test "native preview panel isolates browser signup, checkout and logout across HTTP requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("turbostart-panel-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let kv_mu = std.sync.Mutex.new<KvRouteStore>(KvRouteStore.open(tmp.path())?)
+        defer KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+        let sql_mu = std.sync.Mutex.new<SqlStore>(SqlStore.open(tmp.path())?)
+        defer SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+        let metrics = EdgeMetrics.new(std.sys.Clock.now(), 0u64)
+        let limiter = ratelimit.ShardedKeyedLimiter.new<str>(ratelimit.KeyedConfig.per_second(200u64, 400u64))?
+        defer ratelimit.ShardedKeyedLimiter.release(move limiter)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog:16i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = EdgeConfig { port, workers:1u64, data_dir:tmp.path(), preview_control:true }
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let _ = try serve_edge(listener, cfg, kv_mu, sql_mu, metrics, limiter, stop)
+            }
+            defer std.tasks.Task.join_ok(move server)
+            defer stop.store(true, std.sync.Ordering.Release)
+
+            let origin = "http://localhost:${port}"
+            let params = "flow=signup&handle=teamdesk&tier=standard&email=owner%40example.invalid"
+            let request = panel_form_http(port,"","action=request&${params}",origin)
+            assert request.starts_with("HTTP/1.1 200") && request.contains("Cache-Control: no-store")
+            let code = panel_response_value(request,"X-Turbostart-Preview-Code: ","\r\n")
+            assert code.len() == 6u64 && request.contains(">${code}</b>")
+            let box = panel_response_value(request,"Set-Cookie: ",";")
+            assert box.starts_with("__Host-turbostart_sandbox_preview=")
+            let verify = panel_form_http(port,box,"action=verify&${params}&code=${code}",origin)
+            let session = panel_response_value(verify,"Set-Cookie: ",";")
+            assert session.starts_with("__Host-turbostart_session_preview=") && verify.contains("HttpOnly; SameSite=Lax; Secure")
+            let cookies = "${box}; ${session}"
+            let slug = panel_response_value(verify,"name='team'><option value='","'")
+            assert !slug.is_empty() && verify.contains("value='teamdesk'")
+            let signup = panel_form_http(port,cookies,"action=signup&team=${slug}&${params}",origin)
+            let checkout = panel_response_value(signup,"name='sessionId' value='","'")
+            assert !checkout.is_empty()
+            let ready = panel_form_http(port,cookies,"action=checkout&sessionId=${checkout}",origin)
+            assert ready.contains("Your workspace is ready") && ready.contains("teamdesk.example.invalid")
+
+            let second = panel_form_http(port,"","action=request&${params}",origin)
+            let other = panel_response_value(second,"Set-Cookie: ",";")
+            assert !other.is_empty() && other != box
+            assert panel_dashboard_http(port,"${other}; ${session}").starts_with("HTTP/1.1 401")
+            assert panel_dashboard_http(port,box).starts_with("HTTP/1.1 401")
+            assert panel_form_http(port,cookies,"action=logout","https://other.invalid").starts_with("HTTP/1.1 403")
+            assert panel_dashboard_http(port,cookies).contains("\"handle\":\"teamdesk\"")
+            let logout = panel_form_http(port,cookies,"action=logout",origin)
+            assert logout.contains("Set-Cookie: __Host-turbostart_session_preview=; Path=/; Max-Age=0;")
+            assert panel_dashboard_http(port,cookies).starts_with("HTTP/1.1 401")
+        }
+    }
+}
+
+
+test "panel transport validates every handle in a batch and keeps credentials separate" {
+    let req = PanelRequest { method:"POST", path:"/api/teams/alpha/servers", origin:"https://one.invalid",
+        body:"{\"servers\":[{\"handle\":\"batchfirst\"},{\"handle\":\"batchsecond\"}]}" }
+    assert !panel_access(mut req,"","","https://else.invalid").allowed
+    let token = "ts_agent_${panel_hash("test")}"
+    let cookie = "${PANEL_SESSION}${panel_hash("session")}"
+    let access = panel_access(mut req,cookie,"Bearer ${token}","")
+    assert access.allowed && access.handles.len()==2u64 && access.handles[1u64]=="batchsecond"
+    assert req.bearer == token && req.session.is_empty() && access.box.is_empty()
+}

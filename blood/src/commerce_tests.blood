@@ -1,0 +1,36 @@
+namespace turbostart
+
+test "Canary Stripe checkout escapes identity and binds one active receipt to its order" {
+    let order=CommerceRequest { action:"checkout", id:"order", org:"team", tier:"standard",
+        handle:"lab", price:"price_test", quantity:2, now:3000, email:"a+b&admin@example.invalid" }
+    let body=commerce(order)
+    assert body.contains("customer_email=a%2bb%26admin%40example.invalid")
+    assert body.contains("allow_promotion_codes=true")
+    assert body.contains("line_items[0][quantity]=2")
+    assert body.contains("https%3a%2f%2fcanary.turbostart.dev%2fdashboard")
+    order.action="verify"
+    order.session="cs_test_abc"
+    order.paid="{\"id\":\"cs_test_abc\",\"livemode\":false,\"mode\":\"subscription\",\"status\":\"complete\",\"payment_status\":\"no_payment_required\",\"customer\":\"cus_b\",\"subscription\":{\"id\":\"sub_a\",\"status\":\"active\"},\"metadata\":{\"orgSlug\":\"team\",\"onboardingId\":\"order\",\"machineTier\":\"standard\"},\"line_items\":{\"data\":[{\"price\":{\"id\":\"price_test\",\"unit_amount\":3200,\"currency\":\"usd\"},\"quantity\":2}]}}"
+    assert commerce(order)=="accept"
+    order.quantity=1u64
+    assert commerce(order)=="reject"
+    order.quantity=2u64
+    order.org="wrong"
+    assert commerce(order)=="reject"
+    order.org="team"
+    order.session="cs_live_abc"
+    assert commerce(order)=="reject"
+}
+
+test "Canary forks use a bounded name and a published checkpoint" {
+    let r=CommerceRequest { action:"fork",id:"A1B2-C3D4",org:"team",tier:"pro",handle:"verylonghandlename",checkpoint:"v9" }
+    let spec=commerce(r)
+    assert spec.contains("ts-canary-verylonghan-a1b2c3d4")
+    assert spec.contains("tier-pro")
+    assert spec.contains("\"checkpoint\":\"v9\"")
+    r.handle="../oops"
+    assert commerce(r)==""
+    r.handle="lab"
+    r.checkpoint=""
+    assert commerce(r)==""
+}

@@ -1,0 +1,1413 @@
+namespace turbostart
+
+pub struct EdgeConfig {
+    pub bind_addr: str = "127.0.0.1",
+    pub port: u16 = 8787u16,
+    pub base_domain: str = "turbostart.dev",
+    pub stage: str = "preview",
+    pub data_dir: str = "",
+    pub web_dir: str = "",
+    pub admin_token: str = "",
+    pub workers: u64 = 32u64,
+    pub allow_loopback_upstreams: bool = false,
+    pub preview_control: bool = false,
+    pub managed: Option<NativeControl> = .None,
+}
+
+pub struct EdgeMetrics {
+    active_upgrades: std.sync.Atomic<u64>,
+    buffered_transfers: std.sync.Atomic<u64>,
+    pub total_requests: std.sync.Atomic<u64>,
+    pub blocked_wakes: std.sync.Atomic<u64>,
+    pub proxied_requests: std.sync.Atomic<u64>,
+    pub cache_hits: std.sync.Atomic<u64>,
+    pub rate_limited: std.sync.Atomic<u64>,
+    pub route_count: std.sync.Atomic<u64>,
+    pub signup_writes: std.sync.Atomic<u64>,
+    pub started_ns: u64,
+}
+
+pub fn EdgeMetrics.new(started_ns: u64, route_count: u64) -> EdgeMetrics {
+    EdgeMetrics {
+        active_upgrades: std.sync.Atomic.new<u64>(0u64),
+        buffered_transfers: std.sync.Atomic.new<u64>(0u64),
+        total_requests: std.sync.Atomic.new<u64>(0u64),
+        blocked_wakes: std.sync.Atomic.new<u64>(0u64),
+        proxied_requests: std.sync.Atomic.new<u64>(0u64),
+        cache_hits: std.sync.Atomic.new<u64>(0u64),
+        rate_limited: std.sync.Atomic.new<u64>(0u64),
+        route_count: std.sync.Atomic.new<u64>(route_count),
+        signup_writes: std.sync.Atomic.new<u64>(0u64),
+        started_ns,
+    }
+}
+
+priv fn render_fallback_dashboard_html(base_domain: str, route_count: u64, total_req: u64, blocked: u64, proxied: u64) -> str {
+    let dom: str = escape_html(base_domain)
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>turbostart · blood monolith</title><style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0a0a0b;color:#e4e4e7;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;padding:32px}main{max-width:720px;margin:0 auto;border:1px solid #27272a;background:#111113;padding:24px}h1{margin:0 0 8px;font-size:18px;color:#fafafa;font-weight:600}p{margin:0 0 18px;font-size:13px;color:#a1a1aa;line-height:1.5}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.card{border:1px solid #27272a;padding:12px;background:#0c0c0e}.label{font-size:11px;color:#71717a;text-transform:uppercase;letter-spacing:.04em}.val{margin-top:6px;font-size:20px;color:#fafafa;font-weight:600}.tag{display:inline-block;border:1px solid #7c3aed;color:#c4b5fd;padding:2px 8px;font-size:11px;margin-bottom:14px}</style></head><body><main><span class=\"tag\">BLOOD MONOLITH · ${dom}</span><h1>turbostart edge + control plane</h1><p>Single native binary serving control API, bsqlite, kv LSM, wake gate, reverse proxy, and /mux standby relay.</p><div class=\"grid\"><div class=\"card\"><div class=\"label\">routes</div><div class=\"val\">${route_count}</div></div><div class=\"card\"><div class=\"label\">requests</div><div class=\"val\">${total_req}</div></div><div class=\"card\"><div class=\"label\">proxied</div><div class=\"val\">${proxied}</div></div><div class=\"card\"><div class=\"label\">blocked wakes</div><div class=\"val\">${blocked}</div></div></div></main></body></html>"
+}
+
+priv fn render_blocked_wake_html(handle: str, base_domain: str) -> str {
+    let h: str = escape_html(handle)
+    let d: str = escape_html(base_domain)
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign in required · turbostart</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0a0a0b;color:#e4e4e7;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}main{max-width:440px;border:1px solid #27272a;background:#111113;padding:24px}h1{margin:0 0 10px;font-size:16px;color:#fafafa}p{margin:0;font-size:13px;color:#a1a1aa;line-height:1.5}</style></head><body><main><h1>${h}.${d}</h1><p>Pair this device or sign in before waking this sleeping server.</p></main></body></html>"
+}
+
+pub fn parse_upstream_ipv4_port(url: str) -> Option<(std.sys.Ipv4Addr, u16)> {
+    let s: str = url.trim()
+    if !s.starts_with("http://") { return Option.None }
+    let rest: str = s[7u64..s.len()].clone()
+    let host_port: str = match (try rest.find("/")) {
+        .Ok(idx) => rest[0u64..idx].clone(),
+        .Err(_) => rest,
+    }
+    let (host, port_s): (str, str) = match (try host_port.find(":")) {
+        .Ok(idx) => (host_port[0u64..idx].clone(), host_port[(idx + 1u64)..host_port.len()].clone()),
+        .Err(_) => (host_port, "80"),
+    }
+    if !is_all_ascii_digits(port_s) { return Option.None }
+    let port_u64: u64 = try { std.num.parse_u64(port_s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return Option.None,
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 { return Option.None }
+    let ip: std.sys.Ipv4Addr = if host == "localhost" || host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        try { std.sys.Ipv4Addr.parse(host)? } catch {
+            std.Malformed { .. } => return Option.None,
+        }
+    }
+    Option.Some((ip, port_u64.to_u16()))
+}
+
+priv fn is_https_sprites_origin(url: str) -> bool {
+    let s: str = ascii_lower(url.trim())
+    if !s.starts_with("https://") { return false }
+    let rest: str = s[8u64..s.len()].clone()
+    let end_auth: u64 = rest.len()
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end_auth = i
+            break
+        }
+        if b == 64u8 || b <= 32u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    let host_port: str = rest[0u64..end_auth].clone()
+    if host_port.is_empty() { return false }
+    let host: str = strip_host_port(host_port)
+    if !host.ends_with(".sprites.app") || host.len() > 253u64 { return false }
+    let labels: Vec<str> = host.split(".")
+    if labels.len() < 3u64 { return false }
+    let li: u64 = 0u64
+    while li < labels.len() {
+        if !is_valid_dns_label(labels[li]) { return false }
+        li += 1u64
+    }
+    true
+}
+
+pub fn is_valid_route_origin(url: str, allow_loopback: bool) -> bool {
+    if is_https_sprites_origin(url) { return true }
+    if allow_loopback {
+        match parse_upstream_ipv4_port(url) {
+            .Some((ip, _)) => ip == std.sys.Ipv4Addr.LOCALHOST,
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub fn is_valid_route_relay(relay_host: str, sprite_name: str, allow_loopback: bool) -> bool {
+    if relay_host.is_empty() { return true }
+    if is_valid_relay_host(relay_host, sprite_name) { return true }
+    if allow_loopback {
+        match parse_upstream_ipv4_port(relay_host) {
+            .Some((ip, _)) => ip == std.sys.Ipv4Addr.LOCALHOST,
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn mime_type_for_path(path: str) -> str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".js") || path.ends_with(".mjs") { "application/javascript; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" }
+    else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" }
+    else if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" }
+    else if path.ends_with(".webp") { "image/webp" }
+    else if path.ends_with(".woff2") { "font/woff2" }
+    else if path.ends_with(".woff") { "font/woff" }
+    else if path.ends_with(".json") { "application/json; charset=utf-8" }
+    else if path.ends_with(".ico") { "image/x-icon" }
+    else { "application/octet-stream" }
+}
+
+pub fn is_safe_static_rel_path(path: str) -> bool {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("//") ||
+       path.contains("..") || path.contains("\\") || path.contains("\0") || path.contains("%") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    if path == "/" { return true }
+    let rel: str = path[1u64..path.len()].clone()
+    if rel.starts_with("/") { return false }
+    let segs: Vec<str> = rel.split("/")
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let seg: str = segs[si]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") {
+            return false
+        }
+        si += 1u64
+    }
+    true
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+// Serve built apps/web/dist static assets + SPA fallback safely from `--web-dir`.
+// Strictly blocks `//etc/passwd`, dot-segments, dotfiles, and anything escaping `web_dir`.
+priv fn try_serve_web_asset(
+    fd: std.os.Fd,
+    req: IncomingHttp,
+    web_dir: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if web_dir.is_empty() || (req.method != "GET" && req.method != "HEAD") {
+        return false
+    }
+    if req.path.starts_with("/api/") {
+        return false
+    }
+    if !is_safe_static_rel_path(req.path) {
+        let _ = try write_http_text(fd, req.method, 400u16, "bad path", req.keep_alive)
+        return true
+    }
+    let root: str = trim_trailing_slashes(web_dir)
+    let rel: str = if req.path == "/" { "index.html" } else { req.path[1u64..req.path.len()].clone() }
+    if rel.starts_with("/") {
+        let _ = try write_http_text(fd, req.method, 400u16, "bad path", req.keep_alive)
+        return true
+    }
+    let candidate: str = "${root}/${rel}"
+    if !candidate.starts_with("${root}/") {
+        let _ = try write_http_text(fd, req.method, 400u16, "bad path", req.keep_alive)
+        return true
+    }
+    let is_asset: bool = req.path.starts_with("/assets/") || req.path.starts_with("/fonts/")
+    let exists: bool = std.sys.Fs.exists(candidate) ?? false
+
+    let final_path: str = if exists && !req.path.ends_with("/") {
+        candidate
+    } else if req.path == "/" && exists {
+        candidate
+    } else if is_asset {
+        let _ = try write_http_text(fd, req.method, 404u16, "not found", req.keep_alive)
+        return true
+    } else {
+        // SPA client-side route fallback (/login, /dashboard, /onboarding, etc.)
+        let idx_path: str = "${root}/index.html"
+        if !(std.sys.Fs.exists(idx_path) ?? false) { return false }
+        idx_path
+    }
+
+    match (try std.sys.Fs.read(final_path)) {
+        .Ok(bytes) => {
+            let ct: str = mime_type_for_path(final_path)
+            let cc: str = if is_asset { "public, max-age=31536000, immutable" } else { "no-cache" }
+            let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Cache-Control", value: cc }]
+            let _ = try write_http_response_for(fd, req.method, 200u16, ct, hdrs.view_of(), bytes.view_of(), req.keep_alive)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn check_admin_auth(req: IncomingHttp, cfg: EdgeConfig) -> bool {
+    if cfg.admin_token.len() < 32u64 { return false }
+    let auth: str = req.header("authorization")
+    let tok: str = if ascii_lower(auth).starts_with("bearer ") { auth[7u64..auth.len()].trim() } else { "" }
+    tok.len() == cfg.admin_token.len() && std.crypto.ct_eq(cfg.admin_token, tok)
+}
+
+priv fn handle_control_request(
+    fd: std.os.Fd,
+    req: IncomingHttp,
+    cfg: EdgeConfig,
+    kv_mu: std.sync.Mutex<KvRouteStore>,
+    sql_mu: std.sync.Mutex<SqlStore>,
+    metrics: EdgeMetrics,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if cfg.managed is .Some(control) {
+        serve_managed(fd,req,control,kv_mu,sql_mu)
+        return
+    }
+    if cfg.preview_control && req.path != "/api/health" && req.path != "/api/_native/health" &&
+       req.path != "/api/_native/availability" && req.path != "/api/routes" && req.path != "/api/hosting/next-wake" &&
+       req.path != "/api/public/signup-count" {
+        native_panel(fd,req,sql_mu,kv_mu)
+        return
+    }
+
+    // 1. Public health (compatible with apps/web startup + ops monitors)
+    if (req.method == "GET" || req.method == "HEAD") && (req.path == "/api/health" || req.path == "/api/_native/health") {
+        let now_ns: u64 = std.sys.Clock.now()
+        let uptime_ms: u64 = if now_ns >= metrics.started_ns { (now_ns - metrics.started_ns) / 1_000_000u64 } else { 0u64 }
+        let total: u64 = metrics.total_requests.load(std.sync.Ordering.Relaxed)
+        let blocked: u64 = metrics.blocked_wakes.load(std.sync.Ordering.Relaxed)
+        let proxied: u64 = metrics.proxied_requests.load(std.sync.Ordering.Relaxed)
+        let hits: u64 = metrics.cache_hits.load(std.sync.Ordering.Relaxed)
+        let rc: u64 = metrics.route_count.load(std.sync.Ordering.Relaxed)
+        let managed = if cfg.preview_control { "true" } else { "false" }
+        let body: str = "{\"ok\":true,\"service\":\"turbostart-blood\",\"stage\":\"${cfg.stage}\",\"revision\":\"${TURBOSTART_VERSION}\",\"domain\":\"${cfg.base_domain}\",\"checkoutEnabled\":${managed},\"sandbox\":${managed},\"spritesBackend\":\"sprites2\",\"runtime\":\"blood\",\"uptimeMs\":${uptime_ms},\"routes\":${rc},\"requests\":${total},\"proxied\":${proxied},\"blockedWakes\":${blocked},\"standbyCacheHits\":${hits},\"notice\":\"Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.\"}"
+        let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Cache-Control", value: "no-store" }]
+        if cfg.preview_control { hdrs.push(HttpHeader { name: "X-Turbostart-Sandbox", value: "simulated" }) }
+        let _ = try write_http_response_for(fd, req.method, 200u16, "application/json; charset=utf-8", hdrs.view_of(), body, req.keep_alive)
+        return
+    }
+
+    // 2. Public auth & startup endpoints required by apps/web SPA
+    if req.method == "GET" && req.path == "/api/auth/providers" {
+        let _ = try write_http_json_raw(fd, req.method, 200u16, PREVIEW_PROVIDERS, req.keep_alive)
+        return
+    }
+    if req.method == "GET" && req.path == "/api/auth/me" {
+        let _ = try write_http_json_raw(fd, req.method, 200u16, PREVIEW_ACCOUNT, req.keep_alive)
+        return
+    }
+    if req.method == "POST" && req.path == "/api/auth/logout" {
+        let _ = try write_http_json_raw(fd, req.method, 200u16, "{\"ok\":true}", req.keep_alive)
+        return
+    }
+    if req.method == "GET" && req.path == "/api/dashboard" {
+        let _ = try write_http_json_raw(fd, req.method, 401u16, "{\"error\":\"Sign in to continue.\"}", req.keep_alive)
+        return
+    }
+    if req.method == "POST" && req.path == "/api/public/signup-count" {
+        let body_s: str = try { std.text.from_utf8_slice(req.body.view_of())? } catch { std.Malformed { .. } => "" }
+        let ev: str = extract_json_str_field(body_s, "event")
+        if ev.is_empty() || ev.len() > 64u64 {
+            let _ = try write_http_json_raw(fd, req.method, 400u16, "{\"error\":\"Invalid event.\"}", req.keep_alive)
+            return
+        }
+        if metrics.signup_writes.load(std.sync.Ordering.Relaxed) >= 10_000u64 {
+            let _ = try write_http_json_raw(fd, req.method, 429u16, "{\"error\":\"rate_limited\"}", req.keep_alive)
+            return
+        }
+        let _ = metrics.signup_writes.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let now_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let _ = sql_mu.with { mut sq => try sq.record_signup_event(now_sec, ev) }
+        let _ = try write_http_json_raw(fd, req.method, 200u16, "{\"ok\":true}", req.keep_alive)
+        return
+    }
+
+    // 3. Public handle availability (supports both /api/public/availability and /api/public/handles/check)
+    if req.method == "GET" && (req.path == "/api/public/availability" || req.path == "/api/public/handles/check" || req.path == "/api/_native/availability") {
+        let raw_h: str = query_param_value(req.query, "handle")
+        let canary: bool = query_param_value(req.query, "canary") == "true"
+        let body = match validate_handle_for(raw_h, false, false, true) {
+            HandleCheck.Ok { handle } => {
+                let record = kv_mu.with { mut kv => try kv.get_route(handle) }
+                match record {
+                    .Ok(.Some(_)) => taken_address(handle, cfg.base_domain),
+                    .Ok(.None) => if req.path == "/api/public/handles/check" { available_address(handle, canary) } else { public_address(handle) },
+                    .Err(_) => {
+                        let _ = try write_http_json_raw(fd, req.method, 503u16, "{\"error\":\"lookup_unavailable\"}", false)
+                        return
+                    },
+                }
+            },
+            HandleCheck.Invalid { reason, requires_verification } => invalid_availability(raw_h, reason, requires_verification && req.path == "/api/public/handles/check"),
+        }
+        let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Cache-Control", value: "no-store" }]
+        let _ = try write_http_response_for(fd, req.method, 200u16, "application/json; charset=utf-8", hdrs.view_of(), body, req.keep_alive)
+        return
+    }
+
+    // 4. Admin-authenticated route management (ALWAYS returns credential-free PublicRoute!)
+    if req.path == "/api/routes" {
+        if !check_admin_auth(req, cfg) {
+            let _ = try write_http_json_raw(fd, req.method, 401u16, "{\"error\":\"unauthorized\"}", req.keep_alive)
+            return
+        }
+        if req.method == "GET" {
+            let list_json: str = kv_mu.with { mut kv =>
+                match (try kv.list_public_routes()) {
+                    .Ok(list) => std.json.encode<Vec<PublicRoute>>(list),
+                    .Err(_) => "[]",
+                }
+            }
+            let _ = try write_http_json_raw(fd, req.method, 200u16, list_json, req.keep_alive)
+            return
+        }
+        if req.method == "POST" {
+            let body_s: str = try { std.text.from_utf8_slice(req.body.view_of())? } catch { std.Malformed { .. } => "" }
+            match (try std.json.decode<RouteRecord>(body_s)) {
+                .Ok(rec) => {
+                    let handle_ok: bool = (validate_managed_handle(rec.handle, true) is HandleCheck.Ok { .. }) || is_public_demo_handle(rec.handle)
+                    if !handle_ok {
+                        let _ = try write_http_json_raw(fd, req.method, 400u16, "{\"error\":\"invalid_handle\"}", req.keep_alive)
+                        return
+                    }
+                    if rec.origin_secret.len() < 32u64 {
+                        let _ = try write_http_json_raw(fd, req.method, 400u16, "{\"error\":\"origin_secret_too_short\"}", req.keep_alive)
+                        return
+                    }
+                    if !is_valid_route_origin(rec.sprite_url, cfg.allow_loopback_upstreams) {
+                        let _ = try write_http_json_raw(fd, req.method, 400u16, "{\"error\":\"invalid_sprite_url\"}", req.keep_alive)
+                        return
+                    }
+                    if !is_valid_route_relay(rec.relay_host, rec.sprite_name, cfg.allow_loopback_upstreams) {
+                        let _ = try write_http_json_raw(fd, req.method, 400u16, "{\"error\":\"invalid_relay_host\"}", req.keep_alive)
+                        return
+                    }
+                    let (ok, new_count): (bool, u64) = kv_mu.with { mut kv =>
+                        match (try kv.put_route(rec)) {
+                            .Ok(()) => {
+                                let cnt: u64 = match (try kv.list_public_routes()) {
+                                    .Ok(l) => l.len(),
+                                    .Err(_) => 0u64,
+                                }
+                                (true, cnt)
+                            },
+                            .Err(_) => (false, 0u64),
+                        }
+                    }
+                    if ok {
+                        metrics.route_count.store(new_count, std.sync.Ordering.Release)
+                        let _ = try write_http_json_raw(fd, req.method, 200u16, "{\"ok\":true}", req.keep_alive)
+                    } else {
+                        let _ = try write_http_json_raw(fd, req.method, 500u16, "{\"error\":\"store_write_failed\"}", req.keep_alive)
+                    }
+                },
+                .Err(_) => {
+                    let _ = try write_http_json_raw(fd, req.method, 400u16, "{\"error\":\"invalid_route_json\"}", req.keep_alive)
+                },
+            }
+            return
+        }
+    }
+
+    // 5. Signed wake-v1 scheduled wake registration (204 saved, 409 stale, 503 db error, 404 denied)
+    if req.method == "POST" && req.path == "/api/hosting/next-wake" {
+        let hdr: str = req.header("x-turbostart-wake")
+        let raw_w: RawWakeHeader = match (try parse_wake_header_raw(hdr)) {
+            .Ok(f) => move f,
+            .Err(_) => {
+                let _ = try write_http_text(fd, req.method, 404u16, "", req.keep_alive)
+                return
+            },
+        }
+        if is_public_demo_handle(raw_w.handle) {
+            let _ = try write_http_text(fd, req.method, 404u16, "", req.keep_alive)
+            return
+        }
+        let route_opt: Option<RouteRecord> = kv_mu.with { mut kv =>
+            match (try kv.get_route(raw_w.handle)) {
+                .Ok(r) => move r,
+                .Err(_) => Option.None,
+            }
+        }
+        let route: RouteRecord = match move route_opt {
+            .Some(r) => move r,
+            .None => {
+                let _ = try write_http_text(fd, req.method, 404u16, "", req.keep_alive)
+                return
+            },
+        }
+        if route.public_demo || route.status != "active" || route.handle != raw_w.handle {
+            let _ = try write_http_text(fd, req.method, 404u16, "", req.keep_alive)
+            return
+        }
+        let now_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let claim: WakeClaim = match (try verify_wake_header(hdr, now_sec, route.origin_secret)) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                let _ = try write_http_text(fd, req.method, 404u16, "", req.keep_alive)
+                return
+            },
+        }
+        let save_res: Result<bool, StoreError> = sql_mu.with { mut sq =>
+            try sq.upsert_scheduled_wake(claim.handle, route.sprite_name, claim.reported_at, claim.due_at)
+        }
+        match save_res {
+            .Ok(true) => { let _ = try write_http_text(fd, req.method, 204u16, "", req.keep_alive) },
+            .Ok(false) => { let _ = try write_http_text(fd, req.method, 409u16, "", req.keep_alive) },
+            .Err(_) => { let _ = try write_http_text(fd, req.method, 503u16, "", req.keep_alive) },
+        }
+        return
+    }
+
+    // 6. Public status returns ONLY public counters (ZERO secrets/routes!); admin status requires auth.
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/api/status" {
+        if check_admin_auth(req, cfg) {
+            let now_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+            let routes_json: str = kv_mu.with { mut kv =>
+                match (try kv.list_public_routes()) {
+                    .Ok(l) => std.json.encode<Vec<PublicRoute>>(l),
+                    .Err(_) => "[]",
+                }
+            }
+            let wakes_json: str = sql_mu.with { mut sq =>
+                match (try sq.list_due_wakes(now_sec)) {
+                    .Ok(w) => std.json.encode<Vec<ScheduledWakeRow>>(w),
+                    .Err(_) => "[]",
+                }
+            }
+            let body: str = "{\"ok\":true,\"routes\":${routes_json},\"dueWakes\":${wakes_json}}"
+            let _ = try write_http_json_raw(fd, req.method, 200u16, body, req.keep_alive)
+        } else {
+            let rc: u64 = metrics.route_count.load(std.sync.Ordering.Relaxed)
+            let body: str = "{\"ok\":true,\"service\":\"turbostart-blood\",\"stage\":\"${cfg.stage}\",\"activeRoutes\":${rc}}"
+            let _ = try write_http_json_raw(fd, req.method, 200u16, body, req.keep_alive)
+        }
+        return
+    }
+
+    // 7. Serve built React SPA (`apps/web/dist`) if `--web-dir` is configured!
+    if try_serve_web_asset(fd, req, cfg.web_dir) {
+        return
+    }
+
+    // 8. Fallback built-in monochrome dashboard when `--web-dir` is not provided
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/" {
+        let html: str = render_fallback_dashboard_html(
+            cfg.base_domain,
+            metrics.route_count.load(std.sync.Ordering.Relaxed),
+            metrics.total_requests.load(std.sync.Ordering.Relaxed),
+            metrics.blocked_wakes.load(std.sync.Ordering.Relaxed),
+            metrics.proxied_requests.load(std.sync.Ordering.Relaxed),
+        )
+        let _ = try write_http_html(fd, req.method, 200u16, html, req.keep_alive)
+        return
+    }
+
+    let _ = try write_http_json_raw(fd, req.method, 404u16, "{\"error\":\"not_found\"}", req.keep_alive)
+}
+
+// The guest owns the T3 socket. The edge retains the authenticated client
+// socket and a random peer ID, never replays a ticket after suspension.
+priv fn try_handle_edge_standby_ws(
+    client:std.os.Fd,mut rx:std.bytes.Bytes,req:IncomingHttp,route:RouteRecord,tenant:str,metrics:EdgeMetrics,
+    stop:std.sync.Atomic<bool>,cfg:EdgeConfig,kv_mu:std.sync.Mutex<KvRouteStore>,
+) -> bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.TlsRoots,http.HostLookup} {
+    if !is_safe_ws_query("?${req.query}") || !req.header("sec-websocket-protocol").is_empty() ||
+        !req.header("authorization").is_empty() || ws_sprite_request(req,route,tenant,tenant).is_empty() {return false}
+    let id=random_hex(32u64) ?? return false
+    let generation=kv_mu.with {mut store=>store.wake_generation.get(route.handle) ?? 0u64}
+    let state=standby_session(id,generation,std.sys.Clock.now())
+    if cfg.managed is .Some(control) {
+        state.resident_enabled=cfg.stage=="canary" && control.resident_sprite==route.sprite_name &&
+            standby_authorized(route,control.credentials.relay_org,control.credentials.relay_token)
+    }
+    let established=false
+    provide {http.tls.Live} {
+        loop {
+            if !(kv_mu.with {mut store=>standby_current(mut store,route)}) {
+                if !established {let _=try write_http_json_raw(client,req.method,403u16,"{}",false)}
+                return true
+            }
+            let incoming=std.bytes.Bytes.new()
+            {
+                let link=standby_dial(route,tenant,id,cfg,mut incoming,stop) ?? return established
+                defer standby_close(move link)
+                let expected=if established {build_mux_ctrl_attached([id.clone()],[])} else {build_mux_ctrl_attached([],[id.clone()])}
+                if !standby_control(link,mut incoming,expected) {return established}
+                if !(kv_mu.with {mut store=>standby_current(mut store,route)}) {
+                    if !established {let _=try write_http_json_raw(client,req.method,403u16,"{}",false)}
+                    return true
+                }
+                if !established {
+                    if !standby_write(link,http.WS_OPCODE_TEXT,standby_open(req,tenant,id)) ||
+                        !standby_control(link,mut incoming,build_mux_ctrl_opened(id)) {
+                        if link is .Local {return false}
+                        let _=try write_http_json_raw(client,req.method,502u16,"{\"error\":\"ws_origin_unavailable\"}",false)
+                        return true
+                    }
+                    if (try ws_send_server_upgrade(client,req.header("sec-websocket-key"))) is .Err(_) {return true}
+                    established=true
+                    let _=metrics.proxied_requests.fetch_add(1u64,std.sync.Ordering.Relaxed)
+                }
+                state.quiet_after=std.sys.Clock.now()
+                state.generation=kv_mu.with {mut store=>store.wake_generation.get(route.handle) ?? 0u64}
+                if !(standby_cycle(client,mut rx,link,mut incoming,mut state,metrics,stop,kv_mu,route) is .Parked) {break}
+            }
+            state.cache.invalidate()
+            let parked=StandbyLink.Parked
+            defer standby_close(move parked)
+            if !(standby_cycle(client,mut rx,parked,mut incoming,mut state,metrics,stop,kv_mu,route) is .Resume) {break}
+        }
+        let _=try ws_write_frame(client,http.WS_OPCODE_CLOSE,[],false)
+        true
+    }
+}
+
+priv fn proxy_https_origin(
+    req: IncomingHttp,
+    sprite_url: str,
+    fwd_headers: [HttpHeader],
+) -> Result<SimpleHttpResponse, WireError> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let base: str = if sprite_url.ends_with("/") { sprite_url[0u64..(sprite_url.len() - 1u64)].clone() } else { sprite_url.clone() }
+    let full_url: str = "${base}${req.target}"
+    let m: http.Method = if req.method == "POST" { http.Method.Post }
+        else if req.method == "PUT" { http.Method.Put }
+        else if req.method == "PATCH" { http.Method.Patch }
+        else if req.method == "DELETE" { http.Method.Delete }
+        else if req.method == "HEAD" { http.Method.Head }
+        else if req.method == "OPTIONS" { http.Method.Options }
+        else { http.Method.Get }
+    let creq: http.ClientRequest = http.ClientRequest.new(m, full_url)
+    let i: u64 = 0u64
+    while i < fwd_headers.len() {
+        let low: str = ascii_lower(fwd_headers[i].name)
+        if low != "host" && low != "connection" && low != "content-length" && low != "transfer-encoding" {
+            match (try creq.clone().with_added_header(fwd_headers[i].name, fwd_headers[i].value)) {
+                .Ok(next) => { creq = move next },
+                .Err(_) => return Result.Err(WireError.Malformed),
+            }
+        }
+        i += 1u64
+    }
+    if req.body.len() > 0u64 {
+        creq = creq.with_bytes_body(req.body.clone())
+    }
+    if req.method == "GET" && is_t3_asset_path(req.path) {
+        creq = creq.with_max_response_bytes(MAX_ATTACHMENT_BYTES)
+    }
+    creq = creq.with_timeout(http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 15_000u64,
+        total_ms: 15_000u64,
+        idle_ms: 15_000u64,
+    })
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: false,
+        allow_private_ips: false,
+    }
+    let res: Result<http.ClientResponse, http.ClientError> = provide { http.ClientFetch(fetch_cfg) } {
+        try http.Client.execute(creq)
+    }
+    match move res {
+        .Ok(resp) => {
+            let hdrs: Vec<HttpHeader> = []
+            let entries: [http.ClientHeader] = resp.headers.entries()
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let low: str = ascii_lower(entries[ei].name)
+                if low != "content-length" && low != "transfer-encoding" && low != "connection" {
+                    match (try std.text.from_utf8_slice(entries[ei].value.view_of())) {
+                        .Ok(v) if header_value_is_safe(v) => {
+                            hdrs.push(HttpHeader { name: entries[ei].name.clone(), value: v })
+                        },
+                        _ => {},
+                    }
+                }
+                ei += 1u64
+            }
+            Result.Ok(SimpleHttpResponse { status: resp.status, headers: move hdrs, body: move resp.body })
+        },
+        .Err(err) => Result.Err(WireError.Io { message: std.text.show(err) }),
+    }
+}
+
+// Control handlers, demo rewriting and HTTPS origins need a complete body. A deferred
+// read must consume only this request, leaving the next pipelined head in rx.
+priv fn finish_edge_body(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut req: IncomingHttp,
+    count: u64,
+    limit: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if count > limit && count != DEFERRED_CHUNKS { fail WireError.TooLarge }
+    let deadline = std.sys.Clock.now() + HTTP_BODY_TIMEOUT_NS
+    if req.header_contains_token("expect", "100-continue") {
+        send_deadline(fd, "HTTP/1.1 100 Continue\r\n\r\n", deadline)?
+    }
+    if count == DEFERRED_CHUNKS {
+        let (body, consumed) = read_chunked_body_deadline(fd, mut rx, 0u64, limit, deadline, stop)?
+        req.body = move body
+        consume_wire_bytes(mut rx, consumed)
+        return
+    }
+    req.body = read_bounded_body(fd, rx.view_of(), count, limit, deadline, stop)?
+    consume_wire_bytes(mut rx, std.num.min(rx.len(), count))
+}
+
+priv fn handle_tenant_request(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut req: IncomingHttp,
+    deferred_len: u64,
+    handle: str,
+    cfg: EdgeConfig,
+    kv_mu: std.sync.Mutex<KvRouteStore>,
+    metrics: EdgeMetrics,
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    // Do not interpret an unconsumed upload as another request after an early rejection.
+    let keep_on_rejection = req.keep_alive && deferred_len == 0u64
+    let route_opt: Option<RouteRecord> = kv_mu.with { mut kv =>
+        match (try kv.get_route(handle)) {
+            .Ok(r) => move r,
+            .Err(_) => Option.None,
+        }
+    }
+    let route: RouteRecord = match move route_opt {
+        .Some(r) => move r,
+        .None => {
+            let _ = try write_http_json_raw(fd, req.method, 404u16, "{\"error\":\"unknown_server\"}", keep_on_rejection)
+            return keep_on_rejection
+        },
+    }
+    if route.status != "active" {
+        let _ = try write_http_json_raw(fd, req.method, 402u16, "{\"error\":\"server_suspended\"}", keep_on_rejection)
+        return keep_on_rejection
+    }
+
+    if cfg.managed.is_some() && (route.handle!=handle || route.public_demo ||
+        !fly_tenant(cfg.base_domain,handle,route.sprite_name) || !is_hex64(route.origin_secret) ||
+        fly_origin(route.sprite_url).is_empty()) {
+        let _ = try write_http_json_raw(fd,req.method,404u16,"{}",keep_on_rejection)
+        return keep_on_rejection
+    }
+
+    // Activate public demo mode strictly from route flag + scoped bearer token (Sol #10).
+    let is_demo: bool = route.public_demo && !route.demo_bearer_token.is_empty()
+    if is_demo {
+        if !is_allowed_public_demo_request(req.method, req.path) {
+            let _ = try write_http_json_raw(fd, req.method, 403u16, "{\"error\":\"read_only_demo\"}", keep_on_rejection)
+            return keep_on_rejection
+        }
+    } else {
+        let allowed: bool = should_allow_tenant_request(
+            req.method,
+            req.path,
+            req.query,
+            req.header("cookie"),
+            req.header("authorization"),
+            req.header("dpop"),
+            req.header("upgrade"),
+            req.header("access-control-request-method"),
+        )
+        if !allowed {
+            let _ = metrics.blocked_wakes.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            let _ = try write_http_html(fd, req.method, 401u16, render_blocked_wake_html(handle, cfg.base_domain), keep_on_rejection)
+            return keep_on_rejection
+        }
+    }
+
+    let tenant_host: str = "${handle}.${cfg.base_domain}"
+    let expected_origin: str = "https://${tenant_host}"
+
+    // Standby WebSocket selection (exact production isT3Socket gate + fallback to direct WS upgrade!).
+    if req.is_ws_upgrade() {
+        // Keep one worker available for HTTP even when every upgrade slot is in use.
+        let active = metrics.active_upgrades.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        defer { let _ = metrics.active_upgrades.fetch_sub(1u64, std.sync.Ordering.Relaxed) }
+        if active >= std.num.clamp(cfg.workers, 1u64, 48u64) {
+            let _ = try write_http_json_raw(fd, req.method, 503u16, "{\"error\":\"overloaded\"}", false)
+            return false
+        }
+        let standby_eligible: bool = !is_demo && !route.relay_host.is_empty() &&
+            is_t3_standby_socket(req.method, req.path, req.query, req.header("upgrade"), req.header("origin"), expected_origin, req.header("cookie"))
+        if standby_eligible {
+            if try_handle_edge_standby_ws(fd, mut rx, req, route, tenant_host, metrics, stop, cfg, kv_mu) {
+                return false
+            }
+        }
+        // Direct WebSocket fallback to origin host-proxy!
+        match parse_upstream_ipv4_port(route.sprite_url) {
+            .Some((uip, uport)) => {
+                let ws_fwd: Vec<HttpHeader> = []
+                let wi: u64 = 0u64
+                while wi < req.headers.len() {
+                    let low: str = ascii_lower(req.headers[wi].name)
+                    if !low.starts_with("cf-access-") && !low.starts_with("x-turbostart-") && low != "host" &&
+                       !(is_demo && (low == "cookie" || low == "authorization")) {
+                        if low == "cookie" {
+                            let cc: str = scrub_tenant_cookies(req.headers[wi].value)
+                            if !cc.is_empty() {
+                                ws_fwd.push(HttpHeader { name: "Cookie", value: cc })
+                            }
+                        } else {
+                            ws_fwd.push(HttpHeader { name: req.headers[wi].name.clone(), value: req.headers[wi].value.clone() })
+                        }
+                    }
+                    wi += 1u64
+                }
+                ws_fwd.push(HttpHeader { name: "Host", value: tenant_host.clone() })
+                ws_fwd.push(HttpHeader { name: "X-Turbostart-Host", value: tenant_host })
+                ws_fwd.push(HttpHeader { name: "X-Turbostart-Origin-Secret", value: route.origin_secret })
+                if is_demo {
+                    ws_fwd.push(HttpHeader { name: "Authorization", value: "Bearer ${route.demo_bearer_token}" })
+                }
+                proxy_ws_upgrade_raw(fd, mut rx, req, uip, uport, ws_fwd.view_of(), stop)
+                return false
+            },
+            .None => {
+                let status = ws_sprite_upgrade(fd, mut rx, req, route, tenant_host, stop)
+                if status == 101u16 {
+                    let _ = metrics.proxied_requests.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                } else {
+                    let _ = try write_http_json_raw(fd, req.method, status, "{\"error\":\"ws_origin_unavailable\"}", false)
+                }
+                return false
+            },
+        }
+    }
+
+    // An authenticated HTTP return should also wake the user's parked sockets.
+    if cfg.managed.is_some() && has_tenant_credential(req.header("cookie"),req.header("authorization"),req.header("dpop")) &&
+        (req.path=="/" || req.path.starts_with("/api/auth/")) {
+        kv_mu.with { mut kv =>
+            let generation=kv.wake_generation.get(handle) ?? 0u64
+            kv.wake_generation.insert(handle.clone(),generation+1u64)
+        }
+    }
+    if cfg.managed is .Some(control) && deferred_len==0u64 && req.body.is_empty() &&
+        stock_client(fd,req,route,tenant_host,control.stock_dir,kv_mu) {
+        return req.path!="/" && req.keep_alive
+    }
+    let incoming_origin: str = req.header("origin")
+    let same_origin: bool = !incoming_origin.is_empty() && ascii_lower(incoming_origin) == ascii_lower(expected_origin)
+    let fwd_headers: Vec<HttpHeader> = []
+    let i: u64 = 0u64
+    while i < req.headers.len() {
+        let low: str = ascii_lower(req.headers[i].name)
+        if low.starts_with("cf-") || low.starts_with("x-turbostart-") || low == "host" ||
+           low.starts_with("x-forwarded-") || low == "forwarded" || low == "x-real-ip" || low == "fly-client-ip" ||
+           low == "proxy-authorization" || low == "expect" ||
+           (is_demo && (low == "cookie" || low == "authorization")) {
+            // scrubbed
+        } else if low == "cookie" {
+            let clean_cookie: str = ws_cookie(req.headers[i].value)
+            if !clean_cookie.is_empty() {
+                fwd_headers.push(HttpHeader { name: "Cookie", value: clean_cookie })
+            }
+        } else {
+            fwd_headers.push(HttpHeader {
+                name: req.headers[i].name.clone(),
+                value: req.headers[i].value.clone(),
+            })
+        }
+        i += 1u64
+    }
+    fwd_headers.push(HttpHeader { name: "Host", value: tenant_host.clone() })
+    fwd_headers.push(HttpHeader { name: "X-Forwarded-Host", value: tenant_host.clone() })
+    fwd_headers.push(HttpHeader { name: "X-Turbostart-Host", value: tenant_host })
+    fwd_headers.push(HttpHeader { name: "X-Turbostart-Origin-Secret", value: route.origin_secret })
+    if same_origin {
+        fwd_headers.push(HttpHeader { name: "X-Turbostart-Origin-Same", value: "1" })
+    }
+    let cf_ip: str = req.header("cf-connecting-ip").trim()
+    if is_valid_client_ip(cf_ip) {
+        fwd_headers.push(HttpHeader { name: "X-Turbostart-Client-IP", value: cf_ip })
+    }
+    let cf_ray: str = req.header("cf-ray").trim()
+    if is_valid_cf_ray(cf_ray) {
+        fwd_headers.push(HttpHeader { name: "X-Turbostart-CF-Ray", value: cf_ray })
+    }
+    if is_demo {
+        fwd_headers.push(HttpHeader { name: "Authorization", value: "Bearer ${route.demo_bearer_token}" })
+    }
+
+    let _ = metrics.proxied_requests.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let upstream = parse_upstream_ipv4_port(route.sprite_url)
+    // ClientFetch owns the complete TLS request and response. Limit the large
+    // allocation to one transfer and only after route and wake authorization.
+    let https = is_https_sprites_origin(route.sprite_url)
+    let large_upload = https && !is_demo && deferred_len > MAX_HTTP_BODY_BYTES && req.method == "POST" && is_t3_upload_path(req.path)
+    let large_transfer = large_upload || (https && req.method == "GET" && is_t3_asset_path(req.path))
+    let active = if large_transfer { metrics.buffered_transfers.fetch_add(1u64, std.sync.Ordering.Relaxed) } else { 0u64 }
+    defer { if large_transfer { let _ = metrics.buffered_transfers.fetch_sub(1u64, std.sync.Ordering.Relaxed) } }
+    if active > 0u64 {
+        let _ = try write_http_json_raw(fd, req.method, 503u16, "{\"error\":\"transfer_busy\"}", false)
+        return false
+    }
+    let limit = if large_upload { MAX_ATTACHMENT_BYTES } else { MAX_HTTP_BODY_BYTES }
+    let resp_res: Result<SimpleHttpResponse, WireError> =
+        if cfg.allow_loopback_upstreams && !is_demo && upstream is .Some((ip, port)) && ip == std.sys.Ipv4Addr.LOCALHOST {
+            match (try proxy_guest_http(fd, mut rx, req, deferred_len, port, fwd_headers.view_of(), stop)) {
+                .Ok(keep) => return keep,
+                .Err(err) => Result.Err(err),
+            }
+        } else {
+            if deferred_len > 0u64 && (try finish_edge_body(fd, mut rx, mut req, deferred_len, limit, stop)) is .Err(_) {
+                return false
+            }
+            match upstream {
+                .Some((uip, uport)) => try proxy_http_once(uip, uport, req.method, req.target, fwd_headers.view_of(), req.body.view_of()),
+                .None if is_https_sprites_origin(route.sprite_url) => proxy_https_origin(req, route.sprite_url, fwd_headers.view_of()),
+                .None => Result.Err(WireError.Malformed),
+            }
+        }
+
+    match move resp_res {
+        .Ok(resp) => {
+            let ct: str = ""
+            let out_hdrs: Vec<HttpHeader> = []
+            let hi: u64 = 0u64
+            while hi < resp.headers.len() {
+                let low: str = ascii_lower(resp.headers[hi].name)
+                if low == "content-type" {
+                    ct = resp.headers[hi].value.clone()
+                } else if is_demo && (low == "x-frame-options" || low == "set-cookie" || low == "content-security-policy") {
+                    // stripped/rebuilt for public demo framing
+                } else {
+                    out_hdrs.push(HttpHeader {
+                        name: resp.headers[hi].name.clone(),
+                        value: resp.headers[hi].value.clone(),
+                    })
+                }
+                hi += 1u64
+            }
+            if is_demo {
+                out_hdrs.push(HttpHeader { name: "Content-Security-Policy", value: build_demo_csp_frame_ancestors(cfg.base_domain) })
+                let is_spa_html: bool = ascii_lower(ct).contains("text/html") && !req.path.starts_with("/api/")
+                if is_spa_html {
+                    match (try std.text.from_utf8(resp.body)) {
+                        .Ok(html) => {
+                            let patched: str = decorate_demo_html(html, cfg.base_domain)
+                            if (try write_http_response_for(fd, req.method, resp.status, ct, out_hdrs.view_of(), patched, req.keep_alive)) is .Err(_) { return false }
+                            return req.keep_alive
+                        },
+                        .Err(_) => {},
+                    }
+                }
+            }
+            if (try write_http_response_for(fd, req.method, resp.status, ct, out_hdrs.view_of(), resp.body.view_of(), req.keep_alive)) is .Err(_) {
+                return false
+            }
+            req.keep_alive
+        },
+        .Err(WireError.TimedOut) => {
+            let _ = try write_http_json_raw(fd, req.method, 504u16, "{\"error\":\"upstream_timeout\"}", false)
+            false
+        },
+        .Err(_) => {
+            let _ = try write_http_json_raw(fd, req.method, 502u16, "{\"error\":\"upstream_unreachable\"}", false)
+            false
+        },
+    }
+}
+
+priv fn handle_edge_request(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    timeout: u64,
+    cfg: EdgeConfig,
+    kv_mu: std.sync.Mutex<KvRouteStore>,
+    sql_mu: std.sync.Mutex<SqlStore>,
+    metrics: EdgeMetrics,
+    limiter: ratelimit.ShardedKeyedLimiter<str>,
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (req, deferred_len) = try {
+        read_request(fd, mut rx, timeout, stop, true)?
+    } catch {
+        WireError.Malformed => {
+            let _ = try write_http_json_raw(fd, "GET", 400u16, "{\"error\":\"bad_request\"}", false)
+            return false
+        },
+        WireError.UnsupportedTransferEncoding => {
+            let _ = try write_http_json_raw(fd, "GET", 501u16, "{\"error\":\"unsupported_transfer_encoding\"}", false)
+            return false
+        },
+        WireError.TooLarge => {
+            let _ = try write_http_json_raw(fd, "GET", 413u16, "{\"error\":\"payload_too_large\"}", false)
+            return false
+        },
+        _ => return false,
+    }
+    let _ = metrics.total_requests.fetch_add(1u64, std.sync.Ordering.Relaxed)
+
+    // Per-client-IP rate limit (isolated per client key so one noisy IP cannot DoS other clients).
+    let raw_ip: str = req.header("fly-client-ip").trim()
+    let cf_ip: str = req.header("cf-connecting-ip").trim()
+    let rl_key: str = if !cfg.managed.is_some() && is_valid_client_ip(raw_ip) { raw_ip }
+        else if is_valid_client_ip(cf_ip) { cf_ip }
+        else { "local" }
+    let now_ns: u64 = std.sys.Clock.now()
+    let admitted: bool = try { limiter.allow_str(rl_key, now_ns)? } catch { _ => true }
+    if !admitted {
+        let _ = metrics.rate_limited.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let _ = try write_http_json_raw(fd, req.method, 429u16, "{\"error\":\"rate_limited\"}", false)
+        return false
+    }
+
+    // Dispatch strictly on Host header (never allow untrusted client X-Turbostart-Host override!).
+    let host_hdr: str = req.header("host")
+    let destination=if cfg.managed is .Some(control) {
+        native_destination(host_hdr,req.method,req.target,control.env)
+    } else {classify_host(host_hdr,cfg.base_domain)}
+    match destination {
+        HostClass.Control => {
+            if deferred_len > 0u64 && (try finish_edge_body(fd, mut rx, mut req, deferred_len, MAX_HTTP_BODY_BYTES, stop)) is .Err(_) {
+                return false
+            }
+            let keep: bool = req.keep_alive
+            handle_control_request(fd, req, cfg, kv_mu, sql_mu, metrics)
+            keep
+        },
+        HostClass.Tenant { handle, .. } => handle_tenant_request(fd, mut rx, mut req, deferred_len, handle, cfg, kv_mu, metrics, stop),
+        HostClass.Unknown => {
+            let _ = try write_http_json_raw(fd, req.method, 421u16, "{\"error\":\"misdirected_host\"}", false)
+            return false
+        },
+    }
+}
+
+pub fn handle_edge_conn(
+    move fd: std.os.Fd,
+    cfg: EdgeConfig,
+    kv_mu: std.sync.Mutex<KvRouteStore>,
+    sql_mu: std.sync.Mutex<SqlStore>,
+    metrics: EdgeMetrics,
+    limiter: ratelimit.ShardedKeyedLimiter<str>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for idx in 0u64..MAX_REQUESTS_PER_CLIENT {
+        if stop.load(std.sync.Ordering.Acquire) { break }
+        let timeout = if idx == 0u64 { HTTP_HEAD_TIMEOUT_NS } else { HTTP_KEEPALIVE_TIMEOUT_NS }
+        if !handle_edge_request(fd, mut rx, timeout, cfg, kv_mu, sql_mu, metrics, limiter, stop) { break }
+    }
+}
+
+priv const MAX_IDLE_CLIENTS: u64 = 1024u64
+priv const EDGE_QUEUE_SIZE: u64 = 256u64
+priv const MAX_REQUESTS_PER_CLIENT: u64 = 1000u64
+priv const HOT_CLIENT_WAIT_NS: u64 = 500_000u64
+
+priv linear struct EdgeClient {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    served: u64,
+    scanned: u64,
+    deadline: u64,
+}
+
+priv fn close_edge_client(move c: EdgeClient) needs { std.sys.Net } {
+    let EdgeClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn enqueue_edge_client(ch: std.sync.Channel<EdgeClient>, move c: EdgeClient, respond: bool) -> bool needs { std.sys.Net } {
+    match ch.try_send(move c) {
+        .Ok(()) => true,
+        .Err(std.sync.SendError.Full { item }) => {
+            if respond {
+                let _ = try std.sys.Net.send(item.fd, b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"error\":\"overloaded\"}")
+            }
+            close_edge_client(move item)
+            false
+        },
+        .Err(std.sync.SendError.Closed { item }) => {
+            close_edge_client(move item)
+            false
+        },
+    }
+}
+
+priv enum EdgeHead { Ready, Pending, Closed }
+
+// Scan only new bytes and the previous three, since CRLFCRLF may straddle reads.
+// The HTTP parser still validates framing, consumes the body and retains pipelined bytes.
+priv fn prefetch_edge_head(mut c: EdgeClient) -> EdgeHead needs { std.sys.Net } {
+    let from = if c.scanned > 3u64 { c.scanned - 3u64 } else { 0u64 }
+    loop {
+        let n = c.rx.len()
+        if n >= MAX_HTTP_HEAD_BYTES || std.bytes.find(c.rx.view_of(), from, n, b"\r\n\r\n") < n {
+            return EdgeHead.Ready
+        }
+        c.scanned = n
+        from = if n > 3u64 { n - 3u64 } else { 0u64 }
+        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.min(8192u64, MAX_HTTP_HEAD_BYTES - n))) {
+            .Ok(size) => { if size > 0u64 { continue } },
+            .Err(err) => { if err.kind is std.sys.IoKind.WouldBlock || err.is_interrupted() { return EdgeHead.Pending } },
+        }
+        return EdgeHead.Closed
+    }
+}
+
+// Keep incomplete request heads and idle keep-alives out of the blocking worker pool.
+priv fn schedule_edge_client(
+    move c: EdgeClient,
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Option<EdgeClient>>,
+    mut free: Vec<u64>,
+    mut timers: std.sys.TimerHeap,
+    ready: std.sync.Channel<EdgeClient>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.sys.Clock.now() >= c.deadline {
+        close_edge_client(move c)
+        return
+    }
+    match prefetch_edge_head(mut c) {
+        .Closed => { close_edge_client(move c); return },
+        .Ready => { let _ = enqueue_edge_client(ready, move c, true); return },
+        .Pending => {},
+    }
+    let slot: u64 = if (try free.pop()) is .Ok(idx) {
+        idx
+    } else {
+        if slots.len_linear() >= MAX_IDLE_CLIENTS {
+            close_edge_client(move c)
+            return
+        }
+        slots.push_linear(.None)
+        slots.len_linear() - 1u64
+    }
+    // Token 0 is the listener, 1 is the signal watcher.
+    let token = std.sys.Token { raw: slot + 2u64 }
+    if (try std.sys.Poll.register_fd(mut poller, c.fd.borrow(), token, std.sys.Interest.of(.Readable))) is .Err(_) {
+        free.push(slot)
+        close_edge_client(move c)
+        return
+    }
+    timers.set(slot, .Some(c.deadline))
+    let prior = std.mem.replace<Option<EdgeClient>>(mut slots[slot], .Some(move c))
+    if move prior is .Some(old) { close_edge_client(move old) }
+}
+
+priv fn poll_edge_clients(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    signals: std.sys.SignalWatcher,
+    ready: std.sync.Channel<EdgeClient>,
+    done: std.sync.Channel<EdgeClient>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let slots = Vec.new_linear<Option<EdgeClient>>()
+    defer Vec.drain_with<Option<EdgeClient>>(move slots) { move held =>
+        if move held is .Some(c) { close_edge_client(move c) }
+    }
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let timers = std.sys.TimerHeap.new()
+    while !stop.load(std.sync.Ordering.Acquire) {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
+        let now = std.sys.Clock.now()
+        while timers.pop_due(now) is .Some(slot) {
+            let held = std.mem.replace<Option<EdgeClient>>(mut slots[slot], .None)
+            if move held is .Some(c) {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())
+                close_edge_client(move c)
+                free.push(slot)
+            }
+        }
+        let due = timers.next() ?? (now + STOP_POLL_SLICE_NS)
+        let wait_ns = if due > now { std.num.min(due - now, STOP_POLL_SLICE_NS) } else { 0u64 }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        for i in 0u64..events.len() {
+            let key = events[i].token.raw
+            if key == 0u64 {
+                for _ in 0u64..64u64 {
+                    let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(peer) => move peer,
+                        .Err(err) => {
+                            if !(err.kind is std.sys.IoKind.WouldBlock) && !err.is_interrupted() {
+                                std.sys.Clock.sleep(std.time.millis(25))
+                            }
+                            break
+                        },
+                    }
+                    let c = EdgeClient {
+                        fd: move fd,
+                        rx: std.bytes.Bytes.new(),
+                        served: 0u64,
+                        scanned: 0u64,
+                        deadline: std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS,
+                    }
+                    schedule_edge_client(move c, mut poller, mut slots, mut free, mut timers, ready)
+                }
+            } else if key != 1u64 && key != std.sys.WAKE_TOKEN.raw {
+                let slot = key - 2u64
+                let held = std.mem.replace<Option<EdgeClient>>(mut slots[slot], .None)
+                if move held is .Some(c) {
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())
+                    timers.set(slot, .None)
+                    free.push(slot)
+                    schedule_edge_client(move c, mut poller, mut slots, mut free, mut timers, ready)
+                }
+            }
+        }
+        for _ in 0u64..EDGE_QUEUE_SIZE {
+            match done.try_recv() {
+                .Ok(c) => schedule_edge_client(move c, mut poller, mut slots, mut free, mut timers, ready),
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+// Keep a hot client on its worker briefly while at least half the pool is free.
+// Cold connections, partial request heads and busier periods return to the main poller.
+priv fn service_ready_client(
+    mut c: EdgeClient,
+    busy: std.sync.Atomic<u64>,
+    worker_count: u64,
+    cfg: EdgeConfig,
+    kv_mu: std.sync.Mutex<KvRouteStore>,
+    sql_mu: std.sync.Mutex<SqlStore>,
+    metrics: EdgeMetrics,
+    limiter: ratelimit.ShardedKeyedLimiter<str>,
+    stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let _ = busy.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    defer { let _ = busy.fetch_sub(1u64, std.sync.Ordering.Relaxed) }
+    let poller: Option<std.sys.Poller> = .None
+    defer {
+        if move poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if stop.load(std.sync.Ordering.Acquire) || now >= c.deadline ||
+            !handle_edge_request(c.fd, mut c.rx, c.deadline - now, cfg, kv_mu, sql_mu, metrics, limiter, stop) {
+            return false
+        }
+        c.served += 1u64
+        if c.served >= MAX_REQUESTS_PER_CLIENT { return false }
+        c.scanned = 0u64
+        c.deadline = std.sys.Clock.now() + HTTP_KEEPALIVE_TIMEOUT_NS
+        if busy.load(std.sync.Ordering.Relaxed) * 2u64 > worker_count { return true }
+        match prefetch_edge_head(mut c) {
+            .Ready => continue,
+            .Closed => return false,
+            .Pending => {},
+        }
+        if poller is .None {
+            let p = match (try std.sys.Poll.open()) {
+                .Ok(p) => move p,
+                .Err(_) => return true,
+            }
+            if (try std.sys.Poll.register_fd(mut p, c.fd.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                let _ = try std.sys.Poll.close(mut p)
+                return true
+            }
+            poller = .Some(move p)
+        }
+        if poller is .Some(p) {
+            if (std.sys.Poll.wait(mut p, mut events, .Some(HOT_CLIENT_WAIT_NS)) ?? 0u64) == 0u64 { return true }
+        }
+        match prefetch_edge_head(mut c) {
+            .Ready => continue,
+            .Closed => return false,
+            .Pending => return true,
+        }
+    }
+}
+
+priv fn serve_edge(
+    listener: std.os.Fd,
+    cfg: EdgeConfig,
+    kv_mu: std.sync.Mutex<KvRouteStore>,
+    sql_mu: std.sync.Mutex<SqlStore>,
+    metrics: EdgeMetrics,
+    limiter: ratelimit.ShardedKeyedLimiter<str>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    }
+    let wake = poller.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move wake)
+
+    let ready = std.sync.Channel.new<EdgeClient>(EDGE_QUEUE_SIZE)
+    let done = std.sync.Channel.new<EdgeClient>(EDGE_QUEUE_SIZE)
+    defer std.sync.Channel.close_drain<EdgeClient>(move ready) { move c => close_edge_client(move c) }
+    defer std.sync.Channel.close_drain<EdgeClient>(move done) { move c => close_edge_client(move c) }
+    let worker_count = std.num.clamp(cfg.workers, 1u64, 48u64) + 1u64
+    let busy = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..worker_count {
+            workers.push(fork {
+                loop {
+                    let c = match (try ready.recv()) {
+                        .Ok(client) => move client,
+                        .Err(_) => break,
+                    }
+                    if service_ready_client(mut c, busy, worker_count, cfg, kv_mu, sql_mu, metrics, limiter, stop) {
+                        if enqueue_edge_client(done, move c, false) { wake.wake() }
+                    } else {
+                        close_edge_client(move c)
+                    }
+                }
+            })
+        }
+
+        let result = try poll_edge_clients(listener, mut poller, signals, ready, done, stop)
+        stop.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close(ready)
+        for t in move workers { std.tasks.Task.join_ok(move t) }
+        if result is .Err(err) { fail err }
+    }
+}
+
+pub fn run_edge_server(
+    input: EdgeConfig,
+    stop: std.sync.Atomic<bool>,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let cfg: EdgeConfig = input.clone()
+    if cfg.preview_control {
+        if cfg.stage != "preview" {
+            std.sys.Stdio.eprintln("--sandbox requires --stage preview")
+            return 2u8
+        }
+        if cfg.admin_token.is_empty() { cfg.admin_token = random_hex(32u64) ?? "" }
+    }
+    if cfg.managed is .Some(control) {
+        if cfg.stage!="canary" || cfg.preview_control || cfg.bind_addr!="127.0.0.1" ||
+           control.env.domain!="canary.turbostart.dev" || cfg.base_domain!=control.env.domain ||
+           control.env.app_domain!="blood.canary.turbostart.dev" || !native_cloud_valid(control.credentials) ||
+           (!native_cloud_enabled(control.credentials) && control.database.is_empty()) ||
+           cfg.allow_loopback_upstreams || !cfg.web_dir.is_empty() {
+            std.sys.Stdio.eprintln("Managed mode requires an isolated loopback Canary server.")
+            return 2u8
+        }
+        if cfg.admin_token.is_empty() {cfg.admin_token=random_hex(32u64) ?? ""}
+        if !native_cloud_enabled(control.credentials) && !native_init(control.database,control.schema) {
+            std.sys.Stdio.eprintln("Could not initialize managed database.")
+            return 1u8
+        }
+    }
+    if cfg.admin_token.len() < 32u64 {
+        std.sys.Stdio.eprintln("edge refused to start: --admin-token / TURBOSTART_ADMIN_TOKEN (>= 32 chars) is required")
+        return 2u8
+    }
+    if cfg.data_dir.is_empty() {
+        std.sys.Stdio.eprintln("edge refused to start: --data-dir is required")
+        return 2u8
+    }
+
+    cfg.preview_control = cfg.stage=="preview" && (cfg.preview_control ||
+        (std.sys.Fs.exists(std.path.join(cfg.data_dir,"native-panel")) ?? false))
+    let kv_store: KvRouteStore = match (try KvRouteStore.open(cfg.data_dir)) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("edge kv store open failed: ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+    let index_token = ""
+    if cfg.stage == "preview" {
+        let path = std.path.join(cfg.data_dir, "address-index-token")
+        index_token = configure_preview_index(mut kv_store, path) ?? {
+            std.sys.Stdio.eprintln("preview address index configuration failed")
+            KvRouteStore.close(move kv_store)
+            return 1u8
+        }
+    }
+    if cfg.managed is .Some(control) && !native_bootstrap_routes(control,mut kv_store) {
+        std.sys.Stdio.eprintln("Failed to verify the managed tenant routes.")
+        KvRouteStore.close(move kv_store)
+        return 1u8
+    }
+    let init_routes: u64 = match (try kv_store.list_public_routes()) {
+        .Ok(l) => l.len(),
+        .Err(_) => 0u64,
+    }
+    let sql_store: SqlStore = match (try SqlStore.open(cfg.data_dir)) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("edge sqlite open failed: ${std.text.show(err)}")
+            KvRouteStore.close(move kv_store)
+            return 1u8
+        },
+    }
+    let kv_mu: std.sync.Mutex<KvRouteStore> = std.sync.Mutex.new<KvRouteStore>(move kv_store)
+    let sql_mu: std.sync.Mutex<SqlStore> = std.sync.Mutex.new<SqlStore>(move sql_store)
+    if cfg.managed is .Some(control) && native_cloud_enabled(control.credentials) && !directory_refresh(control.credentials,kv_mu) {
+        std.sys.Stdio.eprintln("Cloud tenant verification failed.")
+        KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+        SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+        return 1u8
+    }
+    let metrics: EdgeMetrics = EdgeMetrics.new(std.sys.Clock.now(), init_routes)
+
+    let rl_cfg: ratelimit.KeyedConfig = ratelimit.KeyedConfig.per_second(200u64, 400u64)
+    let limiter: ratelimit.ShardedKeyedLimiter<str> = match (try ratelimit.ShardedKeyedLimiter.new<str>(rl_cfg)) {
+        .Ok(l) => move l,
+        .Err(_) => {
+            KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+            SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+            return 1u8
+        },
+    }
+
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024i32 }
+    let listener: std.os.Fd = match (try std.sys.Net.listen(parse_bind_socket_addr(cfg.bind_addr, cfg.port), opts)) {
+        .Ok(l) => move l,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("edge bind failed on ${cfg.bind_addr}:${cfg.port}: ${std.text.show(err)}")
+            ratelimit.ShardedKeyedLimiter.release(move limiter)
+            KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+            SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let eff_workers = std.num.clamp(cfg.workers, 1u64, 48u64) + 1u64
+    std.sys.Stdio.eprintln("turbostart edge (blood) listening on ${cfg.bind_addr}:${cfg.port} (domain=${cfg.base_domain}, web=${cfg.web_dir}, routes=${init_routes}, workers=${eff_workers})")
+    let finished=std.sync.Atomic.new<bool>(false)
+    let result = scope {
+        let pending: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if !index_token.is_empty() {
+            pending.push(fork {
+                if (try refresh_preview_index(kv_mu, index_token)) is .Err(_) {
+                    std.sys.Stdio.eprintln("preview address index refresh failed")
+                }
+            })
+        }
+        // Independent timers keep slow provider requests out of the wake loop.
+        if cfg.managed.is_some() {
+            pending.push(fork {native_budget(cfg,finished,stop)})
+            pending.push(fork {directory_timer(cfg,kv_mu,finished,stop)})
+            pending.push(fork {native_timer(cfg,"/wake",kv_mu,sql_mu,finished,stop)})
+            pending.push(fork {native_timer(cfg,"/sync",kv_mu,sql_mu,finished,stop)})
+            pending.push(fork {native_timer(cfg,"/status",kv_mu,sql_mu,finished,stop)})
+            pending.push(fork {native_timer(cfg,"/fleet",kv_mu,sql_mu,finished,stop)})
+        }
+        let outcome = try serve_edge(listener, cfg, kv_mu, sql_mu, metrics, limiter, stop)
+        finished.store(true,std.sync.Ordering.Release)
+        for job in move pending { std.tasks.Task.join_ok(move job) }
+        move outcome
+    }
+    ratelimit.ShardedKeyedLimiter.release(move limiter)
+    KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move kv_mu))
+    SqlStore.close(std.sync.Mutex.into_inner<SqlStore>(move sql_mu))
+    if result is .Err(err) {
+        std.sys.Stdio.eprintln("edge serve failed: ${std.text.show(err)}")
+        return 1u8
+    }
+    0u8
+}

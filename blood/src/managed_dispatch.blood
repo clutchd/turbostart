@@ -1,0 +1,143 @@
+namespace turbostart
+
+@derive(std.Json)
+pub struct ManagedCall {
+    pub env:ManagedEnv, pub request:ManagedRequest, pub scheduled:bool=false, pub responses:Vec<ManagedResponse> = [],
+}
+
+priv fn live_availability(mut io:ManagedIO,user:ManagedUser,raw:str) -> ManagedReply fails {ManagedError} {
+    if normalize_handle(raw)=="blood" {return ManagedReply{body:taken_address("blood",io.env.domain)}}
+    match validate_handle_for(raw,!user.email.is_empty(),user.reserved,user.reserved_legacy) {
+        .Invalid{reason,requires_verification}=>ManagedReply{body:invalid_availability(raw,reason,requires_verification)},
+        .Ok{handle}=>{
+            let existing=io.query("SELECT 1 FROM instances WHERE handle=?1 AND status!='deleted'
+                UNION ALL SELECT 1 FROM onboarding_sessions s WHERE s.handle=?1
+                AND NOT (s.status='awaiting_payment' AND ?2<>'' AND EXISTS (
+                    SELECT 1 FROM organizations o WHERE o.slug=s.org_slug AND o.owner_email=?2
+                )) LIMIT 1",[handle.clone(),user.email.clone()])?
+            let taken=!existing.rows.is_empty() || !io.kv_get("route:${handle}")?.is_empty()
+            ManagedReply {body:if taken {taken_address(handle,io.env.domain)} else {public_address(handle)}}
+        },
+    }
+}
+
+pub fn managed_dispatch(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails {ManagedError} {
+    let missing=managed_error(404u16,"Unknown route.")
+    let get=req.method=="GET"
+    let billing=!io.env.starter.is_empty() && !io.env.webhook_secret.is_empty()
+    if get && req.path=="/api/health" {
+        return ManagedReply{body:"{\"ok\":true,\"stage\":\"canary\",\"runtime\":\"blood\",\"sandbox\":false,\"service\":\"turbostart-blood\",\"revision\":\"0.3.0-blood-preview\",\"domain\":\"canary.turbostart.dev\",\"checkoutEnabled\":${billing},\"spritesBackend\":\"sprites2\",\"notice\":\"Independent managed hosting for official T3 Code.\"}"}
+    }
+    if io.env.app_domain!="blood.canary.turbostart.dev" || io.env.domain!="canary.turbostart.dev" || !is_hex64(req.random) || req.now==0u64 {
+        return managed_error(503u16,"Canary configuration is unavailable.")
+    }
+    if get && (req.path=="/status" || req.path=="/api/status") {return managed_status(mut io,req)?}
+    if req.path=="/api/hosting/next-wake" {return managed_wake(mut io,req)?}
+    if req.path=="/api/webhooks/stripe" {return managed_billing(mut io,req,ManagedUser{})?}
+    if !get && (req.authorization.is_empty() || !req.origin.is_empty()) && req.origin!="https://${io.env.app_domain}" {
+        return managed_error(403u16,"Use the same site to submit this request.")
+    }
+    if req.method=="POST" && (req.path=="/api/public/launch-request" || req.path=="/api/public/signup-count") {
+        if req.origin!="https://${io.env.app_domain}" {return managed_error(403u16,"Unexpected origin.")}
+        if req.path=="/api/public/signup-count" {
+            let event=panel_field(req.body,"event")
+            if event!="visit" && event!="signup" && event!="verify" && event!="demo" {
+                return managed_error(400u16,"Invalid event.")
+            }
+            let _=io.query(AUTH_COUNT,[event])?
+        } else {
+            let email=ascii_lower(panel_field(req.body,"email").trim())
+            if !auth_address(email) {return managed_error(400u16,"Enter a valid email address.")}
+            if billing {return managed_error(409u16,"Subscriptions are open. Refresh to start checkout.")}
+            let _=io.query("INSERT INTO launch_requests(email,created_at) VALUES(?,?) ON CONFLICT(email) DO NOTHING",[email,team_date(req.now)])?
+        }
+        return ManagedReply{body:"{\"ok\":true}"}
+    }
+    if req.path=="/" || req.path=="/onboarding" || req.path=="/login" || req.path=="/signup" || req.path=="/dashboard" || req.path=="/form" {
+        return live_web(mut io,req)?
+    }
+    if req.path.starts_with("/api/auth/") {return managed_auth(mut io,req)?}
+    let user=managed_identity(mut io,req)?
+    if get && (req.path=="/api/public/availability" || req.path=="/api/public/handles/check") {
+        return live_availability(mut io,user,panel_arg(req.query,"handle"))?
+    }
+    if req.path.starts_with("/api/admin/") {return managed_error(401u16,"Unauthorized")}
+    if req.path=="/operator" || req.path.starts_with("/api/operator/") {
+        if !user.operator || !user.key_id.is_empty() || !req.authorization.is_empty() {return managed_error(404u16,"Not found")}
+        return managed_operator(mut io,req,user)?
+    }
+    if req.path.starts_with("/api/public/onboarding/") && get && panel_arg(req.query,"token").is_empty() {
+        return managed_error(404u16,"Onboarding session not found.")
+    }
+    if user.email.is_empty() {return managed_error(401u16,"Sign in required.")}
+    if req.path.starts_with("/api/public/onboarding/") {return managed_onboarding(mut io,req,user)?}
+    if get && req.path=="/api/dashboard" {
+        let mail=!io.env.client_id.is_empty() && !io.env.test_emails.is_empty()
+        let teams=std.json.encode<Vec<LiveTeam>>(live_teams(mut io,user)?)
+        return ManagedReply{body:"{\"account\":${auth_browser(user)},\"teams\":${teams},\"checkoutEnabled\":${billing},\"spritesBackend\":\"sprites2\",\"emailDeliveryConfigured\":${mail},\"sandbox\":false}"}
+    }
+    let parts=req.path.split("/")
+    if req.path.starts_with("/api/servers/") && parts.len()==4u64 && (req.method=="PATCH" || req.method=="DELETE") {
+        return managed_server_change(mut io,req,user,parts[3])?
+    }
+    if req.path.starts_with("/api/servers/") && parts.len()>=5u64 {
+        if get && parts.len()==5u64 && parts[4]=="target" {
+            // Mutation-only keys can pin a handle without access to the dashboard.
+            if user.key_id.is_empty() || user.key_team_id.is_empty() ||
+                (!user.scopes.contains("operate") && !user.scopes.contains("delete")) {return missing}
+            let target=io.query("SELECT i.id FROM instances i JOIN organizations o ON o.id=i.org_id
+                WHERE i.handle=? AND i.org_id=? AND lower(o.owner_email)=? AND i.provider='fly-sprite-v2'
+                AND (i.status!='deleted' OR EXISTS (
+                    SELECT 1 FROM onboarding_sessions s WHERE s.handle=i.handle AND s.org_slug=o.slug AND s.status='deleting'
+                ))",[parts[3].clone(),user.key_team_id.clone(),user.email.clone()])?
+            if target.rows.len()!=1u64 {return missing}
+            let id=std.json.encode<str>(managed_str(target.rows[0],"id"))
+            return ManagedReply{body:"{\"handle\":${std.json.encode<str>(parts[3])},\"serverId\":${id}}"}
+        }
+        if parts.len()==5u64 && req.method=="POST" && parts[4]=="actions" {
+            let action=panel_field(req.body,"action")
+            if action=="update" || action=="rollback" {return managed_maintenance(mut io,req,user,parts[3])?}
+            return managed_action(mut io,user,parts[3],action)?
+        }
+        if parts[4]=="connections" {return managed_connections(mut io,req,user)?}
+    }
+    if req.path.starts_with("/api/agent/approvals/") {return managed_approval(mut io,req,user)?}
+    if req.path=="/api/public/signup" || req.path.starts_with("/api/billing/") ||
+       (req.path.starts_with("/api/teams/") && parts.len()==5u64 && parts[4]=="servers") {
+        return managed_billing(mut io,req,user)?
+    }
+    if req.path=="/api/teams" || req.path.starts_with("/api/teams/") {return managed_teams(mut io,req,user)?}
+    missing
+}
+
+priv fn managed_schedule(mut io:ManagedIO,path:str) -> ManagedReply fails {ManagedError} {
+    if path=="/wake" {return managed_tick(mut io)?}
+    if path=="/sync" {return managed_sync(mut io)?}
+    if path=="/status" {return managed_status_tick(mut io)?}
+    if path=="/fleet" {
+        let state=managed_fleet(mut io)?
+        return ManagedReply{body:"{\"state\":${std.json.encode<str>(state)}}"}
+    }
+    managed_error(404u16,"Unknown scheduled task.")
+}
+
+pub fn managed_step(mut io:ManagedIO,request:ManagedRequest,scheduled:bool) -> ManagedReply {
+    io.cursor=0u64
+    io.next=ManagedEffect{}
+    let result=if scheduled {try managed_schedule(mut io,request.path)} else {try managed_dispatch(mut io,request)}
+    match result {
+        .Ok(result)=>result.clone(),
+        .Err(.Pending)=>ManagedReply{status:0u16},
+        .Err(.Constraint)=>managed_error(409u16,"That change conflicts with another request."),
+        .Err(.Invalid)=>managed_error(400u16,"The request could not be verified."),
+        .Err(.Unavailable)=>managed_error(503u16,"A required service is unavailable. Try again shortly."),
+    }
+}
+
+pub fn managed_run(raw:str) -> str {
+    let call=std.json.decode<ManagedCall>(raw) ?? return ""
+    let io=ManagedIO{env:move call.env,now:call.request.now,random:call.request.random.clone(),responses:move call.responses}
+    let reply=managed_step(mut io,call.request,call.scheduled)
+    if reply.status==0u16 {return std.json.encode<ManagedEffect>(io.next)}
+    std.json.encode<ManagedReply>(reply)
+}

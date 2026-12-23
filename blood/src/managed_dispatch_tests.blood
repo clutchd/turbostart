@@ -1,0 +1,45 @@
+namespace turbostart
+
+priv fn managed_test_request(path:str) -> ManagedRequest {
+    ManagedRequest{path:path.clone(),now:1800000000u64,random:panel_hash("managed-dispatch-fixture")}
+}
+
+test "Managed form authentication rejects unrelated origins and never exposes a sandbox code" {
+    let req=managed_test_request("/form")
+    req.method="POST"
+    req.body="action=request&email=allowed%40example.invalid"
+    let io=ManagedIO{env:ManagedEnv{test_emails:"allowed@example.invalid",client_id:"client_qa"}}
+    req.origin="https://other.invalid"
+    assert managed_step(mut io,req,false).status==403u16 && io.next.kind.is_empty()
+    req.origin="https://blood.canary.turbostart.dev"
+    assert managed_step(mut io,req,false).status==0u16 && io.next.kind=="sql"
+    io.responses.push(ManagedResponse{status:503u16})
+    let refused=managed_step(mut io,req,false)
+    assert refused.status==503u16 && refused.cookie.is_empty() && !refused.body.contains("allowed@")
+}
+
+test "Managed request replay emits only the next effect and isolates scheduled operations" {
+    let req=managed_test_request("/api/public/availability")
+    req.query="handle=blood"
+    let io=ManagedIO{now:req.now,random:req.random.clone()}
+    assert managed_step(mut io,req,false).body.contains("\"available\":false") && io.next.kind.is_empty()
+    req.query="handle=greenhouse"
+    assert managed_step(mut io,req,false).status==0u16 && io.next.kind=="sql"
+    io.responses.push(ManagedResponse{status:200u16,body:"[{\"rows\":[]}]"})
+    assert managed_step(mut io,req,false).status==0u16 && io.next.key=="route:greenhouse"
+    io.responses.push(ManagedResponse{status:404u16})
+    assert managed_step(mut io,req,false).body==public_address("greenhouse") && io.next.kind.is_empty()
+    let tick=managed_test_request("/wake")
+    io.responses=[]
+    assert managed_step(mut io,tick,false).status==401u16 && io.next.kind.is_empty()
+    assert managed_step(mut io,tick,true).status==0u16 && io.next.kind=="sql"
+}
+
+test "Managed browser never follows an untrusted checkout location" {
+    let hostile=ManagedReply{body:"{\"checkoutUrl\":\"https://checkout.stripe.com.other.invalid/\"}"}
+    assert live_destination(hostile).status==502u16 && live_destination(hostile).location.is_empty()
+    let login=live_login("handle=tiny&tier=starter&email=%27%3E%3Cscript%3E",true,false,"")
+    assert login.html && !login.body.contains("<script>") && !login.body.contains("sandbox")
+    let success=ManagedReply{body:"{\"setup\":{\"id\":\"example\",\"token\":\"abc&next=bad\"}}"}
+    assert live_destination(success).location=="/onboarding?id=example&token=abc%26next%3dbad"
+}

@@ -1,0 +1,151 @@
+namespace wake
+
+priv const PAGE: u64 = 4096u64
+priv const RAM: u64 = 1073741824u64
+priv const RANDOM: i32 = 1i32
+priv const WILLNEED: i32 = 3i32
+priv const DONTNEED: i32 = 4i32
+
+priv shareable extern service Readahead {
+    fn advise(fd: i32, offset: u64, size: u64, advice: i32) -> i32 = "posix_fadvise";
+    // Blood passes the mapped slice as (base, byte length). Linux writes one flag per page.
+    fn resident(data: [u8], @ptr mut out: [u8]) -> i32 = "mincore";
+}
+
+@derive(Copy)
+priv struct Span { offset: u64, size: u64 }
+
+priv fn mapping(pid: u32) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    std.os.read_file("/proc/$pid/maps", mut buf) ?? fail std.sys.io_of(std.os.EIO, "read maps")
+    let maps = buf.to_str() ?? fail std.sys.io_of(std.os.EIO, "decode maps")
+    for line in maps.split("\n") {
+        if !line.ends_with("/trial/ram") { continue }
+        let fields = line.split(" ")
+        if fields.len()<4u64 || fields[2] != "00000000" { continue }
+        let bounds = fields[0].split("-")
+        if bounds.len() != 2u64 { continue }
+        let lo = std.num.parse_u64_radix(bounds[0], 16u8) ?? continue
+        let hi = std.num.parse_u64_radix(bounds[1], 16u8) ?? continue
+        if hi == lo+RAM { return lo }
+    }
+    fail std.sys.io_of(std.os.EIO, "expected one 1 GiB RAM mapping")
+}
+
+// Only the present bit of each Linux pagemap entry matters. Keep offsets,
+// never guest bytes, and only for the lifetime of this checkpoint.
+priv fn spans(entries: [u8]) -> Vec<Span> {
+    let ranges: Vec<Span> = []
+    for page in 0u64..(entries.len()/8u64) {
+        if entries[page*8u64+7u64]<128u8 { continue }
+        let offset = page*PAGE
+        if !ranges.is_empty() {
+            let last = ranges.len()-1u64
+            let base = ranges[last].offset
+            if offset <= base+ranges[last].size+4u64*PAGE && offset-base<1048576u64 {
+                ranges[last].size = offset-base+PAGE
+                continue
+            }
+        }
+        ranges.push(Span { offset, size: PAGE })
+    }
+    ranges
+}
+
+priv fn profile(dir: str, id: Identity) -> Vec<Span>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let vm = launch(dir, "")?
+    defer stop(dir, move vm)
+    api(dir, "/snapshot/load", LOAD)?
+    let _ = probe(mut vm, "profile", id)?
+    api(dir, "/vm", "{\"state\":\"Paused\"}")?
+    let pid = vm.pid()
+    let address = mapping(pid)?
+    let fd = std.os.open("/proc/$pid/pagemap", std.os.O_RDONLY, 0u32) ?? fail std.sys.io_of(std.os.EIO, "open pagemap")
+    defer std.os.close_quiet(move fd)
+    let length = RAM/PAGE*8u64
+    let entries = std.bytes.Bytes.zeroed(length)
+    let n = fd.pread(mut entries.slice_mut(0u64, length), address/PAGE*8u64) ?? 0u64
+    if n != length { fail std.sys.io_of(std.os.EIO, "incomplete pagemap") }
+    let ranges = spans(entries.view_of())
+    if ranges.is_empty() { fail std.sys.io_of(std.os.EIO, "empty working set") }
+    let size = 0u64
+    for r in ranges { size += r.size }
+    let elapsed = (std.sys.Clock.now()-start)/1000u64
+    std.sys.Stdio.eprintln("Working set: ${size/1024u64} KiB, ${ranges.len()} spans in $elapsed us")
+    ranges
+}
+
+priv fn prefetch(dir: str, ranges: Vec<Span>) needs { std.os.Libc, Readahead, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.os.open("$dir/trial/ram", std.os.O_RDONLY, 0u32) ?? fail std.sys.io_of(std.os.EIO, "open ram")
+    defer std.os.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let results = std.tasks.par_map(ranges, |r| Readahead.advise(raw, r.offset, r.size, WILLNEED))
+    for result in results {
+        if result != 0i32 { fail std.sys.io_of(std.os.EIO, "prefetch ram") }
+    }
+}
+
+priv fn files() -> Vec<str> {
+    ["trial/state", "trial/ram", "root.ext4", "firecracker", "vmlinux"]
+}
+
+priv fn sync_files(dir: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    for file in files() {
+        let path = "$dir/$file"
+        let fd = std.os.open(path, std.os.O_RDONLY, 0u32) ?? fail std.sys.io_of(std.os.EIO, path)
+        defer std.os.close_quiet(move fd)
+        std.os.sync(fd) ?? fail std.sys.io_of(std.os.EIO, "sync $path")
+    }
+}
+
+priv fn evict(dir: str) needs { std.os.Libc, Readahead } fails { std.sys.IoError } {
+    for file in files() {
+        let path = "$dir/$file"
+        let fd = std.os.open(path, std.os.O_RDONLY, 0u32) ?? fail std.sys.io_of(std.os.EIO, path)
+        defer std.os.close_quiet(move fd)
+        if Readahead.advise(fd.borrow().raw_fd(), 0u64, 0u64, DONTNEED) != 0i32 {
+            fail std.sys.io_of(std.os.EIO, "evict $path")
+        }
+    }
+    for file in files() {
+        let path = "$dir/$file"
+        if resident_bytes(path)? != 0u64 { fail std.sys.io_of(std.os.EIO, "pages still resident in $path") }
+    }
+}
+
+priv fn resident_bytes(path: str) -> u64 needs { std.os.Libc, Readahead } fails { std.sys.IoError } {
+    let map = std.os.mmap_ro(path) ?? fail std.sys.io_of(std.os.EIO, path)
+    let n = (map.len()+PAGE-1u64)/PAGE
+    let flags = std.bytes.Bytes.zeroed(n)
+    let result = Readahead.resident(map.view_of(), mut flags.slice_mut(0u64, n))
+    std.ReadMap.close(move map) ?? fail std.sys.io_of(std.os.EIO, "unmap $path")
+    if result != 0i32 || n == 0u64 { fail std.sys.io_of(std.os.EIO, "mincore $path") }
+    let count = 0u64
+    for flag in flags.view_of() {
+        if flag%2u8 != 0u8 { count += 1u64 }
+    }
+    count*PAGE
+}
+
+// Reconstruct the same small Linux file cache between repeated standby trials.
+// Real cold trials never call this function.
+priv fn standby(dir: str, ranges: Vec<Span>, budget: u64) -> u64
+    needs { std.os.Libc, Readahead } fails { std.sys.IoError } {
+    let path = "$dir/trial/ram"
+    let fd = std.os.open(path, std.os.O_RDONLY, 0u32) ?? fail std.sys.io_of(std.os.EIO, path)
+    defer std.os.close_quiet(move fd)
+    if Readahead.advise(fd.borrow().raw_fd(), 0u64, 0u64, RANDOM) != 0i32 { fail std.sys.io_of(std.os.EIO, "random") }
+    let buf = std.bytes.Bytes.zeroed(1048576u64)
+    let used = 0u64
+    for r in ranges {
+        if used+r.size > budget { break }
+        let n = fd.pread(mut buf.slice_mut(0u64, r.size), r.offset) ?? 0u64
+        if n != r.size { fail std.sys.io_of(std.os.EIO, "short standby read") }
+        used += n
+    }
+    let actual = resident_bytes(path)?
+    if actual > budget { fail std.sys.io_of(std.os.EIO, "standby cache exceeded budget") }
+    actual
+}

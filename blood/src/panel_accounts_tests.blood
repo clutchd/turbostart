@@ -1,0 +1,96 @@
+namespace turbostart
+
+priv const ACCOUNT_TEST_RANDOM: str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+test "preview account signs in once, refuses real addresses and logs out" {
+    let state = PanelState {}
+    let request = PanelRequest { method:"POST", path:"/api/auth/request-code", random:ACCOUNT_TEST_RANDOM, now:100u64,
+        body:"{\"email\":\"owner@example.com\"}" }
+    assert panel_accounts(mut state,request,PanelActor {}).status == 400u16
+    request.body = "{\"email\":\"owner@example.invalid\"}"
+    let challenge = panel_accounts(mut state,request,PanelActor {})
+    assert challenge.status == 200u16 && challenge.code.len() == 6u64
+    request.path = "/api/auth/verify-code"
+    request.body = "{\"email\":\"owner@example.invalid\",\"code\":\"000000\"}"
+    assert panel_accounts(mut state,request,PanelActor {}).status == 401u16
+    request.body = "{\"email\":\"owner@example.invalid\",\"code\":\"${challenge.code}\"}"
+    let valid = panel_accounts(mut state,request,PanelActor {})
+    assert valid.status == 200u16 && valid.session == ACCOUNT_TEST_RANDOM
+    assert panel_accounts(mut state,request,PanelActor {}).status == 401u16
+    assert state.teams.len() == 1u64 && state.teams[0u64].personal
+    request.session = valid.session.clone()
+    let actor = panel_actor(state, request)
+    assert actor.email == "owner@example.invalid"
+    request.path = "/api/auth/logout"
+    assert panel_accounts(mut state,request,actor).session == "-"
+    assert panel_actor(state,request).email.is_empty()
+}
+
+test "preview account issues a revocable read key for only one workspace" {
+    let actor = PanelActor { email:"owner@example.invalid" }
+    let state = PanelState { teams:[PanelTeam { owner:actor.email.clone(), slug:"first" },PanelTeam { owner:actor.email.clone(), slug:"second" }] }
+    let issue = PanelRequest { method:"POST",path:"/api/teams/first/keys",random:ACCOUNT_TEST_RANDOM,now:100u64,
+        body:"{\"name\":\"Reader\",\"scopes\":[\"read\"],\"days\":1}" }
+    let key = panel_accounts(mut state,issue,actor)
+    assert key.status == 201u16
+    let json = std.json.encode<PanelState>(state)
+    assert !json.contains(key.token)
+    let stored = std.json.decode<PanelState>(json)?
+    let req = PanelRequest { path:"/api/dashboard", bearer:key.token.clone(), now:101u64 }
+    let agent = panel_actor(stored,req)
+    assert agent.agent && agent.workspace == "first" && !panel_can_provision(stored,agent,"first")
+    let dashboard = panel_accounts(mut stored,req,agent)
+    assert dashboard.status == 200u16 && dashboard.body.contains("first") && !dashboard.body.contains("second")
+    assert panel_accounts(mut stored,issue,agent).status == 403u16
+    req.now = 86500u64
+    assert panel_actor(stored,req).email.is_empty()
+    req.now = 101u64
+    let revoke = PanelRequest { method:"DELETE",path:"/api/teams/first/keys/${agent.key_id}" }
+    assert panel_accounts(mut stored,revoke,actor).status == 200u16
+    assert panel_actor(stored,req).email.is_empty()
+}
+
+test "preview account separates members from admins and refuses stale credentials" {
+    let actor = PanelActor { email:"owner@example.invalid" }
+    let state = PanelState { teams:[PanelTeam { owner:actor.email.clone(), slug:"first" }] }
+    let req = PanelRequest { method:"POST",path:"/api/teams/first/members",random:ACCOUNT_TEST_RANDOM,now:100u64,
+        body:"{\"email\":\"member@example.invalid\"}" }
+    assert panel_accounts(mut state,req,actor).status == 201u16
+    let member = PanelActor { email:"member@example.invalid" }
+    assert !panel_can_read(state,member,"first",actor.email) && panel_can_read(state,member,"first",member.email)
+    req.method = "PATCH"
+    req.path = "/api/teams/first/settings"
+    req.body = "{\"membersCanProvision\":false}"
+    assert panel_accounts(mut state,req,member).status == 403u16
+    assert panel_accounts(mut state,req,actor).status == 200u16
+    assert !panel_can_provision(state,member,"first")
+    req.method = "POST"
+    req.path = "/api/teams/first/credentials"
+    req.body = "{\"action\":\"save\",\"version\":0,\"name\":\"DEMO_API_KEY\",\"value\":\"demo-key-not-a-secret\"}"
+    assert panel_accounts(mut state,req,member).status == 403u16
+    assert panel_accounts(mut state,req,actor).status == 200u16
+    assert panel_accounts(mut state,req,actor).status == 409u16
+    assert !std.json.encode<PanelState>(state).contains("demo-key-not-a-secret")
+}
+
+test "preview account operator sees only synthetic inventory and requires a current server id" {
+    let state = PanelState {
+        teams:[PanelTeam { owner:"owner@example.invalid",slug:"first",name:"Quoted \"workspace\"" }],
+        servers:[PanelServer { id:"server1",team:"first",owner:"owner@example.invalid",handle:"demoone",pair_token:"private-pairing" }],
+    }
+    let operator = PanelActor { email:"operator@example.invalid" }
+    let request = PanelRequest { path:"/api/operator/overview",now:100u64 }
+    assert panel_accounts(mut state,request,PanelActor { email:"owner@example.invalid" }).status == 404u16
+    assert panel_accounts(mut state,request,PanelActor { email:operator.email.clone(),agent:true }).status == 404u16
+    let overview = panel_accounts(mut state,request,operator)
+    assert overview.status == 200u16 && !overview.body.contains("private-pairing")
+    let _ = std.json.decode_value_bytes(overview.body,16u64)?
+    request.method = "POST"
+    request.path = "/api/operator/instances/demoone/action"
+    request.body = "{\"serverId\":\"stale\",\"action\":\"suspend\"}"
+    assert panel_accounts(mut state,request,operator).status == 409u16
+    assert state.servers[0u64].status == "running"
+    request.body = "{\"serverId\":\"server1\",\"action\":\"suspend\"}"
+    assert panel_accounts(mut state,request,operator).status == 200u16
+    assert state.servers[0u64].status == "suspended"
+}

@@ -1,0 +1,186 @@
+namespace turbostart
+
+priv fn guest_auth(args:Vec<str>) -> str needs {std.sys.Process} {
+    let argv:Vec<str> = ["auth"]
+    for part in args {argv.push(part.clone())}
+    let cmd=std.sys.Command {program:"t3",args:argv,cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:6000000000u64}
+    let result=std.sys.Process.run_status(cmd) ?? return ""
+    if result.timed_out || !(result.status is .Code {code:0u8}) {return ""}
+    result.stdout.trim()
+}
+
+priv fn guest_grants(kind:str) -> Option<Vec<std.json.Value>> needs {std.sys.Process} {
+    let name=if kind=="device" {"connect-device"} else {kind.clone()}
+    let raw=guest_auth([name,"list","--json"])
+    let data=std.json.decode_value_bytes(raw,24u64) ?? return .None
+    let rows=if kind=="device" {data.get("trusted") ?? return .None} else {data.clone()}
+    if rows is .List {items} {
+        let out:Vec<std.json.Value> = []
+        let i=0u64
+        while i<items.len() {out.push(items.get(i).clone());i+=1u64}
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn grant_field(kind:str) -> str {
+    if kind=="session" {return "sessionId"}
+    if kind=="device" {return "proofKeyThumbprint"}
+    "id"
+}
+
+priv fn guest_revoke(kind:str,id:str) -> bool needs {std.sys.Process} {
+    if id.len()<2u64 || !is_ascii_lower_alnum(ascii_lower_byte(id.byte(0u64))) {return false}
+    let i=1u64
+    while i<id.len() {
+        let c=id.byte(i)
+        if !is_ascii_lower_alnum(ascii_lower_byte(c)) && c!=45u8 && c!=95u8 {return false}
+        i+=1u64
+    }
+    let name=if kind=="device" {"connect-device"} else {kind.clone()}
+    guest_auth([name,"revoke",id.clone()]).contains("Revoked ")
+}
+
+priv fn guest_remove(target:AccessTarget) -> Option<str> needs {std.sys.Process} {
+    if target.kind.is_empty() {return .Some("")}
+    let kinds:Vec<str> = ["session","pairing","device"]
+    let changed=false
+    for kind in kinds {
+        if target.kind!="all" && target.kind!=kind {continue}
+        let rows=guest_grants(kind) ?? return .None
+        for row in rows {
+            let id=managed_str(row,grant_field(kind))
+            if id.is_empty() {return .None}
+            if target.kind!="all" && panel_hash(id)!=target.fingerprint {continue}
+            let value=if kind=="device" {managed_str(row,"verificationCode")} else {id.clone()}
+            if !guest_revoke(kind,value) {return .None}
+            changed=true
+        }
+    }
+    if !changed {return .Some("gone")}
+    .Some(if target.kind=="all" {"revoked_all"} else {"revoked"})
+}
+
+priv fn guest_access_ticket(token:str) -> str
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    if token.is_empty() {return ""}
+    let timeout=http.ClientTimeout {total_ms:3500,connect_ms:3500,headers_ms:3500,idle_ms:3500}
+    let req=http.ClientRequest.post("http://127.0.0.1:3774/api/auth/websocket-ticket/rpc")
+        .with_timeout(timeout).with_header("Authorization","Bearer ${token}") ?? return ""
+    let response=provide {http.ClientFetch(http.ClientFetchConfig {allow_http:true,allow_private_ips:true})} {
+        try http.Client.execute(req)
+    }
+    if response is .Ok(r) && r.status==200u16 {
+        return panel_field(std.text.from_utf8_slice(r.body.view_of()) ?? "","ticket")
+    }
+    ""
+}
+
+priv fn guest_access_socket(ticket:str) -> Option<std.json.Value>
+    needs {std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random} {
+    if ticket.is_empty() {return .None}
+    let rx=std.bytes.Bytes.new()
+    let headers:Vec<HttpHeader> = []
+    let url="/ws?orchestrationProtocol=2&wsTicket=${stripe_value(ticket)}"
+    let fd=ws_dial_loopback(3774,url,"127.0.0.1:3774",headers.view_of(),mut rx) ?? return .None
+    defer std.sys.Net.close_quiet(move fd)
+    let req="{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"subscribeAuthAccess\",\"payload\":{},\"headers\":[]}"
+    if (try ws_write_frame(fd,http.WS_OPCODE_TEXT,req,true)) is .Err(_) {return .None}
+    let deadline=std.sys.Clock.now()+3500000000u64
+    loop {
+        let msg=ws_read_message_deadline(fd,mut rx,false,deadline) ?? return .None
+        if msg.opcode==http.WS_OPCODE_CLOSE {return .None}
+        let packet=std.json.decode_value_bytes(msg.payload.view_of(),32u64) ?? return .None
+        if managed_str(packet,"requestId")!="1" {continue}
+        let chunk=packet.get("values") ?? return .None
+        let first=chunk.at(0u64) ?? return .None
+        if managed_str(first,"type")!="snapshot" {return .None}
+        return .Some(first.get("payload") ?? return .None)
+    }
+}
+
+@derive(std.Json)
+priv struct LocalAccess {
+    clientSessions:Vec<std.json.Value>,
+    pairingLinks:Vec<std.json.Value>,
+    connectDevices:Vec<std.json.Value>,
+}
+
+// The temporary T3 read grant and websocket ticket stay on loopback.
+// Stop the reader before returning a snapshot or trying the offline fallback.
+priv fn guest_access_live() -> Option<(LocalAccess,str)>
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let reader=guest_auth(["session","issue","--scope","access:read","--ttl","30s","--label","Turbostart access check","--json"])
+    let id=panel_field(reader,"sessionId")
+    if id.is_empty() {return .None}
+    let ticket=guest_access_ticket(panel_field(reader,"token"))
+    let packet=guest_access_socket(ticket)
+    if !guest_revoke("session",id) {return .None}
+    let payload=packet ?? return .None
+    let raw=std.json.encode<std.json.Value>(payload)
+    let data=std.json.decode<LocalAccess>(raw) ?? return .None
+    .Some((data,id))
+}
+
+priv fn guest_source(session:std.json.Value) -> str needs {std.sys.Fs} {
+    let client=session.get("client") ?? return ""
+    let label=managed_str(client,"label")
+    let prefix="Turbostart dashboard · "
+    if !label.starts_with(prefix) || label.len()!=prefix.len()+16u64 {return ""}
+    let db=bsqlite.Database.open("/home/sprite/.t3/userdata/statev2.sqlite") ?? return ""
+    defer bsqlite.Database.close(move db)
+    let params:Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(label)]
+    let rows=db.query_params("SELECT id,consumed_at FROM auth_pairing_links WHERE label=? LIMIT 2",params.view_of()) ?? return ""
+    if rows.len()!=1u64 {return ""}
+    let consumed=std.time.parse_rfc3339(row_str(rows,0u64,1u64)) ?? return ""
+    let issued=std.time.parse_rfc3339(managed_str(session,"issuedAt")) ?? std.time.parse_rfc3339(managed_str(session,"createdAt")) ?? return ""
+    if issued.ns<consumed.ns || issued.ns-consumed.ns>5000000000i64 {return ""}
+    panel_hash(row_str(rows,0u64,0u64))
+}
+
+priv fn guest_snapshot(args:Vec<str>) -> Option<AccessSnapshot>
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let kind=if args.is_empty() {""} else {args[0].clone()}
+    let fingerprint=if args.len()<2u64 {""} else {args[1].clone()}
+    if args.len()>2u64 {return .None}
+    if kind.is_empty() || kind=="all" {
+        if !fingerprint.is_empty() {return .None}
+    } else if (kind!="session" && kind!="pairing" && kind!="device") || !is_hex64(fingerprint) {return .None}
+    let target=AccessTarget {kind,fingerprint}
+    let revocation=guest_remove(target) ?? return .None
+    let (snapshot,reader)=match guest_access_live() {
+        .Some(value)=>value,
+        .None=>(LocalAccess {clientSessions:guest_grants("session") ?? return .None,
+            pairingLinks:guest_grants("pairing") ?? return .None,connectDevices:guest_grants("device") ?? return .None},""),
+    }
+    let live=!reader.is_empty()
+    let sessions:Vec<std.json.Value> = []
+    let pairings:Vec<std.json.Value> = []
+    let devices:Vec<std.json.Value> = []
+    for row in snapshot.clientSessions {
+        let id=managed_str(row,"sessionId")
+        if id.is_empty() {return .None}
+        if id==reader {continue}
+        sessions.push(access_row(row,"session",panel_hash(id),guest_source(row),live))
+    }
+    for row in snapshot.pairingLinks {
+        let id=managed_str(row,"id")
+        if id.is_empty() {return .None}
+        pairings.push(access_row(row,"pairing",panel_hash(id),"",live))
+    }
+    for row in snapshot.connectDevices {
+        let id=managed_str(row,"proofKeyThumbprint")
+        if id.is_empty() {return .None}
+        devices.push(access_row(row,"device",panel_hash(id),"",live))
+    }
+    .Some(AccessSnapshot {live,sessions,pairings,devices,revocation})
+}
+
+pub fn inspect_connections(args:Vec<str>) -> u8
+    needs {std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    if guest_snapshot(args) is .Some(snap) {
+        let raw=std.json.encode<AccessSnapshot>(snap)
+        if (try std.sys.Stdio.write_out("${raw}\n")) is .Ok(_) {return 0u8}
+    }
+    1u8
+}

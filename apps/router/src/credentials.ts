@@ -8,7 +8,13 @@ import { and, asc, eq, exists, ne, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { AuthenticatedAccount } from "./auth.ts";
-import { REMOTE_RUN_T3_PATH, T3_SERVICE_NAME, shellQuote } from "./blueprint.ts";
+import {
+  keyPath,
+  providerKeyLoader,
+  REMOTE_RUN_T3_PATH,
+  T3_SERVICE_NAME,
+  shellQuote,
+} from "./blueprint.ts";
 import { excluded } from "./database.ts";
 import type { OnboardingDeps } from "./onboarding.ts";
 import { privateServerClient } from "./private-server.ts";
@@ -78,15 +84,6 @@ async function load(deps: OnboardingDeps, org: string) {
   return { version: row.version, values: { ...decoded } };
 }
 
-// The key file is data, never a shell program. Keep secrets out of exec URLs, logs and command arguments.
-const keyPath = "/home/sprite/.turbostart/provider-keys.env";
-const loader = `if [[ -f ${keyPath} ]]; then
-  while IFS= read -r entry; do
-    if [[ "$entry" =~ ^[A-Z][A-Z0-9_]*_API_KEY= ]]; then export "$entry"; fi
-  done < ${keyPath}
-  unset entry
-fi`;
-
 // Add the loader once, including on older private servers forked before key sharing existed.
 function installKeysCommand(temp: string, version: number) {
   return `set -euo pipefail
@@ -103,7 +100,7 @@ if [[ -f "$dest" ]]; then
 fi
 if ! grep -Fq "$dest" "$runner"; then
   grep -Fq "exec t3 serve" "$runner"
-  { head -1 "$runner"; printf '%s\\n' ${shellQuote(loader)}; tail -n +2 "$runner"; } > "$tmp.runner"
+  { head -1 "$runner"; printf '%s\\n' ${shellQuote(providerKeyLoader)}; tail -n +2 "$runner"; } > "$tmp.runner"
   chmod 700 "$tmp.runner"
   mv -fT "$tmp.runner" "$runner"
 fi

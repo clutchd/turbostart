@@ -1,0 +1,159 @@
+namespace turbostart
+
+@derive(std.Json)
+pub struct NativeCredentials {
+    pub relay_token:str="", pub relay_org:str="", pub email_account_id:str="", pub email_token:str="",
+    pub cf_token:str="", pub cf_account:str="", pub cf_database:str="", pub cf_namespace:str="",
+    pub workos:str="", pub stripe:str="", pub sprites:str="", pub guest_file:str="", pub resend:str="",
+}
+
+priv const NATIVE_RESPONSE_LIMIT:u64 = 1048576u64
+
+priv fn native_provider_url(req:ManagedFetch) -> str {
+    let path=req.path
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || path.contains("#") {return ""}
+    let i=0u64
+    while i<path.len() {
+        let c=path.byte(i)
+        if c<=32u8 || c>=127u8 {return ""}
+        i+=1u64
+    }
+    let resource=path.splitn("?",2u64)[0]
+    if resource.contains("//") || resource.contains("/../") || resource.ends_with("/..") ||
+       resource.contains("/./") || resource.ends_with("/.") || ascii_lower(resource).contains("%2e") {return ""}
+    if req.provider=="workos" && (resource.starts_with("/user_management/") ||
+       resource=="/organizations" || resource.starts_with("/organizations/")) {
+        return "https://api.workos.com${path}"
+    }
+    if req.provider=="stripe" && resource.starts_with("/v1/") {return "https://api.stripe.com${path}"}
+    if req.provider=="sprites" && resource.starts_with("/v1/sprites/") {return "https://api.sprites.dev${path}"}
+    ""
+}
+
+priv fn native_payload(req:ManagedFetch,key:str) -> Option<str> {
+    if req.provider=="workos" && req.path=="/user_management/authenticate" && req.method=="POST" {
+        if req.secret_field!="client_secret" {return .None}
+        let data=std.json.decode_value_bytes(req.body,16u64) ?? return .None
+        if data is .Object {keys,values} {
+            let out=std.json.object()
+            let i=0u64
+            while i<keys.len() {
+                let k=keys.get(i)
+                if k=="client_secret" {return .None}
+                out.push(k,values.get(i))
+                i+=1u64
+            }
+            out.push("client_secret",std.json.Value.Str {value:key.clone()})
+            return .Some(out.finish().encode())
+        }
+        return .None
+    }
+    if !req.secret_field.is_empty() {return .None}
+    .Some(req.body.clone())
+}
+
+priv fn native_provider_request(env:ManagedEnv,req:ManagedFetch,credentials:NativeCredentials)
+    -> Option<http.ClientRequest> needs {std.sys.Fs} {
+    let url=native_provider_url(req)
+    if url.is_empty() {return .None}
+    let method=if req.method=="GET" {http.Method.Get} else if req.method=="POST" {http.Method.Post}
+        else if req.method=="PUT" {http.Method.Put} else if req.method=="DELETE" {http.Method.Delete}
+        else if req.method=="PATCH" {http.Method.Patch} else {return .None}
+    let key=if req.provider=="workos" {credentials.workos.clone()} else if req.provider=="sprites" {credentials.sprites.clone()}
+        else if credentials.stripe.starts_with("sk_test_") || credentials.stripe.starts_with("rk_test_") {credentials.stripe.clone()}
+        else {return .None}
+    defer std.text.zeroize(mut key)
+    let call=http.ClientRequest.new(method,url).with_bearer(key) ?? return .None
+    if !req.version_header.is_empty() {
+        if !(req.provider=="stripe" && req.version_header=="Stripe-Version" ||
+             req.provider=="sprites" && req.version_header=="Sprites-Api-Beta") {return .None}
+        call=call.with_header(req.version_header,req.version) ?? return .None
+    }
+    if !req.idempotency.is_empty() {call=call.with_header("Idempotency-Key",req.idempotency) ?? return .None}
+    let content=if req.content_type.is_empty() {"application/json"} else {req.content_type.clone()}
+    if content!="application/json" && content!="application/octet-stream" && content!="application/x-www-form-urlencoded" {return .None}
+    call=call.with_header("Content-Type",content) ?? return .None
+    if !req.kv_body.is_empty() {
+        if req.provider!="sprites" || req.method!="PUT" || content!="application/octet-stream" ||
+           !req.path.splitn("?",2u64)[0].ends_with("/fs/write") ||
+           !req.secret_field.is_empty() || !req.body.is_empty() || !is_hex64(env.guest_hash) ||
+           req.kv_body!="canary:guest:${env.guest_hash}" || !credentials.guest_file.starts_with("/") {return .None}
+        let binary=std.sys.Fs.read_regular_bounded_nofollow(credentials.guest_file,67108864u64) ?? return .None
+        if binary.len()==0u64 || hex_encode(std.crypto.sha256(binary.view_of()))!=env.guest_hash {return .None}
+        call=call.with_bytes_body(binary.into_vec())
+    } else if !req.body.is_empty() || !req.secret_field.is_empty() {
+        if req.method=="GET" {return .None}
+        let payload=native_payload(req,key) ?? return .None
+        defer std.text.zeroize(mut payload)
+        call=call.with_bytes_body(std.bytes.of_str(payload))
+    }
+    .Some(move call)
+}
+
+priv fn native_provider_response(status:u16,bytes:[u8]) -> ManagedResponse {
+    if bytes.len>NATIVE_RESPONSE_LIMIT || status<200u16 || status>=600u16 ||
+       (status>=300u16 && status<400u16) {return ManagedResponse{}}
+    let body=std.text.from_utf8_slice(bytes) ?? return ManagedResponse{}
+    ManagedResponse{status,body}
+}
+
+// ClientFetch is single-hop, checks the TLS certificate and refuses private
+// network addresses. No redirect or retry middleware is installed.
+priv fn native_exchange(move call:http.ClientRequest,timeout_ms:u64) -> ManagedResponse
+    needs {std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let deadline=if timeout_ms==0u64 || timeout_ms>90000u64 {90000u64} else {timeout_ms}
+    let net=call.with_max_response_bytes(NATIVE_RESPONSE_LIMIT).with_timeout(http.ClientTimeout {
+        connect_ms:if deadline<5000u64 {deadline} else {5000u64},headers_ms:deadline,total_ms:deadline,idle_ms:deadline,
+    })
+    let result=provide {http.ClientFetch(http.ClientFetchConfig{allow_http:false,allow_private_ips:false})} {
+        try http.Client.execute(net)
+    }
+    if result is .Ok(response) {
+        return native_provider_response(response.status,response.body.view_of())
+    }
+    ManagedResponse{}
+}
+
+pub fn native_send(env:ManagedEnv,req:ManagedFetch,credentials:NativeCredentials) -> ManagedResponse
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let call=native_provider_request(env,req,credentials) ?? return ManagedResponse{}
+    native_exchange(move call,req.timeout_ms)
+}
+
+priv fn native_email_request(credentials:NativeCredentials,op:ManagedEffect) -> Option<http.ClientRequest> {
+    if op.kind!="email" || op.subject.is_empty() || op.subject.contains("\r") || op.subject.contains("\n") ||
+       op.to.trim()!=op.to || op.to.contains(",") || op.to.contains(";") || !auth_address(op.to) {return .None}
+    let account=credentials.email_account_id
+    let cloudflare=!account.is_empty() || !credentials.email_token.is_empty()
+    if cloudflare {
+        if !native_cloud_id(account) || credentials.email_token.is_empty() {return .None}
+    } else if credentials.resend.is_empty() {return .None}
+    let url=if cloudflare {"https://api.cloudflare.com/client/v4/accounts/${account}/email/sending/send"} else {"https://api.resend.com/emails"}
+    let from=if cloudflare {"{\"name\":\"Turbostart\",\"address\":\"login@mail.turbostart.dev\"}"} else {"\"Turbostart <login@mail.turbostart.dev>\""}
+    let body="{\"from\":${from},\"to\":[${std.json.encode<str>(op.to)}],\"subject\":${std.json.encode<str>(op.subject)},\"html\":${std.json.encode<str>(op.html)},\"text\":${std.json.encode<str>(op.text)}}"
+    let key=if cloudflare {credentials.email_token.clone()} else {credentials.resend.clone()}
+    defer std.text.zeroize(mut key)
+    let call=http.ClientRequest.post(url).with_bearer(key) ?? return .None
+    .Some(call.with_json_body(body))
+}
+
+priv fn native_email_accepted(reply:ManagedResponse,to:str,cloudflare:bool) -> bool {
+    if !fly_ok(reply) {return false}
+    if !cloudflare {return !panel_field(reply.body,"id").is_empty()}
+    let response=std.json.decode_value_bytes(reply.body,16u64) ?? return false
+    if !((try response.get("success")) is .Ok(.Bool{value:true})) {return false}
+    let result=response.get("result") ?? return false
+    if managed_str(result,"message_id").is_empty() {return false}
+    for key in ["delivered","queued"] {
+        if (try result.get(key)) is .Ok(.List{items}) && items.len()==1u64 &&
+            items.get(0u64) is .Str{value} && ascii_lower(value)==ascii_lower(to) {return true}
+    }
+    false
+}
+
+pub fn native_email(credentials:NativeCredentials,op:ManagedEffect) -> ManagedResponse
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let call=native_email_request(credentials,op) ?? return ManagedResponse{}
+    let reply=native_exchange(move call,0u64)
+    ManagedResponse{status:if native_email_accepted(reply,op.to,!credentials.email_token.is_empty()) {200u16} else {502u16}}
+}

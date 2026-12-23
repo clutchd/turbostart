@@ -1,0 +1,323 @@
+namespace turbostart
+
+pub const MUX_OP_TEXT: u8 = 1u8
+pub const MUX_OP_BINARY: u8 = 2u8
+pub const MUX_MAX_BUFFERED_FRAMES: u64 = 256u64
+pub const MUX_MAX_BUFFERED_BYTES: u64 = 4_194_304u64
+pub const MUX_MAX_SESSIONS: u64 = 64u64
+pub const EDGE_CONFIG_CACHE_TTL_MS: u64 = 60_000u64
+pub const EDGE_CONFIG_CACHE_MAX_BYTES: u64 = 262_144u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MuxFrameError {
+    TooShort,
+    BadPeerId,
+    BadPrefix,
+    BadUtf8,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MuxDataFrame {
+    pub peer_id: str,
+    pub opcode: u8,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum MuxTextDecoded {
+    Control { json: str },
+    Data { peer_id: str, payload: str },
+}
+
+// Production /mux wire protocol (exact byte-for-byte match to apps/router/relay/guest.go:807
+// and apps/router/src/standby-worker.ts):
+//   - Control text frame:  "C" + JSON
+//   - Data text frame:     "D" + <64-char lowercase hex peer_id> + ":" + <payload>
+//   - Data binary frame:   <64-byte ASCII lowercase hex peer_id> + <payload>
+
+pub fn encode_mux_control(json: str) -> str {
+    "C${json}"
+}
+
+pub fn encode_mux_text_data(peer_id: str, payload: str) -> str fails { MuxFrameError } {
+    if !is_hex64(peer_id) { fail MuxFrameError.BadPeerId }
+    "D${peer_id}:${payload}"
+}
+
+pub fn encode_mux_binary_data(peer_id: str, payload: [u8]) -> std.bytes.Bytes fails { MuxFrameError } {
+    if !is_hex64(peer_id) { fail MuxFrameError.BadPeerId }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    out.push_str(peer_id)
+    out.push_bytes(payload)
+    move out
+}
+
+pub fn decode_mux_text_frame(raw: str) -> MuxTextDecoded fails { MuxFrameError } {
+    if raw.is_empty() { fail MuxFrameError.TooShort }
+    let tag: u8 = raw.byte(0u64)
+    if tag == 67u8 {
+        return MuxTextDecoded.Control { json: raw[1u64..raw.len()].clone() }
+    }
+    if tag == 68u8 {
+        if raw.len() < 66u64 || raw.byte(65u64) != 58u8 { fail MuxFrameError.TooShort }
+        let peer_id: str = raw[1u64..65u64].clone()
+        if !is_hex64(peer_id) { fail MuxFrameError.BadPeerId }
+        return MuxTextDecoded.Data { peer_id, payload: raw[66u64..raw.len()].clone() }
+    }
+    fail MuxFrameError.BadPrefix
+}
+
+pub fn decode_mux_binary_frame(raw: [u8]) -> MuxDataFrame fails { MuxFrameError } {
+    if raw.len() < 64u64 { fail MuxFrameError.TooShort }
+    let peer_id: str = try { std.text.from_utf8_slice(raw[0u64..64u64])? } catch {
+        std.Malformed { .. } => fail MuxFrameError.BadUtf8,
+    }
+    if !is_hex64(peer_id) { fail MuxFrameError.BadPeerId }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(raw.len() - 64u64)
+    let i: u64 = 64u64
+    while i < raw.len() {
+        payload.push(raw[i])
+        i += 1u64
+    }
+    MuxDataFrame { peer_id, opcode: MUX_OP_BINARY, payload: move payload }
+}
+
+// Per-peer FIFO buffer used on the guest while the /mux tunnel is parked (bounded to 4 MiB).
+pub struct DetachedBuffer {
+    pub frames: Vec<MuxDataFrame>,
+    pub total_bytes: u64,
+}
+
+pub fn DetachedBuffer.new() -> DetachedBuffer {
+    DetachedBuffer { frames: [], total_bytes: 0u64 }
+}
+
+pub fn DetachedBuffer.push(mut b: DetachedBuffer, move frame: MuxDataFrame) -> bool {
+    let sz: u64 = frame.payload.len()
+    if b.frames.len() >= MUX_MAX_BUFFERED_FRAMES { return false }
+    if b.total_bytes > 0u64 && (b.total_bytes + sz) > MUX_MAX_BUFFERED_BYTES { return false }
+    b.total_bytes += sz
+    b.frames.push(move frame)
+    true
+}
+
+pub fn DetachedBuffer.drain(mut b: DetachedBuffer) -> Vec<MuxDataFrame> {
+    let out: Vec<MuxDataFrame> = std.mem.replace<Vec<MuxDataFrame>>(mut b.frames, [])
+    b.total_bytes = 0u64
+    move out
+}
+
+// Edge-side standby cache for warm server.getConfig responses with requestId correlation,
+// generation tracking, active mutation guard, config subscription push invalidation, and full mutation invalidation.
+pub struct PeerStandbyState {
+    pub config_gen: u64,
+    pub pending_config_reads: Map<str, u64>,
+    pub active_mutations: Set<str>,
+    pub config_sub_ids: Set<str>,
+    pub cached_exit: Option<str>,
+    pub cached_at_ms: u64,
+    pub last_hidden_report: bool,
+    pub hits: u64,
+    pub local_pongs: u64,
+    pub local_bg_replies: u64,
+}
+
+pub fn PeerStandbyState.new() -> PeerStandbyState {
+    PeerStandbyState {
+        config_gen: 0u64,
+        pending_config_reads: Map.new<str, u64>(),
+        active_mutations: Set.new<str>(),
+        config_sub_ids: Set.new<str>(),
+        cached_exit: Option.None,
+        cached_at_ms: 0u64,
+        last_hidden_report: false,
+        hits: 0u64,
+        local_pongs: 0u64,
+        local_bg_replies: 0u64,
+    }
+}
+
+pub fn PeerStandbyState.invalidate(mut s: PeerStandbyState) {
+    s.config_gen += 1u64
+    s.cached_exit = Option.None
+    s.cached_at_ms = 0u64
+}
+
+pub fn PeerStandbyState.on_guest_text(mut s: PeerStandbyState, text: str, now_ms: u64) {
+    match classify_t3_server_frame(text) {
+        T3ServerFrameKind.Chunk { request_id } => {
+            if s.config_sub_ids.contains(request_id) {
+                s.invalidate()
+            }
+        },
+        T3ServerFrameKind.SuccessExit { request_id } => {
+            let _ = s.config_sub_ids.remove(request_id)
+            if s.active_mutations.remove(request_id) {
+                s.invalidate()
+            }
+            match s.pending_config_reads.remove(request_id) {
+                .Some(started_gen) => {
+                    if s.active_mutations.is_empty() && started_gen == s.config_gen && text.len() <= EDGE_CONFIG_CACHE_MAX_BYTES {
+                        s.cached_exit = Option.Some(text.clone())
+                        s.cached_at_ms = now_ms
+                    }
+                },
+                .None => {},
+            }
+        },
+        T3ServerFrameKind.NonSuccessExit { request_id } => {
+            let _ = s.config_sub_ids.remove(request_id)
+            if s.active_mutations.remove(request_id) {
+                s.invalidate()
+            }
+            let _ = s.pending_config_reads.remove(request_id)
+        },
+        T3ServerFrameKind.Other => {},
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum EdgeClientIntercept {
+    ReplyLocal { text: str },
+    ForwardToGuest,
+}
+
+pub fn PeerStandbyState.on_client_text(
+    mut s: PeerStandbyState,
+    text: str,
+    now_ms: u64,
+    guest_attached: bool,
+) -> EdgeClientIntercept {
+    match classify_client_rpc(text) {
+        RpcTagKind.Ping => {
+            s.local_pongs += 1u64
+            EdgeClientIntercept.ReplyLocal { text: RPC_PONG_FRAME }
+        },
+        RpcTagKind.BackgroundReport { id } => {
+            if s.last_hidden_report && !guest_attached {
+                s.local_bg_replies += 1u64
+                EdgeClientIntercept.ReplyLocal { text: build_rpc_null_exit(id) }
+            } else {
+                s.last_hidden_report = true
+                EdgeClientIntercept.ForwardToGuest
+            }
+        },
+        RpcTagKind.ConfigSub { id } => {
+            let _ = s.config_sub_ids.insert(id)
+            s.last_hidden_report = false
+            EdgeClientIntercept.ForwardToGuest
+        },
+        RpcTagKind.ConfigMutation { id } => {
+            if !id.is_empty() {
+                let _ = s.active_mutations.insert(id)
+            }
+            s.invalidate()
+            s.last_hidden_report = false
+            EdgeClientIntercept.ForwardToGuest
+        },
+        RpcTagKind.ConfigRead { id } => {
+            s.last_hidden_report = false
+            if guest_attached && s.active_mutations.is_empty() {
+                match s.cached_exit {
+                    .Some(cached) => {
+                        let fresh: bool = now_ms >= s.cached_at_ms &&
+                            (now_ms - s.cached_at_ms) <= EDGE_CONFIG_CACHE_TTL_MS
+                        if fresh {
+                            match rewrite_cached_exit_request_id(cached, id) {
+                                .Some(rebuilt) => {
+                                    s.hits += 1u64
+                                    return EdgeClientIntercept.ReplyLocal { text: rebuilt }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if s.active_mutations.is_empty() {
+                s.pending_config_reads.insert(id, s.config_gen)
+            }
+            EdgeClientIntercept.ForwardToGuest
+        },
+        _ => {
+            s.last_hidden_report = false
+            EdgeClientIntercept.ForwardToGuest
+        },
+    }
+}
+
+pub fn build_mux_ctrl_open(peer_id: str, query_with_q: str, headers: [HttpHeader]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("C{\"t\":\"open\",\"id\":")
+    std.json.push_str(mut b, peer_id)
+    b.push_str(",\"q\":")
+    std.json.push_str(mut b, query_with_q)
+    b.push_str(",\"h\":{")
+    let i: u64 = 0u64
+    let wrote: u64 = 0u64
+    while i < headers.len() {
+        if !headers[i].value.is_empty() {
+            if wrote > 0u64 { b.push_byte(44u8) }
+            std.json.push_str(mut b, ascii_lower(headers[i].name))
+            b.push_byte(58u8)
+            std.json.push_str(mut b, headers[i].value)
+            wrote += 1u64
+        }
+        i += 1u64
+    }
+    b.push_str("}}")
+    b.to_str() ?? "C{}"
+}
+
+pub fn build_mux_ctrl_close(peer_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("C{\"t\":\"close\",\"id\":")
+    std.json.push_str(mut b, peer_id)
+    b.push_str("}")
+    b.to_str() ?? "C{}"
+}
+
+pub fn build_mux_ctrl_opened(peer_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("C{\"t\":\"opened\",\"id\":")
+    std.json.push_str(mut b, peer_id)
+    b.push_str("}")
+    b.to_str() ?? "C{}"
+}
+
+pub fn build_mux_ctrl_closed(peer_id: str, code: u16) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("C{\"t\":\"closed\",\"id\":")
+    std.json.push_str(mut b, peer_id)
+    b.push_str(",\"code\":")
+    b.push_u64(code.to_u64())
+    b.push_str("}")
+    b.to_str() ?? "C{}"
+}
+
+pub fn build_mux_ctrl_attached(ids: [str], gone: [str]) -> str {
+    mux_attachment(ids, gone, false)
+}
+
+pub fn mux_attachment(ids: [str], gone: [str], shared:bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("C{\"t\":\"attached\",")
+    if shared { b.push_str("\"resident\":true,") }
+    b.push_str("\"ids\":[")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        std.json.push_str(mut b, ids[i])
+        i += 1u64
+    }
+    b.push_str("],\"gone\":[")
+    let gi: u64 = 0u64
+    while gi < gone.len() {
+        if gi > 0u64 { b.push_byte(44u8) }
+        std.json.push_str(mut b, gone[gi])
+        gi += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() ?? "C{}"
+}

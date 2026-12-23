@@ -1,0 +1,285 @@
+namespace turbostart
+
+priv fn stdout_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+pub fn flag_value(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == name && (i + 1u64) < args.len() {
+            return args[i + 1u64].clone()
+        }
+        let eq_prefix: str = "${name}="
+        if args[i].starts_with(eq_prefix) {
+            return args[i][eq_prefix.len()..args[i].len()].clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+pub fn has_flag(args: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn parse_port_or(raw: str, fallback: u16) -> u16 {
+    if !is_all_ascii_digits(raw) { return fallback }
+    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        .Some(v) if v > 0u64 && v <= 65535u64 => v.to_u16(),
+        _ => fallback,
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if !args.is_empty() {
+        let cmd = args[0]
+        if cmd == "--local" { return run_local_cli(args[1u64..args.len()]) }
+        if cmd == "check-handle" || cmd == "inspect-db" || cmd == "wake-sign" || cmd == "routes" || cmd == "health" {
+            return run_local_cli(args)
+        }
+    }
+    match (try agent_cli(args)) {
+        .Ok(text) => { stdout_line(text); 0u8 },
+        .Err(err) => {
+            let msg = std.json.encode<str>(err.message)
+            std.sys.Stdio.eprintln("{\"error\":${msg}}")
+            1u8
+        },
+    }
+}
+
+priv fn run_local_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+        stdout_line("turbostart cli <subcommand>")
+        stdout_line("  check-handle <handle> [--canary]")
+        stdout_line("  inspect-db <statev2.sqlite>")
+        stdout_line("  wake-sign <handle> <due_epoch> --secret-file PATH")
+        stdout_line("  routes list|add|rm --data-dir DIR")
+        stdout_line("  health [--url http://127.0.0.1:8787]")
+        return 0u8
+    }
+
+    let cmd: str = args[0]
+    if cmd == "check-handle" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: turbostart cli check-handle <handle> [--canary]")
+            return 2u8
+        }
+        let handle: str = args[1]
+        let canary: bool = has_flag(args, "--canary")
+        match validate_handle_for(handle, false, false, true) {
+            HandleCheck.Ok { handle: ok_h } => {
+                let sp: str = sprites2_name_for_session(ok_h, "preview01", canary)
+                let relay: str = "idle--${sp}--default--prod.sprites.app"
+                stdout_line("{\"ok\":true,\"handle\":\"${ok_h}\",\"spriteName\":\"${sp}\",\"relayHost\":\"${relay}\"}")
+                return 0u8
+            },
+            HandleCheck.Invalid { reason, requires_verification } => {
+                let rv: str = if requires_verification { "true" } else { "false" }
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":false,\"requiresVerification\":")
+                b.push_str(rv)
+                b.push_str(",\"reason\":")
+                std.json.push_str(mut b, reason)
+                b.push_str("}")
+                stdout_line(b.to_str() ?? "{}")
+                return 1u8
+            },
+        }
+    }
+
+    if cmd == "inspect-db" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: turbostart cli inspect-db <path/to/statev2.sqlite>")
+            return 2u8
+        }
+        match (try inspect_t3_sqlite_path(args[1])) {
+            .Ok(snap) => {
+                stdout_line(std.json.encode<T3BusySnapshot>(snap))
+                return 0u8
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("inspect-db failed: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+    }
+
+    if cmd == "wake-sign" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: turbostart cli wake-sign <handle> <due_epoch> [--secret-file PATH | TURBOSTART_ORIGIN_SECRET]")
+            return 2u8
+        }
+        let due_opt: Option<u64> = if is_all_ascii_digits(args[2]) {
+            try { Option.Some(std.num.parse_u64(args[2])?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        let due: u64 = match due_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("invalid due_epoch")
+                return 2u8
+            },
+        }
+        let sf: str = flag_value(args, "--secret-file", "")
+        let secret: str = if !sf.is_empty() {
+            let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(sf)?) } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+            }
+            match raw_opt {
+                .Some(raw) => raw.trim(),
+                .None => {
+                    std.sys.Stdio.eprintln("secret file read failed")
+                    return 1u8
+                },
+            }
+        } else if args.len() >= 4u64 && !args[3].starts_with("--") {
+            args[3].trim()
+        } else {
+            (std.sys.Env.var("TURBOSTART_ORIGIN_SECRET") ?? "").trim()
+        }
+        if secret.len() < 32u64 {
+            std.sys.Stdio.eprintln("origin secret (>= 32 chars) required")
+            return 2u8
+        }
+        let now_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let hdr: str = sign_wake_header(args[1], now_sec, due, secret)
+        stdout_line(hdr)
+        return 0u8
+    }
+
+    if cmd == "routes" {
+        let data_dir: str = flag_value(args, "--data-dir", "")
+        if data_dir.is_empty() {
+            std.sys.Stdio.eprintln("--data-dir is required")
+            return 2u8
+        }
+        let sub: str = if args.len() >= 2u64 { args[1] } else { "list" }
+        let kv_store: KvRouteStore = match (try KvRouteStore.open(data_dir)) {
+            .Ok(s) => move s,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("store open failed: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+        defer KvRouteStore.close(move kv_store)
+
+        if sub == "list" {
+            // Credential-free PublicRoute listing only (never prints origin_secret).
+            match (try kv_store.list_public_routes()) {
+                .Ok(list) => {
+                    stdout_line(std.json.encode<Vec<PublicRoute>>(list))
+                    return 0u8
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("routes list failed: ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+        } else if sub == "add" {
+            let handle: str = flag_value(args, "--handle", "")
+            let sprite: str = flag_value(args, "--sprite", "")
+            let url: str = flag_value(args, "--url", "")
+            let relay: str = flag_value(args, "--relay", "")
+            let sf: str = flag_value(args, "--secret-file", "")
+            let secret: str = if !sf.is_empty() {
+                let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(sf)?) } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+                }
+                match raw_opt {
+                    .Some(raw) => raw.trim(),
+                    .None => "",
+                }
+            } else {
+                (std.sys.Env.var("TURBOSTART_ORIGIN_SECRET") ?? "").trim()
+            }
+            let handle_ok: bool = (validate_managed_handle(handle, true) is HandleCheck.Ok { .. }) || is_public_demo_handle(handle)
+            let allow_loopback: bool = has_flag(args, "--allow-loopback-upstreams")
+            if !handle_ok || sprite.is_empty() || url.is_empty() || secret.len() < 32u64 {
+                std.sys.Stdio.eprintln("usage: turbostart cli routes add --data-dir DIR --handle H --sprite S --url U [--relay R] (--secret-file PATH | TURBOSTART_ORIGIN_SECRET)")
+                return 2u8
+            }
+            if !is_valid_route_origin(url, allow_loopback) {
+                std.sys.Stdio.eprintln("invalid --url origin (expected https://*.sprites.app or loopback with --allow-loopback-upstreams)")
+                return 2u8
+            }
+            if !is_valid_route_relay(relay, sprite, allow_loopback) {
+                std.sys.Stdio.eprintln("invalid --relay host for sprite ${sprite}")
+                return 2u8
+            }
+            match (try kv_store.put_route(RouteRecord {
+                handle,
+                sprite_name: sprite,
+                sprite_url: url,
+                relay_host: relay,
+                origin_secret: secret,
+            })) {
+                .Ok(()) => {
+                    stdout_line("{\"ok\":true}")
+                    return 0u8
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("routes add failed: ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+        } else if sub == "rm" {
+            let handle: str = flag_value(args, "--handle", "")
+            if handle.is_empty() {
+                std.sys.Stdio.eprintln("usage: turbostart cli routes rm --data-dir DIR --handle H")
+                return 2u8
+            }
+            match (try kv_store.delete_route(handle)) {
+                .Ok(()) => {
+                    stdout_line("{\"ok\":true}")
+                    return 0u8
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("routes rm failed: ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+        }
+    }
+
+    if cmd == "health" {
+        let base_url: str = flag_value(args, "--url", "http://127.0.0.1:8787")
+        let full_url: str = "${base_url}/api/health"
+        let allow_http: bool = base_url.starts_with("http://")
+        let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http,
+            allow_private_ips: allow_http,
+        }
+        let req: http.ClientRequest = http.ClientRequest.get(full_url)
+        let res: Result<http.ClientResponse, http.ClientError> = provide { http.ClientFetch(fetch_cfg) } {
+            try http.Client.execute(req)
+        }
+        match res {
+            .Ok(resp) => {
+                let text: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { std.Malformed { .. } => "" }
+                stdout_line(text)
+                return if resp.status == 200u16 { 0u8 } else { 1u8 }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("health request failed: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+    }
+
+    std.sys.Stdio.eprintln("unknown cli subcommand: ${cmd}")
+    2u8
+}

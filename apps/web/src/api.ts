@@ -761,11 +761,11 @@ export async function checkHandleAvailability(handle: string): Promise<{
     `${getApiBaseUrl()}/api/public/availability?handle=${encodeURIComponent(handle)}`,
     { credentials: "include" },
   );
-  if (!res.ok) {
-    return { available: true, handle };
-  }
+  const unavailable = "We couldn’t check that address. Please try again.";
+  if (!res.ok) throw new Error(unavailable);
   const { data } = await decodeJsonResponse(res, HandleAvailabilitySchema);
-  return Option.isSome(data) ? data.value : { available: true, handle };
+  if (Option.isNone(data)) throw new Error(unavailable);
+  return data.value;
 }
 
 export type SignupResponse =

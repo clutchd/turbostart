@@ -1,0 +1,355 @@
+namespace turbostart
+
+pub const MCP_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+pub struct McpState {
+    pub read_only: bool,
+    pub local: bool = false,
+    client: AgentContext = AgentContext {},
+    url_elicitation: bool = false,
+    pub data_dir: str,
+    pub allowed_sqlite_path: str,
+}
+
+@derive(std.Json)
+priv struct McpTextContent {
+    r#type: str,
+    text: str,
+}
+
+@derive(std.Json)
+priv struct McpToolResult {
+    content: Vec<McpTextContent>,
+    isError: bool = false,
+}
+
+priv fn mcp_text_result(text: str, is_err: bool) -> McpToolResult {
+    McpToolResult {
+        content: [McpTextContent { r#type: "text", text: text.clone() }],
+        isError: is_err,
+    }
+}
+
+priv fn extract_tool_call(params_raw: [u8]) -> (str, Option<std.json.Cursor>) fails { jsonrpc.RpcError } {
+    let res: Result<(str, Option<std.json.Cursor>), std.json.Bad> = try {
+        let cur: std.json.Cursor = std.json.Cursor.new(params_raw)
+        let name: str = cur.field("name")?.as_str()?
+        let args: Option<std.json.Cursor> = cur.opt_field("arguments")?
+        (name, args)
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail jsonrpc.RpcError.invalid_params("expected { name, arguments }"),
+    }
+}
+
+priv fn opt_arg_str(args_opt: Option<std.json.Cursor>, key: str) -> str {
+    match args_opt {
+        .Some(c) => {
+            let r: Result<str, std.json.Bad> = try { c.opt_str(key)? ?? "" }
+            match r { .Ok(v) => v, .Err(_) => "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn opt_arg_bool(args_opt: Option<std.json.Cursor>, key: str, fallback: bool) -> bool {
+    match args_opt {
+        .Some(c) => {
+            let r: Result<bool, std.json.Bad> = try { c.bool_or(key, fallback)? }
+            match r { .Ok(v) => v, .Err(_) => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn opt_arg_u64(args_opt: Option<std.json.Cursor>, key: str, fallback: u64) -> u64 {
+    match args_opt {
+        .Some(c) => {
+            let r: Result<u64, std.json.Bad> = try { c.u64_or(key, fallback)? }
+            match r { .Ok(v) => v, .Err(_) => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn mcp_tools_json(read_only: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"check_handle\",\"description\":\"Validate a turbostart server handle and compute its 30-char Sprites 2 standby name.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"},\"canary\":{\"type\":\"boolean\"}},\"required\":[\"handle\"]},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}},")
+    b.push_str("{\"name\":\"inspect_sqlite_busy\",\"description\":\"Inspect the configured T3 Code statev2.sqlite database in-process using pure Blood bsqlite to check busy status and next scheduled wake.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}},")
+    b.push_str("{\"name\":\"verify_wake_header\",\"description\":\"Verify a signed wake-v1 X-Turbostart-Wake HMAC-SHA256 header.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"header\":{\"type\":\"string\"},\"secret\":{\"type\":\"string\"},\"nowSec\":{\"type\":\"integer\"}},\"required\":[\"header\",\"secret\"]},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}},")
+    b.push_str("{\"name\":\"list_routes\",\"description\":\"List credential-free tenant routes persisted in the local Blood kv store.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}}")
+    if !read_only {
+        b.push_str(",{\"name\":\"upsert_route\",\"description\":\"Register or update a tenant route in the local Blood kv store.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"},\"spriteName\":{\"type\":\"string\"},\"spriteUrl\":{\"type\":\"string\"},\"relayHost\":{\"type\":\"string\"},\"originSecret\":{\"type\":\"string\"}},\"required\":[\"handle\",\"spriteName\",\"spriteUrl\",\"originSecret\"]},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false}}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{\"tools\":[]}"
+}
+
+priv fn mcp_handle_tool_call(
+    state: McpState,
+    name: str,
+    args_opt: Option<std.json.Cursor>,
+) -> McpToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if name == "check_handle" {
+        let handle: str = opt_arg_str(args_opt, "handle")
+        let canary: bool = opt_arg_bool(args_opt, "canary", false)
+        match validate_handle_for(handle, false, false, true) {
+            HandleCheck.Ok { handle: ok_h } => {
+                let sp: str = sprites2_name_for_session(ok_h, "preview01", canary)
+                let relay: str = "idle--${sp}--default--prod.sprites.app"
+                mcp_text_result("{\"available\":true,\"handle\":\"${ok_h}\",\"spriteName\":\"${sp}\",\"relayHost\":\"${relay}\"}", false)
+            },
+            HandleCheck.Invalid { reason, requires_verification } => {
+                let rv: str = if requires_verification { "true" } else { "false" }
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_str("{\"available\":false,\"requiresVerification\":")
+                b.push_str(rv)
+                b.push_str(",\"reason\":")
+                std.json.push_str(mut b, reason)
+                b.push_str("}")
+                mcp_text_result(b.to_str() ?? "{}", false)
+            },
+        }
+    } else if name == "inspect_sqlite_busy" {
+        // Strictly bound to pre-configured --sqlite path (prevents arbitrary filesystem probing!).
+        if state.allowed_sqlite_path.is_empty() {
+            return mcp_text_result("inspect_sqlite_busy is not configured (--sqlite required)", true)
+        }
+        match (try inspect_t3_sqlite_path(state.allowed_sqlite_path)) {
+            .Ok(snap) => mcp_text_result(std.json.encode<T3BusySnapshot>(snap), false),
+            .Err(_) => mcp_text_result("failed to inspect configured sqlite database", true),
+        }
+    } else if name == "verify_wake_header" {
+        let hdr: str = opt_arg_str(args_opt, "header")
+        let secret: str = opt_arg_str(args_opt, "secret")
+        let wall_sec: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let now_sec: u64 = opt_arg_u64(args_opt, "nowSec", wall_sec)
+        match (try verify_wake_header(hdr, now_sec, secret)) {
+            .Ok(claim) => mcp_text_result("{\"valid\":true,\"handle\":\"${claim.handle}\",\"reportedAt\":${claim.reported_at},\"dueAt\":${claim.due_at}}", false),
+            .Err(err) => mcp_text_result("{\"valid\":false,\"error\":\"${std.text.show(err)}\"}", false),
+        }
+    } else if name == "list_routes" {
+        if state.data_dir.is_empty() {
+            return mcp_text_result("[]", false)
+        }
+        let kv_dir: str = std.path.join(state.data_dir, "routes-kv")
+        // In --read-only mode, never create directories or databases on disk!
+        if state.read_only && !(std.sys.Fs.exists(kv_dir) ?? false) {
+            return mcp_text_result("[]", false)
+        }
+        match (try KvRouteStore.open(state.data_dir)) {
+            .Ok(store) => {
+                defer KvRouteStore.close(move store)
+                // Always return credential-free PublicRoute objects (ZERO secrets!).
+                match (try store.list_public_routes()) {
+                    .Ok(routes) => mcp_text_result(std.json.encode<Vec<PublicRoute>>(routes), false),
+                    .Err(err) => mcp_text_result(std.text.show(err), true),
+                }
+            },
+            .Err(err) => mcp_text_result(std.text.show(err), true),
+        }
+    } else if name == "upsert_route" {
+        if state.read_only {
+            return mcp_text_result("upsert_route is disabled in --read-only mode", true)
+        }
+        if state.data_dir.is_empty() {
+            return mcp_text_result("--data-dir is required for upsert_route", true)
+        }
+        let handle: str = opt_arg_str(args_opt, "handle")
+        let sprite_name: str = opt_arg_str(args_opt, "spriteName")
+        let sprite_url: str = opt_arg_str(args_opt, "spriteUrl")
+        let relay_host: str = opt_arg_str(args_opt, "relayHost")
+        let origin_secret: str = opt_arg_str(args_opt, "originSecret")
+        let handle_ok: bool = (validate_managed_handle(handle, true) is HandleCheck.Ok { .. }) || is_public_demo_handle(handle)
+        if !handle_ok {
+            return mcp_text_result("invalid handle", true)
+        }
+        if sprite_name.is_empty() || sprite_url.is_empty() || origin_secret.len() < 32u64 {
+            return mcp_text_result("spriteName, spriteUrl, and 32+ char originSecret are required", true)
+        }
+        if !is_valid_route_origin(sprite_url, false) {
+            return mcp_text_result("invalid spriteUrl (must be https://*.sprites.app)", true)
+        }
+        if !is_valid_route_relay(relay_host, sprite_name, false) {
+            return mcp_text_result("invalid relayHost for spriteName", true)
+        }
+        match (try KvRouteStore.open(state.data_dir)) {
+            .Ok(store) => {
+                defer KvRouteStore.close(move store)
+                match (try store.put_route(RouteRecord {
+                    handle,
+                    sprite_name,
+                    sprite_url,
+                    relay_host,
+                    origin_secret,
+                })) {
+                    .Ok(()) => mcp_text_result("{\"ok\":true}", false),
+                    .Err(err) => mcp_text_result(std.text.show(err), true),
+                }
+            },
+            .Err(err) => mcp_text_result(std.text.show(err), true),
+        }
+    } else {
+        mcp_text_result("Unknown tool: ${name}", true)
+    }
+}
+
+pub fn mcp_handle_line(state: McpState, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() { return Option.None }
+    let req: jsonrpc.RequestView = match (try jsonrpc.parse_request_view(trimmed)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error(), mut out)
+            return match (try out.to_str()) { .Ok(s) => Option.Some(s), .Err(_) => Option.None }
+        },
+    }
+    if req.is_notification() {
+        return Option.None
+    }
+    let id: jsonrpc.Id = match req.id {
+        .Some(iv) => match (try iv.to_id()) {
+            .Ok(parsed) => parsed,
+            .Err(_) => jsonrpc.Id.Null,
+        },
+        .None => return Option.None,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if req.method_eq("initialize") {
+        let init_json: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"turbostart\",\"version\":\"${TURBOSTART_VERSION}\"},\"instructions\":\"Single-binary Blood turbostart MCP server.\"}"
+        let _ = try jsonrpc.encode_result_raw_into(id, if state.local { init_json } else { agent_init(req.params_raw) }, mut out)
+    } else if req.method_eq("ping") {
+        let _ = try jsonrpc.encode_result_raw_into(id, "{}", mut out)
+    } else if req.method_eq("tools/list") {
+        let tools = if state.local { mcp_tools_json(state.read_only) } else { agent_help(state.read_only, true) }
+        let _ = try jsonrpc.encode_result_raw_into(id, tools, mut out)
+    } else if req.method_eq("tools/call") {
+        match (try extract_tool_call(req.params_raw)) {
+            .Ok((tool_name, args_opt)) => {
+                if state.local {
+                    let res = mcp_handle_tool_call(state, tool_name, args_opt)
+                    jsonrpc.encode_result_into<McpToolResult>(id, res, mut out)
+                } else {
+                    agent_mcp_call(state, id, tool_name, args_opt, mut out)
+                }
+            },
+            .Err(err) => {
+                jsonrpc.encode_error_into(id, err, mut out)
+            },
+        }
+    } else {
+        jsonrpc.encode_error_into(id, jsonrpc.RpcError.method_not_found(), mut out)
+    }
+    match (try out.to_str()) {
+        .Ok(s) => Option.Some(s),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn mcp_dispatch_raw_bytes(mut state: McpState, raw: [u8]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if raw.is_empty() { return }
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(line) => {
+            if !state.local {
+                if (try jsonrpc.parse_request_view(raw)) is .Ok(req) {
+                    if req.method_eq("initialize") {
+                        state.url_elicitation = try {
+                            let params = std.json.Cursor.new(req.params_raw)
+                            let url = params.field("capabilities")?.field("elicitation")?.field("url")?
+                            url.decode<std.json.Value>()? is .Object { .. }
+                        } catch { _ => false }
+                    }
+                } else if (try jsonrpc.parse_response_view(raw)) is .Ok(_) { return }
+            }
+            match mcp_handle_line(state, line) {
+                .Some(reply) => {
+                    let out_line: str = "${reply}\n"
+                    let _ = try std.sys.Stdio.write_out(out_line)
+                },
+                .None => {},
+            }
+        },
+        .Err(_) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error(), mut out)
+            if (try out.to_str()) is .Ok(s) {
+                let out_line: str = "${s}\n"
+                let _ = try std.sys.Stdio.write_out(out_line)
+            }
+        },
+    }
+}
+
+// Bounded stdin JSON-RPC loop: caps line length at 1 MiB and flushes any final line at EOF.
+pub fn run_mcp_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let local = has_flag(args, "--local")
+    if !local {
+        let i = 0u64
+        while i < args.len() {
+            if args[i] != "--read-only" && args[i] != "--canary" && args[i] != "--staging" {
+                std.sys.Stdio.eprintln("Run turbostart mcp [--canary] [--read-only] or turbostart mcp --local [--data-dir DIR] [--sqlite PATH]")
+                return 2u8
+            }
+            i += 1u64
+        }
+    }
+    let state = McpState {
+        local,
+        read_only: has_flag(args, "--read-only"),
+        data_dir: flag_value(args, "--data-dir", ""),
+        allowed_sqlite_path: flag_value(args, "--sqlite", ""),
+        client: if local { AgentContext {} } else { agent_context(has_flag(args, "--canary") || has_flag(args, "--staging")) },
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let skipping_oversized: bool = false
+    loop {
+        let n: u64 = match (try std.sys.Stdio.read_in_max(mut buf, 16384u64)) {
+            .Ok(got) => got,
+            .Err(_) => break 1u8,
+        }
+        if n == 0u64 {
+            if !skipping_oversized && buf.len() > 0u64 {
+                mcp_dispatch_raw_bytes(mut state, buf.view_of())
+            }
+            break 0u8
+        }
+        loop {
+            let slice: [u8] = buf.view_of()
+            let nl_pos: Option<u64> = Option.None
+            let i: u64 = 0u64
+            while i < slice.len() {
+                if slice[i] == 10u8 { nl_pos = Option.Some(i); break }
+                i += 1u64
+            }
+            match nl_pos {
+                .Some(pos) => {
+                    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if slice.len() > pos + 1u64 {
+                        rest.push_bytes(slice[(pos + 1u64)..slice.len()])
+                    }
+                    if skipping_oversized {
+                        skipping_oversized = false
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("line exceeds 1 MiB cap"), mut out)
+                        if (try out.to_str()) is .Ok(s) {
+                            let _ = try std.sys.Stdio.write_out("${s}\n")
+                        }
+                    } else {
+                        mcp_dispatch_raw_bytes(mut state, slice[0u64..pos])
+                    }
+                    buf = move rest
+                },
+                .None => {
+                    if buf.len() > MCP_MAX_LINE_BYTES {
+                        buf.clear()
+                        skipping_oversized = true
+                    }
+                    break
+                },
+            }
+        }
+    }
+}

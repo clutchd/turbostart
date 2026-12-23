@@ -1,0 +1,150 @@
+namespace turbostart
+
+test "HTTP wire preserves a pipelined upgrade and its first frame after a body" {
+    provide { std.sys.Host } {
+        let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+        let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_str("POST /a?b=c HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh: 3\r\n\r\nabc")
+        rx.push_str("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: keep-alive, UpGrAdE\r\nSec-WebSocket-Key: key\r\n\r\n")
+        http.ws_encode_frame_into(mut rx, true, http.WS_OPCODE_TEXT, "hello", Option.Some([1u8, 2u8, 3u8, 4u8]))
+
+        let first: IncomingHttp = read_http_request(fd, mut rx, HTTP_HEAD_TIMEOUT_NS)?
+        assert first.path == "/a" && first.query == "b=c"
+        assert std.bytes.eq(first.body.view_of(), "abc")
+        let second: IncomingHttp = read_http_request(fd, mut rx, HTTP_HEAD_TIMEOUT_NS)?
+        assert second.is_ws_upgrade()
+        let frame: http.WsFrame = ws_try_pop_frame(mut rx, true)? ?? fail WireError.Truncated
+        assert std.bytes.eq(frame.payload.view_of(), "hello")
+        assert rx.len() == 0u64
+    }
+}
+
+test "guest streams the maximum HTTP body through a slow upstream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let guest = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move guest)
+        let guest_port = std.sys.Net.local_port(guest)?
+        let secret = std.text.repeat("a1", 32u64)
+        let auth = std.sync.Mutex.new<SecretCache>(SecretCache.new("", secret.clone()))
+        defer { let _ = std.sync.Mutex.into_inner<SecretCache>(move auth) }
+        let stop = std.sync.Atomic.new<bool>(false)
+        let headers: Vec<HttpHeader> = [
+            HttpHeader { name: "Host", value: "localhost" },
+            HttpHeader { name: "X-Turbostart-Origin-Secret", value: secret },
+        ]
+        let payload: str = std.text.repeat("0123456789abcdef", MAX_HTTP_BODY_BYTES / 16u64)
+        scope {
+            let echo: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try std.sys.Net.accept(listener)) is .Ok(fd) {
+                    defer std.sys.Net.close_quiet(move fd)
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    std.sys.Clock.sleep(std.time.millis(30))
+                    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if (try read_http_request(fd, mut rx, HTTP_HEAD_TIMEOUT_NS)) is .Ok(req) {
+                        assert req.header("x-turbostart-origin-secret").is_empty()
+                        let _ = try send_deadline(fd, "HTTP/1.1 103 Early Hints\r\n\r\n", std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS)
+                        let extra: Vec<HttpHeader> = []
+                        let _ = try write_http_response_for(fd, req.method, 200u16, "", extra.view_of(), req.body.view_of(), false)
+                    }
+                }
+            }
+            let proxy: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try std.sys.Net.accept(guest)) is .Ok(fd) {
+                    handle_host_proxy_conn(move fd, GuestConfig { upstream_port: port }, auth, stop)
+                }
+            }
+            let reply = try proxy_http_once(std.sys.Ipv4Addr.LOCALHOST, guest_port, "POST", "/", headers.view_of(), payload)
+            std.tasks.Task.join_ok(move proxy)
+            std.tasks.Task.join_ok(move echo)
+            match reply {
+                .Ok(resp) => assert std.bytes.eq(resp.body.view_of(), payload),
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "deferred HTTP bodies retain the prefix and reject ambiguous framing" {
+    provide { std.sys.Host } {
+        let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer std.sys.Net.close_quiet(move fd)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\nstart")
+        let (req, pending) = read_guest_request(fd, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)?
+        assert req.body.is_empty() && pending == MAX_HTTP_BODY_BYTES
+        assert std.bytes.eq(rx.view_of(), "start")
+        rx.clear()
+        rx.push_str("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 4194304\r\n\r\n")
+        assert (try read_guest_request(fd, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)) is .Err(WireError.Malformed)
+        rx.clear()
+        rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4194304\r\n\r\n")
+        let deadline = std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS
+        assert (try read_response_head(fd, mut rx, "GET", deadline, stop)) is .Err(WireError.Malformed)
+    }
+}
+
+test "only signed attachments stream beyond 4 MiB and chunk forwarding preserves the pipeline" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let sink = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move sink)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let rx = std.bytes.Bytes.new()
+        let target = "/api/attachments/upload/eyJaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        rx.push_str("POST ${target} HTTP/1.1\r\nHost: demo\r\nContent-Length: 8880000\r\n\r\nprefix")
+        let (large, pending) = read_guest_request(listener, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)?
+        assert pending == 8880000u64 && large.body.is_empty() && std.bytes.eq(rx.view_of(), "prefix")
+        rx.clear()
+        rx.push_str("POST /api/admin HTTP/1.1\r\nHost: demo\r\nContent-Length: 8880000\r\n\r\n")
+        assert (try read_guest_request(listener, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)) is .Err(WireError.TooLarge)
+        rx.clear()
+        rx.push_str("POST ${target} HTTP/1.1\r\nHost: demo\r\nContent-Length: 104857601\r\n\r\n")
+        assert (try read_guest_request(listener, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)) is .Err(WireError.TooLarge)
+        rx.clear()
+        rx.push_str("POST ${target} HTTP/1.1\r\nHost: demo\r\nTransfer-Encoding: chunked\r\n\r\n")
+        rx.push_str("3;foo=1\r\nabc\r\n2\r\nde\r\n0\r\nX-Drop: trailer\r\n\r\nNEXT")
+        let (req, chunks) = read_guest_request(listener, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)?
+        assert chunks == DEFERRED_CHUNKS && req.body.is_empty()
+        let deadline = std.sys.Clock.now() + HTTP_HEAD_TIMEOUT_NS
+        relay_chunks(listener, client, mut rx, deadline, stop)?
+        assert std.bytes.eq(rx.view_of(), "NEXT")
+        let expected = "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+        let actual = read_fixed_body(sink, "", expected.len(), deadline, stop)?
+        assert std.bytes.eq(actual.view_of(), expected)
+        rx.clear()
+        rx.push_str("6400001\r\n")
+        assert (try relay_chunks(listener, client, mut rx, deadline, stop)) is .Err(WireError.TooLarge)
+    }
+}
+
+test "buffered HTTPS attachment reads are capped and leave the next request intact" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let rx = std.bytes.Bytes.new()
+        let target = "/api/attachments/upload/eyJaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        rx.push_str("POST ${target} HTTP/1.1\r\nHost: demo\r\nContent-Length: 4194305\r\n\r\n")
+        let (req, pending) = read_guest_request(listener, mut rx, HTTP_HEAD_TIMEOUT_NS, stop)?
+        assert (try finish_edge_body(listener, mut rx, mut req, pending, MAX_HTTP_BODY_BYTES, stop)) is .Err(WireError.TooLarge)
+        rx.push_str(std.text.repeat("a", pending))
+        rx.push_str("NEXT")
+        finish_edge_body(listener, mut rx, mut req, pending, MAX_ATTACHMENT_BYTES, stop)?
+        assert req.body.len() == pending && std.bytes.eq(rx.view_of(), "NEXT")
+        rx.clear()
+        rx.push_str("3\r\nabc\r\n0\r\n\r\nNEXT")
+        finish_edge_body(listener, mut rx, mut req, DEFERRED_CHUNKS, MAX_ATTACHMENT_BYTES, stop)?
+        assert std.bytes.eq(req.body.view_of(), "abc") && std.bytes.eq(rx.view_of(), "NEXT")
+    }
+}

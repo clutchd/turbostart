@@ -1,0 +1,299 @@
+namespace turbostart
+
+// Each UTC hour holds at most twelve [epoch seconds, ...latencies] rows.
+// Positive and zero durations come from the host. Negative values are sentinels.
+priv const STATUS_FAIL:i64 = -1i64
+priv const STATUS_UNKNOWN:i64 = -2i64
+priv const STATUS_KEEP:u64 = 2592000u64
+priv const STATUS_SERVICES:u64 = 5u64
+
+priv const STATUS_QUEUE:str="SELECT COUNT(*) AS overdue FROM scheduled_wakes w
+    JOIN instances i ON i.id=w.instance_id AND i.sprite_name=w.sprite_name
+    JOIN organizations o ON o.id=i.org_id
+    LEFT JOIN onboarding_sessions s ON s.sprite_name=w.sprite_name AND s.status='deleting'
+    WHERE w.due_at>=CAST(?1 AS INTEGER)-86400 AND w.due_at<=CAST(?1 AS INTEGER)-120
+        AND s.id IS NULL AND i.provider='fly-sprite-v2' AND i.status IN ('running','sleeping')
+        AND i.handle!='studio' AND substr(i.sprite_name,1,10)='ts-canary-'
+        AND (o.stripe_subscription_id IS NULL OR o.subscription_status IN ('active','trialing'))"
+
+priv fn status_database(mut io:ManagedIO,wake:bool) -> bool fails {ManagedError} {
+    let result=if wake {io.query(STATUS_QUEUE,["${io.now}"])?}
+        else {io.query("SELECT COUNT(*) AS hits FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+            WHERE s.token_hash=? AND unixepoch(s.expires_at)>CAST(? AS INTEGER)",
+            [panel_hash("canary-status/${io.random}"),"${io.now}"])?}
+    if result.rows.len()!=1u64 {return false}
+    let key=if wake {"overdue"} else {"hits"}
+    let value=result.rows[0].get(key) ?? return false
+    (value.as_u64() ?? return false)==0u64
+}
+
+priv fn status_read(mut io:ManagedIO,index:u64) -> bool fails {ManagedError} {
+    if index==0u64 || index==4u64 {return status_database(mut io,index==4u64)?}
+    if index==1u64 {
+        // An empty mapping is expected for this reserved address.
+        let data=io.kv_get("route:status")?
+        return data.is_empty() || panel_field(data,"handle")=="status"
+    }
+    if index==2u64 {
+        let req=ManagedFetch{provider:"workos",method:"GET",timeout_ms:3000u64,
+            path:"/user_management/users?email=turbostart-status%40example.invalid&limit=1"}
+        let response=io.fetch(req)?
+        if response.status!=200u16 {return false}
+        let list=workos_json(response.body).get("data") ?? return false
+        return list.is_array() && list.len()==0u64
+    }
+    let price=io.env.starter
+    if !price.starts_with("price_") || stripe_value(price)!=price {return false}
+    let response=io.fetch(ManagedFetch{provider:"stripe",method:"GET",path:"/v1/prices/${price}",timeout_ms:3000u64})?
+    if response.status!=200u16 {return false}
+    let value=workos_json(response.body)
+    managed_str(value,"id")==price && (try value.get("active")) is .Ok(.Bool{value:true}) &&
+        (try value.get("livemode")) is .Ok(.Bool{value:false})
+}
+
+priv fn status_probe(mut io:ManagedIO,index:u64) -> i64 fails {ManagedError} {
+    if (index==2u64 && io.env.client_id.is_empty()) || (index==3u64 && io.env.starter.is_empty()) {
+        return STATUS_UNKNOWN
+    }
+    let start=io.cursor
+    match (try status_read(mut io,index)) {
+        .Err(ManagedError.Pending)=>fail ManagedError.Pending,
+        .Ok(true)=>{
+            let ms=op_elapsed(io,start)
+            if ms>999999u64 {STATUS_UNKNOWN} else {ms.to_i64()}
+        },
+        _=>STATUS_FAIL,
+    }
+}
+
+priv fn status_hour(bucket:u64,raw:str) -> Vec<Vec<i64>> {
+    let points:Vec<Vec<i64>> = []
+    if raw.len()>720u64 {return points}
+    let rows=std.json.decode<Vec<Vec<i64>>>(raw) ?? return points
+    if rows.len()>12u64 {return points}
+    for point in rows {
+        if point.len()!=STATUS_SERVICES+1u64 || point[0]<=0i64 || point[0].to_u64()/3600u64!=bucket {continue}
+        if !points.is_empty() && points[points.len()-1u64][0]/300i64>=point[0]/300i64 {continue}
+        let i=1u64
+        while i<point.len() && point[i]>=STATUS_UNKNOWN && point[i]<=999999i64 {i+=1u64}
+        if i==point.len() {points.push(point.clone())}
+    }
+    points
+}
+
+pub fn managed_status_tick(mut io:ManagedIO) -> ManagedReply fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || io.env.app_domain!="blood.canary.turbostart.dev" ||
+       io.now<STATUS_KEEP || io.now>9223372036u64 {fail ManagedError.Invalid}
+    let bucket=io.now/3600u64
+    let read=io.query("SELECT sample FROM managed_status_samples WHERE bucket=CAST(? AS INTEGER)",["${bucket}"])?
+    let previous=if read.rows.is_empty() {""} else {managed_str(read.rows[0],"sample")}
+    let hour=status_hour(bucket,previous)
+    if !hour.is_empty() && hour[hour.len()-1u64][0].to_u64()/300u64>=io.now/300u64 {
+        return ManagedReply{body:"{\"sampled\":false}"}
+    }
+    let point:Vec<i64> = [io.now.to_i64()]
+    let index=0u64
+    while index<STATUS_SERVICES {
+        point.push(status_probe(mut io,index)?)
+        index+=1u64
+    }
+    hour.push(move point)
+    // Same-slot retries must not double count or overwrite a newer observation.
+    let saved=io.batch([
+        ManagedSql{sql:"INSERT INTO managed_status_samples(bucket,sample) VALUES(CAST(? AS INTEGER),?)
+            ON CONFLICT(bucket) DO UPDATE SET sample=excluded.sample WHERE managed_status_samples.sample=?",
+            params:["${bucket}",std.json.encode<Vec<Vec<i64>>>(hour),previous]},
+        ManagedSql{sql:"DELETE FROM managed_status_samples WHERE bucket<CAST(? AS INTEGER)",params:["${bucket-720u64}"]},
+    ])?
+    ManagedReply{body:"{\"sampled\":${saved[0].changes==1u64}}"}
+}
+
+@derive(std.Json)
+priv struct StatusComponent {
+    name:str,detail:str,status:str="unknown",ms:std.json.Value=std.json.Value.Null,
+    checks:u64=0u64,passed:u64=0u64,bars:Vec<std.json.Value> = [],
+}
+
+@derive(std.Json)
+priv struct StatusIncident {
+    service:str,start:u64,end:std.json.Value=std.json.Value.Null,
+}
+
+@derive(std.Json)
+priv struct StatusReport {
+    status:str="pending",checkedAt:u64=0u64,since:u64=0u64,
+    components:Vec<StatusComponent> = [],incidents:Vec<StatusIncident> = [],
+}
+
+priv fn status_empty() -> StatusReport {
+    let components:Vec<StatusComponent> = [
+        StatusComponent{name:"Session database",detail:"Checks a synthetic session against the account database."},
+        StatusComponent{name:"Server addresses",detail:"Reads the route directory for a reserved address."},
+        StatusComponent{name:"WorkOS",detail:"Looks up an unused email address without sending a code."},
+        StatusComponent{name:"Stripe test billing",detail:"Checks that the Agent price is active in Stripe test mode."},
+        StatusComponent{name:"Scheduled wakes",detail:"Checks for signed wake requests overdue by two minutes in the past day."},
+    ]
+    let i=0u64
+    while i<components.len() {
+        components[i].bars=Vec.filled<std.json.Value>(48u64,std.json.Value.Null)
+        i+=1u64
+    }
+    StatusReport{components}
+}
+
+priv fn status_incident(mut report:StatusReport,name:str,at:u64,failed:bool) {
+    for idx in 0u64..report.incidents.len() {
+        if report.incidents[idx].service==name && report.incidents[idx].end.is_null() {
+            if !failed {report.incidents[idx].end=std.json.Value.from_u64(at)}
+            return
+        }
+    }
+    if !failed {return}
+    if report.incidents.len()==10u64 {let _=try report.incidents.remove(0u64)}
+    report.incidents.push(StatusIncident{service:name.clone(),start:at})
+}
+
+priv fn status_record(mut report:StatusReport,index:u64,ms:i64,age:u64) {
+    if ms==STATUS_UNKNOWN {
+        report.components[index].status="unknown"
+        report.components[index].ms=std.json.Value.Null
+        return
+    }
+    let ok=ms>=0i64
+    let name=report.components[index].name.clone()
+    if !ok || report.components[index].status!="operational" {
+        let at=report.checkedAt
+        status_incident(mut report,name,at,!ok)
+    }
+    report.components[index].checks+=1u64
+    if ok {
+        report.components[index].passed+=1u64
+        report.components[index].ms=std.json.Value.from_u64(ms.to_u64())
+        report.components[index].status="operational"
+    } else {
+        report.components[index].ms=std.json.Value.Null
+        report.components[index].status="unavailable"
+    }
+    if age<86400u64 {
+        let bar=47u64-age/1800u64
+        if !(report.components[index].bars[bar] is .Bool{value:false}) {
+            report.components[index].bars[bar]=std.json.Value.Bool{value:ok}
+        }
+    }
+}
+
+priv fn status_summary(now:u64,rows:Vec<std.json.Value>) -> StatusReport {
+    let report=status_empty()
+    for row in rows {
+        let bucket=managed_int(row,"bucket")
+        for point in status_hour(bucket,managed_str(row,"sample")) {
+            let at=point[0].to_u64()
+            if at>now || now-at>=STATUS_KEEP || at*1000u64<=report.checkedAt {continue}
+            report.checkedAt=at*1000u64
+            if report.since==0u64 {report.since=report.checkedAt}
+            let i=0u64
+            while i<report.components.len() {
+                status_record(mut report,i,point[i+1u64],now-at)
+                i+=1u64
+            }
+        }
+    }
+    if report.checkedAt==0u64 {return report}
+    report.incidents.reverse()
+    let stale=now-report.checkedAt/1000u64>900u64
+    let down=0u64
+    let missing=0u64
+    let i=0u64
+    while i<report.components.len() {
+        if stale {
+            report.components[i].ms=std.json.Value.Null
+            report.components[i].status="unknown"
+        }
+        if report.components[i].status=="unavailable" {down+=1u64}
+        if report.components[i].status=="unknown" {missing+=1u64}
+        i+=1u64
+    }
+    report.status=if stale {"stale"} else if down==report.components.len() {"outage"}
+        else if down>0u64 {"partial"} else if missing>0u64 {"unknown"} else {"operational"}
+    report
+}
+
+priv fn status_stamp(at:u64) -> str {
+    let iso=team_date(at/1000u64)
+    "${iso[0u64..10u64]} ${iso[11u64..16u64]} UTC"
+}
+
+priv fn status_graph(component:StatusComponent) -> str {
+    let html="<div class='status-track' role='img' aria-label='${component.name} over the last 24 hours, oldest to newest'>"
+    let index=48u64
+    for bar in component.bars {
+        index-=1u64
+        let label=if bar.is_null() {"Unknown"} else if bar is .Bool{value:true} {"Passed"} else {"Failed"}
+        html.push("<i class='${label}' title='${index*30u64}–${(index+1u64)*30u64} minutes ago · ${label}'></i>")
+    }
+    html.push("</div>")
+    html
+}
+
+priv fn status_page(report:StatusReport) -> str {
+    let state=report.status
+    let headline=if state=="operational" {"All services operational"}
+        else if state=="partial" {"Some services are unavailable"}
+        else if state=="outage" {"All service checks failed"}
+        else if state=="stale" {"Checks are overdue"}
+        else if state=="pending" {"Waiting for the first check"}
+        else {"Some results are unknown"}
+    let when=if report.checkedAt==0u64 {"No recent results are available."}
+        else {"Last checked ${status_stamp(report.checkedAt)}"}
+    let page="<style>.service-status{max-width:850px;margin-inline:auto;font-variant-numeric:tabular-nums}
+.service-status .item{display:grid;gap:9px}.status-track{display:grid;grid-template-columns:repeat(48,1fr);gap:clamp(2px,.35vw,4px);height:23px}
+.status-track i{background:var(--line);border-radius:3px}.status-track .Passed{background:var(--green)}
+.status-track .Failed{background:var(--red)}.service-status .unavailable{color:var(--red)}
+.service-status .operational{color:var(--green)}.service-status .unknown{color:var(--dim)}
+.service-status .status-count{font-size:13px;color:var(--dim)}</style>
+<section class='dashboard service-status'><header class='stack'><div class='row between'><span class='kicker'>Canary service status</span>
+<a class='btn' href='/status'>Refresh</a></div><h1>${headline}</h1><p>${when}</p></header>
+<article class='box stack'><div class='row between'><h2>Last 24 hours</h2><small>30 minutes per bar</small></div>"
+    for component in report.components {
+        let state_text=if component.status=="operational" {"Operational · ${component.ms.encode()} ms"}
+            else if component.status=="unavailable" {"Unavailable"} else {"Unknown"}
+        let count=if component.checks==0u64 {"No completed checks"} else {"${component.passed} of ${component.checks} passed"}
+        page.push("<section class='item'><div class='row between'><h3>${component.name}</h3><b class='${component.status}'>${state_text}</b></div>
+            <p>${component.detail}</p>${status_graph(component)}
+            <div class='row between status-count'><span>24h ago</span><span>${count} · 30 days</span><span>Now</span></div></section>")
+    }
+    page.push("<small>Green bars show successful checks. Red bars include a failure. Gray bars have no measurements.</small></article>
+        <article class='box stack'><h2>Recent incidents</h2>")
+    if report.incidents.is_empty() {
+        let message=if report.checkedAt==0u64 {"No incident history yet."} else {"No failures in recorded checks."}
+        page.push("<p>${message}</p>")
+    }
+    for incident in report.incidents {
+        let state_text=if incident.end.is_null() {"Recovery unconfirmed"}
+            else {"Recovered ${status_stamp(incident.end.as_u64() ?? 0u64)}"}
+        page.push("<div class='item'><b>${incident.service}</b><p>${status_stamp(incident.start)} · ${state_text}</p></div>")
+    }
+    page.push("</article><div class='row between'><small>Checks run every five minutes. Customer servers stay asleep.</small>
+        <a class='btn' href='/api/status'>Status API ↗</a></div></section>")
+    let html=web_layout("Service status",page,false,false,"<div class='preview'>Canary · Test environment</div>")
+    html.replace("https://status.turbostart.dev","/status")
+}
+
+pub fn managed_status(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || io.env.app_domain!="blood.canary.turbostart.dev" ||
+       io.now<STATUS_KEEP || io.now>9223372036u64 {return managed_error(503u16,"Status unavailable.")}
+    if req.method!="GET" {return managed_error(405u16,"Use GET.")}
+    let bucket=io.now/3600u64
+    // Numeric payloads are capped at 720 bytes each, including both
+    // partially covered hours. Reads never initiate probes or contact guests.
+    let rows=try io.query("SELECT bucket,sample FROM managed_status_samples WHERE bucket>=CAST(? AS INTEGER)
+        AND bucket<=CAST(? AS INTEGER) AND length(sample)<=720 ORDER BY bucket LIMIT 721",["${bucket-720u64}","${bucket}"])
+    let report=match rows {
+        .Err(.Pending)=>fail ManagedError.Pending,
+        .Err(_)=>{let empty=status_empty();empty.status="unknown";empty},
+        .Ok(data)=>status_summary(io.now,data.rows),
+    }
+    let status=if report.checkedAt==0u64 {503u16} else {200u16}
+    if req.path=="/status" {return ManagedReply{status,html:true,body:status_page(report)}}
+    ManagedReply{status,body:std.json.encode<StatusReport>(report)}
+}

@@ -1,0 +1,111 @@
+namespace turbostart
+
+priv fn vm_sample() -> PanelState {
+    let key = PanelKey { id:"test", name:"Test", suffix:"abcdef", scopes:["read","provision"], expires:2000u64, key_hash:"unused" }
+    PanelState { teams:[PanelTeam { slug:"demo", owner:"owner@example.invalid", personal:true, keys:[key] }] }
+}
+
+test "panel machines complete simulated checkout once and revoke original setup" {
+    let state = vm_sample()
+    let owner = PanelActor { email:"owner@example.invalid" }
+    let start = PanelRequest {
+        method:"POST", path:"/api/public/signup", now:10u64, random:panel_hash("preview1"), origin:"http://127.0.0.1:18649",
+        body:"{\"email\":\"owner@example.invalid\",\"handle\":\"samplebox\",\"machineTier\":\"starter\"}",
+    }
+    let checkout = panel_machines(mut state,start,owner)
+    assert checkout.status == 201u16
+    assert panel_field(checkout.body,"checkoutUrl").starts_with("http://127.0.0.1:18649/dashboard?checkout=success&session_id=cs_test_")
+    assert state.servers.is_empty()
+    let session = panel_field(checkout.body,"sessionId")
+    let id = panel_field(checkout.body,"onboardingId")
+    let complete = PanelRequest {
+        method:"POST", path:"/api/billing/checkout-complete", now:20u64, random:panel_hash("preview2"),
+        body:"{\"sessionId\":\"${session}\"}",
+    }
+    let paid = panel_machines(mut state,complete,owner)
+    assert paid.status == 200u16
+    assert panel_machines(mut state,complete,owner).body == paid.body
+    assert state.servers.len() == 1u64
+    let token = state.orders[0u64].token.clone()
+    let url = PanelRequest { path:"/api/public/onboarding/${id}", query:"token=${token}", now:30u64 }
+    let setup = panel_machines(mut state,url,owner)
+    assert setup.body.contains("https://samplebox.example.invalid/")
+    let server = state.servers[0u64].clone()
+    let access = panel_servers(state,owner,"demo")
+    assert !access.contains(server.pair_token) && !access.contains(token)
+    let revoke = PanelRequest {
+        method:"POST", path:"/api/servers/samplebox/connections", now:40u64,
+        body:"{\"serverId\":\"${server.id}\",\"revokeAll\":{\"expireSetup\":true}}",
+    }
+    let removed = panel_machines(mut state,revoke,owner)
+    assert removed.status == 200u16 && removed.body.contains("revoked_all")
+    assert panel_machines(mut state,url,owner).status == 404u16
+    assert state.servers[0u64].pair_token.is_empty()
+}
+
+test "panel machines enforce owner approval and atomically reject duplicates" {
+    let state = vm_sample()
+    let owner = PanelActor { email:"owner@example.invalid" }
+    let agent = PanelActor { email:owner.email.clone(), agent:true, workspace:"demo", key_id:"test", scopes:["read"] }
+    let start = PanelRequest {
+        method:"POST", path:"/api/teams/demo/servers", now:10u64, random:panel_hash("preview3"), origin:"https://native.example.invalid",
+        body:"{\"servers\":[{\"handle\":\"myfirst\"},{\"handle\":\"mysecond\"}],\"machineTier\":\"pro\"}",
+    }
+    assert panel_machines(mut state,start,agent).status == 403u16
+    agent.scopes.push("provision")
+    let quote = panel_machines(mut state,start,agent)
+    assert quote.status == 402u16 && quote.body.contains("\"monthlyIncreaseCents\":12800")
+    assert !quote.body.contains("cs_test_")
+    let id = panel_field(quote.body,"approvalId")
+    assert panel_field(quote.body,"approvalUrl") == "https://native.example.invalid/dashboard?approval=${id}"
+    let edge = PanelRequest { path:"/api/agent/approvals/${id}", now:12u64, origin:"https://edge.example.invalid" }
+    let review = panel_machines(mut state,edge,agent)
+    assert panel_field(review.body,"approvalUrl") == "https://edge.example.invalid/dashboard?approval=${id}"
+    let request = PanelRequest { origin:start.origin.clone(), method:"POST", path:"/api/agent/approvals/${id}/approve", now:15u64 }
+    assert panel_machines(mut state,request,agent).status == 403u16
+    let approved = panel_machines(mut state,request,owner)
+    assert approved.status == 200u16
+    assert panel_field(approved.body,"checkoutUrl").starts_with("https://native.example.invalid/dashboard?checkout=success&session_id=cs_test_")
+    assert panel_machines(mut state,request,owner).status == 409u16
+    let session = panel_field(approved.body,"sessionId")
+    let complete = PanelRequest {
+        method:"POST", path:"/api/billing/checkout-complete", now:20u64, random:panel_hash("preview4"),
+        body:"{\"sessionId\":\"${session}\"}",
+    }
+    assert panel_machines(mut state,complete,agent).status == 403u16
+    state.servers.push(PanelServer { handle:"mysecond" })
+    assert panel_machines(mut state,complete,owner).status == 409u16
+    assert !panel_taken(state,"myfirst")
+}
+
+test "panel machines isolate workspaces and invalidate pairing on assignment" {
+    let state = vm_sample()
+    let owner = PanelActor { email:"owner@example.invalid" }
+    let member = PanelActor { email:"member@example.invalid" }
+    state.teams[0u64].members.push(PanelMember { id:"member", email:member.email.clone() })
+    state.servers.push(PanelServer { team:"demo", id:"first", handle:"firstbox", owner:owner.email.clone() })
+    let action = PanelRequest {
+        method:"POST", path:"/api/servers/firstbox/actions", body:"{\"action\":\"pair\"}",
+        now:50u64, random:panel_hash("preview5"),
+    }
+    let agent = PanelActor { email:owner.email.clone(), workspace:"different", agent:true, scopes:["operate"] }
+    assert panel_machines(mut state,action,agent).status == 404u16
+    agent.workspace = "demo"
+    assert panel_machines(mut state,action,agent).status == 403u16
+    assert panel_machines(mut state,action,member).status == 404u16
+    assert panel_machines(mut state,action,owner).body.contains("pairUrl")
+    assert !state.servers[0u64].pair_token.is_empty()
+    let assign = PanelRequest {
+        method:"PATCH", path:"/api/servers/firstbox", body:"{\"ownerEmail\":\"member@example.invalid\"}",
+    }
+    assert panel_machines(mut state,assign,owner).status == 200u16
+    assert state.servers[0u64].pair_token.is_empty()
+    action.body = "{\"action\":\"suspend\"}"
+    assert panel_machines(mut state,action,member).body.contains("suspended")
+    action.body = "{\"action\":\"start\"}"
+    assert panel_machines(mut state,action,agent).body.contains("running")
+    let remove = PanelRequest { method:"DELETE", path:"/api/servers/firstbox" }
+    assert panel_machines(mut state,remove,member).status == 403u16
+    assert panel_machines(mut state,remove,owner).status == 200u16
+    assert !panel_taken(state,"firstbox")
+}

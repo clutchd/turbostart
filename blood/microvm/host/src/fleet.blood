@@ -1,0 +1,114 @@
+namespace wake
+
+@derive(Copy)
+priv struct Timing {
+    start: u64,
+    resumed: u64,
+    rpc_us: u64,
+    done: u64,
+}
+
+priv struct Tenant {
+    dir: str,
+    cpu: str,
+    id: Identity,
+    ranges: Vec<Span>,
+    compact: Vec<Span>,
+}
+
+// Limit standby residency to 128 MiB per VM and 512 MiB for this host.
+priv fn cache_share(guests: u64) -> u64 {
+    let pages = 512u64*1048576u64/PAGE
+    std.num.min(128u64*1048576u64, (pages/guests)*PAGE)
+}
+
+priv fn distinct_cpus(cpus: Vec<str>) -> bool {
+    if cpus.is_empty() || cpus.len() > 8u64 { return false }
+    for i in 0u64..cpus.len() {
+        let cpu = std.num.parse_u64(cpus[i]) ?? return false
+        if cpu >= 65536u64 || "$cpu" != cpus[i] { return false }
+        for j in 0u64..i {
+            if cpus[i] == cpus[j] { return false }
+        }
+    }
+    true
+}
+
+priv fn batch(tenants: Vec<Tenant>, trial: u64, policy: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, Readahead, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    for t in tenants { evict(t.dir)? }
+    let preparation = std.sys.Clock.now()
+    let cached: Vec<u64> = []
+    let limit = cache_share(tenants.len())
+    for t in tenants {
+        let bytes = if policy == "standby" { standby(t.dir, t.compact, limit)? } else { 0u64 }
+        cached.push(bytes)
+    }
+    // All guests share a start time, including scheduler and queue delays.
+    let arrival = std.sys.Clock.now()
+    let fill_us = (arrival-preparation)/1000u64
+    let results = scope {
+        let jobs: Vec<std.tasks.Task<Timing, std.sys.IoError>> = []
+        for i in 0u64..tenants.len() {
+            jobs.push(fork {
+                let t = tenants[i]
+                let cpu = if policy == "shared" { "" } else { t.cpu.clone() }
+                if cpu.is_empty() { measure(t.dir, cpu, t.id, "v${i}t${arrival}", t.ranges)? }
+                else { measure(t.dir, cpu, t.id, "v${i}t${arrival}", t.compact)? }
+            })
+        }
+        let replies: Vec<std.Result<Timing, std.sys.IoError>> = []
+        for job in move jobs { replies.push(std.tasks.Task.join(move job)) }
+        replies
+    }
+    for i in 0u64..results.len() {
+        let t = results[i].clone()?
+        let elapsed = (t.done-arrival)/1000u64
+        let queued = (t.start-arrival)/1000u64
+        let resumed = (t.resumed-arrival)/1000u64
+        std.sys.Stdio.write_out("$trial,$policy,$i,$queued,$resumed,${t.rpc_us},$elapsed,${cached[i]},$fill_us\n")?
+    }
+}
+
+priv fn fleet(args: Vec<str>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, Readahead, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    if args.len() != 4u64 { fail std.sys.io_of(std.os.EINVAL, "fleet COUNT fresh|saved CPUS") }
+    let cpus = args[3].split(",")
+    let count = std.num.parse_u64(args[1]) ?? 0u64
+    if count == 0u64 || count > 250u64 || !distinct_cpus(cpus) || (args[2] != "fresh" && args[2] != "saved") {
+        fail std.sys.io_of(std.os.EINVAL, "bad fleet parameters")
+    }
+    let dirs: Vec<str> = []
+    defer {
+        for path in dirs.clone() {
+            if (try std.sys.Fs.remove_tree(path)) is .Err(_) { std.sys.Stdio.eprintln("Remove private $path") }
+        }
+    }
+    let tenants: Vec<Tenant> = []
+    for i in 0u64..cpus.len() {
+        let cpu = cpus[i].clone()
+        let dir = "vm$i"
+        let path = "$dir/trial"
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        dirs.push(path.clone())
+        std.sys.write_text("$path/vmm.log", "")?
+        let id = capture(dir, args[2] == "fresh")?
+        for other in tenants {
+            if other.id.boot == id.boot || other.id.environment == id.environment {
+                fail std.sys.io_of(std.os.EINVAL, "duplicate tenant identity")
+            }
+        }
+        sync_files(dir)?
+        let ranges = profile(dir, id)?
+        evict(dir)?
+        let compact = profile(dir, id)?
+        tenants.push(Tenant { dir, cpu, id, ranges, compact })
+    }
+    std.sys.Stdio.write_out("trial,policy,tenant,queue_us,resume_us,guest_rpc_us,total_us,cached_bytes,batch_fill_us\n")?
+    for trial in 1u64..(count+1u64) {
+        let policies = ["shared", "compact", "standby"]
+        for n in 0u64..policies.len() {
+            batch(tenants, trial, policies[(trial+n)%policies.len()])?
+        }
+    }
+}

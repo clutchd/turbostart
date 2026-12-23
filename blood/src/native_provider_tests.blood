@@ -1,0 +1,102 @@
+namespace turbostart
+
+test "native provider transport only prepares HTTPS for pinned services and test-mode Stripe" {
+    provide {std.sys.MemFs} {
+        let env=ManagedEnv{}
+        let credentials=NativeCredentials{workos:"workos_fixture",stripe:"rk_test_fixture",sprites:"sprites_fixture"}
+        let r=ManagedFetch{provider:"stripe",method:"POST",path:"/v1/checkout/sessions",body:"mode=subscription",
+            version_header:"Stripe-Version",version:"example",idempotency:"checkout",content_type:"application/x-www-form-urlencoded"}
+        if native_provider_request(env,r,credentials) is .Some(call) {
+            assert call.url=="https://api.stripe.com/v1/checkout/sessions"
+            assert (call.headers.get("Authorization") ?? "")=="Bearer rk_test_fixture"
+            assert (call.headers.get("Idempotency-Key") ?? "")=="checkout"
+            assert (call.headers.get("Content-Type") ?? "")=="application/x-www-form-urlencoded"
+        } else {assert false}
+        assert native_provider_request(env,r,NativeCredentials{stripe:"sk_live_disabled"}) is .None
+        r.version_header="Host"
+        assert native_provider_request(env,r,credentials) is .None
+        r.version_header="Stripe-Version"
+        for path in ["//example.org","/v1/../other","http://127.0.0.1","/v1/a\r\nb","/v1/\\external","/v1/%2e%2e/a"] {
+            r.path=path.clone()
+            assert native_provider_request(env,r,credentials) is .None
+        }
+        r=ManagedFetch{provider:"workos",method:"POST",path:"/user_management/authenticate",
+            secret_field:"client_secret",body:"{\"client_id\":\"fixture\",\"code\":\"000000\"}"}
+        if native_provider_request(env,r,credentials) is .Some(call) {
+            assert call.url=="https://api.workos.com/user_management/authenticate"
+            if call.body is .Bytes{data} {
+                let body=std.text.from_utf8_slice(data.view_of())?
+                assert panel_field(body,"client_secret")=="workos_fixture" && panel_field(body,"client_id")=="fixture"
+            } else {assert false}
+        } else {assert false}
+        r.path="/user_management/magic_auth"
+        assert native_provider_request(env,r,credentials) is .None
+    }
+}
+
+test "native Sprite guest uploads require the pinned binary and exact artifact key" {
+    provide {std.sys.MemFs} {
+        let path="/guest"
+        let guest:Vec<u8> = [0u8,255u8,0u8,42u8]
+        std.sys.Fs.write(path,guest.clone())?
+        let hash=hex_encode(std.crypto.sha256(guest.view_of()))
+        let env=ManagedEnv{guest_hash:hash.clone()}
+        let credentials=NativeCredentials{sprites:"sprite_fixture",guest_file:path.clone()}
+        let req=ManagedFetch{provider:"sprites",method:"PUT",path:"/v1/sprites/example/fs/write?path=guest",
+            kv_body:"canary:guest:${hash}",content_type:"application/octet-stream"}
+        if native_provider_request(env,req,credentials) is .Some(call) {
+            assert call.url=="https://api.sprites.dev/v1/sprites/example/fs/write?path=guest"
+            if call.body is .Bytes{data} {assert data==guest} else {assert false}
+        } else {assert false}
+        std.sys.Fs.write(path,[1u8])?
+        assert native_provider_request(env,req,credentials) is .None
+        req.kv_body="other"
+        assert native_provider_request(env,req,credentials) is .None
+    }
+}
+
+test "native mail needs a provider key, an email operation and one recipient" {
+    let op=ManagedEffect{kind:"email",to:"one@example.invalid",subject:"Sign in",html:"<p>Example</p>",text:"Example"}
+    assert native_email_request(NativeCredentials{},op) is .None
+    let credentials=NativeCredentials{resend:"mail_fixture"}
+    if native_email_request(credentials,op) is .Some(call) {
+        assert call.url=="https://api.resend.com/emails"
+        if call.body is .Json{data} {assert data.contains("one@example.invalid") && !data.contains("mail_fixture")}
+        else {assert false}
+    } else {assert false}
+    op.to="one@example.invalid,two@example.invalid"
+    assert native_email_request(credentials,op) is .None
+}
+
+test "native provider rejects redirects, oversized bodies and invalid UTF-8 while preserving provider errors" {
+    assert native_provider_response(307u16,"redirect").status==0u16
+    assert native_provider_response(302u16,"redirect").body.is_empty()
+    let binary:[u8;1]=[255u8]
+    assert native_provider_response(200u16,binary).status==0u16
+    let bytes=Vec.filled<u8>(NATIVE_RESPONSE_LIMIT+1u64,65u8)
+    assert native_provider_response(200u16,bytes.view_of()).status==0u16
+    let response=native_provider_response(429u16,"retry")
+    assert response.status==429u16 && response.body=="retry"
+}
+
+test "native Cloudflare Email Sending pins the account and verifies the recipient outcome" {
+    let op=ManagedEffect{kind:"email",to:"one@example.invalid",subject:"Sign in",html:"<p>Example</p>",text:"Example"}
+    let id="1234567890abcdef1234567890abcdef"
+    let credentials=NativeCredentials{email_account_id:id.clone(),email_token:"fixture",resend:"ignored"}
+    if native_email_request(credentials,op) is .Some(call) {
+        assert call.url=="https://api.cloudflare.com/client/v4/accounts/${id}/email/sending/send"
+        assert (call.headers.get("Authorization") ?? "")=="Bearer fixture"
+        if call.body is .Json{data} {assert data.contains("\"address\":\"login@mail.turbostart.dev\"")} else {assert false}
+    } else {assert false}
+    credentials.email_account_id="/path"
+    assert native_email_request(credentials,op) is .None
+    credentials.email_account_id=id
+    credentials.email_token=""
+    assert native_email_request(credentials,op) is .None
+    for key in ["delivered","queued","permanent_bounces","suppressed_recipients"] {
+        let body="{\"success\":true,\"result\":{\"message_id\":\"A\",\"${key}\":[\"one@example.invalid\"]}}"
+        let result=ManagedResponse{status:200u16,body}
+        assert native_email_accepted(result,op.to,true)==(key=="delivered" || key=="queued")
+        assert !native_email_accepted(result,"other@example.invalid",true)
+    }
+}

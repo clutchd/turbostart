@@ -1,0 +1,160 @@
+namespace turbostart
+
+// bsqlite has no expression indexes or unixepoch() defaults. Use a checked
+// singleton key and timestamp triggers for the native fleet tables (0017).
+priv fn native_schema(source:str) -> str {
+    let table="CREATE TABLE fleet_rollouts ("
+    if !source.contains(table) {return source.clone()}
+    let start=source.replace(table,"${table}\n  open_slot INTEGER NOT NULL DEFAULT 1 CHECK (open_slot=1),")
+    let indexed=start.replace("fleet_rollouts((1))","fleet_rollouts(open_slot)")
+    let timed=indexed.replace("INTEGER NOT NULL DEFAULT (unixepoch())","INTEGER NOT NULL DEFAULT -1")
+    "${timed}
+    CREATE TRIGGER fleet_rollout_timestamps AFTER INSERT ON fleet_rollouts
+        WHEN NEW.created_at=-1 OR NEW.updated_at=-1 BEGIN
+        UPDATE fleet_rollouts SET created_at=CASE WHEN NEW.created_at=-1 THEN unixepoch() ELSE NEW.created_at END,
+        updated_at=CASE WHEN NEW.updated_at=-1 THEN unixepoch() ELSE NEW.updated_at END WHERE id=NEW.id;
+    END;
+    CREATE TRIGGER fleet_target_timestamps AFTER INSERT ON fleet_targets WHEN NEW.updated_at=-1 BEGIN
+        UPDATE fleet_targets SET updated_at=unixepoch() WHERE rollout=NEW.rollout AND instance=NEW.instance;
+    END;"
+}
+
+priv fn native_begin(mut db:bsqlite.Database) needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.Duration {ns:2500000000i64})
+    let _=db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?
+}
+
+// First use only. Never infer that a different catalog is safe to migrate.
+pub fn native_init(db_path:str,schema_file:str) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let raw=std.sys.Fs.read_text(schema_file) ?? return false
+    if raw.trim().is_empty() {return false}
+    let sql=native_schema(raw)
+    let digest=panel_hash(sql)
+    let db=bsqlite.Database.open_rw(db_path) ?? return false
+    defer bsqlite.Database.close(move db)
+    native_begin(mut db) ?? return false
+    let _=db.exec("CREATE TABLE IF NOT EXISTS native_schema (digest TEXT PRIMARY KEY)") ?? return false
+    let history=db.query("SELECT digest FROM native_schema LIMIT 2") ?? return false
+    if history.len()==0u64 {
+        let _=db.exec(sql) ?? return false
+        let params:Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(digest)]
+        let _=db.exec_params("INSERT INTO native_schema(digest) VALUES (?)",params.view_of()) ?? return false
+    } else if history.len()!=1u64 || row_str(history,0u64,0u64)!=digest {return false}
+    let _=db.exec("COMMIT") ?? return false
+    true
+}
+
+priv fn native_column(value:bsqlite.OwnedVal) -> std.json.Value fails {bsqlite.Error} {
+    match value {
+        .Null=>.Null,
+        .Int(n)=>std.json.decode_value_bytes(std.json.encode<i64>(n),1u64) ?? fail bsqlite.Error.Mismatch,
+        .Real(n)=>std.json.decode_value_bytes(std.json.encode<f64>(n),1u64) ?? fail bsqlite.Error.Mismatch,
+        .Text(bytes)=>.Str {value:std.text.from_utf8_slice(bytes.view_of()) ?? fail bsqlite.Error.Mismatch},
+        .Blob(_)=>fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn native_batch(db_path:str,statements:Vec<ManagedSql>) -> str needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    let db=bsqlite.Database.open_rw(db_path)?
+    // Closing a bsqlite connection discards any transaction that failed to commit.
+    defer bsqlite.Database.close(move db)
+    native_begin(mut db)?
+    let results:Vec<ManagedRows> = []
+    for statement in statements {
+        let params:Vec<bsqlite.OwnedVal> = []
+        for value in statement.params {params.push(bsqlite.OwnedVal.text(value))}
+        let before=db.total_changes()
+        let result=db.returning_params(statement.sql,params.view_of())?
+        let changes=if db.total_changes()==before {0u64} else {db.changes().to_u64()}
+        let rows:Vec<std.json.Value> = []
+        let i=0u64
+        while i<result.len() {
+            let record=std.json.object()
+            let col=0u64
+            while col<result.columns.len() {
+                let cell=result.cell(i,col) ?? fail bsqlite.Error.Corrupt
+                record.push(result.columns[col].name,native_column(cell)?)
+                col+=1u64
+            }
+            rows.push(std.json.ObjectBuilder.finish(move record))
+            i+=1u64
+        }
+        results.push(ManagedRows {rows,changes})
+    }
+    let body=std.json.encode<Vec<ManagedRows>>(results)
+    let _=db.exec("COMMIT")?
+    body
+}
+
+pub fn native_sql(db_path:str,statements:Vec<ManagedSql>) -> ManagedResponse needs {std.sys.Fs,std.sys.Clock} {
+    match (try native_batch(db_path,statements)) {
+        .Ok(body)=>ManagedResponse {status:200,body:body.clone()},
+        .Err(.Constraint)=>ManagedResponse {status:409},
+        .Err(_)=>ManagedResponse {status:503},
+    }
+}
+
+test "Native managed SQL keeps typed rows and rolls back a conflict in a mixed batch" {
+    provide {std.sys.Host} {
+        let dir=std.r#test.TempDir.with_prefix("turbostart-control-")?
+        defer {let _=try std.r#test.TempDir.close(move dir)}
+        let db=std.path.join(dir.path(),"control.db")
+        let schema=std.path.join(dir.path(),"schema.sql")
+        std.sys.write_text(schema,"CREATE TABLE t(id TEXT PRIMARY KEY,attempts INTEGER DEFAULT 0,last_at TEXT);")?
+        assert native_init(db,schema) && native_init(db,schema)
+        let add=ManagedSql {sql:"INSERT INTO t(id) VALUES(?) RETURNING id,attempts,last_at",params:["x' OR 'a'='a"]}
+        let result=native_sql(db,[add.clone(),ManagedSql {sql:"SELECT unixepoch() AS now"}])
+        assert result.status==200u16
+        let rows=std.json.decode<Vec<ManagedRows>>(result.body)?
+        assert rows[0].changes==1u64 && rows[1].changes==0u64
+        assert managed_str(rows[0].rows[0],"id")=="x' OR 'a'='a"
+        assert rows[0].rows[0].get("last_at")? is .Null
+        let wall=std.sys.Clock.wall().ns.to_u64()/1000000000u64
+        let now=managed_int(rows[1].rows[0],"now")
+        assert now<=wall && wall-now<10u64
+        assert native_sql(db,[ManagedSql{sql:"UPDATE t SET attempts=42"},add]).status==409u16
+        let check=native_sql(db,[ManagedSql {sql:"SELECT attempts FROM t"}])
+        assert check.status==200u16 && check.body.contains("\"attempts\":0")
+    }
+}
+
+test "Signed Canary wake preserves cancellations, watches a single lease and refuses production" {
+    provide {std.sys.Host} {
+        let dir=std.r#test.TempDir.with_prefix("turbostart-schedule-")?
+        defer {let _=try std.r#test.TempDir.close(move dir)}
+        let path=std.path.join(dir.path(),"schedule.db")
+        let schema=std.path.join(dir.path(),"schema.sql")
+        std.sys.write_text(schema,"CREATE TABLE instances(id TEXT PRIMARY KEY,org_id TEXT,handle TEXT,sprite_name TEXT,provider TEXT,status TEXT);
+          CREATE TABLE organizations(id TEXT PRIMARY KEY,slug TEXT,stripe_subscription_id TEXT,subscription_status TEXT);
+          CREATE TABLE onboarding_sessions(sprite_name TEXT,status TEXT,id TEXT);
+          CREATE TABLE scheduled_wakes(instance_id TEXT PRIMARY KEY,sprite_name TEXT,reported_at INTEGER,due_at INTEGER,claimed_until INTEGER);
+          INSERT INTO instances VALUES ('vm','o','lab','ts-canary-lab','fly-sprite-v2','sleeping');
+          INSERT INTO organizations VALUES ('o','team','sub_test','active');")?
+        assert native_init(path,schema)
+        let secret=panel_hash("test-guest")
+        let io=ManagedIO {now:1700000000u64}
+        let route=FlyRoute {handle:"lab",orgSlug:"team",spriteName:"ts-canary-lab",spriteUrl:"https://lab.sprites.app",
+            status:"active",updatedAt:"",originSecret:secret.clone()}
+        io.responses=[ManagedResponse{status:200,body:std.json.encode<FlyRoute>(route)}]
+        let req=ManagedRequest {path:"/api/hosting/next-wake",method:"POST",signature:sign_wake_header("lab",io.now,io.now+30u64,secret)}
+        io.env.domain="turbostart.dev"
+        assert managed_wake(mut io,req)?.status==404u16 && io.cursor==0u64
+        io.env.domain="canary.turbostart.dev"
+        assert (try managed_wake(mut io,req)) is .Err(.Pending)
+        let original=io.next.statements.clone()
+        io.responses.push(native_sql(path,original))
+        io.cursor=0u64
+        assert managed_wake(mut io,req)?.status==204u16
+        let lease=ManagedSql {sql:WAKE_CLAIM,params:["1700000000","vm","ts-canary-lab","1700000000","1700000030","lab","team"]}
+        assert native_sql(path,[lease.clone()]).body.contains("\"changes\":1")
+        assert native_sql(path,[lease]).body.contains("\"changes\":0")
+        let cancel=original.clone()
+        cancel[0].params[0]="1700000001"
+        cancel[0].params[1]="0"
+        assert native_sql(path,cancel).body.contains("\"changes\":1")
+        assert native_sql(path,original).body.contains("\"changes\":0")
+        let next=native_sql(path,[ManagedSql{sql:WAKE_DUE,params:["1700000001"]}])
+        assert next.status==200u16 && next.body.contains("\"rows\":[]")
+    }
+}

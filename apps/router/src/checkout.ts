@@ -209,24 +209,38 @@ export async function startCheckout(
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const params = new URLSearchParams({
-      mode: "subscription",
-      allow_promotion_codes: "true",
-      "line_items[0][price]": price,
-      "line_items[0][quantity]": String(items.length),
-      expires_at: String(Math.floor(Date.now() / 1000) + 1860),
-      success_url: dashboard + "?checkout=success&session_id={CHECKOUT_SESSION_ID}",
-      cancel_url: fromHome
-        ? `https://${resolveAppHost(deps.baseDomain, deps.stage)}/?canceled=1&handle=${items[0]?.handle}&tier=${tier}`
-        : dashboard + "?canceled=1",
-      "metadata[onboardingId]": id,
-      "metadata[machineTier]": tier,
-      "metadata[orgSlug]": team.slug,
-      "subscription_data[metadata][orgSlug]": team.slug,
-      ...(team.stripe_customer_id
-        ? { customer: team.stripe_customer_id }
-        : { customer_email: team.owner_email }),
-    });
+    const params = deps.commerce
+      ? deps.commerce.checkout({
+          id,
+          org: team.slug,
+          tier,
+          price,
+          quantity: items.length,
+          home: fromHome,
+          handle: items[0]!.handle,
+          customer: team.stripe_customer_id ?? "",
+          subscription: "",
+          email: team.owner_email,
+          now: Math.floor(Date.now() / 1000),
+        })
+      : new URLSearchParams({
+          mode: "subscription",
+          allow_promotion_codes: "true",
+          "line_items[0][price]": price,
+          "line_items[0][quantity]": String(items.length),
+          expires_at: String(Math.floor(Date.now() / 1000) + 1860),
+          success_url: dashboard + "?checkout=success&session_id={CHECKOUT_SESSION_ID}",
+          cancel_url: fromHome
+            ? `https://${resolveAppHost(deps.baseDomain, deps.stage)}/?canceled=1&handle=${items[0]?.handle}&tier=${tier}`
+            : dashboard + "?canceled=1",
+          "metadata[onboardingId]": id,
+          "metadata[machineTier]": tier,
+          "metadata[orgSlug]": team.slug,
+          "subscription_data[metadata][orgSlug]": team.slug,
+          ...(team.stripe_customer_id
+            ? { customer: team.stripe_customer_id }
+            : { customer_email: team.owner_email }),
+        });
     const checkout = Schema.decodeUnknownSync(CreatedCheckout)(
       await stripeSession(key, "", params, id),
     );
@@ -329,6 +343,21 @@ export async function fulfillCheckout(
       "/" + encodeURIComponent(sessionId) + "?expand[]=line_items&expand[]=subscription",
     );
     if (!Schema.is(PaidCheckout)(raw)) return null;
+    if (
+      deps.commerce &&
+      !deps.commerce.verify({
+        id: order.checkout_id,
+        org: order.slug,
+        tier,
+        price: priceFor(deps, order.kind, tier) ?? "",
+        quantity: sessions.length,
+        customer: order.stripe_customer_id ?? "",
+        subscription: order.stripe_subscription_id ?? "",
+        session: sessionId,
+        paid: raw,
+      })
+    )
+      return null;
     const line = raw.line_items.data[0];
     if (
       raw.id !== sessionId ||

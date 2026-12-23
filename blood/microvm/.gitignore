@@ -1,0 +1,7 @@
+/host/wake
+/guest/responder
+**/trial/
+*.ext4
+*.sock
+/firecracker
+/vmlinux

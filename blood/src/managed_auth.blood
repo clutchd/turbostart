@@ -1,0 +1,256 @@
+namespace turbostart
+
+// These must match the staging router on api.canary.turbostart.dev.
+priv const AUTH_COOKIE:str = "__Host-turbostart_session_staging"
+priv const AUTH_LEGACY:str = "turbostart_session_staging"
+priv const AUTH_TTL:u64 = 2592000u64
+priv const AUTH_COUNT:str = "INSERT INTO signup_counts(day,event,total) VALUES(DATE('now'),?,1)
+    ON CONFLICT(day,event) DO UPDATE SET total=total+1"
+
+pub fn auth_problem(status:u16, verify:bool) -> ManagedReply {
+    if status==429u16 { return managed_error(429u16,"Too many requests. Wait a minute and try again.") }
+    if verify && (status==400u16 || status==401u16 || status==403u16 || status==422u16) {
+        return managed_error(401u16,"Try the latest six-digit code in your email or request a new one.")
+    }
+    managed_error(503u16,"Couldn’t complete email sign-in. Try again shortly.")
+}
+
+pub fn auth_allowed(emails:str,email:str) -> bool {
+    if email.is_empty() { return false }
+    for candidate in emails.split(",") {
+        if ascii_lower(candidate.trim()) == email { return true }
+    }
+    false
+}
+
+// Rate-limit both the recipient and the caller. D1 serializes each UPSERT,
+// including the reset, so concurrent retries cannot all pass a stale read.
+priv const AUTH_ATTEMPT:str = "INSERT INTO auth_limits(key,expires_at,attempts)
+    VALUES(?1,CAST(?2 AS INTEGER)+900,1)
+    ON CONFLICT(key) DO UPDATE SET
+        attempts=CASE WHEN expires_at<=CAST(?2 AS INTEGER) THEN 1 ELSE attempts+1 END,
+        expires_at=CASE WHEN expires_at<=CAST(?2 AS INTEGER) THEN excluded.expires_at ELSE expires_at END
+    WHERE expires_at<=CAST(?2 AS INTEGER) OR attempts<CAST(?3 AS INTEGER) RETURNING attempts"
+
+priv fn auth_admit(mut io:ManagedIO,req:ManagedRequest,email:str) -> bool fails { ManagedError } {
+    if req.now==0u64 || !is_hex64(req.random) { fail ManagedError.Invalid }
+    let verify = req.path=="/api/auth/verify-code"
+    let via_mail = panel_hash("${req.path}:email:${email}")
+    let via_ip = panel_hash("${req.path}:ip:${req.ip}")
+    let sql:Vec<ManagedSql> = [
+        ManagedSql { sql:AUTH_ATTEMPT, params:[via_mail,"${req.now}",if verify {"10"} else {"5"}] },
+        ManagedSql { sql:AUTH_ATTEMPT, params:[via_ip,"${req.now}",if verify {"60"} else {"30"}] },
+    ]
+    if req.random.starts_with("0") {
+        sql.push(ManagedSql { sql:"DELETE FROM auth_limits WHERE key IN (
+            SELECT key FROM auth_limits WHERE expires_at<=CAST(? AS INTEGER) LIMIT 128)",params:["${req.now}"] })
+    }
+    let limits = io.batch(sql)?
+    limits[0].rows.len()==1u64 && limits[1].rows.len()==1u64
+}
+
+pub fn auth_address(email:str) -> bool {
+    if email.len() > 254u64 || email.split_whitespace().len() != 1u64 { return false }
+    let parts = email.split("@")
+    if parts.len()!=2u64 || parts[0].is_empty() { return false }
+    let host = parts[1]
+    host.contains(".") && !host.starts_with(".") && !host.ends_with(".") && !host.contains("..")
+}
+
+priv fn auth_cookie(header:str) -> str {
+    // The secure cookie takes precedence. A duplicate of the chosen name is
+    // ambiguous because the cookie header omits domain and path information.
+    let names:Vec<str> = [AUTH_COOKIE,AUTH_LEGACY]
+    for name in names {
+        let found = false
+        let token = ""
+        for part in header.split(";") {
+            let fields = part.splitn("=",2u64)
+            if fields[0].trim() != name { continue }
+            if found || fields.len()!=2u64 { return "" }
+            found = true
+            if (try std.enc.push_percent_decode(mut token,fields[1].trim())) is .Err(_) { return "" }
+        }
+        if found { return token }
+    }
+    ""
+}
+
+priv fn auth_header(token:str, age:u64) -> str {
+    "${AUTH_COOKIE}=${token}; Path=/; HttpOnly; Max-Age=${age}; SameSite=Lax; Secure"
+}
+
+pub fn auth_token(req:ManagedRequest) -> str {
+    if req.authorization.is_empty() { return auth_cookie(req.cookie) }
+    let parts = req.authorization.split_whitespace()
+    if parts.len()!=2u64 || ascii_lower(parts[0])!="bearer" || ascii_lower(parts[1]).starts_with("ts_agent_") { return "" }
+    parts[1].clone()
+}
+
+pub fn managed_identity(mut io:ManagedIO,req:ManagedRequest) -> ManagedUser fails { ManagedError } {
+    if !req.authorization.is_empty() {
+        let parts = req.authorization.split_whitespace()
+        if parts.len()==2u64 && ascii_lower(parts[0])=="bearer" && parts[1].starts_with("ts_agent_") {
+            return auth_agent(mut io,req,parts[1])?
+        }
+    }
+    let token = auth_token(req)
+    if token.is_empty() || token.len()>256u64 { return ManagedUser {} }
+    let result = io.query("SELECT a.id,a.email,a.can_use_reserved_handles,s.workos_session_id,s.workos_org_id,s.workos_method,
+            COALESCE(s.workos_user_id,a.workos_user_id) AS uid
+        FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+        LEFT JOIN organizations o ON o.workos_org_id=s.workos_org_id
+        LEFT JOIN members m ON m.org_id=o.id AND LOWER(m.email)=a.email AND m.workos_user_id=s.workos_user_id
+        WHERE s.token_hash=?1 AND UNIXEPOCH(s.expires_at)>CAST(?2 AS INTEGER)
+          AND (s.workos_session_id IS NULL OR s.workos_user_id=a.workos_user_id)
+          AND (s.workos_org_id IS NULL OR (m.id IS NOT NULL
+              AND UNIXEPOCH(s.created_at)+o.login_hours*3600>CAST(?2 AS INTEGER)))
+        LIMIT 1",[panel_hash(token),"${req.now}"])?
+    if result.rows.is_empty() { return ManagedUser {} }
+    let row = result.rows[0]
+    let email = managed_str(row,"email")
+    let id = managed_str(row,"id")
+    if email.is_empty() || id.is_empty() { fail ManagedError.Invalid }
+    if !auth_allowed(io.env.test_emails,email) { return ManagedUser {} }
+    let uid = managed_str(row,"uid")
+    let org = managed_str(row,"workos_org_id")
+    let sid = managed_str(row,"workos_session_id")
+    let method = managed_str(row,"workos_method")
+    let verified = !sid.is_empty()
+    let active:Vec<str> = []
+    if !uid.is_empty() || verified || !org.is_empty() {
+        if uid.is_empty() || io.env.client_id.is_empty() { return ManagedUser {} }
+        if verified && (method!="MagicAuth" || workos_session(mut io,uid,sid,req.now)?==0u64) { return ManagedUser {} }
+        if !workos_get_user(mut io,uid,email,verified)? { return ManagedUser {} }
+        if !workos_memberships(mut io,uid,org,mut active)? { return ManagedUser {} }
+    }
+    let granted = managed_int(row,"can_use_reserved_handles")==1u64
+    ManagedUser { id, email, org_id:org, method:if verified { method } else { "" },
+        workos_user_id:uid, active_org_ids:active, operator:verified && auth_allowed(io.env.operators,email),
+        reserved:verified && granted, reserved_legacy:!verified && granted }
+}
+
+pub fn auth_browser(user:ManagedUser) -> str {
+    if user.id.is_empty() { return "null" }
+    let body = "{\"id\":${std.json.encode<str>(user.id)},\"email\":${std.json.encode<str>(user.email)}"
+    if user.operator { body.push(",\"isPlatformOperator\":true") }
+    if user.reserved { body.push(",\"canUseReservedHandles\":true") }
+    if user.reserved_legacy { body.push(",\"reservedHandlesRequireSignIn\":true") }
+    body.push("}")
+    body
+}
+
+priv fn auth_slug(email:str,suffix:str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(32u64)
+    let i = 0u64
+    while i < email.len() && bytes.len()<32u64 {
+        let c = email.byte(i)
+        if c==64u8 { break }
+        if is_ascii_lower_alnum(c) { bytes.push_byte(c) }
+        i += 1u64
+    }
+    let slug = bytes.to_str() ?? ""
+    if slug.len()<2u64 || is_reserved_handle(slug) || is_owner_address(slug) { return "team${suffix}" }
+    slug
+}
+
+priv fn auth_verify(mut io:ManagedIO,req:ManagedRequest,email:str) -> ManagedReply fails { ManagedError } {
+    let code = panel_field(req.body,"code")
+    if code.len()!=6u64 || !is_all_ascii_digits(code) { return auth_problem(401u16,true) }
+    let login = workos_login(mut io,req,email,code)?
+    if login.status!=200u16 { return auth_problem(login.status,true) }
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns:req.now.to_i64()*1000000000i64 })
+    if login.external.is_empty() {
+        let account = panel_id("account:${req.random}")
+        let _ = io.query("INSERT INTO accounts(id,email,created_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(email) DO NOTHING",
+            [account,email.clone(),now.clone(),now.clone()])?
+    }
+    let existing = io.query("SELECT id,workos_user_id,can_use_reserved_handles FROM accounts WHERE email=? LIMIT 1",[email.clone()])?
+    if existing.rows.is_empty() { return auth_problem(401u16,true) }
+    let row = existing.rows[0]
+    let id = managed_str(row,"id")
+    let uid = managed_str(row,"workos_user_id")
+    if id.is_empty() || (!uid.is_empty() && uid!=login.uid) { return auth_problem(401u16,true) }
+    let external = "turbostart:staging:account:${id}"
+    if !workos_pin_user(mut io,login,email,external)? { return auth_problem(401u16,true) }
+
+    let age = if login.expires-req.now < AUTH_TTL { login.expires-req.now } else { AUTH_TTL }
+    let until = std.time.format_rfc3339(std.time.Timestamp { ns:(req.now+age).to_i64()*1000000000i64 })
+    let session = panel_id("session:${req.random}")
+    let team = panel_id("team:${req.random}")
+    let member = panel_id("owner:${req.random}")
+    let suffix = team[0u64..8u64].clone()
+    let slug = auth_slug(email,suffix)
+    // Pin both identities and check them again in the session insert. WorkOS
+    // sync is queued by the existing organization/member triggers in D1.
+    let saved = io.batch([
+        ManagedSql { sql:"UPDATE accounts SET workos_user_id=?1 WHERE id=?2 AND email=?3 AND (workos_user_id IS NULL OR workos_user_id=?1)",
+            params:[login.uid.clone(),id.clone(),email.clone()] },
+        ManagedSql { sql:"INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at,workos_session_id,workos_user_id,workos_method)
+            SELECT ?1,a.id,?2,?3,?4,?4,?5,a.workos_user_id,'MagicAuth' FROM accounts a
+            WHERE a.id=?6 AND a.email=?7 AND a.workos_user_id=?8 RETURNING id",
+            params:[session.clone(),panel_hash(req.random),until,now.clone(),login.sid.clone(),id.clone(),email.clone(),login.uid.clone()] },
+        ManagedSql { sql:"INSERT INTO organizations(id,slug,name,kind,owner_email,created_at,updated_at)
+            SELECT ?1,CASE WHEN EXISTS(SELECT 1 FROM organizations WHERE slug=?2) THEN substr(?2,1,24)||?3 ELSE ?2 END,
+                'Personal','personal',?4,?5,?5
+            WHERE EXISTS(SELECT 1 FROM account_sessions WHERE id=?6)
+              AND NOT EXISTS(SELECT 1 FROM organizations WHERE LOWER(owner_email)=?4)
+              AND NOT EXISTS(SELECT 1 FROM members WHERE LOWER(email)=?4)",
+            params:[team.clone(),slug,suffix,email.clone(),now.clone(),session.clone()] },
+        ManagedSql { sql:"INSERT INTO members(id,org_id,email,role,created_at)
+            SELECT ?1,id,?2,'owner',?3 FROM organizations WHERE id=?4 AND owner_email=?2 ON CONFLICT(org_id,email) DO NOTHING",
+            params:[member,email.clone(),now,team] },
+        ManagedSql { sql:AUTH_COUNT, params:["auth:completed:Email"] },
+    ])?
+    if saved.len()!=5u64 { fail ManagedError.Invalid }
+    if saved[1].rows.len()!=1u64 || managed_str(saved[1].rows[0],"id")!=session { return auth_problem(401u16,true) }
+    let account = auth_browser(ManagedUser { id,email:email.clone(),reserved:managed_int(row,"can_use_reserved_handles")==1u64 })
+    ManagedReply { body:"{\"ok\":true,\"account\":${account}}",cookie:auth_header(req.random,age) }
+}
+
+priv fn auth_logout(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails { ManagedError } {
+    let token = auth_token(req)
+    if !token.is_empty() {
+        let deleted = io.query("DELETE FROM account_sessions WHERE token_hash=? RETURNING workos_session_id",[panel_hash(token)])?
+        if !deleted.rows.is_empty() {
+            let sid = managed_str(deleted.rows[0],"workos_session_id")
+            if !sid.is_empty() {
+                let body = "{\"session_id\":${std.json.encode<str>(sid)}}"
+                // The local handle is already gone even if upstream is offline.
+                let revoke = ManagedFetch {provider:"workos",content_type:"application/json",method:"POST",path:"/user_management/sessions/revoke",body}
+                if (try io.fetch(revoke)) is .Err(.Pending) { fail ManagedError.Pending }
+            }
+        }
+    }
+    ManagedReply { body:"{\"ok\":true}", cookie:auth_header("",0u64) }
+}
+
+pub fn managed_auth(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fails { ManagedError } {
+    if !req.authorization.is_empty() && auth_token(req).is_empty() {
+        return managed_error(403u16,"This action requires additional permissions.")
+    }
+    if req.path.starts_with("/api/auth/workos/") { return managed_error(410u16,"Sign in with your email code.") }
+    if req.path=="/api/auth/providers" && req.method=="GET" { return ManagedReply {body:"{\"providers\":[]}"} }
+    let configured = !io.env.client_id.is_empty() && !io.env.test_emails.is_empty()
+    if req.path=="/api/auth/me" && req.method=="GET" {
+        let user = managed_identity(mut io,req)?
+        let session = user.method=="MagicAuth"
+        let account = auth_browser(user)
+        return ManagedReply {body:"{\"workosConfigured\":${configured},\"workosSession\":${session},\"account\":${account},\"emailDeliveryConfigured\":${configured}}"}
+    }
+    if req.path=="/api/auth/logout" && req.method=="POST" { return auth_logout(mut io,req)? }
+    if req.method!="POST" || (req.path!="/api/auth/request-code" && req.path!="/api/auth/verify-code") {
+        return managed_error(404u16,"Not found")
+    }
+    if !configured { return managed_error(503u16,"Email sign-in is unavailable. Try again later.") }
+    let email = ascii_lower(panel_field(req.body,"email").trim())
+    if !auth_address(email) { return managed_error(400u16,"Enter a valid email address.") }
+    if !auth_allowed(io.env.test_emails,email) { return managed_error(403u16,"Use an approved Canary email address.") }
+    if !auth_admit(mut io,req,email)? { return auth_problem(429u16,false) }
+    if req.path=="/api/auth/verify-code" { return auth_verify(mut io,req,email)? }
+    let reply = workos_send_code(mut io,req,email)?
+    if reply.status==200u16 {
+        let _ = io.query(AUTH_COUNT,["auth:started:Email"])?
+    }
+    reply
+}

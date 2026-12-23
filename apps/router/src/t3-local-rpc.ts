@@ -1,4 +1,4 @@
-import { T3_SERVICE_PORT } from "./blueprint.ts";
+import { T3_SERVICE_PORT, T3_UPSTREAM_PORT } from "./blueprint.ts";
 
 // Embedded on the Sprite. The token and WebSocket ticket never leave loopback.
 // Read the first access snapshot or the final response to a single update request.
@@ -7,7 +7,10 @@ const { execFileSync } = require("node:child_process");
 const auth = (...args) => execFileSync("t3", ["auth", ...args], {
   encoding: "utf8", timeout: 6000, stdio: ["ignore","pipe","pipe"]
 });
-const host = "127.0.0.1:${T3_SERVICE_PORT}";
+const {existsSync, readFileSync} = require("node:fs");
+const serviceEnv = "/home/sprite/.t3/service.env";
+const upstream = existsSync(serviceEnv) && /^T3CODE_PORT=${T3_UPSTREAM_PORT}$/m.test(readFileSync(serviceEnv, "utf8"));
+const host = "127.0.0.1:" + (upstream ? ${T3_UPSTREAM_PORT} : ${T3_SERVICE_PORT});
 
 async function localRpc(tag, payload, scope, ttl, label, timeout) {
   if (typeof WebSocket === "undefined") throw Error();

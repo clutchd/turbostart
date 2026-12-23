@@ -1,0 +1,174 @@
+namespace turbostart
+
+@derive(std.Json)
+priv struct QuoteItem {
+    handle:str, displayName:str, ownerEmail:str,
+}
+
+@derive(std.Json)
+priv struct BillingQuote {
+    slug:str, owner:str, tier:str, unitAmountCents:u64, priceId:str, subscriptionId:std.json.Value,
+    subscriptionStatus:str, sendInvite:bool, servers:Vec<QuoteItem>,
+}
+
+priv const AUTHORIZED_QUOTES:str = "SELECT k.id AS key_id,k.org_id,k.name AS key_name,k.expires_at AS key_expires,
+    k.scopes,o.id,o.kind,o.slug,o.owner_email,o.stripe_subscription_id,o.subscription_status,
+    o.workos_org_id,m.workos_user_id AS linked_user_id
+    FROM agent_keys k JOIN accounts a ON a.id=k.account_id
+    JOIN organizations o ON o.id=k.org_id AND lower(o.owner_email)=a.email
+    LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=a.email
+    WHERE a.id=? AND a.email=? AND k.revoked_at IS NULL AND k.expires_at>unixepoch()"
+priv const NO_APPROVAL:str = "Approval not found or access has been revoked."
+priv const STALE_APPROVAL:str = "This request is no longer valid. Check the workspace before requesting another order."
+
+priv fn billing_quote(mut io:ManagedIO,user:ManagedUser,order:BillingOrder,invite:bool)
+    -> ManagedReply fails {ManagedError} {
+    if user.key_id.is_empty() || !user.scopes.contains("provision") || user.key_team_id!=order.team.id ||
+        order.team.owner!=user.email || order.home { return managed_error(404u16,NO_APPROVAL) }
+    if !order.team.subscription.is_empty() && !billing_entitled(order.team.status) {
+        return managed_error(409u16,"Update this workspace’s subscription first.")
+    }
+    let servers:Vec<QuoteItem> = []
+    for item in order.items {
+        if is_owner_address(item.handle) { return managed_error(400u16,"This address is reserved.") }
+        servers.push(QuoteItem{handle:item.handle.clone(),displayName:item.name.clone(),ownerEmail:item.email.clone()})
+    }
+    let quote=BillingQuote{slug:order.team.slug.clone(),owner:user.email.clone(),tier:order.tier.clone(),
+        unitAmountCents:tier_cents(order.tier), priceId:order.price.clone(),subscriptionStatus:order.team.status.clone(),
+        subscriptionId:if order.team.subscription.is_empty() {std.json.Value.Null} else {std.json.Value.Str{value:order.team.subscription.clone()}},
+        sendInvite:invite,servers}
+    let encoded=std.json.encode<BillingQuote>(quote)
+    let id=panel_id("approval:${order.items[0].id}")
+    let result=io.batch([
+        ManagedSql{sql:"DELETE FROM agent_approvals WHERE expires_at<unixepoch()-604800"},
+        ManagedSql{sql:"INSERT INTO agent_approvals (id,org_id,key_id,request_json,status,created_at,expires_at)
+            SELECT ?,org_id,key_id,?,'pending',unixepoch(),MIN(key_expires,unixepoch()+600)
+            FROM (${AUTHORIZED_QUOTES}) k WHERE k.key_id=? AND k.org_id=? AND k.slug=?
+            AND k.stripe_subscription_id IS NULLIF(?,'') AND k.subscription_status=? AND k.scopes=?
+            AND NOT EXISTS (SELECT 1 FROM agent_approvals a WHERE a.key_id=k.key_id AND a.status='pending'
+                AND a.expires_at>unixepoch() AND a.request_json=?)
+            AND (SELECT COUNT(*) FROM agent_approvals a WHERE a.key_id=k.key_id AND a.status='pending'
+                AND a.expires_at>unixepoch())<20",
+            params:[id,encoded.clone(),user.id.clone(),user.email.clone(),user.key_id.clone(),order.team.id.clone(),
+                order.team.slug.clone(),order.team.subscription.clone(),order.team.status.clone(),std.json.encode<Vec<str>>(user.scopes),encoded.clone()]},
+        ManagedSql{sql:"SELECT id FROM agent_approvals WHERE key_id=? AND org_id=? AND request_json=? AND status='pending' AND expires_at>unixepoch() LIMIT 1",
+            params:[user.key_id.clone(),order.team.id.clone(),encoded]},
+    ])?
+    if result[2].rows.is_empty() { return managed_error(409u16,"Check the key, workspace and pending approvals before retrying.") }
+    let approval_id=managed_str(result[2].rows[0],"id")
+    let summary=managed_approval(mut io,ManagedRequest{path:"/api/agent/approvals/${approval_id}",now:order.now},user)?
+    if summary.status==200u16 { summary.status=402u16 }
+    summary
+}
+
+priv fn billing_quote_summary(row:std.json.Value,quote:BillingQuote,domain:str,interactive:bool,now:u64) -> ManagedReply {
+    let expires=managed_int(row,"expires_at")
+    let id=managed_str(row,"approval_id")
+    let status=managed_str(row,"status")
+    if status=="pending" && expires<=now { status="expired" }
+    if status=="checkout" {
+        if !managed_str(row,"paid_at").is_empty() { status="provisioning" }
+        else if !managed_str(row,"expired_at").is_empty() { status="expired" }
+    }
+    let servers=""
+    let invite=quote.sendInvite
+    for item in quote.servers {
+        if !servers.is_empty() { servers.push(",") }
+        let handle=std.json.encode<str>(item.handle)
+        if item.ownerEmail!=quote.owner { invite=true }
+        if interactive { servers.push("{\"handle\":${handle},\"ownerEmail\":${std.json.encode<str>(item.ownerEmail)}}") }
+        else { servers.push("{\"handle\":${handle}}") }
+    }
+    let key=std.json.encode<str>(managed_str(row,"key_name"))
+    let qty=quote.servers.len()
+    let amount=quote.unitAmountCents
+    let billing=if quote.subscriptionId is .Null {"checkout"} else {"proration"}
+    ManagedReply{body:"{\"mode\":\"approval\",\"approvalId\":\"${id}\",\"approvalUrl\":\"https://${domain}/dashboard?approval=${id}\",\"workspace\":${std.json.encode<str>(quote.slug)},\"requestedBy\":${key},\"status\":\"${status}\",\"machineTier\":\"${quote.tier}\",\"servers\":[${servers}],\"sendInvite\":${invite},\"quantity\":${qty},\"unitAmountCents\":${amount},\"monthlyIncreaseCents\":${qty*amount},\"currency\":\"usd\",\"billing\":\"${billing}\",\"expiresAt\":\"${billing_iso(expires)}\"}"}
+}
+
+priv fn billing_submit_quote(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser,quote:BillingQuote,id:str)
+    -> ManagedReply fails {ManagedError} {
+    let items:Vec<BillingRequestItem> = []
+    for item in quote.servers {
+        items.push(BillingRequestItem{handle:item.handle.clone(),displayName:item.displayName.clone(),assigneeEmail:item.ownerEmail.clone()})
+    }
+    // The owner approves only the stored request. No fields from the decision body affect the charge.
+    let body=BillingRequestBody{machineTier:quote.tier.clone(),confirmProration:!(quote.subscriptionId is .Null),
+        servers:items,sendInvite:quote.sendInvite}
+    let order=ManagedRequest{method:"POST",path:"/api/teams/${quote.slug}/servers",random:req.random.clone(),now:req.now,
+        body:std.json.encode<BillingRequestBody>(body)}
+    let result=try billing_signup(mut io,order,user,quote.slug,.Some(quote.clone()))
+    let state="failed"
+    let checkout=""
+    if result is .Err(ManagedError.Pending) { fail ManagedError.Pending }
+    if result is .Ok(reply) && reply.status<300u16 {
+        let mode=panel_field(reply.body,"mode")
+        if mode=="checkout" {
+            state="checkout"
+            checkout=panel_field(reply.body,"onboardingId")
+        } else if mode=="prorated" { state="provisioning" }
+    }
+    let _=io.query("UPDATE agent_approvals SET status=?,checkout_id=NULLIF(?,'') WHERE id=? AND status='processing'",[state,checkout,id.clone()])?
+    match result {
+        .Ok(reply)=>reply,
+        .Err(err)=>fail err,
+    }
+}
+
+pub fn managed_approval(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let missing=managed_error(404u16,NO_APPROVAL)
+    let parts=req.path.split("/")
+    if !req.path.starts_with("/api/agent/approvals/") || (parts.len()!=5u64 && parts.len()!=6u64) ||
+        !billing_allowed(io.env.test_emails,user.email) { return missing }
+    let id=parts[4]
+    if id.len()!=36u64 { return missing }
+    let decision=if parts.len()==6u64 {parts[5].clone()} else {""}
+    if (req.method!="GET" || parts.len()!=5u64) &&
+        (req.method!="POST" || (decision!="approve" && decision!="reject")) { return missing }
+    let interactive=user.key_id.is_empty()
+    if !interactive && !user.scopes.contains("provision") { return missing }
+    if !decision.is_empty() && (!interactive || !req.authorization.is_empty() || req.cookie.is_empty() ||
+        req.origin!="https://${io.env.app_domain}" || !is_hex64(req.random)) {
+        return managed_error(403u16,"Only a signed-in workspace owner can review this order.")
+    }
+    let result=io.query("SELECT k.*,a.id AS approval_id,a.status,a.request_json,a.expires_at,c.paid_at,c.expired_at FROM (${AUTHORIZED_QUOTES}) k JOIN agent_approvals a ON a.key_id=k.key_id AND a.org_id=k.org_id LEFT JOIN subscription_checkouts c ON c.id=a.checkout_id AND c.org_id=k.org_id WHERE a.id=? LIMIT 1",
+        [user.id.clone(),user.email.clone(),id.clone()])?
+    if result.rows.is_empty() { return missing }
+    let row=result.rows[0]
+    if !billing_visible(row,user) || (!interactive && user.key_id!=managed_str(row,"key_id")) { return missing }
+    let scope_json=managed_str(row,"scopes")
+    let scopes=std.json.decode<Vec<str>>(scope_json) ?? return missing
+    if !scopes.contains("provision") { return missing }
+    let encoded=managed_str(row,"request_json")
+    let quote=std.json.decode<BillingQuote>(encoded) ?? fail ManagedError.Invalid
+    if quote.servers.is_empty() || quote.servers.len()>10u64 || tier_cents(quote.tier)==0u64 ||
+        tier_cents(quote.tier)!=quote.unitAmountCents { fail ManagedError.Invalid }
+    if decision.is_empty() { return billing_quote_summary(row,quote,io.env.app_domain,interactive,req.now) }
+    if managed_str(row,"status")!="pending" || managed_int(row,"expires_at")<=req.now { return managed_error(409u16,STALE_APPROVAL) }
+    let team=billing_team(row,user)
+    let subscription=if quote.subscriptionId is .Str{value} {value.clone()} else {""}
+    if decision=="approve" && (quote.slug!=team.slug || quote.owner!=user.email || subscription!=team.subscription ||
+        quote.subscriptionStatus!=team.status || quote.priceId!=io.price(quote.tier,team.kind=="business")) {
+        return managed_error(409u16,"Billing or workspace details changed. Request a new quote.")
+    }
+    let state=if decision=="approve" {"processing"} else {"rejected"}
+    // Revocation, membership changes, or another reviewer can invalidate a pending quote.
+    let guard=""
+    let params:Vec<str> = [state,id.clone(),encoded,user.id.clone(),user.email.clone(),
+        team.slug.clone(),team.subscription.clone(),team.status.clone(),scope_json]
+    if decision=="approve" && !scopes.contains("members") {
+        for item in quote.servers {
+            if item.ownerEmail==user.email { continue }
+            guard.push(" AND EXISTS (SELECT 1 FROM members m WHERE m.org_id=k.org_id AND lower(m.email)=?)")
+            params.push(item.ownerEmail.clone())
+        }
+    }
+    let claim=io.query("UPDATE agent_approvals SET status=? WHERE id=? AND status='pending'
+        AND expires_at>unixepoch() AND request_json=?
+        AND EXISTS (SELECT 1 FROM (${AUTHORIZED_QUOTES}) k WHERE k.key_id=agent_approvals.key_id
+            AND k.org_id=agent_approvals.org_id AND k.slug=? AND k.stripe_subscription_id IS NULLIF(?,'')
+            AND k.subscription_status=? AND k.scopes=?${guard})",params)?
+    if claim.changes!=1u64 { return managed_error(409u16,STALE_APPROVAL) }
+    if decision=="reject" { return ManagedReply{body:"{\"status\":\"rejected\"}"} }
+    billing_submit_quote(mut io,req,user,quote,id)?
+}

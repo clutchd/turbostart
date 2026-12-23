@@ -153,10 +153,12 @@ def provider(cli,name):
     if entry.get("instanceId")==name and (entry.get("versionAdvisory") or {}).get("canUpdate") is True:
         return "ready"
     return "custom"
+env=home/".t3/service.env"
+port=${T3_UPSTREAM_PORT} if env.exists() and "T3CODE_PORT=${T3_UPSTREAM_PORT}" in env.read_text().splitlines() else ${T3_SERVICE_PORT}
 deadline=time.monotonic()+(45 if expected else 12)
 while True:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH}",timeout=2) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}${T3_HEALTH_PATH}",timeout=2) as r:
             descriptor=json.load(r)
             version=descriptor["serverVersion"]
             managed=descriptor.get("capabilities",{}).get("serverSelfUpdate")=="boot-service"

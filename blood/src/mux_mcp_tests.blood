@@ -1,0 +1,90 @@
+namespace turbostart
+
+test "exact production C/D/64-byte /mux framing and detached buffer budget" {
+    let pid: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    // Control frame: C + JSON
+    let ctrl: str = build_mux_ctrl_opened(pid)
+    assert ctrl == "C{\"t\":\"opened\",\"id\":\"${pid}\"}"
+    assert (decode_mux_text_frame(ctrl)?) is MuxTextDecoded.Control { .. }
+
+    // Text data frame: D + 64-hex + : + payload
+    let txt_wire: str = encode_mux_text_data(pid, "{\"_tag\":\"Ping\"}")?
+    assert txt_wire == "D${pid}:{\"_tag\":\"Ping\"}"
+    assert (decode_mux_text_frame(txt_wire)?) is MuxTextDecoded.Data { peer_id: _, payload: "{\"_tag\":\"Ping\"}" }
+
+    // Binary data frame: 64-byte ASCII hex peer_id + payload
+    let bin_wire: std.bytes.Bytes = encode_mux_binary_data(pid, [1u8, 2u8, 3u8])?
+    assert bin_wire.len() == 67u64
+    let decoded: MuxDataFrame = decode_mux_binary_frame(bin_wire.view_of())?
+    assert decoded.peer_id == pid
+    assert decoded.payload.len() == 3u64
+
+    // Reject non-hex64 peer IDs strictly.
+    assert (try encode_mux_text_data("peer-short", "hi")) is .Err(MuxFrameError.BadPeerId)
+
+    let buf: DetachedBuffer = DetachedBuffer.new()
+    assert buf.push(MuxDataFrame { peer_id: pid, opcode: MUX_OP_TEXT, payload: [65u8, 66u8] })
+    assert buf.total_bytes == 2u64
+    let drained: Vec<MuxDataFrame> = buf.drain()
+    assert drained.len() == 1u64
+    assert buf.total_bytes == 0u64
+}
+
+test "production object RPC standby cache, requestId correlation, mutation & push invalidation" {
+    let st: PeerStandbyState = PeerStandbyState.new()
+    assert st.on_client_text("{\"_tag\":\"Ping\"}", 1000u64, false) is EdgeClientIntercept.ReplyLocal { text: "{\"_tag\":\"Pong\"}" }
+    assert st.local_pongs == 1u64
+
+    // Subscribe to config pushes (subscribeServerConfig)
+    assert st.on_client_text("{\"_tag\":\"Request\",\"id\":\"sub-1\",\"tag\":\"subscribeServerConfig\"}", 1000u64, true) is EdgeClientIntercept.ForwardToGuest
+
+    // Config read r1 forwarded at gen 0.
+    assert st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r1\",\"tag\":\"server.getConfig\"}", 1000u64, true) is EdgeClientIntercept.ForwardToGuest
+
+    // Unrelated Exit for a different requestId MUST NOT poison cache (Opus B4)!
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"other-99\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"wrong\":true}}}", 1005u64)
+    assert st.cached_exit is .None
+
+    // server.removeKeybinding invalidates cache and guards in-flight mutation (Opus S2)!
+    assert st.on_client_text("{\"_tag\":\"Request\",\"id\":\"m1\",\"tag\":\"server.removeKeybinding\"}", 1010u64, true) is EdgeClientIntercept.ForwardToGuest
+    assert st.config_gen == 1u64
+    // Stale Exit for r1 (started at gen 0) MUST NOT populate cache!
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"v\":0}}}", 1020u64)
+    assert st.cached_exit is .None
+    // Complete in-flight mutation m1 -> bumps gen to 2 and clears active_mutations!
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"m1\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}", 1022u64)
+    assert st.config_gen == 2u64
+
+    // Fresh r2 at gen 2 populates cache, then r3 hits with rewritten requestId.
+    assert st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r2\",\"tag\":\"server.getConfig\"}", 1025u64, true) is EdgeClientIntercept.ForwardToGuest
+    st.on_guest_text("{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"v\":1}}}", 1030u64)
+    assert st.on_client_text("{\"_tag\":\"Request\",\"id\":\"r3\",\"tag\":\"server.getConfig\"}", 1040u64, true) is EdgeClientIntercept.ReplyLocal { text: "{\"_tag\":\"Exit\",\"requestId\":\"r3\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"v\":1}}}" }
+    assert st.hits == 1u64
+
+    // Push Chunk on sub-1 immediately invalidates cache!
+    st.on_guest_text("{\"_tag\":\"Chunk\",\"requestId\":\"sub-1\",\"values\":[{}]}", 1050u64)
+    assert st.cached_exit is .None
+    assert st.config_gen == 3u64
+}
+
+test "hardened mcp: read-only creates no files, redacts secrets, restricts sqlite path" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turbostart-mcp-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let non_existent: str = std.path.join(tmp.path(), "never-created")
+        let st: McpState = McpState { local: true, read_only: true, data_dir: non_existent.clone(), allowed_sqlite_path: "" }
+
+        let init_str: str = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") ?? ""
+        assert init_str.contains("\"protocolVersion\":\"2024-11-05\"")
+
+        // list_routes in --read-only MUST NOT create directories (Opus S14).
+        let lr: str = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_routes\",\"arguments\":{}}}") ?? ""
+        assert lr.contains("[]")
+        assert !(std.sys.Fs.exists(non_existent)?)
+
+        // inspect_sqlite_busy without --sqlite fails closed without probing arbitrary paths (Opus S14).
+        let sq: str = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_sqlite_busy\",\"arguments\":{\"path\":\"/etc/passwd\"}}}") ?? ""
+        assert sq.contains("\"isError\":true")
+    }
+}

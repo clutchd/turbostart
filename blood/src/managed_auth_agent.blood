@@ -1,0 +1,49 @@
+namespace turbostart
+
+priv fn agent_route(req:ManagedRequest,scopes:Vec<str>) -> bool {
+    if req.method=="GET" && req.path=="/api/dashboard" { return scopes.contains("read") }
+    let parts = req.path.split("/")
+    if parts.len()<4u64 || !parts[0].is_empty() || parts[1]!="api" || parts[3].is_empty() { return false }
+    if parts[2]=="servers" {
+        if parts.len()==5u64 && parts[4]=="target" && req.method=="GET" {
+            return scopes.contains("operate") || scopes.contains("delete")
+        }
+        if parts.len()==5u64 && parts[4]=="actions" && req.method=="POST" { return scopes.contains("operate") }
+        if parts.len()!=4u64 { return false }
+        if req.method=="DELETE" { return scopes.contains("delete") }
+        return req.method=="PATCH" && scopes.contains("operate") && scopes.contains("members")
+    }
+    if parts[2]=="agent" && parts[3]=="approvals" && parts.len()==5u64 && !parts[4].is_empty() {
+        return req.method=="GET" && scopes.contains("provision")
+    }
+    if parts[2]!="teams" || parts.len()<5u64 { return false }
+    if parts.len()==5u64 && parts[4]=="servers" && req.method=="POST" { return scopes.contains("provision") }
+    if !scopes.contains("members") { return false }
+    if parts.len()==6u64 { return parts[4]=="members" && !parts[5].is_empty() && req.method=="DELETE" }
+    parts.len()==5u64 && ((parts[4]=="members" && req.method=="POST") || (parts[4]=="settings" && req.method=="PATCH"))
+}
+
+pub fn auth_agent(mut io:ManagedIO,req:ManagedRequest,token:str) -> ManagedUser fails { ManagedError } {
+    if token.len()!=73u64 || !token.starts_with("ts_agent_") || !is_hex64(token[9u64..73u64].clone()) {
+        return ManagedUser {}
+    }
+    let digest = panel_hash(token)
+    let result = io.query("SELECT k.id,k.org_id,k.scopes,a.id AS account_id,a.email
+        FROM agent_keys k JOIN accounts a ON a.id=k.account_id
+        JOIN organizations o ON o.id=k.org_id AND LOWER(o.owner_email)=a.email
+        WHERE k.token_hash=? AND k.revoked_at IS NULL AND k.expires_at>CAST(? AS INTEGER) LIMIT 1",
+        [digest,"${req.now}"])?
+    if result.rows.is_empty() { return ManagedUser {} }
+    let row = result.rows[0]
+    let id = managed_str(row,"account_id")
+    let key = managed_str(row,"id")
+    let team = managed_str(row,"org_id")
+    let email = managed_str(row,"email")
+    if key.is_empty() || team.is_empty() || id.is_empty() { fail ManagedError.Invalid }
+    if !auth_allowed(io.env.test_emails,email) { return ManagedUser {} }
+    let scopes = std.json.decode<Vec<str>>(managed_str(row,"scopes")) ?? fail ManagedError.Invalid
+    if !agent_route(req,scopes) { return ManagedUser {} }
+    let _ = io.query("UPDATE agent_keys SET last_used_at=CAST(?1 AS INTEGER) WHERE id=?2
+        AND (last_used_at IS NULL OR last_used_at<CAST(?1 AS INTEGER)-300)",["${req.now}",key.clone()])?
+    ManagedUser { id,email,key_id:key,key_team_id:team,scopes }
+}

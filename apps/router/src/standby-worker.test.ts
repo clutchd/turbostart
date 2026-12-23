@@ -568,7 +568,7 @@ test("closing a recently active peer clears its stale future alarm so the next n
       });
 
       const relay = new MachineRelay(ctx, env);
-      // peer1 earns a 120s recentUntil window, then hides along with peer2 -> schedules far alarm (~+135s).
+      // An accepted interaction keeps the tunnel available even on a legacy guest.
       await relay.webSocketMessage(
         peer1.ws,
         makeRpc("1", "server.reportClientActivity", {
@@ -602,6 +602,8 @@ test("closing a recently active peer clears its stale future alarm so the next n
         }),
       );
       const farAlarm = alarms.at(-1)!;
+      expect(farAlarm - Date.now()).toBeGreaterThan(290_000);
+      expect(activeMux!.sent.some((frame) => String(frame).includes('"resident"'))).toBe(false);
       // Now peer1 disconnects while peer2 (no recent interaction) stays hidden -> alarm must move earlier!
       relay.webSocketClose(peer1.ws, 1000);
       await Promise.all(work);
@@ -848,5 +850,59 @@ test("bound MachineRelay rejects cross-tenant requests, refuses stale KV rebindi
       globalThis.fetch = origFetch;
     }
     await Promise.all(work);
+  });
+});
+
+test("only an accepted foreground interaction earns one bounded Blood lease on its own tunnel", async () => {
+  await withWsPairStub(async () => {
+    const id = "1".repeat(64);
+    const sprite = "ts-alpha-aaaaaaaa";
+    const peer = makeClientSocket(id, sprite, { handle: "alpha", host: "alpha.turbostart.dev" });
+    const { ctx, env } = makeRelayEnv(sprite, [peer], {
+      handle: "alpha",
+      tenantDomain: "turbostart.dev",
+      production: true,
+    });
+    const mux = makeMuxSocket((s) =>
+      queueMicrotask(() =>
+        s.emitMessage("C" + JSON.stringify({ t: "attached", ids: [id], resident: true })),
+      ),
+    );
+    const prior = globalThis.fetch;
+    globalThis.fetch = mockFetch(async () => Object.assign(new Response(), { webSocket: mux.ws }));
+    try {
+      const relay = new MachineRelay(ctx, env);
+      const recent = {
+        clientId: "phone",
+        visible: true,
+        focused: true,
+        recentlyInteracted: true,
+        ttlMs: 120000,
+      };
+      const send = (requestId: string, payload: typeof recent) =>
+        relay.webSocketMessage(peer.ws, makeRpc(requestId, "server.reportClientActivity", payload));
+      const answer = (requestId: string, success = true) =>
+        mux.emitMessage(
+          `D${id}:{"_tag":"Exit","requestId":"${requestId}","exit":{"_tag":"${success ? "Success" : "Failure"}","value":null}}`,
+        );
+      const leases = () => mux.sent.filter((frame) => String(frame).startsWith('C{"t":"resident"'));
+      await send("1", recent);
+      answer("1", false);
+      await send("2", { ...recent, focused: false, visible: false });
+      answer("2");
+      const start = Math.floor(Date.now() / 1000);
+      await send("3", recent);
+      expect(leases()).toHaveLength(0);
+      answer("3");
+      answer("3");
+      await relay.webSocketMessage(peer.ws, '{"_tag":"Ping"}');
+      expect(leases()).toHaveLength(1);
+      const lease = JSON.parse(String(leases()[0]).slice(1));
+      expect(lease.id).toBe(id);
+      expect(lease.until).toBeGreaterThanOrEqual(start + 300);
+      expect(lease.until).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 300);
+    } finally {
+      globalThis.fetch = prior;
+    }
   });
 });

@@ -1,0 +1,223 @@
+namespace turbostart
+
+// This queue accepts only a manually approved Blood guest and its exact T3
+// target. Legacy releases, deployment scripts and their digests are unrelated.
+pub fn managed_fleet_release() -> str {
+    "blood-canary-t3-${MAINTENANCE_RELEASE}-v1"
+}
+
+pub fn managed_fleet_digest(guest_hash:str) -> str {
+    if !is_hex64(guest_hash) {return ""}
+    panel_hash("turbostart-blood-fleet-v1\ncanary.turbostart.dev\n${managed_fleet_release()}\n${guest_hash}")
+}
+
+priv struct FleetRun {
+    id:str,release:str,digest:str,pilot:str,wake:bool,
+}
+
+priv struct FleetJob {
+    run:FleetRun,id:str,org:str,handle:str,sprite:str,token:str,attempt:u64,
+}
+
+priv fn fleet_pause(mut io:ManagedIO,id:str,reason:str) -> str fails {ManagedError} {
+    let _=io.query("UPDATE blood_fleet_rollouts SET state='paused',reason=?,updated_at=unixepoch()
+        WHERE id=? AND state='running'",[reason.clone(),id.clone()])?
+    "paused"
+}
+
+priv fn fleet_complete(mut io:ManagedIO,run:FleetRun,fallback:str) -> str fails {ManagedError} {
+    let finished=io.query("UPDATE blood_fleet_rollouts SET state='complete',reason=NULL,updated_at=unixepoch()
+        WHERE id=?1 AND release=?2 AND digest=?3 AND state='running'
+        AND EXISTS (SELECT 1 FROM blood_fleet_targets WHERE rollout=?1 AND handle=?4 AND state='verified')
+        AND NOT EXISTS (SELECT 1 FROM blood_fleet_targets WHERE rollout=?1 AND (state!='verified' OR version IS NULL OR version!=?5))",
+        [run.id.clone(),run.release.clone(),run.digest.clone(),run.pilot.clone(),MAINTENANCE_RELEASE])?
+    if finished.changes==1u64 {"complete"} else {fallback.clone()}
+}
+
+// Bind every sensitive step to the same locked instance, order, billing
+// entitlement, private route and still-running approval, including the pilot.
+priv struct FleetMachine {
+    target:MaintenanceTarget, order:FlyOrder,
+}
+
+priv fn fleet_target(mut io:ManagedIO,j:FleetJob) -> FleetMachine fails {ManagedError} {
+    if !fly_tenant(io.env.domain,j.handle,j.sprite) || j.handle=="blood" {fail ManagedError.Invalid}
+    let found=io.query("SELECT s.id,s.handle,s.sprite_name,s.display_name,s.owner_email,s.org_slug,s.machine_tier,
+        i.org_id,o.owner_email AS org_owner,g.sprite_name AS source,
+        s.baseline_checkpoint_id AS checkpoint,s.t3_version AS version,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) AS checked_at
+        FROM instances i JOIN organizations o ON o.id=i.org_id
+        JOIN onboarding_sessions s ON s.handle=i.handle AND s.org_slug=o.slug AND s.sprite_name=i.sprite_name
+        JOIN golden_checkpoints g ON g.package='t3code'
+        JOIN blood_fleet_targets t ON t.instance=i.id AND t.org=o.id AND t.handle=i.handle AND t.sprite=i.sprite_name
+        JOIN blood_fleet_rollouts r ON r.id=t.rollout
+        JOIN blood_fleet_targets p ON p.rollout=r.id AND p.handle=r.pilot
+        JOIN server_update_locks l ON l.sprite=i.sprite_name
+        WHERE r.id=? AND r.release=? AND r.digest=? AND r.pilot=? AND r.wake=CAST(? AS INTEGER) AND r.state='running'
+        AND t.instance=? AND t.org=? AND t.handle=? AND t.sprite=? AND t.state='working' AND t.attempts=CAST(? AS INTEGER)
+        AND l.token=? AND l.expires>unixepoch() AND (p.handle=t.handle OR (p.state='verified' AND p.version=?))
+        AND i.provider='fly-sprite-v2' AND i.status IN ('running','sleeping') AND s.status='ready' AND s.promo_code IS NULL
+        AND o.subscription_status IN ('active','trialing') AND lower(s.owner_email)=lower(i.owner_email)
+        AND NOT EXISTS (SELECT 1 FROM billing_locks b WHERE b.org_id=o.id AND b.expires_at>unixepoch())
+        AND NOT EXISTS (SELECT 1 FROM blood_fleet_targets x WHERE x.rollout=r.id AND x.state='failed')",
+        [j.run.id.clone(),j.run.release.clone(),j.run.digest.clone(),j.run.pilot.clone(),if j.run.wake {"1"} else {"0"},
+         j.id.clone(),j.org.clone(),j.handle.clone(),j.sprite.clone(),"${j.attempt}",j.token.clone(),MAINTENANCE_RELEASE])?
+    if found.rows.len()!=1u64 {fail ManagedError.Invalid}
+    let row=found.rows[0]
+    let order=fly_order(io,row)?
+    if order.sprite!=j.sprite || !billing_allowed(io.env.test_emails,order.owner) ||
+        !billing_allowed(io.env.test_emails,managed_str(row,"org_owner")) {fail ManagedError.Invalid}
+    let route=std.json.decode<FlyRoute>(io.kv_get("route:${j.handle}")?) ?? fail ManagedError.Invalid
+    if route.publicDemo || route.status!="active" || route.handle!=j.handle || route.spriteName!=j.sprite ||
+        route.orgSlug!=order.org || !is_hex64(route.originSecret) || fly_origin(route.spriteUrl).is_empty() {fail ManagedError.Invalid}
+    let target=MaintenanceTarget{id:j.id.clone(),org:j.org.clone(),sprite:j.sprite.clone(),handle:j.handle.clone(),
+        slug:order.org.clone(),assigned:order.owner.clone(),baseline:order.checkpoint.clone(),route,
+        rollback:false,token:j.token.clone(),started:managed_int(row,"checked_at")}
+    FleetMachine{target,order}
+}
+
+priv fn fleet_check(mut io:ManagedIO,j:FleetJob,t:MaintenanceTarget) fails {ManagedError} {
+    let current=fleet_target(mut io,j)?.target
+    if current.slug!=t.slug || current.assigned!=t.assigned || current.route.originSecret!=t.route.originSecret ||
+        current.route.spriteUrl!=t.route.spriteUrl || current.baseline!=t.baseline {fail ManagedError.Invalid}
+}
+
+priv fn fleet_backup(mut io:ManagedIO,j:FleetJob,t:MaintenanceTarget) fails {ManagedError} {
+    if !maintenance_backup(mut io,t)? {fail ManagedError.Invalid}
+    let event=io.query("SELECT detail FROM health_events WHERE id=? AND instance_handle=? AND event_type='checkpoint'",
+        [panel_id("backup/${j.token}"),j.handle.clone()])?
+    if event.rows.len()!=1u64 {fail ManagedError.Invalid}
+    let checkpoint=managed_str(event.rows[0],"detail").strip_prefix("Before maintenance ") ?? fail ManagedError.Invalid
+    if !maintenance_checkpoint_id(checkpoint) {fail ManagedError.Invalid}
+    let saved=io.query("UPDATE blood_fleet_targets SET checkpoint=? WHERE rollout=? AND instance=? AND state='working'
+        AND attempts=CAST(? AS INTEGER)",[checkpoint.clone(),j.run.id.clone(),j.id.clone(),"${j.attempt}"])?
+    if saved.changes!=1u64 {fail ManagedError.Invalid}
+}
+
+priv fn fleet_update(mut io:ManagedIO,j:FleetJob) -> str fails {ManagedError} {
+    let initial=fleet_target(mut io,j)?
+    let t=initial.target
+    let machine=fly_metadata(fly_api(mut io,t.sprite,"GET","","")?)
+    if !fly_owned(machine,initial.order) || fly_url(machine)!=fly_origin(t.route.spriteUrl) {fail ManagedError.Invalid}
+    let state=managed_str(machine,"status")
+    if state!="running" {
+        if state!="stopped" && state!="suspended" && state!="warm" && state!="warm_stopped" {fail ManagedError.Invalid}
+        if !j.run.wake {return "sleeping"}
+        fleet_check(mut io,j,t)?
+        if !fly_awake(mut io,t.sprite)? {fail ManagedError.Invalid}
+    }
+    let before=maintenance_probe(mut io,t)?
+    if before=="busy" {return "busy"}
+    if before!=MAINTENANCE_RELEASE {
+        if !maintenance_older(before) {fail ManagedError.Invalid}
+        fleet_check(mut io,j,t)?
+        fleet_backup(mut io,j,t)?
+        if maintenance_probe(mut io,t)?!=before {fail ManagedError.Invalid}
+        fleet_check(mut io,j,t)?
+        if maintenance_guest(mut io,t,"stage")?!="ok" || maintenance_probe(mut io,t)?!=before {fail ManagedError.Invalid}
+        fleet_check(mut io,j,t)?
+        if maintenance_guest(mut io,t,"activate")?!="ok" {fail ManagedError.Invalid}
+        let attempt=0u64
+        while attempt<15u64 {
+            io.sleep(2000u64)?
+            if maintenance_probe(mut io,t)?==MAINTENANCE_RELEASE {break}
+            attempt+=1u64
+        }
+        if attempt==15u64 {fail ManagedError.Invalid}
+    }
+    if !fly_ready(mut io,t.sprite)? {fail ManagedError.Invalid}
+    fleet_check(mut io,j,t)?
+    if maintenance_success(mut io,t,MAINTENANCE_RELEASE)?.status!=200u16 {fail ManagedError.Invalid}
+    "verified"
+}
+
+
+priv fn fleet_finish(mut io:ManagedIO,j:FleetJob,state:str) -> str fails {ManagedError} {
+    let reason=if state=="sleeping" {"Waiting for the next wake."} else if state=="busy" {MAINTENANCE_BUSY}
+        else if state=="verified" {""} else {"Update not verified. Inspect the server before resuming."}
+    let result=io.batch([
+        ManagedSql{sql:"UPDATE blood_fleet_targets SET state=?,reason=NULLIF(?,''),version=NULLIF(?,''),updated_at=unixepoch()
+            WHERE rollout=? AND instance=? AND state='working' AND attempts=CAST(? AS INTEGER)",
+            params:[state.clone(),reason.clone(),if state=="verified" {MAINTENANCE_RELEASE} else {""},j.run.id.clone(),j.id.clone(),"${j.attempt}"]},
+        ManagedSql{sql:"DELETE FROM server_update_locks WHERE sprite=? AND token=?",params:[j.sprite.clone(),j.token.clone()]},
+    ])?
+    if result[0].changes!=1u64 {return fleet_pause(mut io,j.run.id,"Target changed during the update.")?}
+    if state=="failed" {return fleet_pause(mut io,j.run.id,reason)?}
+    if state!="verified" {return state.clone()}
+    fleet_complete(mut io,j.run,state)?
+}
+
+priv fn fleet_claim(mut io:ManagedIO,j:FleetJob) -> str fails {ManagedError} {
+    let claim=io.query("UPDATE blood_fleet_targets SET state='working',attempts=attempts+1,updated_at=unixepoch(),reason=NULL,version=NULL
+        WHERE rollout=?1 AND instance=?2 AND org=?3 AND handle=?4 AND sprite=?5 AND attempts=CAST(?6 AS INTEGER)
+        AND (state='queued' OR (state IN ('busy','sleeping') AND updated_at<=unixepoch()-90))
+        AND EXISTS (SELECT 1 FROM blood_fleet_rollouts r JOIN blood_fleet_targets p ON p.rollout=r.id AND p.handle=r.pilot
+            WHERE r.id=?1 AND r.state='running' AND r.release=?7 AND r.digest=?8 AND r.pilot=?9 AND r.wake=CAST(?10 AS INTEGER)
+            AND (p.handle=?4 OR (p.state='verified' AND p.version=?11)))
+        AND NOT EXISTS (SELECT 1 FROM blood_fleet_targets WHERE rollout=?1 AND state IN ('working','failed'))",
+        [j.run.id.clone(),j.id.clone(),j.org.clone(),j.handle.clone(),j.sprite.clone(),"${j.attempt-1u64}",
+            j.run.release.clone(),j.run.digest.clone(),j.run.pilot.clone(),if j.run.wake {"1"} else {"0"},MAINTENANCE_RELEASE])?
+    if claim.changes!=1u64 {return "working"}
+    let lock=io.query("INSERT INTO server_update_locks(sprite,token,expires) VALUES (?,?,unixepoch()+1200)
+        ON CONFLICT(sprite) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE server_update_locks.expires<unixepoch()",
+        [j.sprite.clone(),j.token.clone()])?
+    let state="busy"
+    if lock.changes==1u64 {
+        state=match (try fleet_update(mut io,j)) {
+            .Ok(result)=>result.clone(),
+            .Err(.Pending)=>fail ManagedError.Pending,
+            .Err(_)=>"failed",
+        }
+    }
+    fleet_finish(mut io,j,state)?
+}
+
+// One machine per scheduled invocation. A lost response can mean activation
+// succeeded, so a stale working claim must never be retried automatically.
+pub fn managed_fleet(mut io:ManagedIO) -> str fails {ManagedError} {
+    if io.env.domain!="canary.turbostart.dev" || io.env.app_domain!="blood.canary.turbostart.dev" ||
+        !is_hex64(io.random) || io.now==0u64 {fail ManagedError.Invalid}
+    let due=io.query("SELECT id,release,digest,pilot,wake FROM blood_fleet_rollouts
+        WHERE state='running' AND next_batch_at<=unixepoch() LIMIT 2",[])?
+    if due.rows.is_empty() {return "idle"}
+    if due.rows.len()!=1u64 {fail ManagedError.Invalid}
+    let row=due.rows[0]
+    let run=FleetRun{id:managed_str(row,"id"),release:managed_str(row,"release"),digest:managed_str(row,"digest"),
+        pilot:managed_str(row,"pilot"),wake:managed_int(row,"wake")==1u64}
+    if run.id.is_empty() || run.release!=managed_fleet_release() || !is_hex64(run.digest) ||
+        run.digest!=managed_fleet_digest(io.env.guest_hash) {
+        return fleet_pause(mut io,run.id,"Approved Blood release or guest digest changed.")?
+    }
+    let reserved=io.query("UPDATE blood_fleet_rollouts SET next_batch_at=unixepoch()+90,updated_at=unixepoch()
+        WHERE id=? AND release=? AND digest=? AND pilot=? AND wake=CAST(? AS INTEGER)
+        AND state='running' AND next_batch_at<=unixepoch()",
+        [run.id.clone(),run.release.clone(),run.digest.clone(),run.pilot.clone(),if run.wake {"1"} else {"0"}])?
+    if reserved.changes!=1u64 {return "idle"}
+    let checks=io.batch([
+        ManagedSql{sql:"UPDATE blood_fleet_targets SET state='failed',reason='Interrupted. Check the server before retrying.',updated_at=unixepoch()
+            WHERE rollout=? AND state='working' AND updated_at<unixepoch()-1200",params:[run.id.clone()]},
+        ManagedSql{sql:"SELECT state FROM blood_fleet_targets WHERE rollout=? AND (state='failed'
+            OR (state='verified' AND (version IS NULL OR version!=?))) LIMIT 1",params:[run.id.clone(),MAINTENANCE_RELEASE]},
+        ManagedSql{sql:"SELECT state FROM blood_fleet_targets WHERE rollout=? AND handle=?",params:[run.id.clone(),run.pilot.clone()]},
+    ])?
+    if checks[0].changes>0u64 || !checks[1].rows.is_empty() {
+        return fleet_pause(mut io,run.id,"Check failed or interrupted servers before resuming.")?
+    }
+    if checks[2].rows.len()!=1u64 {return fleet_pause(mut io,run.id,"Missing pilot server.")?}
+    let restricted=if managed_str(checks[2].rows[0],"state")=="verified" {""} else {run.pilot.clone()}
+    let targets=io.query("SELECT instance,org,handle,sprite,attempts FROM blood_fleet_targets
+        WHERE rollout=?1 AND (?2='' OR handle=?2) AND (state='queued'
+        OR (state IN ('sleeping','busy') AND updated_at<=unixepoch()-90)) ORDER BY updated_at,handle LIMIT 1",
+        [run.id.clone(),restricted])?
+    if targets.rows.is_empty() {return fleet_complete(mut io,run,"working")?}
+    let target=targets.rows[0]
+    let handle=managed_str(target,"handle")
+    let id=managed_str(target,"instance")
+    let org=managed_str(target,"org")
+    let sprite=managed_str(target,"sprite")
+    if id.is_empty() || org.is_empty() || !fly_tenant(io.env.domain,handle,sprite) || handle=="blood" {
+        return fleet_pause(mut io,run.id,"Unverified Canary target.")?
+    }
+    let token=panel_id("fleet/${run.id}/${id}/${io.random}")
+    let job=FleetJob{run,id,org,handle,sprite,token,attempt:managed_int(target,"attempts")+1u64}
+    fleet_claim(mut io,job)?
+}

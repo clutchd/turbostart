@@ -14,6 +14,9 @@ export const T3_SERVICE_PORT = 3773;
 export const T3_UPSTREAM_PORT = 3774;
 export const STANDBY_SERVICE_NAME = "idle";
 export const STANDBY_SERVICE_PORT = 3792;
+// Blood requires origin authentication on the public proxy, including loopback.
+// Local operations use the official launcher port when configured.
+export const T3_LOCAL_PORT = `$(if grep -qx T3CODE_PORT=${T3_UPSTREAM_PORT} /home/sprite/.t3/service.env 2>/dev/null; then echo ${T3_UPSTREAM_PORT}; else echo ${T3_SERVICE_PORT}; fi)`;
 export const T3_HEALTH_PATH = "/.well-known/t3/environment";
 export const KEEPALIVE_SERVICE_NAME = "turbostart-keepalive";
 export const REMOTE_STANDBY_SRC = "/home/sprite/.turbostart/idle-relay.go";
@@ -606,6 +609,15 @@ func main() {
 	}
 }
 `;
+
+// The key file is data, never a shell program. Keep secrets out of exec URLs, logs and command arguments.
+export const keyPath = "/home/sprite/.turbostart/provider-keys.env";
+export const providerKeyLoader = `if [[ -f ${keyPath} ]]; then
+  while IFS= read -r entry; do
+    if [[ "$entry" =~ ^[A-Z][A-Z0-9_]*_API_KEY= ]]; then export "$entry"; fi
+  done < ${keyPath}
+  unset entry
+fi`;
 
 export const TURBOSTART_RUN_T3_SCRIPT = `#!/usr/bin/env bash
 set -euo pipefail

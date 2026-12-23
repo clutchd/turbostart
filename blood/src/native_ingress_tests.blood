@@ -1,0 +1,18 @@
+namespace turbostart
+
+test "Managed ingress isolates signed callbacks, browser UI and private tenants" {
+    let env=ManagedEnv{}
+    let api="api-canary.turbostart.dev"
+    for path in ["/api/hosting/next-wake","/api/webhooks/stripe"] {
+        assert native_destination(api,"POST",path,env) is .Control
+        assert native_destination(api,"GET",path,env) is .Unknown
+        assert native_destination(api,"POST","${path}?path=/",env) is .Unknown
+    }
+    assert native_destination(api,"POST","/form",env) is .Unknown
+    assert native_destination("BLOOD.canary.turbostart.dev:443","GET","/dashboard",env) is .Control
+    assert native_destination("clutchd.canary.turbostart.dev","GET","/",env) is .Tenant {handle:"clutchd",..}
+    for other in ["localhost","x.sprites.app","api.canary.turbostart.dev","studio.canary.turbostart.dev",
+        "clutchd.turbostart.dev","blood.canary.turbostart.dev:443.invalid","canary.turbostart.dev"] {
+        assert native_destination(other,"GET","/",env) is .Unknown
+    }
+}

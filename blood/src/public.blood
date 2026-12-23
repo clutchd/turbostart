@@ -1,0 +1,45 @@
+namespace turbostart
+
+pub const TURBOSTART_VERSION: str = "0.3.0-blood-preview"
+pub const PREVIEW_PROVIDERS: str = "{\"providers\":[]}"
+pub const PREVIEW_ACCOUNT: str = "{\"workosConfigured\":false,\"workosSession\":false,\"account\":null,\"emailDeliveryConfigured\":false}"
+
+pub fn invalid_availability(raw: str, reason: str, requires_verification: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"available\":false,\"handle\":")
+    std.json.push_str(mut b, raw)
+    if requires_verification { b.push_str(",\"requiresVerification\":true") }
+    b.push_str(",\"reason\":")
+    std.json.push_str(mut b, reason)
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+pub fn public_address(handle: str) -> str {
+    "{\"available\":true,\"handle\":\"${handle}\"}"
+}
+
+pub fn available_address(handle: str, canary: bool) -> str {
+    let sp = sprites2_name_for_session(handle, "preview01", canary)
+    "{\"available\":true,\"handle\":\"${handle}\",\"spriteName\":\"${sp}\"}"
+}
+
+pub fn taken_address(handle: str, domain: str) -> str {
+    invalid_availability(handle, "${handle}.${domain} is already taken.", false)
+}
+
+priv fn hex_nibble_char(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        out.push_byte(hex_nibble_char(b >> 4u8))
+        out.push_byte(hex_nibble_char(b & 15u8))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}

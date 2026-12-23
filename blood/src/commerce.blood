@@ -1,0 +1,124 @@
+namespace turbostart
+
+// No provider secrets enter the Wasm instance. Prices and reservations come
+// from the authenticated control plane, never from a browser payload.
+@derive(std.Json)
+pub struct CommerceRequest {
+    pub action: str,
+    pub id: str = "",
+    pub org: str = "",
+    pub tier: str = "",
+    pub price: str = "",
+    pub handle: str = "",
+    pub quantity: u64 = 0u64,
+    pub home: bool = false,
+    pub customer: str = "",
+    pub subscription: str = "",
+    pub email: str = "",
+    pub now: u64 = 0u64,
+    pub portal: str = "",
+    pub session: str = "",
+    pub paid: str = "",
+    pub checkpoint: str = "",
+}
+
+@derive(std.Json)
+priv struct PaidPlan {
+    id:str, status:str,
+}
+
+@derive(std.Json)
+priv struct PaidMetadata {
+    orgSlug:str, onboardingId:str, machineTier:str,
+}
+
+@derive(std.Json)
+priv struct PaidPrice {
+    id:str, currency:str, unit_amount:u64,
+}
+
+@derive(std.Json)
+priv struct PaidItem {
+    price:PaidPrice, quantity:u64,
+}
+
+@derive(std.Json)
+priv struct PaidItems {
+    data:Vec<PaidItem>, has_more:bool=false,
+}
+
+@derive(std.Json)
+priv struct PaidReceipt {
+    id:str, livemode:bool, mode:str, status:str, payment_status:str,
+    customer:str, subscription:PaidPlan, metadata:PaidMetadata, line_items:PaidItems,
+}
+
+priv fn tier_cents(tier:str) -> u64 {
+    if tier=="starter" {return 1200u64}
+    if tier=="standard" {return 3200u64}
+    if tier=="pro" {return 6400u64}
+    0u64
+}
+
+priv fn matches_receipt(r:CommerceRequest) -> bool {
+    let paid = std.json.decode<PaidReceipt>(r.paid) ?? return false
+    if paid.livemode || paid.mode!="subscription" || paid.status!="complete" ||
+       (paid.payment_status!="paid" && paid.payment_status!="no_payment_required") ||
+       (paid.subscription.status!="active" && paid.subscription.status!="trialing") ||
+       !r.session.starts_with("cs_test_") || paid.id!=r.session ||
+       paid.metadata.onboardingId!=r.id || paid.metadata.orgSlug!=r.org ||
+       paid.metadata.machineTier!=r.tier || !paid.customer.starts_with("cus_") ||
+       !paid.subscription.id.starts_with("sub_") ||
+       (!r.customer.is_empty() && paid.customer!=r.customer) ||
+       (!r.subscription.is_empty() && paid.subscription.id!=r.subscription) ||
+       paid.line_items.has_more || paid.line_items.data.len()!=1u64 {return false}
+    let line=paid.line_items.data[0u64]
+    line.quantity==r.quantity && line.price.id==r.price && line.price.currency=="usd" &&
+        line.price.unit_amount==tier_cents(r.tier)
+}
+
+priv fn stripe_value(value:str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i=0u64
+    while i<value.len() {
+        let b=value.byte(i)
+        if is_ascii_lower_alnum(ascii_lower_byte(b)) || b==45u8 || b==95u8 || b==46u8 || b==126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_nibble_char(b >> 4u8))
+            out.push_byte(hex_nibble_char(b & 15u8))
+        }
+        i+=1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn commerce(r:CommerceRequest) -> str {
+    commerce_at("canary.turbostart.dev",r)
+}
+
+pub fn commerce_at(domain:str,r:CommerceRequest) -> str {
+    if domain!="canary.turbostart.dev" && domain!="blood.canary.turbostart.dev" {return ""}
+    let origin="https://${domain}"
+    if r.action=="health" {return "blood"}
+    if r.action=="portal" {
+        if !r.customer.starts_with("cus_") || !r.portal.starts_with("bpc_") {return ""}
+        return "customer=${stripe_value(r.customer)}&configuration=${stripe_value(r.portal)}&return_url=${stripe_value("${origin}/dashboard")}"
+    }
+    if r.id.is_empty() || r.org.is_empty() || tier_cents(r.tier)==0u64 {return ""}
+    if r.action=="fork" {
+        if !is_valid_dns_label(r.handle) || r.checkpoint.is_empty() {return ""}
+        let name=sprites2_name_for_session(r.handle,r.id,true)
+        let labels:Vec<str> = ["turbostart","org-${r.org}","handle-${r.handle}","tier-${r.tier}"]
+        return "{\"name\":\"${name}\",\"labels\":${std.json.encode<Vec<str>>(labels)},\"checkpoint\":${std.json.encode<str>(r.checkpoint)},\"publicUrl\":true}"
+    }
+    if r.quantity==0u64 || r.quantity>10u64 || !r.price.starts_with("price_") {return ""}
+    if r.action=="verify" {return if matches_receipt(r) {"accept"} else {"reject"}}
+    if r.action!="checkout" || r.now==0u64 || !is_valid_dns_label(r.handle) || !r.subscription.is_empty() {return ""}
+    let success="${origin}/dashboard?checkout=success&session_id={CHECKOUT_SESSION_ID}"
+    let cancel=if r.home {"${origin}/?canceled=1&handle=${r.handle}&tier=${r.tier}"} else {"${origin}/dashboard?canceled=1"}
+    let identity=if r.customer.starts_with("cus_") {"customer=${stripe_value(r.customer)}"} else if r.customer.is_empty() && !r.email.is_empty() {"customer_email=${stripe_value(r.email)}"} else {return ""}
+    let org=stripe_value(r.org)
+    "mode=subscription&allow_promotion_codes=true&line_items[0][price]=${stripe_value(r.price)}&line_items[0][quantity]=${r.quantity}&expires_at=${r.now+1860u64}&success_url=${stripe_value(success)}&cancel_url=${stripe_value(cancel)}&metadata[onboardingId]=${stripe_value(r.id)}&metadata[machineTier]=${r.tier}&metadata[orgSlug]=${org}&subscription_data[metadata][orgSlug]=${org}&${identity}"
+}

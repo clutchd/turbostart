@@ -1,0 +1,197 @@
+namespace turbostart
+
+priv const SETUP_MISSING:str = "Onboarding session not found."
+priv const SETUP_ACCESS:str = "Sign in to this workspace from the dashboard to continue."
+priv const SETUP_SQL:str = "SELECT s.id AS setup_id,s.access_token,s.handle,s.status,s.owner_email AS assigned_email,
+    s.sprite_name,s.t3_version,s.baseline_checkpoint_id,s.pair_url,s.pair_expires_at,s.created_at,s.updated_at,
+    o.id,o.owner_email,o.subscription_status,o.workos_org_id,o.login_policy,o.login_scope,
+    m.role,m.workos_user_id AS linked_user_id,i.id AS instance_id,i.status AS instance_status,i.owner_email AS current_owner,
+    CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) AS checked_at,
+    unixepoch(s.pair_expires_at)>unixepoch() AS fresh_pair,
+    unixepoch(s.updated_at)<unixepoch()-35 AS stalled,
+    EXISTS (SELECT 1 FROM billing_locks b WHERE b.org_id=o.id AND b.expires_at>unixepoch()) AS busy
+    FROM onboarding_sessions s JOIN organizations o ON o.slug=s.org_slug
+    LEFT JOIN members m ON m.org_id=o.id AND lower(m.email)=?
+    LEFT JOIN instances i ON i.org_id=o.id AND i.handle=s.handle AND i.sprite_name=s.sprite_name AND i.provider='fly-sprite-v2'
+    WHERE s.id=? AND s.status!='deleting' AND s.promo_code IS NULL LIMIT 1"
+
+@derive(std.Json)
+priv struct SetupSession {
+    id:str, handle:str, publicUrl:str, status:str, spriteName:std.json.Value, t3Version:std.json.Value,
+    baselineCheckpointId:std.json.Value, pairing:std.json.Value, errorDetail:std.json.Value, createdAt:str, updatedAt:str,
+}
+
+priv fn setup_denied(row:std.json.Value,user:ManagedUser,token:str,domain:str) -> Option<ManagedReply> {
+    let actual=managed_str(row,"access_token")
+    if actual.is_empty() || token.len()!=actual.len() || !std.crypto.ct_eq(actual,token) {
+        return .Some(managed_error(404u16,SETUP_MISSING))
+    }
+    if !user.key_id.is_empty() || !billing_visible(row,user) ||
+        (billing_team(row,user).role=="member" && ascii_lower(managed_str(row,"assigned_email"))!=user.email) {
+        return .Some(managed_error(403u16,SETUP_ACCESS))
+    }
+    let status=managed_str(row,"status")
+    if status=="awaiting_payment" || !billing_entitled(managed_str(row,"subscription_status")) {
+        return .Some(managed_error(402u16,"Finish checkout to open this workspace."))
+    }
+    if status=="ready" {
+        let state=managed_str(row,"instance_status")
+        if (state!="running" && state!="sleeping") ||
+            ascii_lower(managed_str(row,"assigned_email"))!=ascii_lower(managed_str(row,"current_owner")) ||
+            !fly_tenant(domain,managed_str(row,"handle"),managed_str(row,"sprite_name")) {
+            return .Some(managed_error(409u16,"Server access changed. Return to the dashboard."))
+        }
+    }
+    .None
+}
+
+priv fn setup_session(row:std.json.Value,domain:str) -> SetupSession fails {ManagedError} {
+    let handle=managed_str(row,"handle")
+    if !is_valid_dns_label(handle) { fail ManagedError.Invalid }
+    let publicUrl="https://${handle}.${domain}"
+    let status=managed_str(row,"status")
+    let pairing=std.json.Value.Null
+    let pairUrl=managed_str(row,"pair_url")
+    if status=="ready" && managed_int(row,"fresh_pair")==1u64 && pairUrl.starts_with("${publicUrl}/pair#token=") {
+        let pair=FlyPair{pairUrl,expiresAt:managed_str(row,"pair_expires_at")}
+        pairing=std.json.decode_value_bytes(std.json.encode<FlyPair>(pair),4u64) ?? fail ManagedError.Invalid
+    }
+    let errorDetail=if status=="failed" { std.json.Value.Str{value:"Setup could not finish. Retry or contact support."} }
+        else { std.json.Value.Null }
+    SetupSession{id:managed_str(row,"setup_id"),handle,publicUrl,status,
+        spriteName:billing_nested(row,"sprite_name"),t3Version:billing_nested(row,"t3_version"),
+        baselineCheckpointId:billing_nested(row,"baseline_checkpoint_id"),pairing,errorDetail,
+        createdAt:managed_str(row,"created_at"),updatedAt:managed_str(row,"updated_at")}
+}
+
+pub fn managed_onboarding(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let missing=managed_error(404u16,SETUP_MISSING)
+    let get=req.method=="GET"
+    let parts=req.path.split("/")
+    if !req.path.starts_with("/api/public/onboarding/") ||
+        (!(get && parts.len()==5u64) && !(req.method=="POST" && parts.len()==6u64 && parts[5]=="actions")) { return missing }
+    let id=parts[4]
+    if id.is_empty() || id.len()>128u64 { return missing }
+    if user.email.is_empty() || !user.key_id.is_empty() || !billing_allowed(io.env.test_emails,user.email) {
+        return managed_error(403u16,SETUP_ACCESS)
+    }
+    let token=if get {panel_arg(req.query,"token")} else {panel_field(req.body,"token")}
+    if token.is_empty() || token.len()>256u64 { return missing }
+    let result=io.query(SETUP_SQL,[user.email.clone(),id.clone()])?
+    if result.rows.is_empty() { return missing }
+    let row=result.rows[0].clone()
+    if setup_denied(row,user,token,io.env.domain) is .Some(reply) { return reply }
+    let checked=managed_int(row,"checked_at")
+    let status=managed_str(row,"status")
+    let action=if get {""} else {panel_field(req.body,"action")}
+    let resume=get && (status=="creating_sprite" || status=="starting_t3") &&
+        managed_int(row,"stalled")==1u64 && managed_int(row,"busy")==0u64
+    let message=""
+    let ok=true
+    if !get {
+        if action!="retry" && action!="health" && action!="restart" && action!="pair" && action!="update" && action!="rollback" {
+            return managed_error(400u16,"Invalid action request.")
+        }
+        if (action=="retry" && status!="failed") || (action!="retry" && status!="ready") || managed_int(row,"busy")==1u64 {
+            return managed_error(409u16,"This action is unavailable during setup.")
+        }
+    }
+    if resume || action=="retry" {
+        let provision=managed_provision(mut io,id)?
+        if provision.status>=400u16 && !get { return provision }
+        message=if provision.status==202u16 {"Setup is still running."} else {"Server is ready."}
+    } else if !get {
+        let handle=managed_str(row,"handle")
+        let sprite=managed_str(row,"sprite_name")
+        if action=="pair" {
+            let current=live_instance(mut io,user,handle)? ?? return missing
+            if managed_str(current,"instance_id")!=managed_str(row,"instance_id") || managed_str(current,"sprite_name")!=sprite {
+                return managed_error(409u16,MAINTENANCE_CHANGED)
+            }
+            let result=managed_dashboard_pair(mut io,user,current)?
+            if result.status!=200u16 { return result }
+            let pair=std.json.decode<FlyPair>(result.body) ?? fail ManagedError.Invalid
+            let saved=io.query("UPDATE onboarding_sessions SET pair_url=?,mobile_app_link=?,pair_expires_at=?,updated_at=?
+                WHERE id=? AND status='ready' AND sprite_name=? AND access_token=? AND owner_email=?",
+                [pair.pairUrl.clone(),pair.mobileAppLink.clone(),pair.expiresAt.clone(),billing_iso(req.now),
+                    id.clone(),sprite.clone(),token.clone(),managed_str(row,"assigned_email")])?
+            if saved.changes!=1u64 { return missing }
+            message="Your new pairing link is ready."
+        } else if action=="rollback" || action=="update" {
+            let data=std.json.decode_value_bytes(req.body,8u64) ?? fail ManagedError.Invalid
+            let confirmed=(try data.get("confirmRollback")) is .Ok(.Bool{value:true})
+            let server=std.json.encode<str>(managed_str(row,"instance_id"))
+            let call=req.clone()
+            call.body="{\"action\":\"${action}\",\"serverId\":${server},\"confirmRollback\":${confirmed}}"
+            let result=managed_maintenance(mut io,call,user,handle)?
+            if result.status>=400u16 || action=="rollback" { return result }
+            message=panel_field(result.body,"message")
+        } else {
+            let response=managed_power(mut io,handle,sprite,action)?
+            if response.status>=400u16 { return response }
+            if action=="health" {
+                let health=std.json.decode_value_bytes(response.body,8u64) ?? fail ManagedError.Invalid
+                let asleep=managed_str(health,"status")=="sleeping"
+                ok=asleep || (try health.get("t3Ready")) is .Ok(.Bool{value:true})
+                message=if asleep {"The server is asleep."} else if ok {"T3 Code is healthy."} else {"T3 Code did not answer. Try restarting it."}
+            } else { message="T3 Code restarted." }
+        }
+    }
+    if resume || !get {
+        // A token rotation, reassignment or membership revocation while Fly was
+        // responding must also prevent the final response from disclosing a link.
+        let fresh=io.query(SETUP_SQL,[user.email.clone(),id.clone()])?
+        if fresh.rows.is_empty() { return missing }
+        row=fresh.rows[0].clone()
+        if setup_denied(row,user,token,io.env.domain) is .Some(reply) { return reply }
+    }
+    let session=std.json.encode<SetupSession>(setup_session(row,io.env.domain)?)
+    if get { return ManagedReply{body:"{\"session\":${session}}"} }
+    let finish=managed_int(row,"checked_at")
+    let elapsed=if finish>checked {finish-checked} else {0u64}
+    ManagedReply{body:"{\"ok\":${ok},\"message\":${std.json.encode<str>(message)},\"latencyMs\":${elapsed},\"session\":${session}}"}
+}
+
+pub fn live_onboarding(mut io:ManagedIO,req:ManagedRequest,user:ManagedUser) -> ManagedReply fails {ManagedError} {
+    let get=req.method=="GET"
+    let params=if get {req.query.clone()} else {req.body.clone()}
+    let id=panel_arg(params,"id")
+    let token=panel_arg(params,"token")
+    if !web_segment(id) || id.is_empty() { return live_message(managed_error(404u16,SETUP_MISSING)) }
+    let call=req.clone()
+    call.path="/api/public/onboarding/${id}"
+    if !get {
+        let action=panel_arg(params,"action")
+        if action!="onboard-pair" && action!="onboard-retry" { return managed_error(400u16,"Invalid setup action.") }
+        let method=if action=="onboard-pair" {"pair"} else {"retry"}
+        call.path.push("/actions")
+        call.body="{\"action\":\"${method}\",\"token\":${std.json.encode<str>(token)}}"
+    }
+    let reply=managed_onboarding(mut io,call,user)?
+    if reply.status>=400u16 { return live_message(reply) }
+    let data=std.json.decode_value_bytes(reply.body,16u64) ?? fail ManagedError.Invalid
+    let session=billing_nested(data,"session")
+    let state=managed_str(session,"status")
+    let fields=web_hidden("id",id)
+    fields.push(web_hidden("token",token))
+    let page=""
+    let title="Setting up your server"
+    if state=="ready" {
+        title="Your server is ready"
+        let url=escape_html(managed_str(session,"publicUrl"))
+        page.push("<a class='btn primary' href='${url}' rel='noreferrer'>Open T3 Code ↗</a>")
+        let pair=managed_str(billing_nested(session,"pairing"),"pairUrl")
+        if !pair.is_empty() {
+            page.push("<p>To connect your phone, copy this private link and open T3 Code. Tap Address below the scanner, tap again, choose Paste, then tap ✓.</p><label>Private pairing link<input readonly value='${escape_html(pair)}'></label><a class='btn' href='t3code://connections/new'>Open T3 Code on this device</a>")
+        } else { page.push("<p>Get a new link to connect another device.</p>") }
+        page.push(web_button("onboard-pair","Get a new link",fields))
+    } else if state=="failed" {
+        title="Setup could not finish"
+        page.push(web_button("onboard-retry","Retry setup",fields))
+    } else {
+        let refresh="/onboarding?id=${stripe_value(id)}&amp;token=${stripe_value(token)}"
+        page.push("<p>Setup is still running. You can leave this page and return from the dashboard.</p><a class='btn' href='${refresh}'>Check progress</a>")
+    }
+    page.push("<a href='/dashboard'>← Dashboard</a>")
+    live_page(title,web_sheet(title,page),true)
+}

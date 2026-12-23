@@ -1,0 +1,81 @@
+namespace turbostart
+
+// The maintenance grant, ticket and RPC never leave loopback.
+priv fn maintenance_rpc(ticket:str,stage:bool) -> bool needs {std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random} {
+    if ticket.is_empty() { return false }
+    let rx=std.bytes.Bytes.new()
+    let headers:Vec<HttpHeader> = []
+    let url="/ws?orchestrationProtocol=2&wsTicket=${stripe_value(ticket)}"
+    let fd=ws_dial_loopback(3774,url,"127.0.0.1:3774",headers.view_of(),mut rx) ?? return false
+    defer std.sys.Net.close_quiet(move fd)
+    let req="{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"server.updateServer\",\"payload\":{\"targetVersion\":\"${MAINTENANCE_RELEASE}\",\"stageOnly\":${stage}},\"headers\":[]}"
+    if (try ws_write_frame(fd,http.WS_OPCODE_TEXT,req,true)) is .Err(_) { return false }
+    let deadline=std.sys.Clock.now()+60000000000u64
+    loop {
+        let msg=ws_read_message_deadline(fd,mut rx,false,deadline) ?? return false
+        if msg.opcode==http.WS_OPCODE_CLOSE { return false }
+        let packet=std.json.decode_value_bytes(msg.payload.view_of(),24u64) ?? return false
+        if managed_str(packet,"requestId")!="1" { continue }
+        if managed_str(packet,"_tag")!="Exit" { return false }
+        let exit=packet.get("exit") ?? return false
+        if managed_str(exit,"_tag")!="Success" { return false }
+        let result=exit.get("value") ?? return false
+        return managed_str(result,"targetVersion")==MAINTENANCE_RELEASE && managed_str(result,"method")=="boot-service"
+    }
+}
+
+priv fn maintenance_local_version() -> str
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let timeout=http.ClientTimeout{total_ms:3000,connect_ms:3000,headers_ms:3000,idle_ms:3000}
+    let req=http.ClientRequest.get("http://127.0.0.1:3774/.well-known/t3/environment").with_timeout(timeout)
+    let response=provide {http.ClientFetch(http.ClientFetchConfig {allow_http:true,allow_private_ips:true})} {
+        try http.Client.execute(req)
+    }
+    if response is .Ok(r) && r.status==200u16 {
+        let body=std.json.decode_value_bytes(r.body.view_of(),24u64) ?? return ""
+        let caps=body.get("capabilities") ?? return ""
+        if managed_str(caps,"serverSelfUpdate")!="boot-service" { return "" }
+        let version=managed_str(body,"serverVersion")
+        if !maintenance_version(version) { return "" }
+        let cmd=std.sys.Command{program:"t3",args:["--version"],cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:6000000000u64}
+        let result=std.sys.Process.run_status(cmd) ?? return ""
+        if !result.timed_out && result.status is .Code{code:0u8} && result.stdout.trim()=="t3 v${version}" { return version }
+    }
+    ""
+}
+
+priv fn maintenance_local(action:str) -> str
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    let version=maintenance_local_version()
+    if version.is_empty() { return "" }
+    let snapshot=inspect_t3_sqlite_path("/home/sprite/.t3/userdata/statev2.sqlite") ?? return ""
+    if snapshot.busy { return "busy" }
+    let secret=std.sys.Fs.read_text("/home/sprite/.turbostart/origin-secret") ?? return ""
+    if !is_hex64(secret.trim()) { return "" }
+    if action=="inspect" { return "{\"version\":\"${version}\",\"origin\":\"${panel_hash(secret.trim())}\"}" }
+    if action=="reset-access" {
+        let _=guest_remove(AccessTarget{kind:"all"}) ?? return ""
+        let kinds:Vec<str> = ["session","pairing","device"]
+        for kind in kinds {
+            let active=guest_grants(kind) ?? return ""
+            if !active.is_empty() { return "" }
+        }
+        return "reset"
+    }
+    if (action!="stage" && action!="activate") || !maintenance_older(version) { return "" }
+    let reader=guest_auth(["session","issue","--scope","environment:maintain","--ttl","90s","--label","Turbostart update","--json"])
+    let id=panel_field(reader,"sessionId")
+    if id.is_empty() { return "" }
+    let ticket=guest_access_ticket(panel_field(reader,"token"))
+    let updated=maintenance_rpc(ticket,action=="stage")
+    if !guest_revoke("session",id) || !updated { return "" }
+    "ok"
+}
+
+pub fn maintain_server(args:Vec<str>) -> u8
+    needs {std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.TlsRoots,http.HostLookup} {
+    if args.len()!=1u64 { return 1u8 }
+    let result=maintenance_local(args[0])
+    if result.is_empty() || (try std.sys.Stdio.write_out("${result}\n")) is .Err(_) { return 1u8 }
+    0u8
+}

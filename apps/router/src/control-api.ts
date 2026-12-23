@@ -71,6 +71,7 @@ import { TARGET_WARM_POOL_SIZE, type WarmSpriteRow, createWarmStandbySprite } fr
 import { verifiedAccount } from "./workos.ts";
 
 export interface ControlPlaneDeps {
+  readonly commerce?: DashboardDeps["commerce"];
   readonly credentialsKey?: string;
   readonly workos?: DashboardDeps["workos"];
   readonly kv: cf.KVNamespace;
@@ -431,6 +432,8 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
         revision: deps.revision ?? "local",
         domain: deps.baseDomain,
         checkoutEnabled: checkoutEnabled(billingDeps),
+        commerceRuntime: deps.commerce?.runtime(),
+        payments: deps.commerce && deps.stripeApiKey ? "stripe-test" : undefined,
         spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
         notice:
           "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",

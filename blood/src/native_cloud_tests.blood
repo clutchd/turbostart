@@ -1,0 +1,78 @@
+namespace turbostart
+
+test "native D1 sends bound batches and rejects partial, ambiguous and failed responses" {
+    let id="1234567890abcdef1234567890abcdef"
+    let c=NativeCredentials{cf_token:"fixture",cf_account:id.clone(),cf_database:"11223344-5566-7788-9900-aabbccddeeff",cf_namespace:id.clone()}
+    assert native_cloud_valid(c) && native_cloud_enabled(c)
+    assert !native_cloud_valid(NativeCredentials{cf_database:c.cf_database.clone()})
+    assert !native_cloud_enabled(NativeCredentials{}) && native_cloud_valid(NativeCredentials{})
+    let sql=ManagedEffect{kind:"sql",statements:[ManagedSql{sql:"SELECT ? AS n",params:["O'Brien"]},ManagedSql{sql:"SELECT 2 AS n"}]}
+    if native_cloud_call(c,sql) is .Some(call) {
+        assert call.url=="https://api.cloudflare.com/client/v4/accounts/${id}/d1/database/${c.cf_database}/query"
+        assert (call.headers.get("Authorization") ?? "")=="Bearer fixture"
+        if call.body is .Json{data} {
+            assert data=="{\"batch\":${std.json.encode<Vec<ManagedSql>>(sql.statements)}}"
+        } else {assert false}
+    } else {assert false}
+    let reply=ManagedResponse{status:200u16,body:"{\"success\":true,\"errors\":[],\"result\":[
+        {\"success\":true,\"results\":[{\"n\":2,\"note\":null}],\"meta\":{\"changes\":0}},
+        {\"success\":true,\"results\":[],\"meta\":{\"changes\":1}}]}"}
+    let parsed=native_cloud_sql_result(reply,2u64)
+    assert parsed.status==200u16
+    let batch=std.json.decode<Vec<ManagedRows>>(parsed.body)?
+    assert managed_int(batch[0].rows[0],"n")==2u64 && batch[0].rows[0].get("note")? is .Null && batch[1].changes==1u64
+    assert native_cloud_sql_result(reply,3u64).status==503u16
+    reply.body=reply.body.replace("\"changes\":1","\"changes\":null")
+    assert native_cloud_sql_result(reply,2u64).status==503u16
+    reply=ManagedResponse{status:400u16,body:"{\"success\":false,\"errors\":[{\"message\":\"SQLITE_CONSTRAINT\"}]}"}
+    assert native_cloud_sql_result(reply,1u64).status==409u16
+}
+
+test "native hosted storage permits only scoped keys and distinguishes missing values from provider errors" {
+    let id="1234567890abcdef1234567890abcdef"
+    let c=NativeCredentials{cf_token:"fixture",cf_account:id.clone(),cf_database:"11223344-5566-7788-9900-aabbccddeeff",cf_namespace:id}
+    let put=ManagedEffect{kind:"kv_put",key:"route:lab",value:"value"}
+    if native_cloud_call(c,put) is .Some(call) {
+        assert call.url.ends_with("/values/route%3alab") || call.url.ends_with("/values/route%3Alab")
+        assert (call.headers.get("Content-Type") ?? "")=="application/octet-stream"
+    } else {assert false}
+    for key in ["route:../","route:blood","route:studio","standby:ts-live-lab","canary:guest:key","route:evil?query"] {
+        assert native_cloud_call(c,ManagedEffect{kind:"kv_delete",key:key.clone()}) is .None
+    }
+    let read=ManagedEffect{kind:"kv_get",key:"route:lab"}
+    let absent=ManagedResponse{status:404u16,body:"{\"success\":false,\"errors\":[{\"code\":10009}]}"}
+    assert native_cloud_kv_result(read,absent).status==404u16
+    assert native_cloud_kv_result(put,absent).status==503u16
+    absent.body=absent.body.replace("10009","10007")
+    assert native_cloud_kv_result(read,absent).status==503u16
+    let reply=ManagedResponse{status:200u16,body:"{\"success\":true,\"errors\":[],\"result\":null}"}
+    assert native_cloud_kv_result(put,reply).status==200u16
+    assert native_cloud_kv_result(read,reply).status==503u16
+}
+
+test "cloud failures cannot activate an unpublished tenant or undo a suspension or deletion" {
+    provide {std.sys.Host,http.DnsLookup} {
+        let dir=std.r#test.TempDir.with_prefix("turbostart-mirror-")?
+        defer {let _=try std.r#test.TempDir.close(move dir)}
+        let kv=KvRouteStore.open(dir.path())?
+        let mu=std.sync.Mutex.new<KvRouteStore>(move kv)
+        defer KvRouteStore.close(std.sync.Mutex.into_inner<KvRouteStore>(move mu))
+        // Missing provider credentials fail in request preparation, before any network I/O.
+        let c=NativeCredentials{relay_org:"test"}
+        let row=FlyRoute{handle:"lab",orgSlug:"team",spriteName:"ts-canary-lab",spriteUrl:"https://lab.sprites.app",
+            originSecret:panel_hash("fixture"),status:"active",updatedAt:""}
+        let op=ManagedEffect{kind:"kv_put",key:"route:lab",value:std.json.encode<FlyRoute>(row)}
+        let relay="{\"spriteName\":\"ts-canary-lab\",\"relayHost\":\"idle--ts-canary-lab--default--test.sprites.app\"}"
+        assert native_cloud_managed(c,op,relay,mu).status==503u16
+        let read=ManagedEffect{kind:"kv_get",key:"route:lab"}
+        assert mu.with {mut store=>native_kv(mut store,read,"")}.status==404u16
+        row.status="suspended"
+        op.value=std.json.encode<FlyRoute>(row)
+        assert native_cloud_managed(c,op,"",mu).status==503u16
+        let saved=mu.with {mut store=>native_kv(mut store,read,"")}
+        assert panel_field(saved.body,"status")=="suspended"
+        op.kind="kv_delete"
+        assert native_cloud_managed(c,op,"",mu).status==503u16
+        assert mu.with {mut store=>native_kv(mut store,read,"")}.status==404u16
+    }
+}

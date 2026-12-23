@@ -9,7 +9,7 @@ if (!rootEl) {
 }
 
 const assistant = import.meta.env.MODE === "canary" && window.location.pathname === "/assistant";
-if (!assistant) initTelemetry();
+if (!assistant && import.meta.env.VITE_POSTHOG_KEY) initTelemetry();
 const App = assistant
   ? (await import("./assistant/Everyday.tsx")).default
   : (await import("./App.tsx")).App;

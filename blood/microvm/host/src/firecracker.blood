@@ -1,0 +1,79 @@
+namespace wake
+
+priv const SOCKET: str = "trial/api.sock"
+priv const BOOT: str = "{\"kernel_image_path\":\"vmlinux\",\"boot_args\":\"console=ttyS0 reboot=k panic=1 init=/init quiet loglevel=1\"}"
+priv const DRIVE: str = "{\"drive_id\":\"rootfs\",\"path_on_host\":\"root.ext4\",\"is_root_device\":true,\"is_read_only\":true}"
+priv const SAVE: str = "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"trial/state\",\"mem_file_path\":\"trial/ram\",\"sync_snapshot_files\":true}"
+priv const LOAD: str = "{\"snapshot_path\":\"trial/state\",\"mem_backend\":{\"backend_type\":\"File\",\"backend_path\":\"trial/ram\"},\"resume_vm\":true,\"clock_realtime\":true}"
+
+priv fn launch(dir: str, cpu: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let program = if cpu.is_empty() { "./firecracker" } else { "/usr/bin/taskset" }
+    let args: Vec<str> = []
+    if !cpu.is_empty() {
+        args.push("-c")
+        args.push(cpu.clone())
+        args.push("./firecracker")
+    }
+    for arg in ["--api-sock", SOCKET, "--level", "Error", "--log-path", "trial/vmm.log"] {
+        args.push(arg.clone())
+    }
+    let cmd = std.sys.Command { program, cwd: dir.clone(), env: .Some(["LC_ALL=C"]), args,
+        stdout: .Capture, stderr: .Inherit, timeout_ns: 60_000_000_000u64 }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true })?
+}
+
+priv fn connect(dir: str) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    loop {
+        if (try std.os.unix_connect("$dir/$SOCKET")) is .Ok(fd) { return move fd }
+        if std.sys.Clock.now()-start>2_000_000_000u64 { fail std.sys.io_of(std.os.ETIMEDOUT, SOCKET) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn api(dir: str, path: str, body: str) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = connect(dir)?
+    defer std.os.close_quiet(move fd)
+    send(fd, if path == "/vm" { "PATCH" } else { "PUT" }, path, body)?
+}
+
+priv fn send(fd: std.os.Fd, method: str, path: str, body: str)
+    needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let request = "${method} ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    if (try std.os.write_all(fd, request)) is .Err(_) { fail std.sys.io_of(std.os.EIO, path) }
+    let buf = std.bytes.Bytes.new()
+    while buf.len()<8192u64 {
+        if std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut buf, 15_000_000_000u64, false)? == 0u64 { break }
+        let response = buf.to_str() ?? continue
+        if !response.contains("\r\n\r\n") { continue }
+        if response.starts_with("HTTP/1.1 204 ") { return }
+        std.sys.Stdio.eprintln(response)
+        break
+    }
+    fail std.sys.io_of(std.os.EIO, path)
+}
+
+priv fn stop(dir: str, move vm: std.sys.IoChild) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    std.sys.IoChild.abort(move vm)
+    if (try std.sys.Fs.remove("$dir/$SOCKET")) is .Err(_) { std.sys.Stdio.eprintln("No API socket removed") }
+}
+
+priv fn console(mut vm: std.sys.IoChild, prefix: str) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now()+30_000_000_000u64
+    while buf.len()<65536u64 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || vm.read_stdout_within(mut buf, deadline-now)? == 0u64 { break }
+        let data = buf.to_str() ?? continue
+        if !data.ends_with("\n") { continue }
+        for line in data.split("\n") {
+            let text = line.trim()
+            if text.starts_with(prefix) { return text.split(" ") }
+            if text.starts_with("ERR") || text.starts_with("FAIL") {
+                fail std.sys.io_of(std.os.EIO, "guest reported an error")
+            }
+        }
+    }
+    fail std.sys.io_of(std.os.EIO, "no guest response")
+}

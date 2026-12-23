@@ -407,6 +407,13 @@ test("configureStandby handles exec errors, custom services, fallback port 3773,
       sprites.configureSleep("ts-alpha-111", "alpha", "turbostart.dev", true),
     ).rejects.toThrow("custom sleep service");
 
+    const beforePublic = mutations.length;
+    await expect(
+      sprites.configureStandby("ts-alpha-111", "alpha", "turbostart.dev", true),
+    ).rejects.toThrow("custom idle service");
+    expect(mutations).toHaveLength(beforePublic);
+    idleExposure = "authenticated";
+
     // If T3 upstream is unreachable on both 3774 and 3773, configureStandby fails before changing services.
     probeExit = 1;
     probeStdout = "";
