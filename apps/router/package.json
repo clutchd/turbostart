@@ -16,7 +16,7 @@
     "@alchemy.run/cloudflare": "catalog:",
     "@alchemy.run/stripe": "catalog:",
     "@turbostart/core": "workspace:*",
-    "@workos-inc/node": "12.5.0",
+    "@workos-inc/node": "12.6.0",
     "alchemy": "catalog:",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
