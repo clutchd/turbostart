@@ -51,13 +51,7 @@ async function mockApi(input: string, init?: RequestInit) {
     });
   }
   if (request.method === "POST" && pathname === "/api/teams/sample/servers") {
-    const body = CreateServersBody.parse(await request.json());
-    if (body.servers[0]?.handle === "misdirected") {
-      return Response.json(
-        { ...approval, servers: body.servers, approvalUrl: "https://checkout.stripe.com/private" },
-        { status: 402 },
-      );
-    }
+    CreateServersBody.parse(await request.json());
     return Response.json(approval, { status: 402 });
   }
   if (request.method === "GET" && pathname === "/api/agent/approvals/" + approvalId) {

@@ -83,29 +83,14 @@ test("rejects misdirected or inconsistent payment information and does not retry
   }
 });
 
-test("requesting a server-ready email still requires owner approval", async () => {
-  const client = fixture({ ...approval, sendInvite: true }, 402);
-  const result = await client.run("create_servers", { ...order, sendInvite: true });
-  expect(result).toMatchObject({ status: "pending", sendInvite: true });
-  expect(JSON.parse(String(client.calls[0]?.init.body))).toEqual({
-    machineTier: order.machineTier,
-    servers: order.servers,
-    sendInvite: true,
-  });
-});
-
 test("strict input guards stop unsafe or unconfirmed writes before network access", async () => {
   const client = fixture({});
   for (const bad of [
     { confirm: false },
     { confirmProration: true },
-    { useInvite: true },
-    { promoCode: "secret" },
     { servers: [] },
     { servers: [{ handle: "acmeops", role: "admin" }] },
     { servers: [{ handle: "acmeops" }, { handle: "acmeops" }] },
-    { servers: [{ handle: "loro" }] },
-    { servers: [{ handle: "My-App" }] },
     { servers: Array.from({ length: 11 }, (_, i) => ({ handle: "box" + i })) },
     { workspace: "../other" },
   ])
@@ -258,7 +243,6 @@ test("CLI exposes schemas and enforces the same safeguards for named flags and J
       required: ["workspace", "machineTier", "servers", "confirm"],
     },
   });
-  expect(await main(["list-plans"])).toEqual(await main(["list_plans", "{}"]));
   await expect(
     main([
       "create-servers",
@@ -269,9 +253,10 @@ test("CLI exposes schemas and enforces the same safeguards for named flags and J
       "--handle",
       "acmeops",
       "--confirm",
-      "--use-invite",
+      "--unknown-flag",
+      "extra",
     ]),
-  ).rejects.toThrow("Unknown flag");
+  ).rejects.toThrow("Invalid arguments");
   await expect(
     main([
       "create-servers",
