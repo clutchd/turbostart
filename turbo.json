@@ -31,7 +31,22 @@
       "dependsOn": ["^build"]
     },
     "typecheck": {
-      "dependsOn": ["^build", "^typecheck"]
+      "dependsOn": []
+    },
+    "//#typecheck:root": {
+      "inputs": [
+        "tsconfig.json",
+        "tsconfig.base.json",
+        "package.json",
+        "bun.lock",
+        "alchemy.run.ts",
+        "drizzle.config.ts",
+        "scripts/*.ts",
+        "apps/web/portable/*.ts",
+        "apps/router/package.json",
+        "apps/router/src/**",
+        "packages/**"
+      ]
     }
   }
 }
