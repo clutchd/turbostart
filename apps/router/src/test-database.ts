@@ -21,8 +21,12 @@ function d1Result<T>(results: T[], changes: number): cf.D1Result<T> {
   };
 }
 
-export function testDatabase(schema: "control" | "assistant" = "control") {
-  const sqlite = new Database(":memory:");
+const databaseTemplates = new Map<"control" | "assistant", Uint8Array>();
+
+function databaseTemplate(schema: "control" | "assistant"): Uint8Array {
+  const cached = databaseTemplates.get(schema);
+  if (cached) return cached;
+  const seed = new Database(":memory:");
   const dir = resolve(
     import.meta.dir,
     schema === "control" ? "../../../migrations" : "../assistant-migrations",
@@ -30,8 +34,16 @@ export function testDatabase(schema: "control" | "assistant" = "control") {
   for (const file of readdirSync(dir)
     .filter((f) => f.endsWith(".sql"))
     .sort()) {
-    sqlite.exec(readFileSync(resolve(dir, file), "utf8"));
+    seed.exec(readFileSync(resolve(dir, file), "utf8"));
   }
+  const serialized = seed.serialize();
+  seed.close();
+  databaseTemplates.set(schema, serialized);
+  return serialized;
+}
+
+export function testDatabase(schema: "control" | "assistant" = "control") {
+  const sqlite = Database.deserialize(databaseTemplate(schema));
   const dbStub: Pick<cf.D1Database, "prepare" | "batch"> = {
     async batch<T>(statements: cf.D1PreparedStatement[]): Promise<cf.D1Result<T>[]> {
       const pending = sqlite.transaction(() => statements.map((item) => item.run<T>()))();

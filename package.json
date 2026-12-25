@@ -15,7 +15,7 @@
   "type": "module",
   "scripts": {
     "dev": "alchemy dev",
-    "check": "oxfmt --check . && oxlint --deny-warnings . && tsc -p tsconfig.json && turbo run typecheck && bun test && test -z \"$(git ls-files -- '.env' '.env.*' '*/.env' '*/.env.*' ':!*.example')\"",
+    "check": "bun scripts/check.ts",
     "fix": "oxfmt --write . && oxlint --fix .",
     "build": "turbo run build",
     "deploy": "bun scripts/infra.ts deploy",

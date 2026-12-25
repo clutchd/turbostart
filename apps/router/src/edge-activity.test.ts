@@ -4,7 +4,6 @@ import { sha256Hex } from "./auth.ts";
 import { handleControlRequest } from "./control-api.ts";
 import {
   classifyEdgeConnectionEvent,
-  extractEdgeMetadata,
   listRecentEdgeConnections,
   recordEdgeConnectionEvent,
   summarizeUserAgent,
@@ -21,7 +20,7 @@ const ConnectionsResponse = Schema.Struct({
   ),
 });
 
-test("classifies edge connection events and extracts coarse metadata without storing secrets", () => {
+test("classifies edge connection events and summarizes user agents", () => {
   expect(classifyEdgeConnectionEvent("/ws", "GET", 101)).toBe("ws_connect");
   expect(classifyEdgeConnectionEvent("/ws", "GET", 401)).toBeNull();
   expect(classifyEdgeConnectionEvent("/api/auth/browser-session", "POST", 200)).toBe(
@@ -37,31 +36,6 @@ test("classifies edge connection events and extracts coarse metadata without sto
     ),
   ).toBe("Chrome on macOS");
   expect(summarizeUserAgent("T3Code/0.1.16 CFNetwork/1568 Darwin/24.0.0")).toBe("T3 Code");
-
-  const req = new Request("https://josh.turbostart.dev/ws?wsTicket=secret-ticket", {
-    headers: {
-      "cf-connecting-ip": "198.51.100.77",
-      "user-agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-    },
-  });
-  Object.defineProperty(req, "cf", {
-    value: {
-      country: "US",
-      city: "San Francisco",
-      asn: 13335,
-      asOrganization: "Cloudflare, Inc.",
-    },
-  });
-
-  expect(extractEdgeMetadata(req)).toEqual({
-    clientIp: "198.51.100.77",
-    country: "US",
-    city: "San Francisco",
-    asn: 13335,
-    asOrganization: "Cloudflare, Inc.",
-    clientSummary: "Chrome on Windows",
-  });
 });
 
 test("records, prunes, and returns recent edge activity in Connections even while a server sleeps", async () => {

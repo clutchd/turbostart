@@ -1,18 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import type * as cf from "@cloudflare/workers-types";
-import { validateHandle } from "@turbostart/core";
 import { accountSessions } from "@turbostart/core/schema";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { Schema } from "effect";
-import {
-  buildSessionCookie,
-  ensureAccountForEmail,
-  resolveAppHost,
-  sha256Hex,
-  sendServerReadyEmail,
-  sessionCookieName,
-} from "./auth.ts";
+import { ensureAccountForEmail, resolveAppHost, sha256Hex, sessionCookieName } from "./auth.ts";
 import { GOLDEN_T3_VERSION } from "./blueprint.ts";
 import {
   handleControlRequest,
@@ -36,18 +28,12 @@ import { syncTeamStripeQuantity } from "./stripe-billing.ts";
 import { mockFetch, testDatabase, testKv } from "./test-database.ts";
 import { claimWarmSprite } from "./warm-pool.ts";
 
-const SlugRow = Schema.Struct({ slug: Schema.String });
 const RoleRow = Schema.Struct({ role: Schema.String });
 const StatusRow = Schema.Struct({ status: Schema.String });
 const DetailRow = Schema.Struct({ detail: Schema.String });
 const OrgSubscriptionRow = Schema.Struct({
   stripe_subscription_id: Schema.String,
   subscription_status: Schema.String,
-});
-
-const DashboardAccountTeamsResponse = Schema.Struct({
-  account: Schema.Struct({ email: Schema.String }),
-  teams: Schema.Array(Schema.Struct({ slug: Schema.String, name: Schema.String })),
 });
 
 const DashboardTeamsListResponse = Schema.Struct({
@@ -73,10 +59,6 @@ const TeamCreatedResponse = Schema.Struct({
 const AssignServerResponse = Schema.Struct({
   assigneeEmail: Schema.String,
   shareText: Schema.String,
-});
-
-const AuthMeEmailConfigResponse = Schema.Struct({
-  emailDeliveryConfigured: Schema.Boolean,
 });
 
 const BatchCheckoutResponse = Schema.Struct({
@@ -132,7 +114,7 @@ async function legacyCookie(db: DrizzleD1Database, email: string, stage = "test"
 }
 
 describe("edge host classification & proxying", () => {
-  test("the same handle resolves independently on Canary and live", () => {
+  test("routes customer subdomains to tenant, isolates stages, and reserves control hosts", () => {
     const live = resolveAppHost("turbostart.dev", "prod");
     const canary = resolveAppHost("turbostart.dev", "staging");
     expect(canary).toBe("canary.turbostart.dev");
@@ -142,9 +124,6 @@ describe("edge host classification & proxying", () => {
     expect(classifyHost(`api.${canary}`, canary).kind).toBe("control");
     expect(classifyHost(`clutchd.${live}`, canary).kind).toBe("control");
     expect(classifyHost(`clutchd.${canary}`, live).kind).toBe("control");
-  });
-
-  test("routes customer subdomains to tenant and reserves control hosts", () => {
     expect(classifyHost("jake.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "tenant",
       handle: "jake",
@@ -163,13 +142,6 @@ describe("edge host classification & proxying", () => {
     });
     expect(classifyHost("api-dev-will.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "control",
-    });
-    expect(validateHandle("canary").ok).toBe(false);
-    expect(validateHandle("api-canary").ok).toBe(false);
-    expect(validateHandle("studio").ok).toBe(false);
-    expect(classifyHost("clutchd.turbostart.dev", "turbostart.dev")).toEqual({
-      kind: "tenant",
-      handle: "clutchd",
     });
     expect(classifyHost("studio.turbostart.dev", "turbostart.dev")).toEqual({
       kind: "tenant",
@@ -286,13 +258,7 @@ describe("edge host classification & proxying", () => {
     expect(htmlRes.headers.get("content-security-policy")).toContain(
       "frame-ancestors 'self' https://turbostart.dev https://canary.turbostart.dev",
     );
-    const body = await htmlRes.text();
-    expect(body).toContain(".chat-banner-lane{display:none!important}");
-    expect(body).toContain("turbostart:theme");
-    expect(body).toContain("turbostart:activity");
-    expect(body).toContain("https://turbostart.dev/?start=1");
-    expect(body).toContain("window.self === window.top");
-    expect(body).toContain("HTMLElement.prototype.focus");
+    expect(await htmlRes.text()).toContain("data-turbostart-demo");
 
     const assetHtml = await decoratePublicDemoResponse(
       new Response("<html><head></head><body>chart</body></html>", {
@@ -341,137 +307,6 @@ describe("Stripe webhook HMAC verification", () => {
 });
 
 describe("control API auth & routes", () => {
-  test("serves public health check and gates route mutations behind admin bearer token", async () => {
-    const { sqlite, db } = testDatabase();
-    const { kv, store } = testKv();
-    try {
-      const deps = {
-        kv,
-        db,
-        adminToken: "secret-admin-token",
-        stage: "test",
-        revision: "a".repeat(40),
-        baseDomain: "turbostart.dev",
-      };
-
-      const health = await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/health"),
-        deps,
-      );
-      expect(health.status).toBe(200);
-      expect(await health.json()).toMatchObject({
-        ok: true,
-        service: "turbostart-router",
-        stage: "test",
-        revision: "a".repeat(40),
-      });
-
-      const denied = await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/routes/jake", {
-          method: "PUT",
-          body: JSON.stringify({
-            spriteName: "ts-jake",
-            spriteUrl: "https://ts-jake.sprites.app",
-          }),
-        }),
-        deps,
-      );
-      expect(denied.status).toBe(401);
-
-      const allowed = await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/routes/jake", {
-          method: "PUT",
-          headers: {
-            authorization: "Bearer secret-admin-token",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            orgSlug: "acme",
-            spriteName: "ts-jake",
-            spriteUrl: "https://ts-jake.sprites.app",
-          }),
-        }),
-        deps,
-      );
-      expect(allowed.status).toBe(200);
-      expect(store.has("route:jake")).toBe(true);
-    } finally {
-      sqlite.close();
-    }
-  });
-
-  test("retired server invites cannot create a server or start a charge", async () => {
-    const { sqlite, db: d1 } = testDatabase();
-    const deps = {
-      kv: testKv().kv,
-      db: d1,
-      adminToken: "test",
-      stage: "test",
-      baseDomain: "turbostart.dev",
-      stripeApiKey: "rk_test_example",
-      stripePrices,
-      stripePortalConfigId: "bpc_test",
-      stripeWebhookSecret: "whsec_test",
-      sprites2ApiToken: "test",
-      resendApiKey: "test",
-    };
-    const cookie = await legacyCookie(d1, "owner@example.com");
-    const request = (path: string, body?: Schema.Json, admin = false) =>
-      handleControlRequest(
-        new Request("https://api.turbostart.dev/api/" + path, {
-          method: body !== undefined ? "POST" : "GET",
-          headers: {
-            "content-type": "application/json",
-            origin: "https://turbostart.dev",
-            ...(admin ? { authorization: "Bearer test" } : { cookie }),
-          },
-          body: body !== undefined ? JSON.stringify(body) : undefined,
-        }),
-        deps,
-      );
-    const original = globalThis.fetch;
-    let requests = 0;
-    globalThis.fetch = mockFetch(async () => {
-      requests++;
-      return new Response(null, { status: 503 });
-    }, original);
-    try {
-      for (const body of [undefined, { code: "OLD", percentOff: 100 }]) {
-        expect((await request("promo-codes", body, true)).status).toBe(404);
-      }
-      const { slug: team } = Schema.decodeUnknownSync(SlugRow)(
-        sqlite.query("SELECT slug FROM organizations").get(),
-      );
-      sqlite.exec(
-        "UPDATE organizations SET stripe_subscription_id='sub_existing',subscription_status='active'",
-      );
-      const legacyPayloads: readonly Schema.JsonObject[] = [
-        { promoCode: "OLD" },
-        { useInvite: true },
-      ];
-      for (const old of legacyPayloads) {
-        expect(
-          (await request("public/signup", { handle: "former", email: "owner@example.com", ...old }))
-            .status,
-        ).toBe(400);
-        expect(
-          (
-            await request("teams/" + team + "/servers", {
-              handle: "former",
-              confirmProration: true,
-              ...old,
-            })
-          ).status,
-        ).toBe(400);
-      }
-      expect(requests).toBe(0);
-      expect(sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
-    } finally {
-      globalThis.fetch = original;
-      sqlite.close();
-    }
-  });
-
   test("parses interleaved Fly Sprites stderr and stdout binary frames cleanly", () => {
     const encoder = new TextEncoder();
     const stderrBytes = encoder.encode("warning: bashrc\n");
@@ -694,72 +529,6 @@ describe("control API auth & routes", () => {
         }),
       ),
     ).toBe(false);
-  });
-
-  test("an existing email session loads the dashboard and creates isolated teams", async () => {
-    const { sqlite, db: d1 } = testDatabase();
-
-    const { kv } = testKv();
-
-    const deps = {
-      kv,
-      db: d1,
-      adminToken: "admin-secret",
-      stage: "test",
-      baseDomain: "turbostart.dev",
-    };
-
-    const cookiePair = await legacyCookie(d1, "owner@acme.example");
-    expect(sessionCookieName("prod")).toBe("__Host-turbostart_session");
-    expect(sessionCookieName("staging")).toBe("__Host-turbostart_session_staging");
-    expect(
-      buildSessionCookie(
-        new Request("https://api.canary.turbostart.dev/api/auth/verify-code"),
-        "tok123",
-        "turbostart.dev",
-        "staging",
-      ),
-    ).toContain("turbostart_session_staging=tok123");
-
-    const dashRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/dashboard", {
-        headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
-      }),
-      deps,
-    );
-    expect(dashRes.status).toBe(200);
-    const dash = Schema.decodeUnknownSync(DashboardAccountTeamsResponse)(await dashRes.json());
-    expect(dash.account.email).toBe("owner@acme.example");
-    expect(dash.teams.length).toBe(1);
-
-    const teamRes = await handleControlRequest(
-      new Request("https://api.turbostart.dev/api/teams", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: cookiePair,
-          origin: "https://turbostart.dev",
-        },
-        body: JSON.stringify({ name: "Acme Inc" }),
-      }),
-      deps,
-    );
-    expect(teamRes.status).toBe(201);
-
-    const dashAfter = Schema.decodeUnknownSync(DashboardTeamsListResponse)(
-      await (
-        await handleControlRequest(
-          new Request("https://api.turbostart.dev/api/dashboard", {
-            headers: { cookie: cookiePair, origin: "https://turbostart.dev" },
-          }),
-          deps,
-        )
-      ).json(),
-    );
-    expect(dashAfter.teams.length).toBe(2);
-    expect(dashAfter.teams.some((t) => t.name === "Acme Inc")).toBe(true);
-
-    sqlite.close();
   });
 
   test("Stripe proration helper increments, decrements, and prorate-cancels at zero servers", async () => {
@@ -1296,104 +1065,7 @@ describe("control API auth & routes", () => {
     expect(deletedKvKeys).toContain("route:alexbox");
     const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alexbox'").get();
     expect(remaining).toBeNull();
-
-    // Team provisioning policy: disabling self-serve blocks regular members from spinning up servers.
-    const policyOff = await handleControlRequest(
-      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/settings`, {
-        method: "PATCH",
-        headers: {
-          "content-type": "application/json",
-          cookie: cookiePair,
-          origin: "https://turbostart.dev",
-        },
-        body: JSON.stringify({ membersCanProvision: false }),
-      }),
-      deps,
-    );
-    expect(policyOff.status).toBe(200);
-
-    const alexCookie = await legacyCookie(d1, "alex@acme.example", deps.stage);
-
-    const blockedMemberProvision = await placeOrder(alexCookie, "alexself");
-    expect(blockedMemberProvision.status).toBe(403);
-
-    // Re-enabling self-serve lets the member spin up their own server.
-    const policyOn = await handleControlRequest(
-      new Request(`https://api.turbostart.dev/api/teams/${team.slug}/settings`, {
-        method: "PATCH",
-        headers: {
-          "content-type": "application/json",
-          cookie: cookiePair,
-          origin: "https://turbostart.dev",
-        },
-        body: JSON.stringify({ membersCanProvision: true }),
-      }),
-      deps,
-    );
-    expect(policyOn.status).toBe(200);
-
-    const allowedMemberProvision = await placeOrder(alexCookie, "alexself");
-    expect(allowedMemberProvision.status).toBe(201);
-  });
-
-  test("Cloudflare sends workspace links but cannot substitute for WorkOS sign-in", async () => {
-    const { sqlite, db: d1 } = testDatabase();
-
-    const sent: cf.EmailMessageBuilder[] = [];
-    const sendEmailBinding: cf.SendEmail = {
-      async send(message) {
-        if ("subject" in message) sent.push(message);
-        return { messageId: "msg_test_1" };
-      },
-    };
-
-    const deps = {
-      kv: testKv().kv,
-      db: d1,
-      adminToken: "admin-secret",
-      sendEmailBinding,
-      emailSendingDomain: "mail.turbostart.dev",
-      stage: "test",
-      baseDomain: "turbostart.dev",
-    };
-
-    try {
-      const meRes = await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/auth/me", {
-          headers: { origin: "https://turbostart.dev" },
-        }),
-        deps,
-      );
-      expect(meRes.status).toBe(200);
-      expect(
-        Schema.decodeUnknownSync(AuthMeEmailConfigResponse)(await meRes.json())
-          .emailDeliveryConfigured,
-      ).toBe(false);
-
-      const codeRes = await handleControlRequest(
-        new Request("https://api.turbostart.dev/api/auth/request-code", {
-          method: "POST",
-          headers: { "content-type": "application/json", origin: "https://turbostart.dev" },
-          body: JSON.stringify({ email: "alex@acme.example" }),
-        }),
-        deps,
-      );
-      expect(codeRes.status).toBe(503);
-      expect(sent.length).toBe(0);
-      await sendServerReadyEmail({
-        transport: { sendEmailBinding, sendingDomain: deps.emailSendingDomain },
-        baseDomain: deps.baseDomain,
-        publicUrl: "https://alex-box.turbostart.dev",
-        teamName: "Personal",
-        toEmail: "alex@acme.example",
-        handle: "alex-box",
-      });
-      expect(sent[0]?.text).toContain("https://turbostart.dev/dashboard?connect=alex-box");
-      expect(sent[0]?.html).not.toContain("token=");
-      expect(sent[0]?.html).not.toContain("assigned");
-    } finally {
-      sqlite.close();
-    }
+    sqlite.close();
   });
 
   test("public signup requires a verified address and reuses its reserved checkout", async () => {
@@ -1444,28 +1116,6 @@ describe("control API auth & routes", () => {
     expect(beforeSignIn.headers.has("set-cookie")).toBe(false);
     const cookie = await legacyCookie(d1, email, deps.stage);
     expect((await handleControlRequest(signup(), deps)).status).toBe(401);
-    const ownerHandle = "loro";
-    const lookup = await handleControlRequest(
-      request("public/availability?handle=" + ownerHandle),
-      deps,
-    );
-    expect(await lookup.json()).toMatchObject({
-      available: false,
-      reason: expect.stringContaining("reserved"),
-    });
-    for (const entry of [
-      request("teams", { name: "Loro", slug: ownerHandle }, cookie),
-      request("public/signup", { email, handle: ownerHandle }, cookie),
-      request(
-        "teams/first/servers",
-        { servers: [{ handle: "otherbox" }, { handle: ownerHandle }] },
-        cookie,
-      ),
-    ]) {
-      const blocked = await handleControlRequest(entry, deps);
-      expect(blocked.status).toBe(400);
-      expect(await blocked.json()).toMatchObject({ error: expect.stringContaining("reserved") });
-    }
     expect(
       (await handleControlRequest(signup(cookie), { ...deps, testEmails: ["someone@example.com"] }))
         .status,

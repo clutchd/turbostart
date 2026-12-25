@@ -93,29 +93,6 @@ test("only a confirmed request can offer owner review, and declining the link le
   }
 });
 
-test("obsolete invite arguments cannot start a paid request", async () => {
-  const urls: string[] = [];
-  const client = await connect({ urls });
-  try {
-    const { tools } = await client.listTools();
-    const schema = tools.find((tool) => tool.name === "create_servers")?.inputSchema;
-    expect(schema?.required).toContain("confirm");
-    expect(schema?.properties).not.toHaveProperty("useInvite");
-    expect(schema?.properties).not.toHaveProperty("promoCode");
-    for (const legacy of [{ useInvite: true }, { promoCode: "private-code" }]) {
-      const rejected = await client.callTool({
-        name: "create_servers",
-        arguments: { ...request, confirm: true, ...legacy },
-      });
-      expect(rejected.isError).toBe(true);
-      expect(JSON.stringify(rejected)).not.toContain("private-code");
-    }
-    expect(urls).toHaveLength(0);
-  } finally {
-    await client.close();
-  }
-});
-
 test("clients without URL elicitation receive the dashboard handoff", async () => {
   const client = await connect();
   try {

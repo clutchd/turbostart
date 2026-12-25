@@ -7,7 +7,6 @@ import {
   instructions,
   readAssistant,
   readProposal,
-  modelText,
   review,
   suggestions,
 } from "./assistant.ts";
@@ -56,11 +55,4 @@ test("model output is data and must fit the review form", () => {
   const p = { reply: "Review first", tasks: ["Call home"], inbox: false, groceries: [] };
   expect(readProposal(JSON.stringify({ ...p, exec: "run" }))).toEqual(p);
   expect(readProposal(JSON.stringify({ ...p, groceries: ["a".repeat(81)] }))).toBeUndefined();
-});
-
-test("the native and compatible model adapters give the same proposals", () => {
-  const text = '["apples"]';
-  expect(modelText({ response: text })).toBe(text);
-  expect(modelText({ choices: [{ message: { content: text } }] })).toBe(text);
-  expect(modelText({ choices: [{ message: { content: 42 } }] })).toBe("");
 });

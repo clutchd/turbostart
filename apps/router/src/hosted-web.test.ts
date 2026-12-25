@@ -46,10 +46,7 @@ test("an older managed server loads the reviewed web client and preserves frame 
   expect(res.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
   expect(res.headers.get("cache-control")).toContain("no-store");
   expect(res.headers.get("etag")).toBeNull();
-});
-
-test("stock mode serves the verified shell byte for byte", async () => {
-  const res = await hostedDocument(
+  const stock = await hostedDocument(
     documentRequest,
     source(),
     assets,
@@ -57,7 +54,7 @@ test("stock mode serves the verified shell byte for byte", async () => {
     async () => "0.1.15",
     release,
   );
-  expect(await res.text()).toBe(newShell);
+  expect(await stock.text()).toBe(newShell);
 });
 
 test("keep the original page for unknown builds, unsupported hosts and unavailable assets", async () => {

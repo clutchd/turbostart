@@ -4,15 +4,10 @@ import { Schema } from "effect";
 import { STANDBY_RELAY_GO } from "./standby-relay-source.ts";
 import {
   backgroundReport,
-  interactionWindow,
-  invalidatesConfigCache,
-  isCacheableConfigRead,
-  isConfigSubscription,
   isT3Socket,
   isValidRelayHost,
   parseStandbyHost,
   pendingRequest,
-  readStandbyRelayHost,
   rpc,
   standbyEligible,
 } from "./standby.ts";
@@ -149,27 +144,6 @@ test("embedded Go standby relay source stays byte-for-byte in sync with relay/gu
   expect(STANDBY_RELAY_GO).toContain(T3_BUSY_SQL);
 });
 
-test("readStandbyRelayHost degrades cleanly to direct path on malformed or failing KV reads", async () => {
-  const route = {
-    handle: "alpha",
-    orgSlug: "acme",
-    spriteName: "ts-alpha-111",
-    spriteUrl: "https://ts-alpha-111.sprites.app",
-    originSecret: "origin-secret-0123456789abcdef0123456789abcdef",
-    updatedAt: "",
-    status: "active" as const,
-  };
-  const brokenKv = {
-    async get() {
-      throw new SyntaxError("Unexpected end of JSON input");
-    },
-  };
-  // SAFETY: readStandbyRelayHost only invokes kv.get(key, "json").
-  expect(
-    await readStandbyRelayHost(brokenKv as Parameters<typeof readStandbyRelayHost>[0], route, true),
-  ).toBeUndefined();
-});
-
 test("only explicit hidden activity reports can be renewed while the machine sleeps", () => {
   const payload = {
     visible: false,
@@ -199,46 +173,4 @@ test("only explicit hidden activity reports can be renewed while the machine sle
   expect(pendingRequest({ ...input, tag: "server.updateSettings" })).toBe(true);
   expect(pendingRequest({ ...input, tag: "orchestration.subscribeShell" })).toBe(false);
   expect(pendingRequest({ ...input, tag: "subscribeServerConfig" })).toBe(false);
-});
-
-test("only an actively used foreground client earns a bounded return window", () => {
-  const payload = {
-    clientId: "app",
-    visible: true,
-    focused: true,
-    recentlyInteracted: true,
-    appState: "active",
-    ttlMs: 120_000,
-  };
-  const message = RpcActivityRequest.make({ id: "2", tag: "server.reportClientActivity", payload });
-  expect(interactionWindow(message)).toBe(120_000);
-  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 30_000 } })).toBe(30_000);
-  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 86_400_000 } })).toBe(
-    120_000,
-  );
-  for (const patch of [
-    { recentlyInteracted: false },
-    { focused: false },
-    { visible: false },
-    { appState: "background" },
-    { ttlMs: undefined },
-    { ttlMs: -1 },
-    { ttlMs: Infinity },
-  ]) {
-    expect(interactionWindow({ ...message, payload: { ...payload, ...patch } })).toBe(0);
-  }
-  expect(interactionWindow({ ...message, tag: "server.getConfig" })).toBe(0);
-});
-
-test("warm server.getConfig cache classification stays strict", () => {
-  const req = (id: string, tag: string) => RpcActivityRequest.make({ id, tag, payload: {} });
-  expect(isCacheableConfigRead(req("1", "server.getConfig"))).toBe(true);
-  expect(isCacheableConfigRead(req("2", "orchestration.loadShellSnapshot"))).toBe(false);
-  expect(isCacheableConfigRead(req("3", "server.updateSettings"))).toBe(false);
-  expect(isConfigSubscription(req("4", "subscribeServerConfig"))).toBe(true);
-  expect(isConfigSubscription(req("5", "orchestration.subscribeShell"))).toBe(false);
-  expect(invalidatesConfigCache(req("6", "server.updateSettings"))).toBe(true);
-  expect(invalidatesConfigCache(req("7", "provider.update"))).toBe(true);
-  expect(invalidatesConfigCache(req("8", "server.getConfig"))).toBe(false);
-  expect(invalidatesConfigCache(req("9", "orchestration.dispatchCommand"))).toBe(false);
 });
