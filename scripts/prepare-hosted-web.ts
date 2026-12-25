@@ -9,7 +9,21 @@ import { webAssetPath, webAssetsDir, webRelease } from "../apps/router/src/hoste
 // SHA256SUMS from the official Linux x64 release. Never execute the archive.
 const checksum = "f1ba7ef3a640126cfdffd328e2ddbc3d634aa251189889f10b2242a481d413ca";
 
+async function hasVerifiedHostedWeb(): Promise<boolean> {
+  try {
+    const [index, assets] = await Promise.all([
+      readFile(join(webAssetsDir, "index.html")),
+      readdir(join(webAssetsDir, "assets")),
+    ]);
+    if (createHash("sha256").update(index).digest("hex") !== webRelease.clientHash) return false;
+    return assets.length > 0 && assets.every((name) => webAssetPath.test("/assets/" + name));
+  } catch {
+    return false;
+  }
+}
+
 export async function prepareHostedWeb() {
+  if (await hasVerifiedHostedWeb()) return;
   const root = `t3-${T3_RELEASE}-linux-x64`;
   const archive = `.alchemy/${root}.tar.gz`;
   await mkdir(".alchemy", { recursive: true });

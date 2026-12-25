@@ -54,29 +54,31 @@ async function schedule() {
       ? [sql`length(${instances.spriteName}) <= ${MAX_STANDBY_SPRITE_NAME_LENGTH}`]
       : []),
   );
-  const targets = await db
-    .select({
-      instance: instances.id,
-      org: instances.orgId,
-      handle: instances.handle,
-      sprite: instances.spriteName,
-      version: instances.t3Version,
-    })
-    .from(instances)
-    .where(eligible)
-    .orderBy(instances.handle);
+  const [targets, excluded] = await Promise.all([
+    db
+      .select({
+        instance: instances.id,
+        org: instances.orgId,
+        handle: instances.handle,
+        sprite: instances.spriteName,
+        version: instances.t3Version,
+      })
+      .from(instances)
+      .where(eligible)
+      .orderBy(instances.handle),
+    db
+      .select({
+        handle: instances.handle,
+        sprite: instances.spriteName,
+        provider: instances.provider,
+        status: instances.status,
+      })
+      .from(instances)
+      .where(and(ne(instances.status, "deleted"), not(eligible!)))
+      .orderBy(instances.handle),
+  ]);
   if (!targets.some((t) => t.handle === pilot))
     throw new Error("Choose a registered private pilot server.");
-  const excluded = await db
-    .select({
-      handle: instances.handle,
-      sprite: instances.spriteName,
-      provider: instances.provider,
-      status: instances.status,
-    })
-    .from(instances)
-    .where(and(ne(instances.status, "deleted"), not(eligible!)))
-    .orderBy(instances.handle);
   const wake = Boolean(values.wake);
   const hash = (
     await sha256Hex(JSON.stringify([stage, digest, pilot, wake, targets, excluded]))
@@ -174,42 +176,44 @@ async function manage() {
       .limit(1)
       .get();
     if (!run) return { stage, message: "No matching rollout." };
-    const targets = await db
-      .select({
-        handle: fleetTargets.handle,
-        state: fleetTargets.state,
-        version: fleetTargets.version,
-        checkpoint: fleetTargets.checkpoint,
-        attempts: fleetTargets.attempts,
-        reason: fleetTargets.reason,
-        checkedUtc: sql<string>`datetime(${fleetTargets.updatedAt},'unixepoch')`,
-      })
-      .from(fleetTargets)
-      .where(eq(fleetTargets.rollout, run.id))
-      .orderBy(fleetTargets.handle);
-    const counts: Record<string, number> = {};
-    for (const t of targets) counts[t.state] = (counts[t.state] ?? 0) + 1;
-    const uncovered = await db
-      .select({ handle: instances.handle })
-      .from(instances)
-      .where(
-        and(
-          inArray(instances.status, ["running", "sleeping"]),
-          notExists(
-            db
-              .select({ id: fleetTargets.instance })
-              .from(fleetTargets)
-              .where(
-                and(
-                  eq(fleetTargets.rollout, run.id),
-                  eq(fleetTargets.instance, instances.id),
-                  eq(fleetTargets.sprite, instances.spriteName),
-                  eq(fleetTargets.org, instances.orgId),
+    const [targets, uncovered] = await Promise.all([
+      db
+        .select({
+          handle: fleetTargets.handle,
+          state: fleetTargets.state,
+          version: fleetTargets.version,
+          checkpoint: fleetTargets.checkpoint,
+          attempts: fleetTargets.attempts,
+          reason: fleetTargets.reason,
+          checkedUtc: sql<string>`datetime(${fleetTargets.updatedAt},'unixepoch')`,
+        })
+        .from(fleetTargets)
+        .where(eq(fleetTargets.rollout, run.id))
+        .orderBy(fleetTargets.handle),
+      db
+        .select({ handle: instances.handle })
+        .from(instances)
+        .where(
+          and(
+            inArray(instances.status, ["running", "sleeping"]),
+            notExists(
+              db
+                .select({ id: fleetTargets.instance })
+                .from(fleetTargets)
+                .where(
+                  and(
+                    eq(fleetTargets.rollout, run.id),
+                    eq(fleetTargets.instance, instances.id),
+                    eq(fleetTargets.sprite, instances.spriteName),
+                    eq(fleetTargets.org, instances.orgId),
+                  ),
                 ),
-              ),
+            ),
           ),
         ),
-      );
+    ]);
+    const counts: Record<string, number> = {};
+    for (const t of targets) counts[t.state] = (counts[t.state] ?? 0) + 1;
     return { stage, run, counts, targets, uncovered };
   }
   if (!id) throw new Error(usage);

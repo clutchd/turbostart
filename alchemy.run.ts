@@ -29,7 +29,10 @@ const get = (url: string, headers?: HeadersInit) =>
 
 async function checkHealth(stage: string, domain: string, revision?: string) {
   if (stage === "prod") {
-    const api = await get(`https://api.${domain}/api/health`);
+    const [api, web] = await Promise.all([
+      get(`https://api.${domain}/api/health`),
+      get(`https://${domain}/`),
+    ]);
     assert(api.ok, "Router health failed");
     assert.partialDeepStrictEqual(
       await api.json(),
@@ -37,35 +40,45 @@ async function checkHealth(stage: string, domain: string, revision?: string) {
         ? { ok: true, service: "turbostart-router", stage: "prod", revision, domain }
         : { ok: true, service: "turbostart-router", stage: "prod", domain },
     );
-    assert.equal((await get(`https://${domain}/`)).status, 200);
+    assert.equal(web.status, 200);
   } else {
-    for (const url of [`https://canary.${domain}/`, `https://api.canary.${domain}/api/health`]) {
-      const res = await get(url);
+    const accessClientId = process.env.CF_ACCESS_CLIENT_ID?.trim();
+    const accessClientSecret = process.env.CF_ACCESS_CLIENT_SECRET?.trim();
+    const hasAnyAccess = Boolean(accessClientId || accessClientSecret);
+    if (hasAnyAccess) {
+      assert(
+        accessClientId && accessClientSecret,
+        "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set for Canary health checks.",
+      );
+    }
+
+    const unauthUrls = [`https://canary.${domain}/`, `https://api.canary.${domain}/api/health`];
+    const [unauthResponses, api] = await Promise.all([
+      Promise.all(unauthUrls.map((url) => get(url))),
+      accessClientId && accessClientSecret
+        ? get(`https://api.canary.${domain}/api/health`, {
+            "CF-Access-Client-Id": accessClientId,
+            "CF-Access-Client-Secret": accessClientSecret,
+          })
+        : Promise.resolve(undefined),
+    ]);
+
+    for (const [index, res] of unauthResponses.entries()) {
       assert(
         res.status === 403 ||
           (res.status === 302 &&
             /^https:\/\/[^/]+\.cloudflareaccess\.com\//.test(res.headers.get("location") ?? "")),
-        `Expected Access on ${url}`,
+        `Expected Access on ${unauthUrls[index]}`,
       );
     }
 
-    const accessClientId = process.env.CF_ACCESS_CLIENT_ID?.trim();
-    const accessClientSecret = process.env.CF_ACCESS_CLIENT_SECRET?.trim();
-    if (!accessClientId && !accessClientSecret) {
+    if (!api) {
       console.warn(
         "Skipping authenticated Canary health check: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are not set.",
       );
       return;
     }
-    assert(
-      accessClientId && accessClientSecret,
-      "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set for Canary health checks.",
-    );
 
-    const api = await get(`https://api.canary.${domain}/api/health`, {
-      "CF-Access-Client-Id": accessClientId,
-      "CF-Access-Client-Secret": accessClientSecret,
-    });
     assert(api.ok, `Authenticated Canary router health failed (${api.status})`);
     assert.partialDeepStrictEqual(
       await api.json(),
