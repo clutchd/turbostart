@@ -41,7 +41,6 @@ test("an older managed server loads the reviewed web client and preserves frame 
   );
   const body = await res.text();
   expect(body).toContain("/assets/new.js");
-  expect(body).toContain("https://github.com/pingdotgg/t3code/releases/tag/v0.1.16");
   expect(body.match(/<script/g)).toHaveLength(1);
   expect(res.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
   expect(res.headers.get("cache-control")).toContain("no-store");

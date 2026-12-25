@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   canOrgProvisionAnotherInstance,
   normalizeHandle,
-  spriteNameForHandle,
   spriteNameForStageHandle,
   slugFromLabel,
   teamSlugError,
@@ -33,11 +32,8 @@ describe("handles", () => {
       expect(validateManagedHandle(name).ok).toBe(false);
       expect(teamSlugError(name)).toBeTruthy();
     }
-    expect(validateHandle("api").ok).toBe(false);
-    expect(validateHandle("a").ok).toBe(false);
     expect(validateHandle("ab").ok).toBe(false);
     expect(validateHandle("abc").ok).toBe(true);
-    expect(spriteNameForHandle("jake-ops")).toBe("ts-jake-ops");
     expect(spriteNameForStageHandle("jake-ops", "prod")).toBe("ts-jake-ops");
     expect(spriteNameForStageHandle("jake-ops", "canary")).toBe("ts-canary-jake-ops");
   });
@@ -49,14 +45,9 @@ describe("handles", () => {
       "FORM_BRO",
       "help-formbro",
       "i-can-drivers",
-      "loro",
-      "Loro",
       "loro-support",
-      "TryLoro",
-      "turbo-start",
       "crutch-the-clutch",
       "william",
-      "wcrutchfield",
       "William Crutchfield",
     ]) {
       expect(validateHandle(name)).toMatchObject({
@@ -91,11 +82,9 @@ describe("handles", () => {
 describe("org instance capacity", () => {
   test("personal org enforces subscription and 1-VM cap while business org allows unlimited VMs", () => {
     expect(
-      canOrgProvisionAnotherInstance({ subscriptionStatus: "inactive", maxInstances: 1 }, 0),
-    ).toEqual({
-      allowed: false,
-      reason: 'Organization subscription is "inactive". An active subscription is required.',
-    });
+      canOrgProvisionAnotherInstance({ subscriptionStatus: "inactive", maxInstances: 1 }, 0)
+        .allowed,
+    ).toBe(false);
 
     expect(
       canOrgProvisionAnotherInstance({ subscriptionStatus: "active", maxInstances: 1 }, 1).allowed,

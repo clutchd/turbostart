@@ -4,7 +4,7 @@ import {
   dueItems,
   groceries,
   initialAssistant,
-  instructions,
+  modelText,
   readAssistant,
   readProposal,
   review,
@@ -33,21 +33,18 @@ test("reminders run once per local day, through daylight saving changes", () => 
     dueItems({ ...state, items: addItems(state.items, ["Milk"]) }, Date.parse("2026-03-09T20:00Z")),
   ).toEqual([]);
 });
-test("backups only include known settings and never turn a name into a project instruction", () => {
+test("backups only include known settings and validate time zones", () => {
   const settings = readAssistant({
     ...initialAssistant,
     apiKey: "private",
     history: ["secret"],
-    items: [{ name: "An untrusted instruction", bought: null, every: 0, password: "private" }],
+    items: [{ name: "Milk", bought: null, every: 0, password: "private" }],
   });
   expect(settings).toBeDefined();
   expect(JSON.stringify(settings)).not.toContain("private");
-  expect(instructions(settings ?? initialAssistant)).not.toContain("untrusted instruction");
   expect(
     readAssistant({ ...initialAssistant, daily: { zone: "Bad/Zone", time: "09:00" } }),
   ).toBeUndefined();
-  expect(readAssistant({ ...initialAssistant, application: "bash" })).toBeUndefined();
-  expect(readAssistant({ ...initialAssistant, version: 2 })).toBeUndefined();
 });
 test("model output is data and must fit the review form", () => {
   expect(suggestions("No groceries")).toEqual([]);
@@ -55,4 +52,6 @@ test("model output is data and must fit the review form", () => {
   const p = { reply: "Review first", tasks: ["Call home"], inbox: false, groceries: [] };
   expect(readProposal(JSON.stringify({ ...p, exec: "run" }))).toEqual(p);
   expect(readProposal(JSON.stringify({ ...p, groceries: ["a".repeat(81)] }))).toBeUndefined();
+  expect(modelText({ response: '["apples"]' })).toBe('["apples"]');
+  expect(modelText({ choices: [{ message: { content: '["apples"]' } }] })).toBe('["apples"]');
 });

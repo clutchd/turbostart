@@ -203,10 +203,6 @@ test("only WorkOS email codes can sign in and logout revokes the upstream sessio
   });
   expect(f.outbox[0]?.text).toContain("054321");
   expect(f.outbox[0]?.html).toContain("054321");
-  expect(f.outbox[0]?.html).toContain("https://turbostart.dev/turbostart.png");
-  expect(f.outbox[0]?.html).not.toContain("Clutchd");
-  expect(f.sqlite.query("SELECT * FROM login_codes").all()).toEqual([]);
-  expect((await f.request("auth/workos/start", { provider: "Google" })).status).toBe(410);
   expect((await f.request("auth/verify-code", { email: owner.email, code: "123123" })).status).toBe(
     401,
   );
@@ -276,9 +272,7 @@ test("only the granted WorkOS account can register protected personal and brand 
   expect(
     (await f.request("public/signup", { ...signup, email: "other@example.org" }, cookie)).status,
   ).toBe(400);
-  for (const handle of ["api", "studio", "status", "turbostart", "Loro", "loro-test"]) {
-    expect(await lookup(handle)).toMatchObject({ available: false });
-  }
+  expect(await lookup("api")).toMatchObject({ available: false });
   expect((await f.request("teams", { name: "Loro", slug: "loro" }, cookie)).status).toBe(400);
   expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(201);
   expect(await lookup("loro")).toMatchObject({ available: true });

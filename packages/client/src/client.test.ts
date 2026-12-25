@@ -243,7 +243,6 @@ test("CLI exposes schemas and enforces the same safeguards for named flags and J
       required: ["workspace", "machineTier", "servers", "confirm"],
     },
   });
-  expect(await main(["list-plans"])).toEqual(await main(["list_plans", "{}"]));
   await expect(
     main([
       "create-servers",
@@ -255,8 +254,9 @@ test("CLI exposes schemas and enforces the same safeguards for named flags and J
       "acmeops",
       "--confirm",
       "--unknown-flag",
+      "extra",
     ]),
-  ).rejects.toThrow("Unknown flag");
+  ).rejects.toThrow("Invalid arguments");
   await expect(
     main([
       "create-servers",

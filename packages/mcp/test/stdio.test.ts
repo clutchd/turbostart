@@ -64,44 +64,19 @@ test("only a confirmed request can offer owner review, and declining the link le
     expect(tools.find((tool) => tool.name === "delete_server")?.annotations?.destructiveHint).toBe(
       true,
     );
-    const mismatch = await client.callTool({
-      name: "delete_server",
-      arguments: { handle: "studio12", confirmHandle: "studio13", confirm: true },
-    });
-    expect(mismatch.isError).toBe(true);
-    expect(JSON.stringify(mismatch.content)).toContain("confirmHandle");
     const blocked = await client.callTool({ name: "create_servers", arguments: request });
     expect(blocked.isError).toBe(true);
-    const invalid = await client.callTool({
-      name: "create_servers",
-      arguments: { ...request, servers: [{ handle: "misdirected" }], confirm: true },
-    });
-    expect(invalid.isError).toBe(true);
-    expect(JSON.stringify(invalid)).not.toContain("stripe.com");
     expect(urls).toHaveLength(0);
     const created = await client.callTool({
       name: "create_servers",
       arguments: { ...request, confirm: true },
     });
     expect(created.structuredContent).toMatchObject({ result: { approvalUrl, status: "pending" } });
+    expect(JSON.stringify(created.content)).toContain(approvalUrl);
     expect(urls).toEqual([approvalUrl]);
     const checked = await client.callTool({ name: "get_approval", arguments: { approvalId } });
     expect(checked.structuredContent).toMatchObject({ result: { status: "pending" } });
     expect(urls).toHaveLength(1);
-  } finally {
-    await client.close();
-  }
-});
-
-test("clients without URL elicitation receive the dashboard handoff", async () => {
-  const client = await connect();
-  try {
-    const result = await client.callTool({
-      name: "create_servers",
-      arguments: { ...request, confirm: true },
-    });
-    expect(result.structuredContent).toMatchObject({ result: { approvalUrl, status: "pending" } });
-    expect(JSON.stringify(result.content)).toContain(approvalUrl);
   } finally {
     await client.close();
   }

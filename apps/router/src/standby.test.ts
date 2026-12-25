@@ -4,10 +4,12 @@ import { Schema } from "effect";
 import { STANDBY_RELAY_GO } from "./standby-relay-source.ts";
 import {
   backgroundReport,
+  interactionWindow,
   isT3Socket,
   isValidRelayHost,
   parseStandbyHost,
   pendingRequest,
+  readStandbyRelayHost,
   rpc,
   standbyEligible,
 } from "./standby.ts";
@@ -144,6 +146,27 @@ test("embedded Go standby relay source stays byte-for-byte in sync with relay/gu
   expect(STANDBY_RELAY_GO).toContain(T3_BUSY_SQL);
 });
 
+test("readStandbyRelayHost degrades cleanly to direct path on malformed or failing KV reads", async () => {
+  const route = {
+    handle: "alpha",
+    orgSlug: "acme",
+    spriteName: "ts-alpha-111",
+    spriteUrl: "https://ts-alpha-111.sprites.app",
+    originSecret: "origin-secret-0123456789abcdef0123456789abcdef",
+    updatedAt: "",
+    status: "active" as const,
+  };
+  const brokenKv = {
+    async get() {
+      throw new SyntaxError("Unexpected end of JSON input");
+    },
+  };
+  // SAFETY: readStandbyRelayHost only invokes kv.get(key, "json").
+  expect(
+    await readStandbyRelayHost(brokenKv as Parameters<typeof readStandbyRelayHost>[0], route, true),
+  ).toBeUndefined();
+});
+
 test("only explicit hidden activity reports can be renewed while the machine sleeps", () => {
   const payload = {
     visible: false,
@@ -173,4 +196,22 @@ test("only explicit hidden activity reports can be renewed while the machine sle
   expect(pendingRequest({ ...input, tag: "server.updateSettings" })).toBe(true);
   expect(pendingRequest({ ...input, tag: "orchestration.subscribeShell" })).toBe(false);
   expect(pendingRequest({ ...input, tag: "subscribeServerConfig" })).toBe(false);
+});
+
+test("foreground return window caps client-supplied ttlMs at 120s and rejects non-finite or negative values", () => {
+  const payload = {
+    clientId: "app",
+    visible: true,
+    focused: true,
+    recentlyInteracted: true,
+    appState: "active",
+    ttlMs: 30_000,
+  };
+  const message = RpcActivityRequest.make({ id: "2", tag: "server.reportClientActivity", payload });
+  expect(interactionWindow(message)).toBe(30_000);
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 86_400_000 } })).toBe(
+    120_000,
+  );
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: -1 } })).toBe(0);
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: Infinity } })).toBe(0);
 });
