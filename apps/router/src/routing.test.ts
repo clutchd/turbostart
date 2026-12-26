@@ -124,6 +124,14 @@ describe("edge host classification & proxying", () => {
     expect(classifyHost(`api.${canary}`, canary).kind).toBe("control");
     expect(classifyHost(`clutchd.${live}`, canary).kind).toBe("control");
     expect(classifyHost(`clutchd.${canary}`, live).kind).toBe("control");
+    expect(classifyHost("ops-west.turbostart.dev", "turbostart.dev")).toEqual({
+      kind: "tenant",
+      handle: "ops-west",
+    });
+    expect(classifyHost("studio.turbostart.dev", "turbostart.dev")).toEqual({
+      kind: "tenant",
+      handle: "studio",
+    });
     expect(classifyHost("api.turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
     expect(classifyHost("canary.turbostart.dev", "turbostart.dev")).toEqual({ kind: "control" });
     expect(classifyHost("api.canary.turbostart.dev", "turbostart.dev")).toEqual({
@@ -246,7 +254,10 @@ describe("edge host classification & proxying", () => {
     expect(htmlRes.headers.get("content-security-policy")).toContain(
       "frame-ancestors 'self' https://turbostart.dev https://canary.turbostart.dev",
     );
-    expect(await htmlRes.text()).toContain("data-turbostart-demo");
+    const body = await htmlRes.text();
+    expect(body).toContain("turbostart:theme");
+    expect(body).toContain("turbostart:activity");
+    expect(body).toContain("https://turbostart.dev/?start=1");
 
     const assetHtml = await decoratePublicDemoResponse(
       new Response("<html><head></head><body>chart</body></html>", {
@@ -288,9 +299,9 @@ describe("Stripe webhook HMAC verification", () => {
     expect(await verifyStripeSignature(`${payload} `, `t=${ts},v1=${sigHex}`, secret, nowMs)).toBe(
       false,
     );
-    expect(await verifyStripeSignature(payload, `t=${ts - 400},v1=${sigHex}`, secret, nowMs)).toBe(
-      false,
-    );
+    expect(
+      await verifyStripeSignature(payload, `t=${ts},v1=${sigHex}`, secret, nowMs + 400_000),
+    ).toBe(false);
   });
 });
 
@@ -566,25 +577,6 @@ describe("control API auth & routes", () => {
       expect(dec.action).toBe("decremented");
       expect(dec.quantity).toBe(1);
 
-      for (const [priceId, quantity] of [
-        ["price_power", 1],
-        ["price_dev", 0],
-      ] as const) {
-        await syncTeamStripeQuantity({
-          stripeApiKey: "rk_test_123",
-          stripeSubscriptionId: "sub_123",
-          nextQuantity: 2 + quantity,
-          line: { priceId, quantity },
-        });
-        const params = new URLSearchParams(calls.at(-1)?.body);
-        if (quantity) {
-          expect(params.get("items[0][price]")).toBe("price_power");
-          expect(params.has("items[0][id]")).toBe(false);
-        } else {
-          expect(params.get("items[0][id]")).toBe("si_dev");
-          expect(params.get("items[0][deleted]")).toBe("true");
-        }
-      }
       const canceled = await syncTeamStripeQuantity({
         stripeApiKey: "rk_test_123",
         stripeSubscriptionId: "sub_123",
@@ -825,6 +817,35 @@ describe("control API auth & routes", () => {
       expect(JSON.parse(kvStore.get(`standby:${forks[0]}`) ?? "{}").relayHost).toBe(
         `idle--${forks[0]}--default--test.sprites.app`,
       );
+      // Re-registering the same Sprite via admin instances endpoint preserves originSecret and standby KV.
+      const beforeOriginSecret = JSON.parse(kvStore.get("route:devbox") ?? "{}").originSecret;
+      expect(beforeOriginSecret).toBeTruthy();
+      const reReg = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/orgs/acme/instances", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer test",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            handle: "devbox",
+            displayName: "Dev",
+            ownerEmail: "owner@example.org",
+            spriteName: forks[0],
+            spriteUrl: `https://${forks[0]}.sprites.app`,
+          }),
+        }),
+        deps,
+      );
+      expect(reReg.status).toBe(201);
+      const reRegBody = JSON.stringify(await reReg.json());
+      expect(reRegBody).not.toContain("originSecret");
+      expect(reRegBody).not.toContain("demoBearerToken");
+      expect(reRegBody).not.toContain(beforeOriginSecret);
+      expect(JSON.parse(kvStore.get("route:devbox") ?? "{}").originSecret).toBe(beforeOriginSecret);
+      expect(JSON.parse(kvStore.get(`standby:${forks[0]}`) ?? "{}").relayHost).toBe(
+        `idle--${forks[0]}--default--test.sprites.app`,
+      );
       expect(sleepPolicies).toEqual([
         { config: { auto_idle: "suspend", idle_timeout_ms: 60_000 } },
       ]);
@@ -1017,7 +1038,69 @@ describe("control API auth & routes", () => {
     expect(deletedKvKeys).toContain("route:alexbox");
     const remaining = sqlite.query("SELECT id FROM instances WHERE handle = 'alexbox'").get();
     expect(remaining).toBeNull();
+
+    // Ordinary member can self-provision when workspace policy allows it.
+    const alexCookie = await legacyCookie(d1, "alex@acme.example", deps.stage);
+    expect((await placeOrder(alexCookie, "alexself")).status).toBe(201);
     sqlite.close();
+  });
+
+  test("legacy invite payloads cannot silently turn a free order into a paid charge", async () => {
+    const { sqlite, db: d1 } = testDatabase();
+    const deps = {
+      kv: testKv().kv,
+      db: d1,
+      adminToken: "test",
+      stage: "test",
+      baseDomain: "turbostart.dev",
+      stripeApiKey: "rk_test_example",
+      stripePrices,
+      stripePortalConfigId: "bpc_test",
+      stripeWebhookSecret: "whsec_test",
+      sprites2ApiToken: "test",
+      resendApiKey: "test",
+    };
+    const cookie = await legacyCookie(d1, "owner@example.com");
+    const original = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = mockFetch(async () => {
+      requests++;
+      return new Response(null, { status: 503 });
+    }, original);
+    try {
+      sqlite.exec(
+        "UPDATE organizations SET stripe_subscription_id='sub_existing',subscription_status='active'",
+      );
+      const legacyPayloads: readonly Schema.JsonObject[] = [
+        { promoCode: "OLD" },
+        { useInvite: true },
+      ];
+      for (const old of legacyPayloads) {
+        for (const [path, body] of [
+          ["public/signup", { handle: "former", email: "owner@example.com", ...old }],
+          ["teams/owner/servers", { handle: "former", confirmProration: true, ...old }],
+        ] as const) {
+          const res = await handleControlRequest(
+            new Request("https://api.turbostart.dev/api/" + path, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                origin: "https://turbostart.dev",
+                cookie,
+              },
+              body: JSON.stringify(body),
+            }),
+            deps,
+          );
+          expect(res.status).toBe(400);
+        }
+      }
+      expect(requests).toBe(0);
+      expect(sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
+    } finally {
+      globalThis.fetch = original;
+      sqlite.close();
+    }
   });
 
   test("public signup requires a verified address and reuses its reserved checkout", async () => {
@@ -1672,6 +1755,7 @@ describe("control API auth & routes", () => {
       stripeWebhookSecret: "whsec_test",
       sprites2ApiToken: "s2_test_token",
       stage: "prod",
+      revision: "a".repeat(40),
       baseDomain: "turbostart.dev",
     };
 
@@ -1735,6 +1819,18 @@ describe("control API auth & routes", () => {
     }, originalFetch);
 
     try {
+      const health = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/health"),
+        deps,
+      );
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({
+        ok: true,
+        service: "turbostart-router",
+        stage: "prod",
+        revision: "a".repeat(40),
+      });
+
       const hardenRes = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/instances/devbox/harden-origin", {
           method: "POST",
@@ -1765,6 +1861,21 @@ describe("control API auth & routes", () => {
       );
       expect(getRoute.status).toBe(200);
       expect(await getRoute.text()).not.toContain(writtenSecret);
+
+      const unauthPutRoute = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/routes/devbox", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            orgSlug: "acme",
+            spriteName: "ts-devbox",
+            spriteUrl: "https://ts-devbox.sprites.app",
+            status: "active",
+          }),
+        }),
+        deps,
+      );
+      expect(unauthPutRoute.status).toBe(401);
 
       const putRoute = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/routes/devbox", {

@@ -4,6 +4,7 @@ import {
   dueItems,
   groceries,
   initialAssistant,
+  instructions,
   modelText,
   readAssistant,
   readProposal,
@@ -33,15 +34,16 @@ test("reminders run once per local day, through daylight saving changes", () => 
     dueItems({ ...state, items: addItems(state.items, ["Milk"]) }, Date.parse("2026-03-09T20:00Z")),
   ).toEqual([]);
 });
-test("backups only include known settings and validate time zones", () => {
+test("backups only include known settings and never turn a name into a project instruction", () => {
   const settings = readAssistant({
     ...initialAssistant,
     apiKey: "private",
     history: ["secret"],
-    items: [{ name: "Milk", bought: null, every: 0, password: "private" }],
+    items: [{ name: "An untrusted instruction", bought: null, every: 0, password: "private" }],
   });
   expect(settings).toBeDefined();
   expect(JSON.stringify(settings)).not.toContain("private");
+  expect(instructions(settings ?? initialAssistant)).not.toContain("untrusted instruction");
   expect(
     readAssistant({ ...initialAssistant, daily: { zone: "Bad/Zone", time: "09:00" } }),
   ).toBeUndefined();

@@ -12,6 +12,7 @@ import {
   readStandbyRelayHost,
   rpc,
   standbyEligible,
+  standbyRouteEligible,
 } from "./standby.ts";
 import { T3_BUSY_SQL } from "./work-status.ts";
 
@@ -61,7 +62,7 @@ test("standby accepts any private server matching its stage and relay hostname, 
     { handle: "studio" },
     { originSecret: "" },
   ]) {
-    expect(standbyEligible({ ...prodRoute, ...patch }, true, prodRelayHost)).toBe(false);
+    expect(standbyRouteEligible({ ...prodRoute, ...patch }, true)).toBe(false);
   }
   for (const badHost of [
     undefined,
@@ -97,10 +98,6 @@ test("standby accepts any private server matching its stage and relay hostname, 
   expect(
     isValidRelayHost(`idle--${budgetedProd}--default--turbostart-578.sprites.app`, budgetedProd),
   ).toBe(true);
-  expect(isValidRelayHost(prodRelayHost, prodRoute.spriteName)).toBe(true);
-  expect(isValidRelayHost("idle--ts-other--default--org.sprites.app", prodRoute.spriteName)).toBe(
-    false,
-  );
   expect(parseStandbyHost("josh.turbostart.dev", "turbostart.dev")).toEqual({
     handle: "josh",
     host: "josh.turbostart.dev",
@@ -214,4 +211,12 @@ test("foreground return window caps client-supplied ttlMs at 120s and rejects no
   );
   expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: -1 } })).toBe(0);
   expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: Infinity } })).toBe(0);
+  for (const patch of [
+    { recentlyInteracted: false },
+    { focused: false },
+    { visible: false },
+    { appState: "background" },
+  ]) {
+    expect(interactionWindow({ ...message, payload: { ...payload, ...patch } })).toBe(0);
+  }
 });

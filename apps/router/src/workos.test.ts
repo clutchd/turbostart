@@ -164,14 +164,19 @@ function fixture() {
         throw Error("Unmocked WorkOS endpoint " + route);
     }
   }, original);
-  const request = (path: string, body?: Schema.Json, cookie = "") =>
+  const request = (
+    path: string,
+    body?: Schema.Json,
+    cookie = "",
+    override?: Partial<ControlPlaneDeps>,
+  ) =>
     handleControlRequest(
       new Request(api + "/api/" + path, {
         method: body !== undefined ? "POST" : "GET",
         headers: { origin: new URL(dashboard).origin, cookie, "content-type": "application/json" },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       }),
-      deps,
+      override ? { ...deps, ...override } : deps,
     );
   const login = () => request("auth/verify-code", { email: owner.email, code: "054321" });
   const sync = () => syncWorkOS({ db, stage, client: identityClient(workos) });
@@ -244,6 +249,19 @@ test("a mismatched recipient or a delivery failure never reports a sent code", a
     expect(await res.text()).not.toContain("054321");
   }
   expect(f.outbox).toHaveLength(0);
+  f.delivery.reject = false;
+  f.delivery.recipient = owner.email;
+  const unconfiguredMe = await f.request("auth/me", undefined, "", { workos: undefined });
+  expect(unconfiguredMe.status).toBe(200);
+  expect(await unconfiguredMe.json()).toMatchObject({
+    workosConfigured: false,
+    emailDeliveryConfigured: false,
+  });
+  const unconfigured = await f.request("auth/request-code", { email: owner.email }, "", {
+    workos: undefined,
+  });
+  expect(unconfigured.status).toBe(503);
+  expect(f.outbox).toHaveLength(0);
 });
 
 test("only the granted WorkOS account can register protected personal and brand handles", async () => {
@@ -273,6 +291,15 @@ test("only the granted WorkOS account can register protected personal and brand 
     (await f.request("public/signup", { ...signup, email: "other@example.org" }, cookie)).status,
   ).toBe(400);
   expect(await lookup("api")).toMatchObject({ available: false });
+  expect(
+    (
+      await f.request(
+        "teams/acme/servers",
+        { servers: [{ handle: "otherbox" }, { handle: "api" }] },
+        cookie,
+      )
+    ).status,
+  ).toBe(400);
   expect((await f.request("teams", { name: "Loro", slug: "loro" }, cookie)).status).toBe(400);
   expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(201);
   expect(await lookup("loro")).toMatchObject({ available: true });

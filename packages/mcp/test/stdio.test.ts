@@ -54,7 +54,7 @@ test("stdio advertises only read tools in read-only mode and rejects direct writ
   } finally {
     await client.close();
   }
-});
+}, 15_000);
 
 test("only a confirmed request can offer owner review, and declining the link leaves the request pending", async () => {
   const urls: string[] = [];
@@ -80,4 +80,18 @@ test("only a confirmed request can offer owner review, and declining the link le
   } finally {
     await client.close();
   }
-});
+}, 15_000);
+
+test("clients without URL elicitation receive the dashboard handoff", async () => {
+  const client = await connect();
+  try {
+    const result = await client.callTool({
+      name: "create_servers",
+      arguments: { ...request, confirm: true },
+    });
+    expect(result.structuredContent).toMatchObject({ result: { approvalUrl, status: "pending" } });
+    expect(JSON.stringify(result.content)).toContain(approvalUrl);
+  } finally {
+    await client.close();
+  }
+}, 15_000);

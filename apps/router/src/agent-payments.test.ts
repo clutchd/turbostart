@@ -100,7 +100,6 @@ async function fixture(active = false) {
         body: JSON.stringify({
           machineTier: "pro",
           servers: [],
-          promoCode: "forged",
           confirmProration: true,
         }),
       }),
@@ -269,8 +268,7 @@ test("an issued key can request and follow one checkout, but cannot approve it o
     ).toBe(403);
     expect(calls).toHaveLength(0);
     expect(sqlite.query("SELECT count(*) AS n FROM onboarding_sessions").get()).toEqual({ n: 0 });
-    const approve = () =>
-      api(approval + "/approve", "POST", { machineTier: "pro", promoCode: "forged" });
+    const approve = () => api(approval + "/approve", "POST", { machineTier: "pro" });
     const results = await Promise.all([approve(), approve()]);
     expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
     expect(await results.find((r) => r.status === 201)?.json()).toMatchObject({

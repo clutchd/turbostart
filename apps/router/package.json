@@ -10,7 +10,9 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit & p=$!; tsc -p relay; r=$?; wait $p && exit $r"
+    "typecheck": "bun run --parallel typecheck:src typecheck:relay",
+    "typecheck:src": "tsc --noEmit",
+    "typecheck:relay": "tsc -p relay"
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "catalog:",

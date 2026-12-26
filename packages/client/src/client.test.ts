@@ -57,6 +57,16 @@ test("paid provisioning returns an owner review link and polls only on request",
   expect(init.redirect).toBe("manual");
   expect(new Headers(init.headers).get("Authorization")).toBe("Bearer " + token);
   expect(JSON.parse(String(init.body))).toEqual({ machineTier: "starter", servers: order.servers });
+  const invited = fixture({ ...approval, sendInvite: true }, 402);
+  expect(await invited.run("create_servers", { ...order, sendInvite: true })).toMatchObject({
+    status: "pending",
+    sendInvite: true,
+  });
+  expect(JSON.parse(String(invited.calls[0]?.init.body))).toEqual({
+    machineTier: order.machineTier,
+    servers: order.servers,
+    sendInvite: true,
+  });
   const view = fixture({ ...approval, status: "checkout", checkoutUrl: "withhold" }, 200, {
     readOnly: true,
   });
@@ -91,6 +101,8 @@ test("strict input guards stop unsafe or unconfirmed writes before network acces
     { servers: [] },
     { servers: [{ handle: "acmeops", role: "admin" }] },
     { servers: [{ handle: "acmeops" }, { handle: "acmeops" }] },
+    { servers: [{ handle: "loro" }] },
+    { servers: [{ handle: "My-App" }] },
     { servers: Array.from({ length: 11 }, (_, i) => ({ handle: "box" + i })) },
     { workspace: "../other" },
   ])
@@ -243,6 +255,19 @@ test("CLI exposes schemas and enforces the same safeguards for named flags and J
       required: ["workspace", "machineTier", "servers", "confirm"],
     },
   });
+  await expect(
+    main([
+      "create-servers",
+      "--workspace",
+      "example",
+      "--machine-tier",
+      "starter",
+      "--handle",
+      "acmeops",
+      "--confirm",
+      "--unknown-flag",
+    ]),
+  ).rejects.toThrow("Unknown flag");
   await expect(
     main([
       "create-servers",

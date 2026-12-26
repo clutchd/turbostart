@@ -32,6 +32,7 @@ describe("handles", () => {
       expect(validateManagedHandle(name).ok).toBe(false);
       expect(teamSlugError(name)).toBeTruthy();
     }
+    expect(validateHandle("canary").ok).toBe(false);
     expect(validateHandle("ab").ok).toBe(false);
     expect(validateHandle("abc").ok).toBe(true);
     expect(spriteNameForStageHandle("jake-ops", "prod")).toBe("ts-jake-ops");

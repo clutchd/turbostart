@@ -21,10 +21,15 @@ test("a Fly guest must match the tenant, stage, binary pin and signed callback h
       guestKey(name, handle, canary ? "turbostart.dev" : "canary.turbostart.dev"),
     ).toThrow();
     expect(() => guestKey(name, handle, "example.org")).toThrow();
-    await expect(
-      installBloodGuest(new Sprites2Client("fixture"), name, handle, domain, {
-        get: async () => new ArrayBuffer(1),
-      }),
-    ).rejects.toThrow("build mismatch");
   }
+  const prodName = sprites2NameForSession("a-long-dashed-workspace", "abcdef01-1234", false);
+  await expect(
+    installBloodGuest(
+      new Sprites2Client("fixture"),
+      prodName,
+      "a-long-dashed-workspace",
+      "turbostart.dev",
+      { get: async () => new ArrayBuffer(1) },
+    ),
+  ).rejects.toThrow("build mismatch");
 });
