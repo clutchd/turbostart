@@ -2161,4 +2161,206 @@ describe("control API auth & routes", () => {
       sqlite.close();
     }
   });
+
+  test("syncOrgRouteStatus bulk-reads KV, bounds concurrency, isolates corrupted records, and repairs retries on webhook & PATCH", async () => {
+    const decodeStoredRoute = Schema.decodeUnknownSync(
+      Schema.fromJsonString(
+        Schema.Struct({
+          status: Schema.String,
+          originSecret: Schema.optionalKey(Schema.String),
+        }),
+      ),
+    );
+    const { sqlite, db } = testDatabase();
+    const { store, kv } = testKv();
+    const now = "2026-12-20T00:00:00Z";
+    sqlite.exec(`
+      INSERT INTO organizations (id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status, created_at, updated_at)
+        VALUES ('org-big', 'bigcorp', 'Big Corp', 'business', 'boss@big.test', 'cus_big', 'sub_big', 'active', '${now}', '${now}');
+    `);
+    for (let i = 0; i < 12; i++) {
+      const handle = `srv${String(i).padStart(2, "0")}`;
+      sqlite.run(
+        `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+         VALUES (?, 'org-big', 'boss@big.test', ?, ?, 'fly-sprite-v2', 'starter', ?, ?, ?, 'running', ?, ?)`,
+        [
+          `inst-${i}`,
+          handle,
+          `Srv ${i}`,
+          `ts-${handle}`,
+          `https://ts-${handle}.sprites.app`,
+          `https://${handle}.turbostart.dev`,
+          now,
+          now,
+        ],
+      );
+      store.set(
+        `route:${handle}`,
+        i === 3
+          ? "{corrupted-secret-must-not-wipe"
+          : JSON.stringify({
+              handle,
+              orgSlug: "bigcorp",
+              spriteName: `ts-${handle}`,
+              spriteUrl: `https://ts-${handle}.sprites.app`,
+              status: "active",
+              originSecret: `sec-${i}`,
+              updatedAt: now,
+            }),
+      );
+    }
+
+    let kvGetCalls = 0;
+    let failKey: string | null = "route:srv07";
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const perSpriteEvents = new Map<string, string[]>();
+    const origGet = kv.get.bind(kv);
+    const origPut = kv.put.bind(kv);
+    const instrumentedKv = Object.assign({}, kv, {
+      get(keyOrKeys: string | string[], type?: "text" | "json") {
+        kvGetCalls++;
+        if (Array.isArray(keyOrKeys)) {
+          return type === "json" ? origGet(keyOrKeys, "json") : origGet(keyOrKeys, "text");
+        }
+        return type === "json" ? origGet(keyOrKeys, "json") : origGet(keyOrKeys, "text");
+      },
+      async put(key: string, value: string) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise((r) => setTimeout(r, 5));
+          if (key === failKey) throw new Error("transient kv write error");
+          await origPut(key, value);
+          const sprite = `ts-${key.slice("route:".length)}`;
+          const list = perSpriteEvents.get(sprite) ?? [];
+          list.push("kv-put");
+          perSpriteEvents.set(sprite, list);
+        } finally {
+          inFlight--;
+        }
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise((r) => setTimeout(r, 5));
+        const match = /\/v1\/sprites\/([^/]+)/.exec(url.pathname);
+        if (match) {
+          const sprite = match[1]!;
+          const list = perSpriteEvents.get(sprite) ?? [];
+          if (url.pathname.endsWith("/suspend")) list.push("suspend");
+          else list.push("url-auth");
+          perSpriteEvents.set(sprite, list);
+        }
+        return Response.json({ ok: true });
+      } finally {
+        inFlight--;
+      }
+    });
+
+    const deps: ControlPlaneDeps = {
+      db,
+      kv: instrumentedKv,
+      stage: "prod",
+      baseDomain: "turbostart.dev",
+      adminToken: "admin-secret",
+      stripeApiKey: "rk_test",
+      stripeWebhookSecret: "whsec_big",
+      sprites2ApiToken: "fly-token",
+    };
+
+    try {
+      // 1. Stripe cancellation with one corrupted KV record (srv03) and one transient KV failure (srv07):
+      //    all 10 healthy siblings must still be suspended, srv03 must NOT be overwritten, and the call must reject.
+      const payload = JSON.stringify({
+        type: "customer.subscription.deleted",
+        data: { object: { id: "sub_big", customer: "cus_big" } },
+      });
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = createHmac("sha256", "whsec_big").update(`${ts}.${payload}`).digest("hex");
+      const makeWebhook = () =>
+        new Request("https://api.turbostart.dev/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": `t=${ts},v1=${sig}` },
+          body: payload,
+        });
+
+      let thrownMessage: string | undefined;
+      try {
+        await handleControlRequest(makeWebhook(), deps);
+      } catch (error) {
+        thrownMessage = error instanceof Error ? error.message : String(error);
+      }
+      expect(thrownMessage).toBeDefined();
+      expect(thrownMessage).not.toContain("corrupted-secret-must-not-wipe");
+      expect(kvGetCalls).toBe(1);
+      expect(maxInFlight).toBe(5);
+      // Corrupted record preserved untouched; every healthy sibling suspended in exact kv-put -> url-auth -> suspend order
+      expect(store.get("route:srv03")).toBe("{corrupted-secret-must-not-wipe");
+      for (let i = 0; i < 12; i++) {
+        if (i === 3 || i === 7) continue;
+        const handle = `srv${String(i).padStart(2, "0")}`;
+        expect(decodeStoredRoute(store.get(`route:${handle}`) ?? "{}").status).toBe("suspended");
+        expect(decodeStoredRoute(store.get(`route:${handle}`) ?? "{}").originSecret).toBe(
+          `sec-${i}`,
+        );
+        expect(perSpriteEvents.get(`ts-${handle}`)).toEqual(["kv-put", "url-auth", "suspend"]);
+      }
+      expect(decodeStoredRoute(store.get("route:srv07") ?? "{}").status).toBe("active");
+
+      // Repair corrupted record and clear transient KV failure; identical Stripe retry repairs srv03 & srv07
+      store.set(
+        "route:srv03",
+        JSON.stringify({
+          handle: "srv03",
+          orgSlug: "bigcorp",
+          spriteName: "ts-srv03",
+          spriteUrl: "https://ts-srv03.sprites.app",
+          status: "active",
+          originSecret: "sec-3",
+          updatedAt: now,
+        }),
+      );
+      failKey = null;
+      const retryRes = await handleControlRequest(makeWebhook(), deps);
+      expect(retryRes.status).toBe(200);
+      expect(decodeStoredRoute(store.get("route:srv03") ?? "{}").status).toBe("suspended");
+      expect(decodeStoredRoute(store.get("route:srv07") ?? "{}").status).toBe("suspended");
+
+      // 2. Admin PATCH with transient KV failure on srv05: identical retry still re-runs sync and repairs srv05
+      failKey = "route:srv05";
+      const makePatch = () =>
+        new Request("https://api.turbostart.dev/api/orgs/bigcorp", {
+          method: "PATCH",
+          headers: {
+            authorization: "Bearer admin-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ subscriptionStatus: "active" }),
+        });
+
+      let patchThrew = false;
+      try {
+        await handleControlRequest(makePatch(), deps);
+      } catch {
+        patchThrew = true;
+      }
+      expect(patchThrew).toBe(true);
+      expect(decodeStoredRoute(store.get("route:srv00") ?? "{}").status).toBe("active");
+      expect(decodeStoredRoute(store.get("route:srv05") ?? "{}").status).toBe("suspended");
+
+      failKey = null;
+      const patchRetry = await handleControlRequest(makePatch(), deps);
+      expect(patchRetry.status).toBe(200);
+      expect(decodeStoredRoute(store.get("route:srv05") ?? "{}").status).toBe("active");
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
 });
