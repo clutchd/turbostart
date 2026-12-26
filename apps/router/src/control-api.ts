@@ -515,30 +515,41 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
   // --- Public self-serve onboarding & checkout endpoints (CORS-enabled) ---
   if (method === "GET" && pathname === "/api/public/availability") {
     const rawHandle = url.searchParams.get("handle") ?? "";
-    const account = await verifiedAccount(request, billingDeps);
-    const check = validateHandle(rawHandle, account);
+    let account: Awaited<ReturnType<typeof verifiedAccount>> | undefined;
+    const resolveAccount = async () => {
+      if (account === undefined) account = await verifiedAccount(request, billingDeps);
+      return account;
+    };
+
+    let check = validateHandle(rawHandle);
     if (!check.ok) {
-      return json({ available: false, handle: rawHandle, reason: check.reason }, 200, true);
+      const privileged = validateHandle(rawHandle, { canUseReservedHandles: true });
+      if (check.requiresVerification || privileged.ok || privileged.reason !== check.reason) {
+        check = validateHandle(rawHandle, await resolveAccount());
+      }
+      if (!check.ok) {
+        return json({ available: false, handle: rawHandle, reason: check.reason }, 200, true);
+      }
     }
 
-    const existingRoute = await deps.kv.get(routeKeyForHandle(check.handle));
-    const existingInstance = await deps.db
-      .select({ handle: instances.handle })
-      .from(instances)
-      .where(and(eq(instances.handle, check.handle), ne(instances.status, "deleted")))
-      .limit(1)
-      .get();
+    const [existingRoute, existingInstance, reservation] = await Promise.all([
+      deps.kv.get(routeKeyForHandle(check.handle)),
+      deps.db
+        .select({ handle: instances.handle })
+        .from(instances)
+        .where(and(eq(instances.handle, check.handle), ne(instances.status, "deleted")))
+        .limit(1)
+        .get(),
+      deps.db
+        .select({ status: onboardingSessions.status, owner_email: organizations.ownerEmail })
+        .from(onboardingSessions)
+        .leftJoin(organizations, eq(organizations.slug, onboardingSessions.orgSlug))
+        .where(eq(onboardingSessions.handle, check.handle))
+        .limit(1)
+        .get(),
+    ]);
 
-    const reservation = await deps.db
-      .select({ status: onboardingSessions.status, owner_email: organizations.ownerEmail })
-      .from(onboardingSessions)
-      .leftJoin(organizations, eq(organizations.slug, onboardingSessions.orgSlug))
-      .where(eq(onboardingSessions.handle, check.handle))
-      .limit(1)
-      .get();
-    const canResume =
-      reservation?.status === "awaiting_payment" && reservation.owner_email === account?.email;
-    if (existingRoute || existingInstance || (reservation && !canResume)) {
+    if (existingRoute || existingInstance) {
       return json(
         {
           available: false,
@@ -548,6 +559,23 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
         200,
         true,
       );
+    }
+
+    if (reservation) {
+      const canResume =
+        reservation.status === "awaiting_payment" &&
+        reservation.owner_email === (await resolveAccount())?.email;
+      if (!canResume) {
+        return json(
+          {
+            available: false,
+            handle: check.handle,
+            reason: `${check.handle}.${appHost} is already taken.`,
+          },
+          200,
+          true,
+        );
+      }
     }
 
     return json({ available: true, handle: check.handle }, 200, true);

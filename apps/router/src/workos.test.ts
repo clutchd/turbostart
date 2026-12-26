@@ -410,3 +410,239 @@ test("sync retries failures, pins identities and only selects a linked WorkOS or
   expect(f.state.createdMemberships).toBe(0);
   expect((await f.request("teams/acme/servers", {}, cookie)).status).toBe(404);
 });
+
+test("verifiedAccount exits early across paginated sessions, paginates memberships concurrently, and fails closed on cursor cycles", async () => {
+  const { sqlite, db } = testDatabase();
+  const created = new Date().toISOString();
+  const expires = new Date(Date.now() + 60_000).toISOString();
+  sqlite.exec(`
+    INSERT INTO accounts(id,email,workos_user_id,created_at,updated_at)
+      VALUES ('acc','power@example.org','user_power','now','now');
+    INSERT INTO organizations(id,slug,name,kind,owner_email,workos_org_id,created_at,updated_at)
+      VALUES ('org1','acme','Acme','business','power@example.org','org_150','now','now');
+    INSERT INTO members(id,org_id,email,role,workos_user_id,created_at)
+      VALUES ('m1','org1','power@example.org','owner','user_power','now');
+  `);
+  const token = crypto.randomUUID();
+  sqlite.run(
+    "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,created_at,last_seen_at,workos_user_id,workos_session_id,workos_method) VALUES ('s1','acc',?,'2099-01-01','now','now','user_power','sess_target','MagicAuth')",
+    [await sha256Hex(token)],
+  );
+  const cookie = `${sessionCookieName(stage)}=${token}`;
+
+  let sessionPagesRequested = 0;
+  let membershipPagesRequested = 0;
+  let cycleMemberships = false;
+  let cycleSessions = false;
+  let targetOnPage = 1;
+  const original = globalThis.fetch;
+  globalThis.fetch = mockFetch(async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.pathname === "/user_management/users/user_power") {
+      return Response.json({
+        id: "user_power",
+        email: "power@example.org",
+        email_verified: true,
+        created_at: created,
+        updated_at: created,
+      });
+    }
+    if (url.pathname === "/user_management/users/user_power/sessions") {
+      sessionPagesRequested++;
+      expect(url.searchParams.get("limit")).toBe("100");
+      expect(url.searchParams.get("order")).toBe("desc");
+      const after = url.searchParams.get("after");
+      const pageNum = after === "same" ? 2 : after ? Number(after.slice(4)) + 1 : 1;
+      const items =
+        pageNum === targetOnPage
+          ? [
+              {
+                id: "sess_target",
+                user_id: "user_power",
+                auth_method: "magic_code",
+                status: "active",
+                created_at: created,
+                updated_at: created,
+                expires_at: expires,
+              },
+            ]
+          : [
+              {
+                id: `sess_other_${pageNum}`,
+                user_id: "user_power",
+                auth_method: "magic_code",
+                status: "active",
+                created_at: created,
+                updated_at: created,
+                expires_at: expires,
+              },
+            ];
+      return Response.json({
+        object: "list",
+        data: items,
+        list_metadata: {
+          before: null,
+          after: cycleSessions ? "same" : pageNum < 3 ? `cur_${pageNum}` : null,
+        },
+      });
+    }
+    if (url.pathname === "/user_management/organization_memberships") {
+      membershipPagesRequested++;
+      expect(url.searchParams.get("limit")).toBe("100");
+      const after = url.searchParams.get("after");
+      if (cycleMemberships) {
+        return Response.json({
+          object: "list",
+          data: [
+            {
+              id: "om_1",
+              user_id: "user_power",
+              organization_id: "org_1",
+              status: "active",
+            },
+          ],
+          list_metadata: { before: null, after: "loop_cursor" },
+        });
+      }
+      if (!after) {
+        return Response.json({
+          object: "list",
+          data: [
+            {
+              id: "om_1",
+              user_id: "user_power",
+              organization_id: "org_1",
+              status: "active",
+            },
+          ],
+          list_metadata: { before: null, after: "om_page_2" },
+        });
+      }
+      return Response.json({
+        object: "list",
+        data: [
+          {
+            id: "om_150",
+            user_id: "user_power",
+            organization_id: "org_150",
+            status: "active",
+          },
+        ],
+        list_metadata: { before: null, after: null },
+      });
+    }
+    throw new Error(`Unexpected fetch ${url.href}`);
+  });
+
+  const deps: ControlPlaneDeps = {
+    db,
+    stage,
+    workos,
+    baseDomain,
+    adminToken: "unused",
+    kv: testKv().kv,
+  };
+  try {
+    // Page 1 match stops immediately (does not fetch pages 2 or 3)
+    const ok1 = await handleControlRequest(
+      new Request(`${api}/api/dashboard`, { headers: { cookie } }),
+      deps,
+    );
+    expect(ok1.status).toBe(200);
+    expect(sessionPagesRequested).toBe(1);
+    expect(membershipPagesRequested).toBe(2);
+    const body1 = Schema.decodeUnknownSync(DashboardTeamsResponse)(await ok1.json());
+    expect(body1.teams).toEqual([{ slug: "acme" }]);
+
+    // Page 2 match walks to page 2 and stops before page 3
+    sessionPagesRequested = 0;
+    membershipPagesRequested = 0;
+    targetOnPage = 2;
+    const ok2 = await handleControlRequest(
+      new Request(`${api}/api/dashboard`, { headers: { cookie } }),
+      deps,
+    );
+    expect(ok2.status).toBe(200);
+    expect(sessionPagesRequested).toBe(2);
+
+    // Repeated session pagination cursor fails closed even when the target session is on that page
+    cycleSessions = true;
+    targetOnPage = 2;
+    const sessionCycleFailed = await handleControlRequest(
+      new Request(`${api}/api/dashboard`, { headers: { cookie } }),
+      deps,
+    );
+    expect(sessionCycleFailed.status).toBe(401);
+    cycleSessions = false;
+
+    // Repeated membership pagination cursor fails closed (401)
+    cycleMemberships = true;
+    const failed = await handleControlRequest(
+      new Request(`${api}/api/dashboard`, { headers: { cookie } }),
+      deps,
+    );
+    expect(failed.status).toBe(401);
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});
+
+test("public availability skips WorkOS verification for ordinary handles while preserving reserved and resume checks", async () => {
+  using f = fixture();
+  const login = await f.login();
+  const cookie = login.headers.getSetCookie()[0]!.split(";")[0]!;
+  await f.sync();
+  f.sqlite.exec("UPDATE accounts SET can_use_reserved_handles=1");
+
+  let workosCalls = 0;
+  const wrapped = globalThis.fetch;
+  globalThis.fetch = mockFetch(async (input, init) => {
+    const req = new Request(input, init);
+    if (new URL(req.url).origin === "https://api.workos.com") workosCalls++;
+    return wrapped(input, init);
+  });
+  try {
+    // Ordinary available handle: 0 WorkOS calls
+    const normal = await f.request("public/availability?handle=ordinaryname", undefined, cookie);
+    expect(await normal.json()).toEqual({ available: true, handle: "ordinaryname" });
+    expect(workosCalls).toBe(0);
+
+    // Invalid non-reserved handle: 0 WorkOS calls
+    const invalid = await f.request("public/availability?handle=ab", undefined, cookie);
+    expect(await invalid.json()).toMatchObject({ available: false });
+    expect(workosCalls).toBe(0);
+
+    // Reserved brand handle: verifies account and allows authorized owner
+    const reserved = await f.request("public/availability?handle=loro", undefined, cookie);
+    expect(await reserved.json()).toEqual({ available: true, handle: "loro" });
+    expect(workosCalls).toBeGreaterThan(0);
+
+    // Malformed brand handle preserves privileged rejection reason
+    workosCalls = 0;
+    const malformedBrand = await f.request(
+      "public/availability?handle=form-bro",
+      undefined,
+      cookie,
+    );
+    expect(await malformedBrand.json()).toEqual({
+      available: false,
+      handle: "form-bro",
+      reason: "Use 3 to 32 lowercase letters (a–z) or digits (0–9).",
+    });
+    expect(workosCalls).toBeGreaterThan(0);
+
+    // Resumable awaiting_payment reservation verifies owner
+    workosCalls = 0;
+    f.sqlite.exec(`
+      INSERT INTO onboarding_sessions(id,access_token,handle,display_name,owner_email,org_slug,status,created_at,updated_at)
+      VALUES ('o1','tok','resumable','Resumable','owner@example.org','acme','awaiting_payment','now','now');
+    `);
+    const resume = await f.request("public/availability?handle=resumable", undefined, cookie);
+    expect(await resume.json()).toEqual({ available: true, handle: "resumable" });
+    expect(workosCalls).toBeGreaterThan(0);
+  } finally {
+    globalThis.fetch = wrapped;
+  }
+});
