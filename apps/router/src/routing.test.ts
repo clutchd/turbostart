@@ -20,6 +20,7 @@ import {
   decoratePublicDemoResponse,
   isAllowedPublicDemoRequest,
   isTenantAuthHandshakeRequest,
+  renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
 import { parseSpritesExecFrames } from "./sprites-worker.ts";
@@ -269,6 +270,22 @@ describe("edge host classification & proxying", () => {
     );
     expect(assetHtml.headers.get("x-frame-options")).toBeNull();
     expect(await assetHtml.text()).not.toContain("data-turbostart-demo");
+  });
+
+  test("renders edge status pages with an inline empty favicon inside head", async () => {
+    const res = renderStatusPage({
+      status: 401,
+      title: "Sign in required",
+      message: "Pair your client to access this workspace.",
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+
+    const html = await res.text();
+    const head = html.match(/<head>([\s\S]*?)<\/head>/)?.[1];
+    expect(head).toContain('<link rel="icon" href="data:,">');
   });
 });
 
