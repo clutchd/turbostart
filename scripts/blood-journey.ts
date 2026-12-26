@@ -269,7 +269,6 @@ if (args.length !== 1 || !origins.length) {
   console.error("Specify --origin=http://127.0.0.1:18649 or --hosted");
   process.exit(2);
 }
-const results = [];
-for (const origin of origins) results.push(await journey(origin));
+const results = await Promise.all(origins.map(journey));
 console.log(JSON.stringify({ results }, null, 2));
 if (results.some((r) => !r.passed)) process.exitCode = 1;
