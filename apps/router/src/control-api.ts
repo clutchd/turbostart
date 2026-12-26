@@ -40,6 +40,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { countSignupEvent, normalizeEmail, resolveAppHost } from "./auth.ts";
@@ -1021,8 +1022,15 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
   const adminTeardownMatch = /^\/api\/instances\/([a-z0-9-]+)\/teardown$/.exec(pathname);
   if (adminTeardownMatch && method === "DELETE") {
     const handle = adminTeardownMatch[1]!;
+    const canary = appHost !== deps.baseDomain;
+    const isDeletableForStage = (name: string): boolean => {
+      if (name === "ts-studio" || name.startsWith("ts-golden-")) return false;
+      if (canary) return name.startsWith("ts-canary-") || /^ts-pool-[0-9a-f]{8}$/.test(name);
+      return !name.startsWith("ts-canary-");
+    };
+
     const instance = await deps.db
-      .select({ sprite_name: instances.spriteName })
+      .select({ sprite_name: instances.spriteName, provider: instances.provider })
       .from(instances)
       .where(eq(instances.handle, handle))
       .limit(1)
@@ -1035,20 +1043,65 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       .limit(1)
       .get();
 
-    const spriteName = instance?.sprite_name ?? session?.sprite_name ?? spriteNameForHandle(handle);
-
-    if (deps.sprites2ApiToken) {
-      const sprites2 = new Sprites2Client(deps.sprites2ApiToken);
-      await sprites2.deleteSprite(spriteName).catch(() => undefined);
+    const route = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(handle), "json");
+    const recordedSprites = [
+      ...new Set(
+        [instance?.sprite_name, session?.sprite_name, route?.spriteName].filter(
+          (name): name is string => Boolean(name),
+        ),
+      ),
+    ];
+    const spriteNames =
+      recordedSprites.length > 0
+        ? recordedSprites.filter(isDeletableForStage)
+        : [spriteNameForHandle(handle, canary ? "ts-canary" : "ts")].filter(isDeletableForStage);
+    if (spriteNames.length === 0) {
+      return json(
+        { error: "Refusing to tear down protected or cross-stage sprite; records were preserved." },
+        409,
+      );
     }
-    if (deps.flyApiToken) {
-      const sprites = new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart");
-      await sprites.deleteSprite(spriteName).catch(() => undefined);
+    const spriteName = spriteNames[0]!;
+
+    const providerReady = Match.value(instance?.provider).pipe(
+      Match.when("fly-sprite-v2", () => Boolean(deps.sprites2ApiToken)),
+      Match.when("fly-sprite", () => Boolean(deps.flyApiToken)),
+      Match.orElse(() => Boolean(deps.sprites2ApiToken || deps.flyApiToken)),
+    );
+    if (!providerReady) {
+      return json(
+        {
+          error:
+            "Required Sprite backend credentials are not configured; database records were preserved.",
+        },
+        503,
+      );
+    }
+
+    try {
+      const sprites2 = deps.sprites2ApiToken ? new Sprites2Client(deps.sprites2ApiToken) : null;
+      const sprites = deps.flyApiToken
+        ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart")
+        : null;
+      for (const name of spriteNames) {
+        if (sprites2) await sprites2.deleteSprite(name);
+        if (sprites) await sprites.deleteSprite(name);
+      }
+    } catch (cause) {
+      return json(
+        {
+          error: "Failed to delete server sprite; database records were preserved.",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        },
+        502,
+      );
     }
     await deps.kv.delete(routeKeyForHandle(handle));
     await deps.db.delete(instances).where(eq(instances.handle, handle)).run();
     await deps.db.delete(onboardingSessions).where(eq(onboardingSessions.handle, handle)).run();
-    await deps.db.delete(warmSprites).where(eq(warmSprites.spriteName, spriteName)).run();
+    for (const name of spriteNames) {
+      await deps.db.delete(warmSprites).where(eq(warmSprites.spriteName, name)).run();
+    }
 
     return json({ tornDown: true, handle, spriteName });
   }
