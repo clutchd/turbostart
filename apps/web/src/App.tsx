@@ -194,13 +194,19 @@ export function App() {
     };
   }, [onDashboard]);
 
+  const needsHealth = shouldFetchHealthOnEffect({
+    edgeStatus,
+    onDashboard,
+    modalOpen: modalState.open,
+  });
+
   useEffect(() => {
     if (edgeStatus === "offline") {
       const retry = () => setEdgeStatus("unknown");
       window.addEventListener("online", retry);
       return () => window.removeEventListener("online", retry);
     }
-    if (!shouldFetchHealthOnEffect({ edgeStatus, onDashboard, modalOpen: modalState.open })) {
+    if (!needsHealth) {
       return;
     }
     let active = true;
@@ -219,7 +225,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [edgeStatus, onDashboard, modalState.open]);
+  }, [edgeStatus, needsHealth]);
 
   useEffect(() => {
     if (route.kind === "home" && !checkoutCanceled) countSignupStep("visit");
