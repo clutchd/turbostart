@@ -131,9 +131,6 @@ export function App() {
       .then((res) => {
         if (active) {
           setAccount(res.account);
-          if (res.account) {
-            prefetchDashboard();
-          }
         }
       })
       .catch(() => undefined);
