@@ -86,10 +86,6 @@ const d1ListCache = new WeakMap<
   typeof fetch,
   Map<string, Promise<ReadonlyArray<{ readonly uuid: string; readonly name: string }>>>
 >();
-const kvListCache = new WeakMap<
-  typeof fetch,
-  Map<string, Promise<ReadonlyArray<{ readonly id: string; readonly title: string }>>>
->();
 
 function accountCacheKey(env: CfEnv): string {
   return `${env.accountId}\0${env.apiToken}`;
@@ -123,35 +119,6 @@ function listD1Databases(env: CfEnv) {
   return pending;
 }
 
-function listKvNamespaces(env: CfEnv) {
-  const fetcher = globalThis.fetch;
-  let perAccount = kvListCache.get(fetcher);
-  if (!perAccount) {
-    perAccount = new Map();
-    kvListCache.set(fetcher, perAccount);
-  }
-  const key = accountCacheKey(env);
-  const existing = perAccount.get(key);
-  if (existing) return existing;
-
-  const pending = (async () => {
-    const res = await fetcher(
-      `${CF_API}/accounts/${env.accountId}/storage/kv/namespaces?per_page=100`,
-      { headers: { authorization: `Bearer ${env.apiToken}` } },
-    );
-    if (!res.ok) {
-      throw new Error(`Cloudflare KV list failed (${res.status})`);
-    }
-    const data = Schema.decodeUnknownSync(KvListResponse)(await res.json());
-    return data.result ?? [];
-  })();
-  perAccount.set(key, pending);
-  pending.catch(() => {
-    if (perAccount.get(key) === pending) perAccount.delete(key);
-  });
-  return pending;
-}
-
 async function resolveD1DatabaseId(env: CfEnv): Promise<string> {
   const expectedName =
     env.stage === "prod" ? "turbostart-control-plane" : `turbostart-control-plane-${env.stage}`;
@@ -166,8 +133,15 @@ async function resolveD1DatabaseId(env: CfEnv): Promise<string> {
 async function resolveKvNamespaceId(env: CfEnv): Promise<string> {
   const expectedTitle =
     env.stage === "prod" ? "turbostart-tenant-routes" : `turbostart-tenant-routes-${env.stage}`;
-  const namespaces = await listKvNamespaces(env);
-  const found = namespaces.find((ns) => ns.title === expectedTitle);
+  const res = await fetch(
+    `${CF_API}/accounts/${env.accountId}/storage/kv/namespaces?per_page=100`,
+    { headers: { authorization: `Bearer ${env.apiToken}` } },
+  );
+  if (!res.ok) {
+    throw new Error(`Cloudflare KV list failed (${res.status})`);
+  }
+  const data = Schema.decodeUnknownSync(KvListResponse)(await res.json());
+  const found = data.result?.find((ns) => ns.title === expectedTitle);
   if (!found) {
     throw new Error(`KV namespace '${expectedTitle}' not found`);
   }
@@ -355,7 +329,7 @@ export async function warmPoolSprites(input: {
           cmd: [
             "bash",
             "-c",
-            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; for _ in $(seq 1 50); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && t3 --version && exit 0; sleep 0.2; done; exit 1`,
+            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; deadline=$((SECONDS + 10)); while [ "$SECONDS" -lt "$deadline" ]; do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && t3 --version && exit 0; sleep 0.2; done; exit 1`,
           ],
         });
         if (health.exitCode !== 0) {

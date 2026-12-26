@@ -243,7 +243,7 @@ export const provisionInstance = Effect.fn("Provisioner.provisionInstance")(func
     cmd: [
       "bash",
       "-lc",
-      `for _ in $(seq 1 150); do curl -fsS http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.2; done; exit 1`,
+      `deadline=$((SECONDS + 30)); while [ "$SECONDS" -lt "$deadline" ]; do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.2; done; exit 1`,
     ],
   });
 
@@ -323,7 +323,7 @@ export const createPairing = Effect.fn("Provisioner.createPairing")(function* (i
   const ttl = input.ttl ?? "30m";
   const label = input.label ?? "turbostart device pairing";
 
-  const pairingExec = runCheckedExec({
+  const pairingStdout = yield* runCheckedExec({
     step: "mint-pairing-token",
     spriteName,
     cmd: [
@@ -332,28 +332,22 @@ export const createPairing = Effect.fn("Provisioner.createPairing")(function* (i
       `export PATH="$HOME/.local/bin:$PATH"; t3 auth pairing create --base-url ${shellQuote(publicUrl)} --ttl ${shellQuote(ttl)} --label ${shellQuote(label)} --json`,
     ],
   });
-
-  const [pairingStdout, connectStdout] = yield* Effect.all(
-    [
-      pairingExec,
-      input.userEmail
-        ? runCheckedExec({
-            step: "request-t3-connect",
-            spriteName,
-            cmd: [
-              "bash",
-              "-lc",
-              `export PATH="$HOME/.local/bin:$PATH"; t3 connect --for ${shellQuote(input.userEmail)} --json`,
-            ],
-          })
-        : Effect.succeed(undefined),
-    ],
-    { concurrency: "unbounded" },
-  );
   const credential = yield* parsePairingJson(pairingStdout);
   const pairUrl = credential.pairUrl ?? buildDirectPairUrl(publicUrl, credential.credential);
-  const t3Connect: T3ConnectRequestResult | undefined =
-    connectStdout !== undefined ? yield* parseConnectRequestJson(connectStdout) : undefined;
+
+  let t3Connect: T3ConnectRequestResult | undefined;
+  if (input.userEmail) {
+    const connectStdout = yield* runCheckedExec({
+      step: "request-t3-connect",
+      spriteName,
+      cmd: [
+        "bash",
+        "-lc",
+        `export PATH="$HOME/.local/bin:$PATH"; t3 connect --for ${shellQuote(input.userEmail)} --json`,
+      ],
+    });
+    t3Connect = yield* parseConnectRequestJson(connectStdout);
+  }
 
   return {
     handle,
@@ -543,10 +537,11 @@ export const teardownInstance = Effect.fn("Provisioner.teardownInstance")(functi
   const sprites = yield* SpritesClient;
   const router = yield* RouterClient;
 
-  yield* Effect.all(
-    [router.deleteRoute(handle).pipe(Effect.ignore), sprites.deleteSprite(spriteName)],
+  const [, spriteExit] = yield* Effect.all(
+    [router.deleteRoute(handle).pipe(Effect.ignore), Effect.exit(sprites.deleteSprite(spriteName))],
     { concurrency: "unbounded" },
   );
+  yield* spriteExit;
   yield* router
     .recordHealthEvent(handle, {
       eventType: "teardown",
