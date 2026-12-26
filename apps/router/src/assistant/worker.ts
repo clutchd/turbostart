@@ -9,7 +9,8 @@ import {
   suggestions,
   type Report,
 } from "@turbostart/core";
-import { and, eq, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, lt, ne, or, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import { drizzle } from "drizzle-orm/d1";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -56,35 +57,51 @@ async function identity(request: Request, env: Env) {
   return verified?.payload.sub;
 }
 
+const DAILY_CHECK_PAGE_SIZE = 32;
+
 export async function dailyChecks(binding: D1Database, now: number) {
   const db = drizzle(binding);
-  const rows = await db
-    .select({
-      account: assistants.account,
-      revision: assistants.revision,
-      settings: assistants.settings,
-      report: assistants.report,
-    })
-    .from(assistants)
-    .all();
-  for (const row of rows) {
-    const state = readAssistant(JSON.parse(row.settings));
-    if (!state?.daily) continue;
-    const previous: Report | null = row.report ? JSON.parse(row.report) : null;
-    const report = review(state, now, previous);
-    if (report && report !== previous) {
-      await db
-        .update(assistants)
-        .set({ report: JSON.stringify(report), checkedDay: report.date })
-        .where(
-          and(
-            eq(assistants.account, row.account),
-            eq(assistants.revision, row.revision),
-            sql`${assistants.checkedDay} is not ${report.date}`,
-          ),
-        )
-        .run();
+  let lastAccount: string | undefined;
+  for (;;) {
+    const rows = await db
+      .select({
+        account: assistants.account,
+        revision: assistants.revision,
+        settings: assistants.settings,
+        report: assistants.report,
+      })
+      .from(assistants)
+      .where(lastAccount !== undefined ? gt(assistants.account, lastAccount) : undefined)
+      .orderBy(asc(assistants.account))
+      .limit(DAILY_CHECK_PAGE_SIZE)
+      .all();
+    if (rows.length === 0) break;
+    lastAccount = rows[rows.length - 1]!.account;
+
+    const updates: BatchItem<"sqlite">[] = [];
+    for (const row of rows) {
+      const state = readAssistant(JSON.parse(row.settings));
+      if (!state?.daily) continue;
+      const previous: Report | null = row.report ? JSON.parse(row.report) : null;
+      const report = review(state, now, previous);
+      if (report && report !== previous) {
+        updates.push(
+          db
+            .update(assistants)
+            .set({ report: JSON.stringify(report), checkedDay: report.date })
+            .where(
+              and(
+                eq(assistants.account, row.account),
+                eq(assistants.revision, row.revision),
+                sql`${assistants.checkedDay} is not ${report.date}`,
+              ),
+            ),
+        );
+      }
     }
+    const [first, ...rest] = updates;
+    if (first) await db.batch([first, ...rest]);
+    if (rows.length < DAILY_CHECK_PAGE_SIZE) break;
   }
 }
 

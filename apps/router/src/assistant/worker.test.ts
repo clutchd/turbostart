@@ -89,3 +89,77 @@ test("suggestions are bounded per identity and never change the list", async () 
     state: null,
   });
 });
+
+test("dailyChecks paginates across multiple pages, skips idle pages, and batches updates per page", async () => {
+  const { sqlite, binding } = testDatabase("assistant");
+  const bought = Date.parse("2026-12-01T10:00Z");
+  const dueSettings = JSON.stringify({
+    ...initialAssistant,
+    items: [{ name: "Milk", bought, every: 7 }],
+    daily: { time: "09:00", zone: "UTC" },
+  });
+  const idleSettings = JSON.stringify({
+    ...initialAssistant,
+    items: [{ name: "Bread", bought, every: 7 }],
+    daily: { time: "23:00", zone: "UTC" },
+  });
+
+  // 70 accounts across 3 pages (page size 32):
+  // page 1 (acc-00..acc-31): due; page 2 (acc-32..acc-63): completely skipped; page 3 (acc-64..acc-69): due
+  for (let i = 0; i < 70; i++) {
+    const account = `acc-${String(i).padStart(2, "0")}`;
+    const isPage2 = i >= 32 && i < 64;
+    sqlite.run("INSERT INTO assistants(account,revision,settings) VALUES (?,1,?)", [
+      account,
+      isPage2 ? idleSettings : dueSettings,
+    ]);
+  }
+
+  let batchCalls = 0;
+  let staleBumped = false;
+  const origBatch = binding.batch.bind(binding);
+  const trackedBinding = Object.assign({}, binding, {
+    async batch<T>(statements: Parameters<typeof binding.batch>[0]) {
+      batchCalls++;
+      // Simulate a concurrent revision bump on acc-05 right before page 1 flushes
+      if (!staleBumped) {
+        staleBumped = true;
+        sqlite.run("UPDATE assistants SET revision=2 WHERE account='acc-05'");
+      }
+      return origBatch<T>(statements);
+    },
+  });
+
+  const now = Date.parse("2026-12-12T09:00Z");
+  await dailyChecks(trackedBinding, now);
+  // Page 1 and page 3 batched; skipped page 2 issued no batch call
+  expect(batchCalls).toBe(2);
+
+  const checkedRows = sqlite
+    .query<{ account: string; checked_day: string | null }, []>(
+      "SELECT account, checked_day FROM assistants ORDER BY account",
+    )
+    .all();
+  // Page 1: 31 updated + acc-05 skipped due to stale revision; Page 2: 0 updated; Page 3: 6 updated
+  expect(checkedRows.filter((r) => r.checked_day === "2026-12-12")).toHaveLength(37);
+  expect(checkedRows.find((r) => r.account === "acc-05")?.checked_day).toBeNull();
+  expect(checkedRows.find((r) => r.account === "acc-69")?.checked_day).toBe("2026-12-12");
+
+  // Re-running on the same day only updates the previously bumped acc-05 (1 batch call)
+  batchCalls = 0;
+  await dailyChecks(trackedBinding, now);
+  expect(batchCalls).toBe(1);
+  expect(
+    sqlite
+      .query<{ checked_day: string | null }, []>(
+        "SELECT checked_day FROM assistants WHERE account='acc-05'",
+      )
+      .get()?.checked_day,
+  ).toBe("2026-12-12");
+
+  // Third run on the same day produces zero batch calls
+  batchCalls = 0;
+  await dailyChecks(trackedBinding, now);
+  expect(batchCalls).toBe(0);
+  sqlite.close();
+});

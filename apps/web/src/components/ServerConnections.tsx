@@ -20,7 +20,7 @@ import {
   Tablet,
   Terminal,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { checkServerConnections, type DashboardServer } from "../api.ts";
 
 type Session = ServerConnections["sessions"][number];
@@ -48,15 +48,25 @@ const permissionNames = new Map<string, string>([
   ["relay:configure", "Configure T3 Connect"],
 ]);
 
-function when(value: string) {
-  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+interface TimeFormatters {
+  when(value: string): string;
+  activityTime(value: string): string;
 }
 
-function activityTime(value: string) {
-  const date = new Date(value);
-  return date.toDateString() === new Date().toDateString()
-    ? date.toLocaleTimeString(undefined, { timeStyle: "short" })
-    : when(value);
+function createTimeFormatters(): TimeFormatters {
+  const full = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const shortTime = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+  const today = new Date().toDateString();
+  const when = (value: string) => {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "Invalid Date" : full.format(date);
+  };
+  const activityTime = (value: string) => {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Invalid Date";
+    return date.toDateString() === today ? shortTime.format(date) : full.format(date);
+  };
+  return { when, activityTime };
 }
 
 function sourceLabel(label?: string) {
@@ -113,7 +123,7 @@ function clientIdentity(client: Session | Device) {
   return { Icon: Terminal, name: name || "Client session" };
 }
 
-function details(entry: Entry) {
+function details(entry: Entry, time: TimeFormatters) {
   if ("approvalPending" in entry)
     return {
       kind: "pairing",
@@ -123,7 +133,7 @@ function details(entry: Entry) {
         entry.label ||
         (entry.approvalPending ? "Device approval" : "Pairing link"),
       status: entry.approvalPending ? "Waiting for approval" : "Unused",
-      activity: "Expires " + activityTime(entry.expiresAt),
+      activity: "Expires " + time.activityTime(entry.expiresAt),
       warning: "This link will stop working. Devices already paired will keep access.",
     } as const;
   if ("approvedAt" in entry)
@@ -131,7 +141,7 @@ function details(entry: Entry) {
       kind: "device",
       ...clientIdentity(entry),
       status: "Trusted",
-      activity: "Approved " + activityTime(entry.approvedAt),
+      activity: "Approved " + time.activityTime(entry.approvedAt),
       warning:
         "T3 Connect will forget this device and end its sessions. It can reconnect automatically if device approval is off.",
     } as const;
@@ -140,14 +150,22 @@ function details(entry: Entry) {
     ...clientIdentity(entry),
     status: entry.connected === null ? "Status unknown" : entry.connected ? "Connected" : "Offline",
     activity: entry.lastConnectedAt
-      ? (entry.connected ? "Since " : "Last connected ") + activityTime(entry.lastConnectedAt)
-      : "Issued " + activityTime(entry.createdAt),
+      ? (entry.connected ? "Since " : "Last connected ") + time.activityTime(entry.lastConnectedAt)
+      : "Issued " + time.activityTime(entry.createdAt),
     warning:
       "This session will lose access. For T3 Connect, this also removes trust and ends other sessions on that device.",
   } as const;
 }
 
-function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOrigin }) {
+function AccessDetails({
+  entry,
+  origin,
+  time,
+}: {
+  entry: Entry;
+  origin?: ConnectionOrigin;
+  time: TimeFormatters;
+}) {
   const fields: [string, string][] = [];
   if (origin) {
     fields.push([
@@ -169,7 +187,7 @@ function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOri
       Match.orElse((value) => value),
     );
     fields.push(["Sign-in", method]);
-    if (entry.lastConnectedAt) fields.push(["Last connected", when(entry.lastConnectedAt)]);
+    if (entry.lastConnectedAt) fields.push(["Last connected", time.when(entry.lastConnectedAt)]);
   }
   if (!("approvalPending" in entry)) {
     const source = sourceLabel(entry.label);
@@ -186,9 +204,9 @@ function AccessDetails({ entry, origin }: { entry: Entry; origin?: ConnectionOri
       ]);
     }
   }
-  if ("approvedAt" in entry) fields.push(["Approved", when(entry.approvedAt)]);
+  if ("approvedAt" in entry) fields.push(["Approved", time.when(entry.approvedAt)]);
   if ("createdAt" in entry) {
-    fields.push(["Issued", when(entry.createdAt)], ["Expires", when(entry.expiresAt)]);
+    fields.push(["Issued", time.when(entry.createdAt)], ["Expires", time.when(entry.expiresAt)]);
   }
   return (
     <dl className="mt-2 grid gap-x-4 gap-y-3 border-t border-[var(--border-subtle)] pt-3 pb-1 text-xs @sm:grid-cols-2 @2xl:grid-cols-3">
@@ -277,12 +295,17 @@ export function ServerConnectionsPanel({
     started.current = true;
   }, []);
 
-  const sessions =
-    snapshot?.sessions.toSorted(
-      (a, b) =>
-        Number(b.connected) - Number(a.connected) ||
-        Date.parse(b.lastConnectedAt ?? b.createdAt) - Date.parse(a.lastConnectedAt ?? a.createdAt),
-    ) ?? [];
+  const time = createTimeFormatters();
+  const sessions = useMemo(() => {
+    if (!snapshot?.sessions.length) return [];
+    return snapshot.sessions
+      .map((session) => ({
+        session,
+        ts: Date.parse(session.lastConnectedAt ?? session.createdAt),
+      }))
+      .toSorted((a, b) => Number(b.session.connected) - Number(a.session.connected) || b.ts - a.ts)
+      .map((item) => item.session);
+  }, [snapshot?.sessions]);
   const connected = sessions.filter((s) => s.connected).length;
   const groups: [string, readonly Entry[]][] = snapshot
     ? [
@@ -311,8 +334,8 @@ export function ServerConnectionsPanel({
           {snapshot && (
             <p className="text-xs tabular-nums text-[var(--ink-muted)] @md:ml-auto">
               Checked{" "}
-              <time dateTime={snapshot.checkedAt} title={when(snapshot.checkedAt)}>
-                {activityTime(snapshot.checkedAt)}
+              <time dateTime={snapshot.checkedAt} title={time.when(snapshot.checkedAt)}>
+                {time.activityTime(snapshot.checkedAt)}
               </time>
             </p>
           )}
@@ -458,7 +481,7 @@ export function ServerConnectionsPanel({
                   </h4>
                   <ul className="divide-y divide-[var(--border-subtle)] rounded-[9px] border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-3 @xl:px-4">
                     {entries.map((entry) => {
-                      const { kind, name, Icon, status, activity, warning } = details(entry);
+                      const { kind, name, Icon, status, activity, warning } = details(entry, time);
                       const target = { kind, id: entry.id };
                       const shortId = entry.id.slice(0, 8);
                       const origin = snapshot.origins?.[entry.id];
@@ -505,7 +528,7 @@ export function ServerConnectionsPanel({
                               <span className="hidden @xl:inline-flex @3xl:w-36">{access}</span>
                               <ChevronDown className="size-4 text-[var(--ink-muted)] transition-transform group-open:rotate-180 group-hover:text-[var(--ink-primary)] motion-reduce:transition-none" />
                             </summary>
-                            <AccessDetails entry={entry} origin={origin} />
+                            <AccessDetails entry={entry} origin={origin} time={time} />
                           </details>
                           {!confirming && (
                             <div className="mt-2 flex w-full items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-1 @xl:mt-1 @xl:w-auto @xl:border-t-0 @xl:border-l @xl:pt-0 @xl:pl-2 @max-xl:-mb-1.5">
@@ -634,10 +657,10 @@ export function ServerConnectionsPanel({
                   </span>
                   <time
                     dateTime={event.createdAt}
-                    title={when(event.createdAt)}
+                    title={time.when(event.createdAt)}
                     className="tabular-nums text-[var(--ink-muted)]"
                   >
-                    {activityTime(event.createdAt)}
+                    {time.activityTime(event.createdAt)}
                   </time>
                 </li>
               );
