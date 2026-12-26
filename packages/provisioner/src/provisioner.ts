@@ -518,17 +518,19 @@ export const rollbackSnapshot = Effect.fn("Provisioner.rollbackSnapshot")(functi
   return { handle, spriteName, restoredCheckpointId: input.checkpointId, health };
 });
 
-/** Remove the edge route and permanently delete the Fly Sprite. */
+/** Permanently delete the Fly Sprite (resolved from the live route) and remove its edge route. */
 export const teardownInstance = Effect.fn("Provisioner.teardownInstance")(function* (
   rawHandle: string,
 ) {
   const handle = yield* resolveValidHandle(rawHandle);
-  const spriteName = spriteNameForHandle(handle);
   const sprites = yield* SpritesClient;
   const router = yield* RouterClient;
 
-  yield* router.deleteRoute(handle).pipe(Effect.ignore);
+  const route = yield* router.getRoute(handle);
+  const spriteName = route?.spriteName ?? spriteNameForHandle(handle);
+
   yield* sprites.deleteSprite(spriteName);
+  yield* router.deleteRoute(handle);
   yield* router
     .recordHealthEvent(handle, {
       eventType: "teardown",

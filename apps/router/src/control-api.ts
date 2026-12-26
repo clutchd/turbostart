@@ -1037,13 +1037,23 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
 
     const spriteName = instance?.sprite_name ?? session?.sprite_name ?? spriteNameForHandle(handle);
 
-    if (deps.sprites2ApiToken) {
-      const sprites2 = new Sprites2Client(deps.sprites2ApiToken);
-      await sprites2.deleteSprite(spriteName).catch(() => undefined);
-    }
-    if (deps.flyApiToken) {
-      const sprites = new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart");
-      await sprites.deleteSprite(spriteName).catch(() => undefined);
+    try {
+      if (deps.sprites2ApiToken) {
+        const sprites2 = new Sprites2Client(deps.sprites2ApiToken);
+        await sprites2.deleteSprite(spriteName);
+      }
+      if (deps.flyApiToken) {
+        const sprites = new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart");
+        await sprites.deleteSprite(spriteName);
+      }
+    } catch (cause) {
+      return json(
+        {
+          error: "Failed to delete server sprite; database records were preserved.",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        },
+        502,
+      );
     }
     await deps.kv.delete(routeKeyForHandle(handle));
     await deps.db.delete(instances).where(eq(instances.handle, handle)).run();

@@ -391,21 +391,35 @@ export async function requestLoginEmail(input: { readonly email: string; readonl
 
 async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {
   const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
-  if (s2Token) {
-    await fetch(`https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`, {
-      method: "DELETE",
-      headers: {
-        authorization: `Bearer ${s2Token}`,
-        "Sprites-Api-Beta": "2026-12-01",
-      },
-    }).catch(() => undefined);
+  const flyToken = process.env.FLY_API_TOKEN?.trim();
+  if (!s2Token && !flyToken) {
+    throw new Error(
+      "Missing SPRITES2_API_TOKEN or FLY_API_TOKEN; refusing to erase DB/KV records without deleting Sprites.",
+    );
   }
-  if (process.env.FLY_API_TOKEN?.trim()) {
+  if (s2Token) {
+    const res = await fetch(
+      `https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`,
+      {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${s2Token}`,
+          "Sprites-Api-Beta": "2026-12-01",
+        },
+      },
+    );
+    if (res.status !== 404 && !res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(
+        `Sprites 2 delete(${spriteName}) failed (${res.status}): ${text.slice(0, 200)}`,
+      );
+    }
+  }
+  if (flyToken) {
     await Effect.runPromise(
       SpritesClient.pipe(
         Effect.flatMap((c) => c.deleteSprite(spriteName)),
         Effect.provide(SpritesClientLive),
-        Effect.ignore,
       ),
     );
   }
@@ -419,6 +433,11 @@ export async function deprovisionHandle(input: {
   readonly handle: string;
   readonly stage: DestructiveStage;
 }) {
+  if (!process.env.SPRITES2_API_TOKEN?.trim() && !process.env.FLY_API_TOKEN?.trim()) {
+    throw new Error(
+      "Missing SPRITES2_API_TOKEN or FLY_API_TOKEN; refusing to erase DB/KV records without deleting Sprites.",
+    );
+  }
   const env = resolveCfEnv(input.stage);
   const handle = input.handle.trim().toLowerCase();
 

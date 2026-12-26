@@ -232,6 +232,7 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
   }
 
   const baseDomain = values.domain ?? process.env.TURBOSTART_DOMAIN ?? "turbostart.dev";
+  const spritesLayer = values["dry-run"] ? SpritesClientDryRun : SpritesClientLive;
   const layer = makeRuntimeLayer(values["dry-run"]);
 
   switch (command) {
@@ -298,7 +299,7 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
           baseDomain,
           ttl: values.ttl,
           userEmail: values.email,
-        }).pipe(Effect.provide(layer)),
+        }).pipe(Effect.provide(spritesLayer)),
       );
       if (values.json) {
         stdout(JSON.stringify(result, null, 2));
@@ -343,7 +344,9 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
     }
 
     case "snapshots": {
-      const result = await Effect.runPromise(listSnapshots(handle).pipe(Effect.provide(layer)));
+      const result = await Effect.runPromise(
+        listSnapshots(handle).pipe(Effect.provide(spritesLayer)),
+      );
       stdout(JSON.stringify(result, null, 2));
       return 0;
     }

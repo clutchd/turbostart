@@ -1158,6 +1158,62 @@ describe("control API auth & routes", () => {
     }
   });
 
+  test("admin teardown preserves KV route and D1 records when sprite deletion fails", async () => {
+    const { sqlite, db: d1 } = testDatabase();
+    const { kv, store } = testKv();
+    const originalFetch = globalThis.fetch;
+    try {
+      sqlite.exec(`
+        PRAGMA foreign_keys = ON;
+        INSERT INTO organizations (id, slug, name, kind, owner_email, created_at, updated_at)
+        VALUES ('org', 'acme', 'Acme', 'business', 'owner@example.com', 'now', 'now');
+        INSERT INTO instances (id, org_id, owner_email, handle, display_name, sprite_name,
+                               sprite_url, public_url, created_at, updated_at)
+        VALUES ('1', 'org', 'owner@example.com', 'acme', 'First', 'ts-acme-1234abcd', '', '', 'now', 'now');
+      `);
+      store.set(
+        "route:acme",
+        JSON.stringify({
+          handle: "acme",
+          orgSlug: "acme",
+          spriteName: "ts-acme-1234abcd",
+          spriteUrl: "https://ts-acme-1234abcd.sprites.app",
+          status: "active",
+          updatedAt: "now",
+        }),
+      );
+
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request) => {
+          expect(String(input)).toBe("https://api.sprites.dev/v1/sprites/ts-acme-1234abcd");
+          return new Response("fly down", { status: 500 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
+      const response = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/instances/acme/teardown", {
+          method: "DELETE",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        {
+          kv,
+          db: d1,
+          adminToken: "admin-secret",
+          sprites2ApiToken: "s2-token",
+          stage: "test",
+          baseDomain: "turbostart.dev",
+        },
+      );
+      expect(response.status).toBe(502);
+      expect(store.has("route:acme")).toBe(true);
+      expect(sqlite.query("SELECT handle FROM instances").all()).toEqual([{ handle: "acme" }]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+
   test("teammate assignment, server spin-down deletion, and Prometheus admin metrics", async () => {
     const { sqlite, db: d1 } = testDatabase();
 

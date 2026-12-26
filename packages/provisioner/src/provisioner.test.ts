@@ -11,7 +11,7 @@ import {
   updateT3,
 } from "./provisioner.ts";
 import { RouterClient, RouterClientDryRun } from "./router-client.ts";
-import { SpritesClient, SpritesClientDryRun } from "./sprites.ts";
+import { SpritesApiError, SpritesClient, SpritesClientDryRun } from "./sprites.ts";
 
 const dryLayer = Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun);
 
@@ -23,6 +23,7 @@ describe("turbostart Fly Sprites provisioner", () => {
     const spyRouter = Layer.succeed(
       RouterClient,
       RouterClient.of({
+        getRoute: () => Effect.succeed(undefined),
         upsertRoute: (input) => {
           recordedRoutes.push({
             handle: input.handle,
@@ -137,5 +138,82 @@ describe("turbostart Fly Sprites provisioner", () => {
       teardownInstance("jake-ops").pipe(Effect.provide(dryLayer)),
     );
     expect(tornDown.deleted).toBe(true);
+  });
+
+  test("teardown deletes the route's real sprite name before deleting the route, and preserves the route if sprite deletion fails", async () => {
+    const events: Array<string> = [];
+    const routeRecord = {
+      handle: "alice",
+      orgSlug: "acme",
+      spriteName: "ts-alice-1234abcd",
+      spriteUrl: "https://ts-alice-1234abcd.sprites.app",
+      status: "active" as const,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const router = Layer.succeed(
+      RouterClient,
+      RouterClient.of({
+        getRoute: () => Effect.succeed(routeRecord),
+        upsertRoute: () => Effect.die("unused"),
+        deleteRoute: (handle) =>
+          Effect.sync(() => {
+            events.push(`deleteRoute:${handle}`);
+          }),
+        registerOrgInstance: () => Effect.die("unused"),
+        recordHealthEvent: () => Effect.void,
+      }),
+    );
+
+    const okSprites = Layer.succeed(
+      SpritesClient,
+      SpritesClient.of({
+        ensureSprite: () => Effect.die("unused"),
+        getSprite: () => Effect.succeed(undefined),
+        deleteSprite: (name) =>
+          Effect.sync(() => {
+            events.push(`deleteSprite:${name}`);
+          }),
+        writeFile: () => Effect.void,
+        exec: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
+        putService: () => Effect.void,
+        restartService: () => Effect.void,
+        createCheckpoint: () => Effect.succeed({ id: "v1" }),
+        listCheckpoints: () => Effect.succeed([]),
+        restoreCheckpoint: () => Effect.void,
+      }),
+    );
+
+    const tornDown = await Effect.runPromise(
+      teardownInstance("alice").pipe(Effect.provide(Layer.mergeAll(okSprites, router))),
+    );
+    expect(tornDown.spriteName).toBe("ts-alice-1234abcd");
+    expect(events).toEqual(["deleteSprite:ts-alice-1234abcd", "deleteRoute:alice"]);
+
+    events.length = 0;
+    const failingSprites = Layer.succeed(
+      SpritesClient,
+      SpritesClient.of({
+        ensureSprite: () => Effect.die("unused"),
+        getSprite: () => Effect.succeed(undefined),
+        deleteSprite: (spriteName) =>
+          Effect.fail(
+            new SpritesApiError({ operation: "deleteSprite", spriteName, detail: "boom" }),
+          ),
+        writeFile: () => Effect.void,
+        exec: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
+        putService: () => Effect.void,
+        restartService: () => Effect.void,
+        createCheckpoint: () => Effect.succeed({ id: "v1" }),
+        listCheckpoints: () => Effect.succeed([]),
+        restoreCheckpoint: () => Effect.void,
+      }),
+    );
+
+    const failed = await Effect.runPromiseExit(
+      teardownInstance("alice").pipe(Effect.provide(Layer.mergeAll(failingSprites, router))),
+    );
+    expect(failed._tag).toBe("Failure");
+    expect(events).toEqual([]);
   });
 });

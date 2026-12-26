@@ -10,6 +10,7 @@ const withBlockedFetch = async (fn: () => Promise<void>) => {
   const originalEnv = {
     CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
     CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
+    TURBOSTART_API_URL: process.env.TURBOSTART_API_URL,
     ROUTER_ADMIN_TOKEN: process.env.ROUTER_ADMIN_TOKEN,
     SPRITES2_API_TOKEN: process.env.SPRITES2_API_TOKEN,
     FLY_API_TOKEN: process.env.FLY_API_TOKEN,
@@ -18,6 +19,7 @@ const withBlockedFetch = async (fn: () => Promise<void>) => {
 
   process.env.CLOUDFLARE_ACCOUNT_ID = "fixture-account";
   process.env.CLOUDFLARE_API_TOKEN = "fixture-token";
+  process.env.TURBOSTART_API_URL = "https://api.example.invalid";
   process.env.ROUTER_ADMIN_TOKEN = "fixture-admin";
   process.env.SPRITES2_API_TOKEN = "fixture-s2";
   process.env.FLY_API_TOKEN = "fixture-fly";
@@ -88,6 +90,45 @@ describe("turbostart CLI guardrails", () => {
         expect(invalidCode).toBe(1);
         expect(invalidErrors.join("\n")).toContain('Invalid --stage "staging"');
       }
+    });
+  });
+
+  test("provision refuses to create a Fly Sprite when router URL or admin token is missing", async () => {
+    await withBlockedFetch(async () => {
+      delete process.env.TURBOSTART_API_URL;
+      await expect(
+        runCli(["provision", "--handle", "alice", "--name", "Alice", "--email", "a@example.com"], {
+          stdout: () => {},
+          stderr: () => {},
+        }),
+      ).rejects.toThrow("TURBOSTART_API_URL");
+
+      process.env.TURBOSTART_API_URL = "https://api.example.invalid";
+      process.env.ROUTER_ADMIN_TOKEN = "   ";
+      await expect(
+        runCli(["provision", "--handle", "alice", "--name", "Alice", "--email", "a@example.com"], {
+          stdout: () => {},
+          stderr: () => {},
+        }),
+      ).rejects.toThrow("ROUTER_ADMIN_TOKEN");
+
+      delete process.env.TURBOSTART_API_URL;
+      delete process.env.ROUTER_ADMIN_TOKEN;
+      const dryRunCode = await runCli(
+        [
+          "provision",
+          "--handle",
+          "alice",
+          "--name",
+          "Alice",
+          "--email",
+          "a@example.com",
+          "--dry-run",
+          "--json",
+        ],
+        { stdout: () => {}, stderr: () => {} },
+      );
+      expect(dryRunCode).toBe(0);
     });
   });
 });
@@ -172,6 +213,81 @@ describe("deprovisionHandle stage isolation", () => {
         "ts-pool-deadbeef",
       ]);
       expect(deletedSprites).not.toContain("ts-alice");
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const [key, value] of Object.entries(originalEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test("deprovisionHandle preserves KV and D1 records when sprite deletion fails or sprite tokens are missing", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalEnv = {
+      CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
+      CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
+      SPRITES2_API_TOKEN: process.env.SPRITES2_API_TOKEN,
+      FLY_API_TOKEN: process.env.FLY_API_TOKEN,
+    };
+    let erasedKvOrDb = false;
+
+    process.env.CLOUDFLARE_ACCOUNT_ID = "fixture-account";
+    process.env.CLOUDFLARE_API_TOKEN = "fixture-token";
+    delete process.env.SPRITES2_API_TOKEN;
+    delete process.env.FLY_API_TOKEN;
+
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const request = input instanceof Request ? input : new Request(input.toString(), init);
+        const url = new URL(request.url);
+        if (url.hostname === "api.cloudflare.com" && url.pathname.endsWith("/d1/database")) {
+          return Response.json({
+            result: [{ name: "turbostart-control-plane-staging", uuid: "d1-staging" }],
+          });
+        }
+        if (
+          url.hostname === "api.cloudflare.com" &&
+          url.pathname.endsWith("/d1/database/d1-staging/raw")
+        ) {
+          const body = Schema.decodeUnknownSync(D1RawRequest)(await request.json());
+          if (body.sql.toLowerCase().startsWith("select")) {
+            return Response.json({
+              success: true,
+              result: [
+                {
+                  success: true,
+                  results: { columns: ["name"], rows: [["ts-canary-alice-1234abcd"]] },
+                },
+              ],
+            });
+          }
+          erasedKvOrDb = true;
+          return Response.json({ success: true, result: [{ success: true }] });
+        }
+        if (url.hostname === "api.cloudflare.com" && request.method === "DELETE") {
+          erasedKvOrDb = true;
+          return Response.json({ success: true });
+        }
+        if (url.hostname === "api.sprites.dev" && request.method === "DELETE") {
+          return new Response("upstream failure", { status: 500 });
+        }
+        throw new Error(`Unexpected request: ${request.method} ${request.url}`);
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    try {
+      await expect(deprovisionHandle({ handle: "alice", stage: "canary" })).rejects.toThrow(
+        "Missing SPRITES2_API_TOKEN or FLY_API_TOKEN",
+      );
+      expect(erasedKvOrDb).toBe(false);
+
+      process.env.SPRITES2_API_TOKEN = "fixture-s2";
+      await expect(deprovisionHandle({ handle: "alice", stage: "canary" })).rejects.toThrow(
+        "Sprites 2 delete(",
+      );
+      expect(erasedKvOrDb).toBe(false);
     } finally {
       globalThis.fetch = originalFetch;
       for (const [key, value] of Object.entries(originalEnv)) {
