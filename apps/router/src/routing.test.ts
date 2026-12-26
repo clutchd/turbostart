@@ -2093,8 +2093,6 @@ describe("control API auth & routes", () => {
   test("GET /api/dashboard overlaps Fly sprite inventory with D1 per-team hydration", async () => {
     const { sqlite, binding, db: rawDb } = testDatabase();
     const { kv } = testKv();
-    const flyDelayMs = 120;
-    const d1DelayMs = 80;
 
     sqlite.exec(`
       INSERT INTO organizations
@@ -2112,35 +2110,58 @@ describe("control API auth & routes", () => {
     const cookie = await legacyCookie(rawDb, "owner@overlap.example");
 
     let flyFetchCount = 0;
-    let flyStartedAt = 0;
-    let flyResolved = false;
-    let flyResolvedAt = 0;
-    const d1HydrationStarts: number[] = [];
-    let d1StartedBeforeFlyResolved = 0;
+    let flyPending = false;
+    let resolveFly: ((response: Response) => void) | undefined;
+    const flyGate = new Promise<Response>((resolve) => {
+      resolveFly = resolve;
+    });
+    const flyResponse = () =>
+      Response.json({
+        sprites: [
+          {
+            name: "ts-alpha",
+            status: "running",
+            config: { max_cpus: 4, max_ram_gb: 16 },
+          },
+          {
+            name: "ts-beta",
+            status: "suspended",
+            config: { max_cpus: 8, max_ram_gb: 32 },
+          },
+        ],
+      });
+
+    let d1HydrationCount = 0;
+    let d1StartedWhileFlyPending = 0;
 
     const wrapStatement = (
       statement: cf.D1PreparedStatement,
-      shouldDelay: boolean,
+      isHydrationQuery: boolean,
     ): cf.D1PreparedStatement => {
-      const pause = async () => {
-        if (!shouldDelay) return;
-        d1HydrationStarts.push(performance.now());
-        if (!flyResolved) d1StartedBeforeFlyResolved += 1;
-        await new Promise((resolve) => setTimeout(resolve, d1DelayMs));
+      const recordHydration = () => {
+        if (!isHydrationQuery) return;
+        d1HydrationCount += 1;
+        if (flyPending) d1StartedWhileFlyPending += 1;
+        if (d1StartedWhileFlyPending === 4 && resolveFly) {
+          flyPending = false;
+          const release = resolveFly;
+          resolveFly = undefined;
+          release(flyResponse());
+        }
       };
       const wrapped = {
         bind: (...values: SQLQueryBindings[]) =>
-          wrapStatement(statement.bind(...values), shouldDelay),
+          wrapStatement(statement.bind(...values), isHydrationQuery),
         raw: async (options?: { columnNames?: boolean }) => {
-          await pause();
+          recordHydration();
           return options?.columnNames ? statement.raw({ columnNames: true }) : statement.raw();
         },
         all: async <T>() => {
-          await pause();
+          recordHydration();
           return statement.all<T>();
         },
         run: async <T>() => {
-          await pause();
+          recordHydration();
           return statement.run<T>();
         },
       };
@@ -2148,7 +2169,7 @@ describe("control API auth & routes", () => {
       return wrapped as cf.D1PreparedStatement;
     };
 
-    const delayedDbStub: Pick<cf.D1Database, "prepare" | "batch"> = {
+    const instrumentedDbStub: Pick<cf.D1Database, "prepare" | "batch"> = {
       batch: (statements) => binding.batch(statements),
       prepare: (sql) =>
         wrapStatement(
@@ -2156,32 +2177,16 @@ describe("control API auth & routes", () => {
           sql.includes('"instances"') || sql.includes('"onboarding_sessions"'),
         ),
     };
-    // SAFETY: delayedDbStub implements the prepare/batch subset of D1Database exercised by drizzle-orm/d1.
-    const delayedDb = drizzle(delayedDbStub as cf.D1Database);
+    // SAFETY: instrumentedDbStub implements the prepare/batch subset of D1Database exercised by drizzle-orm/d1.
+    const instrumentedDb = drizzle(instrumentedDbStub as cf.D1Database);
 
     const originalFetch = globalThis.fetch;
     globalThis.fetch = mockFetch(async (input) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.hostname === "api.sprites.dev" && url.pathname === "/v1/sprites") {
         flyFetchCount += 1;
-        flyStartedAt = performance.now();
-        await new Promise((resolve) => setTimeout(resolve, flyDelayMs));
-        flyResolved = true;
-        flyResolvedAt = performance.now();
-        return Response.json({
-          sprites: [
-            {
-              name: "ts-alpha",
-              status: "running",
-              config: { max_cpus: 4, max_ram_gb: 16 },
-            },
-            {
-              name: "ts-beta",
-              status: "suspended",
-              config: { max_cpus: 8, max_ram_gb: 32 },
-            },
-          ],
-        });
+        flyPending = true;
+        return flyGate;
       }
       throw new Error(`Unexpected fetch: ${url.toString()}`);
     }, originalFetch);
@@ -2193,23 +2198,20 @@ describe("control API auth & routes", () => {
         }),
         {
           kv,
-          db: delayedDb,
+          db: instrumentedDb,
           adminToken: "admin-secret",
           sprites2ApiToken: "s2_test_token",
           stage: "test",
           baseDomain: "turbostart.dev",
         },
       );
-      const overlapElapsedMs = performance.now() - flyStartedAt;
 
       expect(res.status).toBe(200);
       const body = Schema.decodeUnknownSync(DashboardLiveServerResponse)(await res.json());
 
       expect(flyFetchCount).toBe(1);
-      expect(d1HydrationStarts.length).toBeGreaterThanOrEqual(4);
-      expect(d1StartedBeforeFlyResolved).toBe(d1HydrationStarts.length);
-      expect(Math.max(...d1HydrationStarts)).toBeLessThan(flyResolvedAt);
-      expect(overlapElapsedMs).toBeLessThan(flyDelayMs + d1DelayMs - 25);
+      expect(d1HydrationCount).toBe(4);
+      expect(d1StartedWhileFlyPending).toBe(4);
 
       const alphaTeam = body.teams.find((t) => t.slug === "alpha");
       const betaTeam = body.teams.find((t) => t.slug === "beta");
@@ -2230,6 +2232,10 @@ describe("control API auth & routes", () => {
         },
       ]);
     } finally {
+      if (resolveFly) {
+        flyPending = false;
+        resolveFly(flyResponse());
+      }
       globalThis.fetch = originalFetch;
       sqlite.close();
     }
