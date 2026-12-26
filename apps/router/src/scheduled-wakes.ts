@@ -129,16 +129,13 @@ export async function wakeScheduledServers(
       due: scheduledWakes.dueAt,
     })
     .from(scheduledWakes)
-    .innerJoin(
-      instances,
-      and(
-        eq(instances.id, scheduledWakes.instanceId),
-        eq(instances.spriteName, scheduledWakes.spriteName),
-      ),
-    )
+    // CROSS JOIN pins SQLite's join order so it drives from scheduled_wakes_due instead of idx_instances_status.
+    .crossJoin(instances)
     .innerJoin(organizations, eq(organizations.id, instances.orgId))
     .where(
       and(
+        eq(instances.id, scheduledWakes.instanceId),
+        eq(instances.spriteName, scheduledWakes.spriteName),
         between(scheduledWakes.dueAt, now - grace, now + lead),
         lte(sql`COALESCE(${scheduledWakes.claimedUntil}, 0)`, now),
         inArray(instances.status, ["running", "sleeping"]),
