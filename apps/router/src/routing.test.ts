@@ -1138,10 +1138,10 @@ describe("control API auth & routes", () => {
         PRAGMA foreign_keys = ON;
         INSERT INTO organizations (id, slug, name, kind, owner_email, created_at, updated_at)
         VALUES ('org', 'acme', 'Acme', 'business', 'owner@example.com', 'now', 'now');
-        INSERT INTO instances (id, org_id, owner_email, handle, display_name, sprite_name,
+        INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, sprite_name,
                                sprite_url, public_url, created_at, updated_at)
-        VALUES ('1', 'org', 'owner@example.com', 'acme', 'First', 'ts-acme', '', '', 'now', 'now'),
-               ('2', 'org', 'owner@example.com', 'other', 'Second', 'ts-other', '', '', 'now', 'now');
+        VALUES ('1', 'org', 'owner@example.com', 'acme', 'First', 'fly-sprite-v2', 'ts-acme', '', '', 'now', 'now'),
+               ('2', 'org', 'owner@example.com', 'other', 'Second', 'fly-sprite-v2', 'ts-other', '', '', 'now', 'now');
       `);
 
       const deletedSprites: Array<string> = [];
@@ -1177,7 +1177,7 @@ describe("control API auth & routes", () => {
     }
   });
 
-  test("admin teardown preserves KV route and D1 records when sprite deletion fails or credentials are missing", async () => {
+  test("admin teardown enforces stage isolation, matches provider credentials, and preserves KV/D1 on failure", async () => {
     const { sqlite, db: d1 } = testDatabase();
     const { kv, store } = testKv();
     const originalFetch = globalThis.fetch;
@@ -1186,9 +1186,10 @@ describe("control API auth & routes", () => {
         PRAGMA foreign_keys = ON;
         INSERT INTO organizations (id, slug, name, kind, owner_email, created_at, updated_at)
         VALUES ('org', 'acme', 'Acme', 'business', 'owner@example.com', 'now', 'now');
-        INSERT INTO instances (id, org_id, owner_email, handle, display_name, sprite_name,
+        INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, sprite_name,
                                sprite_url, public_url, created_at, updated_at)
-        VALUES ('1', 'org', 'owner@example.com', 'acme', 'First', 'ts-acme-1234abcd', '', '', 'now', 'now');
+        VALUES ('1', 'org', 'owner@example.com', 'acme', 'First', 'fly-sprite-v2', 'ts-acme-1234abcd', '', '', 'now', 'now'),
+               ('2', 'org', 'owner@example.com', 'legacy', 'Legacy', 'fly-sprite', 'ts-legacy', '', '', 'now', 'now');
       `);
       store.set(
         "route:acme",
@@ -1202,25 +1203,84 @@ describe("control API auth & routes", () => {
         }),
       );
 
+      // Missing all backend credentials fails closed with 503.
       const missingCreds = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/instances/acme/teardown", {
           method: "DELETE",
           headers: { authorization: "Bearer admin-secret" },
         }),
-        { kv, db: d1, adminToken: "admin-secret", stage: "test", baseDomain: "turbostart.dev" },
+        { kv, db: d1, adminToken: "admin-secret", stage: "prod", baseDomain: "turbostart.dev" },
       );
       expect(missingCreds.status).toBe(503);
       expect(store.has("route:acme")).toBe(true);
-      expect(sqlite.query("SELECT handle FROM instances").all()).toEqual([{ handle: "acme" }]);
 
+      // Mismatched provider credentials (fly-sprite row with only sprites2ApiToken) fails closed with 503.
+      const wrongBackend = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/instances/legacy/teardown", {
+          method: "DELETE",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        {
+          kv,
+          db: d1,
+          adminToken: "admin-secret",
+          sprites2ApiToken: "s2-token",
+          stage: "prod",
+          baseDomain: "turbostart.dev",
+        },
+      );
+      expect(wrongBackend.status).toBe(503);
+      expect(
+        sqlite.query("SELECT handle FROM instances WHERE handle = 'legacy'").all(),
+      ).toHaveLength(1);
+
+      // Canary teardown refuses cross-stage prod sprite names and falls back to ts-canary-<handle> when empty.
+      const crossStage = await handleControlRequest(
+        new Request("https://api.canary.turbostart.dev/api/instances/acme/teardown", {
+          method: "DELETE",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        {
+          kv,
+          db: d1,
+          adminToken: "admin-secret",
+          sprites2ApiToken: "s2-token",
+          stage: "staging",
+          baseDomain: "turbostart.dev",
+        },
+      );
+      expect(crossStage.status).toBe(409);
+      expect(store.has("route:acme")).toBe(true);
+
+      const deletedUrls: Array<string> = [];
       globalThis.fetch = Object.assign(
         async (input: string | URL | Request) => {
-          expect(String(input)).toBe("https://api.sprites.dev/v1/sprites/ts-acme-1234abcd");
+          const url = String(input);
+          deletedUrls.push(url);
+          if (url.endsWith("/ts-canary-ghost")) return new Response(null, { status: 404 });
           return new Response("fly down", { status: 500 });
         },
         { preconnect: originalFetch.preconnect },
       );
 
+      const canaryEmpty = await handleControlRequest(
+        new Request("https://api.canary.turbostart.dev/api/instances/ghost/teardown", {
+          method: "DELETE",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        {
+          kv,
+          db: d1,
+          adminToken: "admin-secret",
+          sprites2ApiToken: "s2-token",
+          stage: "staging",
+          baseDomain: "turbostart.dev",
+        },
+      );
+      expect(canaryEmpty.status).toBe(200);
+      expect(deletedUrls).toEqual(["https://api.sprites.dev/v1/sprites/ts-canary-ghost"]);
+
+      // Upstream 500 preserves KV route and D1 rows.
       const response = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/instances/acme/teardown", {
           method: "DELETE",
@@ -1231,13 +1291,15 @@ describe("control API auth & routes", () => {
           db: d1,
           adminToken: "admin-secret",
           sprites2ApiToken: "s2-token",
-          stage: "test",
+          stage: "prod",
           baseDomain: "turbostart.dev",
         },
       );
       expect(response.status).toBe(502);
       expect(store.has("route:acme")).toBe(true);
-      expect(sqlite.query("SELECT handle FROM instances").all()).toEqual([{ handle: "acme" }]);
+      expect(sqlite.query("SELECT handle FROM instances WHERE handle = 'acme'").all()).toEqual([
+        { handle: "acme" },
+      ]);
     } finally {
       globalThis.fetch = originalFetch;
       sqlite.close();

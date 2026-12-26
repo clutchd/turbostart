@@ -40,6 +40,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { countSignupEvent, normalizeEmail, resolveAppHost } from "./auth.ts";
@@ -1021,8 +1022,15 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
   const adminTeardownMatch = /^\/api\/instances\/([a-z0-9-]+)\/teardown$/.exec(pathname);
   if (adminTeardownMatch && method === "DELETE") {
     const handle = adminTeardownMatch[1]!;
+    const canary = appHost !== deps.baseDomain;
+    const isDeletableForStage = (name: string): boolean => {
+      if (name === "ts-studio" || name.startsWith("ts-golden-")) return false;
+      if (canary) return name.startsWith("ts-canary-") || /^ts-pool-[0-9a-f]{8}$/.test(name);
+      return !name.startsWith("ts-canary-");
+    };
+
     const instance = await deps.db
-      .select({ sprite_name: instances.spriteName })
+      .select({ sprite_name: instances.spriteName, provider: instances.provider })
       .from(instances)
       .where(eq(instances.handle, handle))
       .limit(1)
@@ -1036,22 +1044,35 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       .get();
 
     const route = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(handle), "json");
-    const spriteNames = [
+    const recordedSprites = [
       ...new Set(
         [instance?.sprite_name, session?.sprite_name, route?.spriteName].filter(
           (name): name is string => Boolean(name),
         ),
       ),
     ];
+    const spriteNames =
+      recordedSprites.length > 0
+        ? recordedSprites.filter(isDeletableForStage)
+        : [spriteNameForHandle(handle, canary ? "ts-canary" : "ts")].filter(isDeletableForStage);
     if (spriteNames.length === 0) {
-      spriteNames.push(spriteNameForHandle(handle));
+      return json(
+        { error: "Refusing to tear down protected or cross-stage sprite; records were preserved." },
+        409,
+      );
     }
     const spriteName = spriteNames[0]!;
 
-    if (!deps.sprites2ApiToken && !deps.flyApiToken) {
+    const providerReady = Match.value(instance?.provider).pipe(
+      Match.when("fly-sprite-v2", () => Boolean(deps.sprites2ApiToken)),
+      Match.when("fly-sprite", () => Boolean(deps.flyApiToken)),
+      Match.orElse(() => Boolean(deps.sprites2ApiToken || deps.flyApiToken)),
+    );
+    if (!providerReady) {
       return json(
         {
-          error: "No Sprite backend credentials configured; database records were preserved.",
+          error:
+            "Required Sprite backend credentials are not configured; database records were preserved.",
         },
         503,
       );

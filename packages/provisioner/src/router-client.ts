@@ -4,11 +4,9 @@ import {
   spriteNameForHandle,
   TenantRouteRecord,
 } from "@turbostart/core";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const UpsertRouteResponseFromJson = Schema.fromJsonString(
@@ -189,12 +187,10 @@ export const RouterClientDryRun: Layer.Layer<RouterClient> = Layer.succeed(
 
 export const RouterClientLive: Layer.Layer<RouterClient, RouterClientError> = Layer.unwrap(
   Effect.gen(function* () {
-    const apiUrl = Option.getOrUndefined(
-      yield* Config.option(Config.String("TURBOSTART_API_URL")).pipe(Effect.orDie),
-    )?.trim();
-    const adminToken = Option.getOrUndefined(
-      yield* Config.option(Config.String("ROUTER_ADMIN_TOKEN")).pipe(Effect.orDie),
-    )?.trim();
+    const { apiUrl, adminToken } = yield* Effect.sync(() => ({
+      apiUrl: process.env.TURBOSTART_API_URL?.trim(),
+      adminToken: process.env.ROUTER_ADMIN_TOKEN?.trim(),
+    }));
     if (!apiUrl || !adminToken) {
       return yield* new RouterClientError({
         operation: "config",

@@ -428,7 +428,9 @@ export async function deprovisionHandle(input: {
   readonly handle: string;
   readonly stage: DestructiveStage;
 }) {
-  if (!process.env.SPRITES2_API_TOKEN?.trim() && !process.env.FLY_API_TOKEN?.trim()) {
+  const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
+  const flyToken = process.env.FLY_API_TOKEN?.trim();
+  if (!s2Token && !flyToken) {
     throw new Error(
       "Missing SPRITES2_API_TOKEN or FLY_API_TOKEN; refusing to erase DB/KV records without deleting Sprites.",
     );
@@ -438,21 +440,42 @@ export async function deprovisionHandle(input: {
 
   const db = await remoteDatabase(env);
   const records = await db
-    .select({ name: sql<string | null>`${instances.spriteName}` })
+    .select({
+      name: sql<string | null>`${instances.spriteName}`,
+      provider: sql<string | null>`${instances.provider}`,
+    })
     .from(instances)
     .where(eq(instances.handle, handle))
     .unionAll(
       db
-        .select({ name: onboardingSessions.spriteName })
+        .select({
+          name: onboardingSessions.spriteName,
+          provider: sql<string | null>`NULL`,
+        })
         .from(onboardingSessions)
         .where(eq(onboardingSessions.handle, handle)),
     )
     .unionAll(
       db
-        .select({ name: warmSprites.spriteName })
+        .select({
+          name: warmSprites.spriteName,
+          provider: sql<string | null>`NULL`,
+        })
         .from(warmSprites)
         .where(eq(warmSprites.claimedByHandle, handle)),
     );
+  for (const row of records) {
+    if (row.provider === "fly-sprite-v2" && !s2Token) {
+      throw new Error(
+        "Missing SPRITES2_API_TOKEN for fly-sprite-v2 instance; refusing to erase DB/KV records.",
+      );
+    }
+    if (row.provider === "fly-sprite" && !flyToken) {
+      throw new Error(
+        "Missing FLY_API_TOKEN for fly-sprite instance; refusing to erase DB/KV records.",
+      );
+    }
+  }
   const spriteSet = new Set<string>();
   const fallbackSprite = spriteNameForStageHandle(handle, input.stage);
   if (spriteBelongsToStage(fallbackSprite, input.stage)) {

@@ -137,6 +137,47 @@ describe("turbostart CLI guardrails", () => {
       );
       expect(dryRunCode).toBe(0);
     });
+
+    // Verify RouterClientLive observes live process.env changes (not a stale ConfigProvider snapshot)
+    // and that telemetry-only commands like health still proceed when router env is unset.
+    const originalFetch = globalThis.fetch;
+    const originalEnv = {
+      TURBOSTART_API_URL: process.env.TURBOSTART_API_URL,
+      ROUTER_ADMIN_TOKEN: process.env.ROUTER_ADMIN_TOKEN,
+      FLY_API_TOKEN: process.env.FLY_API_TOKEN,
+    };
+    const seenUrls: Array<string> = [];
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        seenUrls.push(String(input));
+        return Response.json({ tornDown: true, handle: "alice", spriteName: "ts-alice-1234abcd" });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    try {
+      process.env.TURBOSTART_API_URL = "https://api.example.invalid";
+      process.env.ROUTER_ADMIN_TOKEN = "fixture-admin";
+      process.env.FLY_API_TOKEN = "fixture-fly";
+      const code = await runCli(["teardown", "--handle", "alice"], {
+        stdout: () => {},
+        stderr: () => {},
+      });
+      expect(code).toBe(0);
+      expect(seenUrls[0]).toBe("https://api.example.invalid/api/instances/alice/teardown");
+
+      seenUrls.length = 0;
+      delete process.env.TURBOSTART_API_URL;
+      delete process.env.ROUTER_ADMIN_TOKEN;
+      await expect(
+        runCli(["health", "--handle", "alice"], { stdout: () => {}, stderr: () => {} }),
+      ).rejects.not.toThrow("TURBOSTART_API_URL");
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const [key, value] of Object.entries(originalEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });
 
@@ -238,6 +279,7 @@ describe("deprovisionHandle stage isolation", () => {
       FLY_API_TOKEN: process.env.FLY_API_TOKEN,
     };
     let erasedKvOrDb = false;
+    let mockRows: Array<Array<string | null>> = [["ts-canary-alice-1234abcd", "fly-sprite-v2"]];
 
     process.env.CLOUDFLARE_ACCOUNT_ID = "fixture-account";
     process.env.CLOUDFLARE_API_TOKEN = "fixture-token";
@@ -264,7 +306,7 @@ describe("deprovisionHandle stage isolation", () => {
               result: [
                 {
                   success: true,
-                  results: { columns: ["name"], rows: [["ts-canary-alice-1234abcd"]] },
+                  results: { columns: ["name", "provider"], rows: mockRows },
                 },
               ],
             });
@@ -291,6 +333,13 @@ describe("deprovisionHandle stage isolation", () => {
       expect(erasedKvOrDb).toBe(false);
 
       process.env.SPRITES2_API_TOKEN = "fixture-s2";
+      mockRows = [["ts-canary-alice", "fly-sprite"]];
+      await expect(deprovisionHandle({ handle: "alice", stage: "canary" })).rejects.toThrow(
+        "Missing FLY_API_TOKEN for fly-sprite instance",
+      );
+      expect(erasedKvOrDb).toBe(false);
+
+      mockRows = [["ts-canary-alice-1234abcd", "fly-sprite-v2"]];
       await expect(deprovisionHandle({ handle: "alice", stage: "canary" })).rejects.toThrow(
         "Sprites 2 delete(",
       );
