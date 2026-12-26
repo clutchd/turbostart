@@ -30,8 +30,29 @@
     "test": {
       "dependsOn": ["^build"]
     },
+    "transit": {
+      "dependsOn": ["^transit"]
+    },
     "typecheck": {
-      "dependsOn": ["^build", "^typecheck"]
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/tsconfig.base.json"]
+    },
+    "//#typecheck:root": {
+      "inputs": [
+        "tsconfig.json",
+        "tsconfig.base.json",
+        "package.json",
+        "bun.lock",
+        "alchemy.run.ts",
+        "drizzle.config.ts",
+        "scripts/*.ts",
+        "apps/web/portable/*.ts",
+        "apps/router/package.json",
+        "apps/router/src/**",
+        "blood/commerce/*.d.ts",
+        "packages/*/package.json",
+        "packages/*/src/**"
+      ]
     }
   }
 }
