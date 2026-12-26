@@ -685,7 +685,7 @@ export function App() {
                   <ServerPreview
                     handle={previewHandle}
                     theme={theme}
-                    shortcutsEnabled={!modalState.open}
+                    dialogOpen={modalState.open}
                   />
                 </section>
 

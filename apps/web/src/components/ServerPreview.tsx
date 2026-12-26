@@ -19,7 +19,7 @@ import { QrCode } from "./QrCode.tsx";
 interface ServerPreviewProps {
   readonly handle: string;
   readonly theme: "light" | "dark";
-  readonly shortcutsEnabled: boolean;
+  readonly dialogOpen?: boolean;
 }
 
 const views = [
@@ -234,7 +234,7 @@ const isDemoActivityMessage = Schema.is(
   Schema.Struct({ type: Schema.Literal("turbostart:activity") }),
 );
 
-export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreviewProps) {
+export function ServerPreview({ handle, theme, dialogOpen = false }: ServerPreviewProps) {
   const [activeTab, setActiveTab] = useState(0);
   const [provider, setProvider] = useState<Provider>("Codex");
   const [report] = useState<Report>(reports[0]);
@@ -258,7 +258,8 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const host = `${handle}.turbostart.dev`;
   const iframeSrc = `${STUDIO_DEMO_URL}?theme=${mountTheme}`;
-  const wantsDemo = activeTab === 0 && inView && pageVisible && !idleAway;
+  const demoActive = activeTab === 0 && inView && pageVisible && !dialogOpen;
+  const wantsDemo = demoActive && !idleAway;
 
   useEffect(() => {
     const node = showcaseRef.current;
@@ -284,7 +285,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
   }, []);
 
   useEffect(() => {
-    if (!pageVisible || !inView || activeTab !== 0) return;
+    if (!demoActive) return;
     let timer = window.setTimeout(() => setIdleAway(true), IDLE_UNMOUNT_MS);
     function bump() {
       setIdleAway(false);
@@ -308,7 +309,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
       for (const name of events) window.removeEventListener(name, bump);
       window.removeEventListener("message", onMessage);
     };
-  }, [activeTab, inView, pageVisible]);
+  }, [demoActive]);
 
   useEffect(() => {
     if (wantsDemo) {
@@ -351,7 +352,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
   }, [host]);
 
   useEffect(() => {
-    if (!shortcutsEnabled) return;
+    if (dialogOpen) return;
     function onKeyDown(e: KeyboardEvent) {
       if (
         e.isComposing ||
@@ -372,7 +373,7 @@ export function ServerPreview({ handle, theme, shortcutsEnabled }: ServerPreview
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, copy, shortcutsEnabled]);
+  }, [activeTab, copy, dialogOpen]);
 
   function navigateTabs(e: React.KeyboardEvent<HTMLDivElement>) {
     let next = activeTab;
