@@ -1,4 +1,4 @@
-import { RESERVED_HANDLES, monthlyPriceUsd } from "@turbostart/core";
+import { RESERVED_HANDLES, monthlyPriceUsd, type TenantRouteRecord } from "@turbostart/core";
 
 export type HostClassification =
   | { readonly kind: "control" }
@@ -144,6 +144,26 @@ export const shouldAllowTenantRequest = (request: Request): boolean => {
   }
 
   return false;
+};
+
+const PRIVATE_TENANT_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
+
+/** Answer GET/HEAD /robots.txt for private tenants at the edge so crawlers do not wake sleeping Sprites. */
+export const privateTenantRobotsResponse = (
+  request: Request,
+  route: Pick<TenantRouteRecord, "publicDemo">,
+): Response | undefined => {
+  if (route.publicDemo) return undefined;
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return undefined;
+  if (new URL(request.url).pathname !== "/robots.txt") return undefined;
+  return new Response(method === "HEAD" ? null : PRIVATE_TENANT_ROBOTS_TXT, {
+    status: 200,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "public, max-age=86400",
+    },
+  });
 };
 
 export interface UpstreamRequestOptions {
