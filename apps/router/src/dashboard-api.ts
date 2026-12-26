@@ -355,17 +355,10 @@ export async function ensureDefaultTeam(db: Database, email: string): Promise<vo
   const existing = await db
     .select({ id: organizations.id })
     .from(organizations)
-    .leftJoin(
-      memberTable,
-      and(
-        eq(memberTable.orgId, organizations.id),
-        eq(sql<string>`LOWER(${memberTable.email})`, normalized),
-      ),
-    )
     .where(
-      or(
-        eq(sql<string>`LOWER(${organizations.ownerEmail})`, normalized),
-        isNotNull(memberTable.id),
+      inArray(
+        organizations.id,
+        sql`(SELECT id FROM organizations WHERE LOWER(owner_email) = ${normalized} UNION SELECT org_id FROM members WHERE LOWER(email) = ${normalized})`,
       ),
     )
     .limit(1)
@@ -636,9 +629,16 @@ export async function handleDashboardRequest(
     );
     return jsonWithCors(request, deps.baseDomain, result.body, result.status);
   }
-  if (pathname === "/api/dashboard" && !account.agent && !account.workosOrgId)
+  let teams = await teamsFor(deps.db, account);
+  if (
+    pathname === "/api/dashboard" &&
+    !account.agent &&
+    !account.workosOrgId &&
+    teams.length === 0
+  ) {
     await ensureDefaultTeam(deps.db, account.email);
-  const teams = await teamsFor(deps.db, account);
+    teams = await teamsFor(deps.db, account);
+  }
   if (pathname === "/api/teams" && account.workosOrgId)
     return forbidden("Use email sign-in to create another workspace.");
   const slug = pathname.match(/^\/api\/teams\/([^/]+)/)?.[1];
@@ -671,192 +671,287 @@ export async function handleDashboardRequest(
   };
   // --- Authenticated Dashboard, Teams, Servers, Metrics & Billing ---
   if (pathname === "/api/dashboard" && request.method === "GET") {
+    const teamStates = teams.map((team) => ({
+      team,
+      access: accessFor(team, account),
+      identity: identityInfo(team, deps, account),
+    }));
+    const unlocked = teamStates.filter((entry) => !entry.access.locked);
+    const unlockedIds = unlocked.map((entry) => entry.team.id);
+    const unlockedSlugs = unlocked.map((entry) => entry.team.slug);
+    const billedSlugs = unlocked
+      .filter(
+        ({ team, access }) =>
+          access.canSeeAll &&
+          team.stripe_subscription_id &&
+          team.subscription_status !== "canceled",
+      )
+      .map(({ team }) => team.slug);
+
     const listSpritesWithTimeout = deps.sprites2ApiToken
       ? Promise.race([
           new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
           new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1200)),
         ])
       : Promise.resolve([]);
-    const liveSprites = await listSpritesWithTimeout;
-    const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
 
-    const hydratedTeams = await Promise.all(
-      teams.map(async (team) => {
-        const access = accessFor(team, account);
-        const identity = identityInfo(team, deps, account);
-        if (access.locked)
-          return {
-            id: team.id,
-            slug: team.slug,
-            name: team.name,
-            ...access,
-            identity,
-            canProvision: false,
-            canInvite: false,
-            canSeeAll: false,
-            canDeleteOwn: false,
-            subscriptionStatus: "",
-            hasStripeCustomer: false,
-            hasStripeSubscription: false,
-            billableServers: 0,
-            monthlyUsd: 0,
-            servers: [],
-            members: [],
-          };
-        const [instances, pendingForTeam, memberRows] = await Promise.all([
-          deps.db
+    const unlockedIdList = deps.db
+      .select({ value: sql<string>`value` })
+      .from(sql`json_each(${JSON.stringify(unlockedIds)})`);
+    const unlockedSlugList = deps.db
+      .select({ value: sql<string>`value` })
+      .from(sql`json_each(${JSON.stringify(unlockedSlugs)})`);
+    const billedSlugList = deps.db
+      .select({ value: sql<string>`value` })
+      .from(sql`json_each(${JSON.stringify(billedSlugs)})`);
+
+    const rankedPending = deps.db.$with("ranked_pending").as(
+      deps.db
+        .select({
+          ...databaseFields(onboardingSessions),
+          rn: sql<number>`ROW_NUMBER() OVER (PARTITION BY ${onboardingSessions.orgSlug} ORDER BY ${onboardingSessions.createdAt} DESC)`.as(
+            "rn",
+          ),
+        })
+        .from(onboardingSessions)
+        .where(
+          and(
+            inArray(onboardingSessions.orgSlug, unlockedSlugList),
+            notInArray(onboardingSessions.status, ["ready", "awaiting_payment"]),
+          ),
+        ),
+    );
+
+    const [liveSprites, allInstances, allPending, allMembers, allBilledRows] = await Promise.all([
+      listSpritesWithTimeout,
+      unlockedIds.length
+        ? deps.db
             .select(databaseFields(instanceTable))
             .from(instanceTable)
-            .where(and(eq(instanceTable.orgId, team.id), ne(instanceTable.status, "deleted")))
+            .where(
+              and(
+                inArray(instanceTable.orgId, unlockedIdList),
+                ne(instanceTable.status, "deleted"),
+              ),
+            )
             .orderBy(desc(instanceTable.createdAt))
-            .all(),
-          deps.db
-            .select(databaseFields(onboardingSessions))
+            .all()
+        : Promise.resolve([]),
+      unlockedSlugs.length
+        ? deps.db
+            .with(rankedPending)
+            .select()
+            .from(rankedPending)
+            .where(sql`${rankedPending.rn} <= 20`)
+            .orderBy(desc(rankedPending.created_at))
+            .all()
+        : Promise.resolve([]),
+      unlockedIds.length
+        ? deps.db
+            .select(databaseFields(memberTable))
+            .from(memberTable)
+            .where(inArray(memberTable.orgId, unlockedIdList))
+            .orderBy(asc(memberTable.createdAt))
+            .all()
+        : Promise.resolve([]),
+      billedSlugs.length
+        ? deps.db
+            .select({
+              org_slug: onboardingSessions.orgSlug,
+              machine_tier: onboardingSessions.machineTier,
+              total: rowCount(),
+            })
             .from(onboardingSessions)
             .where(
               and(
-                eq(onboardingSessions.orgSlug, team.slug),
-                notInArray(onboardingSessions.status, ["ready", "awaiting_payment"]),
+                inArray(onboardingSessions.orgSlug, billedSlugList),
+                isNull(onboardingSessions.promoCode),
+                notInArray(onboardingSessions.status, ["awaiting_payment", "deleting"]),
               ),
             )
-            .orderBy(desc(onboardingSessions.createdAt))
-            .limit(20)
-            .all(),
-          deps.db
-            .select(databaseFields(memberTable))
-            .from(memberTable)
-            .where(eq(memberTable.orgId, team.id))
-            .orderBy(asc(memberTable.createdAt))
-            .all(),
-        ]);
+            .groupBy(onboardingSessions.orgSlug, onboardingSessions.machineTier)
+            .all()
+        : Promise.resolve([]),
+    ]);
 
-        const visible = (row: { owner_email: string }) =>
-          access.canSeeAll || normalizeEmail(row.owner_email) === account.email;
-        const instList = instances.filter(visible);
-        const instanceHandles = new Set(instList.map((i) => i.handle));
-        const teamPending = pendingForTeam.filter(
-          (s) => visible(s) && !instanceHandles.has(s.handle),
-        );
+    const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
+    const instancesByOrg = new Map<string, (typeof allInstances)[number][]>();
+    for (const inst of allInstances) {
+      const list = instancesByOrg.get(inst.org_id);
+      if (list) list.push(inst);
+      else instancesByOrg.set(inst.org_id, [inst]);
+    }
+    const pendingBySlug = new Map<string, (typeof allPending)[number][]>();
+    for (const sess of allPending) {
+      const list = pendingBySlug.get(sess.org_slug);
+      if (list) list.push(sess);
+      else pendingBySlug.set(sess.org_slug, [sess]);
+    }
+    const membersByOrg = new Map<string, (typeof allMembers)[number][]>();
+    for (const member of allMembers) {
+      const list = membersByOrg.get(member.org_id);
+      if (list) list.push(member);
+      else membersByOrg.set(member.org_id, [member]);
+    }
+    const billedBySlug = new Map<string, { total: number; monthlyUsd: number }>();
+    for (const row of allBilledRows) {
+      const prev = billedBySlug.get(row.org_slug) ?? { total: 0, monthlyUsd: 0 };
+      prev.total += row.total;
+      prev.monthlyUsd += row.total * monthlyPriceUsd(row.machine_tier);
+      billedBySlug.set(row.org_slug, prev);
+    }
 
-        const serverCountByEmail = new Map<string, number>();
-        for (const inst of instList) {
-          const key = normalizeEmail(inst.owner_email);
-          serverCountByEmail.set(key, (serverCountByEmail.get(key) ?? 0) + 1);
-        }
-
-        const normalizedOwner = normalizeEmail(team.owner_email);
-        const seenEmails = new Set<string>();
-        const members = [
-          ...(memberRows.some((m) => normalizeEmail(m.email) === normalizedOwner)
-            ? []
-            : [
-                {
-                  provisionOverride: null,
-                  workosLinked: false,
-                  id: `owner-${team.id}`,
-                  email: normalizedOwner,
-                  role: "owner" as const,
-                  serverCount: serverCountByEmail.get(normalizedOwner) ?? 0,
-                  createdAt: team.created_at,
-                },
-              ]),
-          ...memberRows
-            .filter((m) => {
-              const key = normalizeEmail(m.email);
-              if (seenEmails.has(key)) return false;
-              seenEmails.add(key);
-              return true;
-            })
-            .map((m) => {
-              const key = normalizeEmail(m.email);
-              return {
-                id: m.id,
-                provisionOverride: m.provision_override == null ? null : !!m.provision_override,
-                workosLinked: !!m.workos_user_id,
-                email: key,
-                role: key === normalizedOwner ? ("owner" as const) : m.role,
-                serverCount: serverCountByEmail.get(key) ?? 0,
-                createdAt: m.created_at,
-              };
-            }),
-        ];
-
-        const callerRole = access.role;
-        const billed =
-          access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
-            ? await billableServers(deps.db, team.slug)
-            : undefined;
-        const teamView = {
+    const hydratedTeams = teamStates.map(({ team, access, identity }) => {
+      if (access.locked)
+        return {
           id: team.id,
           slug: team.slug,
           name: team.name,
           ...access,
           identity,
-          subscriptionStatus: team.subscription_status,
-          hasStripeCustomer: Boolean(team.stripe_customer_id),
-          hasStripeSubscription: Boolean(team.stripe_subscription_id),
-          billableServers: billed?.total ?? 0,
-          monthlyUsd: billed?.monthlyUsd ?? 0,
-          members: access.canSeeAll ? members : members.filter((m) => m.email === account.email),
-          servers: [
-            ...instList.map((inst) => {
-              const live = liveSpriteMap.get(inst.sprite_name);
-              const status = live
-                ? live.status === "running"
-                  ? "running"
-                  : "sleeping"
-                : inst.status;
-              return {
-                id: inst.id,
-                handle: inst.handle,
-                displayName: inst.display_name,
-                ownerEmail: inst.owner_email,
-                publicUrl: inst.public_url,
-                spriteName: inst.sprite_name,
-                status,
-                machineTier: inst.machine_tier,
-                specs: live
-                  ? { cpus: live.maxCpus, ramGb: live.maxRamGb }
-                  : serverSpecs(inst.machine_tier),
-                t3Version: inst.t3_version,
-                baselineCheckpointId: inst.last_checkpoint_id,
-                createdAt: inst.created_at,
-              };
-            }),
-            ...teamPending.map((sess) => ({
-              id: sess.id,
-              handle: sess.handle,
-              displayName: sess.display_name,
-              ownerEmail: sess.owner_email,
-              publicUrl: `https://${sess.handle}.${appHost}`,
-              spriteName: sess.sprite_name,
-              status:
-                sess.status === "failed" || sess.status === "deleting" ? "error" : "provisioning",
-              machineTier: sess.machine_tier,
-              specs: serverSpecs(sess.machine_tier),
-              t3Version: sess.t3_version,
-              baselineCheckpointId: sess.baseline_checkpoint_id,
-              ...(sess.status === "deleting"
-                ? { deletionPending: true }
-                : !account.agent && (callerRole !== "member" || sess.owner_email === account.email)
-                  ? { onboardingId: sess.id, onboardingToken: sess.access_token }
-                  : {}),
-              createdAt: sess.created_at,
-            })),
-          ],
+          canProvision: false,
+          canInvite: false,
+          canSeeAll: false,
+          canDeleteOwn: false,
+          subscriptionStatus: "",
+          hasStripeCustomer: false,
+          hasStripeSubscription: false,
+          billableServers: 0,
+          monthlyUsd: 0,
+          servers: [],
+          members: [],
         };
-        if (account.agent) {
-          return {
-            ...teamView,
-            agentScopes: account.agent.scopes,
-            canProvision: account.agent.scopes.includes("provision"),
-            canInvite: account.agent.scopes.includes("members"),
-            canDeleteOwn: account.agent.scopes.includes("delete"),
-          };
-        }
-        return teamView;
-      }),
-    );
+
+      const instances = instancesByOrg.get(team.id) ?? [];
+      const pendingForTeam = pendingBySlug.get(team.slug) ?? [];
+      const memberRows = membersByOrg.get(team.id) ?? [];
+
+      const visible = (row: { owner_email: string }) =>
+        access.canSeeAll || normalizeEmail(row.owner_email) === account.email;
+      const instList = instances.filter(visible);
+      const instanceHandles = new Set(instList.map((i) => i.handle));
+      const teamPending = pendingForTeam.filter(
+        (s) => visible(s) && !instanceHandles.has(s.handle),
+      );
+
+      const serverCountByEmail = new Map<string, number>();
+      for (const inst of instList) {
+        const key = normalizeEmail(inst.owner_email);
+        serverCountByEmail.set(key, (serverCountByEmail.get(key) ?? 0) + 1);
+      }
+
+      const normalizedOwner = normalizeEmail(team.owner_email);
+      const seenEmails = new Set<string>();
+      const members = [
+        ...(memberRows.some((m) => normalizeEmail(m.email) === normalizedOwner)
+          ? []
+          : [
+              {
+                provisionOverride: null,
+                workosLinked: false,
+                id: `owner-${team.id}`,
+                email: normalizedOwner,
+                role: "owner" as const,
+                serverCount: serverCountByEmail.get(normalizedOwner) ?? 0,
+                createdAt: team.created_at,
+              },
+            ]),
+        ...memberRows
+          .filter((m) => {
+            const key = normalizeEmail(m.email);
+            if (seenEmails.has(key)) return false;
+            seenEmails.add(key);
+            return true;
+          })
+          .map((m) => {
+            const key = normalizeEmail(m.email);
+            return {
+              id: m.id,
+              provisionOverride: m.provision_override == null ? null : !!m.provision_override,
+              workosLinked: !!m.workos_user_id,
+              email: key,
+              role: key === normalizedOwner ? ("owner" as const) : m.role,
+              serverCount: serverCountByEmail.get(key) ?? 0,
+              createdAt: m.created_at,
+            };
+          }),
+      ];
+
+      const callerRole = access.role;
+      const billed =
+        access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
+          ? billedBySlug.get(team.slug)
+          : undefined;
+      const teamView = {
+        id: team.id,
+        slug: team.slug,
+        name: team.name,
+        ...access,
+        identity,
+        subscriptionStatus: team.subscription_status,
+        hasStripeCustomer: Boolean(team.stripe_customer_id),
+        hasStripeSubscription: Boolean(team.stripe_subscription_id),
+        billableServers: billed?.total ?? 0,
+        monthlyUsd: billed?.monthlyUsd ?? 0,
+        members: access.canSeeAll ? members : members.filter((m) => m.email === account.email),
+        servers: [
+          ...instList.map((inst) => {
+            const live = liveSpriteMap.get(inst.sprite_name);
+            const status = live
+              ? live.status === "running"
+                ? "running"
+                : "sleeping"
+              : inst.status;
+            return {
+              id: inst.id,
+              handle: inst.handle,
+              displayName: inst.display_name,
+              ownerEmail: inst.owner_email,
+              publicUrl: inst.public_url,
+              spriteName: inst.sprite_name,
+              status,
+              machineTier: inst.machine_tier,
+              specs: live
+                ? { cpus: live.maxCpus, ramGb: live.maxRamGb }
+                : serverSpecs(inst.machine_tier),
+              t3Version: inst.t3_version,
+              baselineCheckpointId: inst.last_checkpoint_id,
+              createdAt: inst.created_at,
+            };
+          }),
+          ...teamPending.map((sess) => ({
+            id: sess.id,
+            handle: sess.handle,
+            displayName: sess.display_name,
+            ownerEmail: sess.owner_email,
+            publicUrl: `https://${sess.handle}.${appHost}`,
+            spriteName: sess.sprite_name,
+            status:
+              sess.status === "failed" || sess.status === "deleting" ? "error" : "provisioning",
+            machineTier: sess.machine_tier,
+            specs: serverSpecs(sess.machine_tier),
+            t3Version: sess.t3_version,
+            baselineCheckpointId: sess.baseline_checkpoint_id,
+            ...(sess.status === "deleting"
+              ? { deletionPending: true }
+              : !account.agent && (callerRole !== "member" || sess.owner_email === account.email)
+                ? { onboardingId: sess.id, onboardingToken: sess.access_token }
+                : {}),
+            createdAt: sess.created_at,
+          })),
+        ],
+      };
+      if (account.agent) {
+        return {
+          ...teamView,
+          agentScopes: account.agent.scopes,
+          canProvision: account.agent.scopes.includes("provision"),
+          canInvite: account.agent.scopes.includes("members"),
+          canDeleteOwn: account.agent.scopes.includes("delete"),
+        };
+      }
+      return teamView;
+    });
 
     return jsonWithCors(request, deps.baseDomain, {
       account: {

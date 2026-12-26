@@ -774,3 +774,74 @@ test("server updates reject stale confirmations and another member's server", as
     sqlite.close();
   }
 });
+
+test("batched dashboard preserves per-team pending limits and billing counts across teams", async () => {
+  const { sqlite, api } = await workspace();
+  try {
+    sqlite.exec(`
+      INSERT INTO organizations(id,slug,name,kind,owner_email,stripe_subscription_id,subscription_status,created_at,updated_at)
+        VALUES
+          ('team-alpha','alpha','Alpha','business','owner@example.org','sub_alpha','active','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z'),
+          ('team-beta','beta','Beta','business','owner@example.org','sub_beta','active','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z');
+    `);
+    for (let i = 0; i < 25; i++) {
+      const ts = `2026-06-01T00:${String(i).padStart(2, "0")}:00Z`;
+      sqlite.run(
+        `INSERT INTO onboarding_sessions(id,access_token,handle,display_name,owner_email,org_slug,status,machine_tier,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,'creating_sprite','starter',?,?)`,
+        [
+          `alpha-pend-${i}`,
+          `tok-${i}`,
+          `alphap${i}`,
+          `Alpha P${i}`,
+          "owner@example.org",
+          "alpha",
+          ts,
+          ts,
+        ],
+      );
+    }
+    for (let i = 0; i < 3; i++) {
+      const ts = `2026-05-01T00:${String(i).padStart(2, "0")}:00Z`;
+      sqlite.run(
+        `INSERT INTO onboarding_sessions(id,access_token,handle,display_name,owner_email,org_slug,status,machine_tier,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,'creating_sprite','standard',?,?)`,
+        [
+          `beta-pend-${i}`,
+          `btok-${i}`,
+          `betap${i}`,
+          `Beta P${i}`,
+          "owner@example.org",
+          "beta",
+          ts,
+          ts,
+        ],
+      );
+    }
+    const res = await api("owner", "dashboard");
+    expect(res.status).toBe(200);
+    const body = Schema.decodeUnknownSync(
+      Schema.Struct({
+        teams: Schema.Array(
+          Schema.Struct({
+            slug: Schema.String,
+            billableServers: Schema.Number,
+            servers: Schema.Array(Schema.Struct({ handle: Schema.String })),
+          }),
+        ),
+      }),
+    )(await res.json());
+    const alpha = body.teams.find((t) => t.slug === "alpha");
+    const beta = body.teams.find((t) => t.slug === "beta");
+    expect(alpha).toBeDefined();
+    expect(beta).toBeDefined();
+    // Per-team limit of 20 on alpha must not starve beta's older pending sessions,
+    // while billing counts reflect all billable rows per team independently.
+    expect(alpha!.servers.filter((s) => s.handle.startsWith("alphap"))).toHaveLength(20);
+    expect(beta!.servers.filter((s) => s.handle.startsWith("betap"))).toHaveLength(3);
+    expect(alpha!.billableServers).toBe(25);
+    expect(beta!.billableServers).toBe(3);
+  } finally {
+    sqlite.close();
+  }
+});

@@ -566,4 +566,85 @@ describe("platform operator dev tools API", () => {
       sqlite.close();
     }
   });
+
+  test("overview bulk-reads KV routes in chunks and isolates malformed route JSON", async () => {
+    const { sqlite, kvStore, deps, handleWorkosFetch } = await setupFixture([
+      "william@clutchd.com",
+    ]);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch(async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      const workosRes = handleWorkosFetch(url);
+      if (workosRes) return workosRes;
+      return Response.json({ sprites: [] });
+    });
+
+    const now = "2026-12-20T00:00:00Z";
+    for (let i = 0; i < 105; i++) {
+      const handle = `bulk${String(i).padStart(3, "0")}`;
+      sqlite.run(
+        `INSERT INTO instances (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, created_at, updated_at)
+         VALUES (?, 'org-cust', 'customer@acme.com', ?, ?, 'fly-sprite-v2', 'starter', ?, ?, ?, 'running', ?, ?)`,
+        [
+          `inst-bulk-${i}`,
+          handle,
+          `Bulk ${i}`,
+          `ts-${handle}`,
+          `https://ts-${handle}.sprites.app`,
+          `https://${handle}.turbostart.dev`,
+          now,
+          now,
+        ],
+      );
+      kvStore.set(
+        `route:${handle}`,
+        i === 5
+          ? "{malformed-json"
+          : JSON.stringify({
+              handle,
+              orgSlug: "acme",
+              spriteName: `ts-${handle}`,
+              spriteUrl: `https://ts-${handle}.sprites.app`,
+              status: "active",
+              originSecret: "a".repeat(64),
+              updatedAt: now,
+            }),
+      );
+    }
+
+    const kvChunkSizes: number[] = [];
+    const origGet = deps.kv.get.bind(deps.kv);
+    const countedKv = Object.assign({}, deps.kv, {
+      get(keyOrKeys: string | string[], type?: "text" | "json") {
+        kvChunkSizes.push(Array.isArray(keyOrKeys) ? keyOrKeys.length : 1);
+        if (Array.isArray(keyOrKeys)) {
+          return type === "json" ? origGet(keyOrKeys, "json") : origGet(keyOrKeys, "text");
+        }
+        return type === "json" ? origGet(keyOrKeys, "json") : origGet(keyOrKeys, "text");
+      },
+    });
+
+    try {
+      const res = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/operator/overview", {
+          headers: { cookie: "__Host-turbostart_session=op-workos-cookie" },
+        }),
+        { ...deps, kv: countedKv },
+      );
+      expect(res.status).toBe(200);
+      // 107 total instances (105 bulk + 2 fixture) -> 2 bulk KV reads of 100 and 7 keys
+      expect(kvChunkSizes).toEqual([100, 7]);
+      const body = Schema.decodeUnknownSync(OperatorOverviewResponse)(await res.json());
+      const broken = body.instances.find((item) => item.handle === "bulk005");
+      const neighbor = body.instances.find((item) => item.handle === "bulk006");
+      const secondChunk = body.instances.find((item) => item.handle === "bulk104");
+      expect(broken?.originHardened).toBe(false);
+      expect(neighbor?.originHardened).toBe(true);
+      expect(secondChunk?.originHardened).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import { desc, inArray, sql } from "drizzle-orm";
+import { desc, inArray, ne, sql } from "drizzle-orm";
 import {
   check,
   index,
@@ -74,6 +74,7 @@ export const organizations = sqliteTable(
 
     uniqueIndex("idx_org_workos").on(table.workosOrgId),
     index("idx_organizations_stripe_customer").on(table.stripeCustomerId),
+    index("idx_organizations_owner_email").on(sql`LOWER(${table.ownerEmail})`),
   ],
 );
 
@@ -104,6 +105,7 @@ export const members = sqliteTable(
 
     uniqueIndex("idx_members_workos").on(table.orgId, table.workosUserId),
     unique().on(table.orgId, table.email),
+    index("idx_members_email_org").on(sql`LOWER(${table.email})`, table.orgId),
   ],
 );
 
@@ -154,6 +156,9 @@ export const instances = sqliteTable(
 
     index("idx_instances_org_id").on(table.orgId),
     index("idx_instances_status").on(table.status),
+    index("idx_instances_active_created")
+      .on(desc(table.createdAt))
+      .where(ne(table.status, "deleted").inlineParams()),
   ],
 );
 
@@ -269,6 +274,12 @@ export const onboardingSessions = sqliteTable(
     index("idx_onboarding_handle").on(table.handle),
     uniqueIndex("idx_onboarding_reserved_handle").on(table.handle),
     index("idx_onboarding_stripe_session").on(table.stripeSessionId),
+    index("idx_onboarding_org_slug_created_status").on(
+      table.orgSlug,
+      desc(table.createdAt),
+      table.status,
+    ),
+    index("idx_onboarding_sprite_status").on(table.spriteName, table.status),
   ],
 );
 

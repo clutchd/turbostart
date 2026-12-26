@@ -1,7 +1,7 @@
 import { AGENT_SCOPES, teamPermissions, type TeamPolicy, type TeamRole } from "@turbostart/core";
 import { databaseFields } from "@turbostart/core/fields";
 import { agentKeys as keyTable, members, organizations } from "@turbostart/core/schema";
-import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { normalizeEmail, randomHex, sha256Hex, type AuthenticatedAccount } from "./auth.ts";
@@ -67,9 +67,9 @@ export async function teamsFor(db: Database, account: AuthenticatedAccount) {
     )
     .where(
       and(
-        or(
-          eq(sql<string>`LOWER(${organizations.ownerEmail})`, account.email),
-          isNotNull(members.id),
+        inArray(
+          organizations.id,
+          sql`(SELECT id FROM organizations WHERE LOWER(owner_email) = ${account.email} UNION SELECT org_id FROM members WHERE LOWER(email) = ${account.email})`,
         ),
         account.agent ? eq(organizations.id, account.agent.teamId) : undefined,
         account.workosOrgId != null
