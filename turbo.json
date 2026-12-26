@@ -47,9 +47,11 @@
         "drizzle.config.ts",
         "scripts/*.ts",
         "apps/web/portable/*.ts",
-        "apps/router/**",
+        "apps/router/package.json",
+        "apps/router/src/**",
         "blood/commerce/*.d.ts",
-        "packages/**"
+        "packages/*/package.json",
+        "packages/*/src/**"
       ]
     }
   }
