@@ -35,7 +35,7 @@
         "@alchemy.run/cloudflare": "catalog:",
         "@alchemy.run/stripe": "catalog:",
         "@turbostart/core": "workspace:*",
-        "@workos-inc/node": "12.5.0",
+        "@workos-inc/node": "12.6.0",
         "alchemy": "catalog:",
         "drizzle-orm": "catalog:",
         "effect": "catalog:",
@@ -582,7 +582,7 @@
 
     "@vitejs/plugin-react": ["@vitejs/plugin-react@6.3.1", "", { "dependencies": { "@rolldown/pluginutils": "^1.1.1" }, "peerDependencies": { "@rolldown/plugin-babel": "^0.1.7 || ^0.2.0 || ^0.3.0", "babel-plugin-react-compiler": "^1.0.0", "oxc-transform-react": ">=0.152.0 <0.157.0", "vite": "^8.0.0" }, "optionalPeers": ["@rolldown/plugin-babel", "babel-plugin-react-compiler", "oxc-transform-react"] }, "sha512-kYc/mQZ8hnpFXNJXdrbm6kUbLya+V+Q5o3V2j06tR+4lVSyY9Pgx0eBw+eYTVseNUiMY2hr/3PM/EHVOYNKuHw=="],
 
-    "@workos-inc/node": ["@workos-inc/node@12.5.0", "", {}, "sha512-rIIEqNlhIBOa1Td4OVdCNGHLs/31uxXXS/8D92sF1ZGXuCbFNryFjnJGU59jU2eSxyJhGsItLaQOdUnIJh2nVA=="],
+    "@workos-inc/node": ["@workos-inc/node@12.6.0", "", {}, "sha512-XlNmNTa9B771FEw50KVO+Tc+ZL3u+v7qOLF28VbBpakNAYHW75ACKspMaQ0z1qlJ2sxIec4YwCUMJ+Cge3cEJg=="],
 
     "accepts": ["accepts@2.0.0", "", { "dependencies": { "mime-types": "^3.0.0", "negotiator": "^1.0.0" } }, "sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng=="],
 
