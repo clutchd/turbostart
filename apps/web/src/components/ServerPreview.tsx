@@ -19,7 +19,7 @@ import { QrCode } from "./QrCode.tsx";
 interface ServerPreviewProps {
   readonly handle: string;
   readonly theme: "light" | "dark";
-  readonly dialogOpen?: boolean;
+  readonly dialogOpen: boolean;
 }
 
 const views = [
@@ -234,7 +234,7 @@ const isDemoActivityMessage = Schema.is(
   Schema.Struct({ type: Schema.Literal("turbostart:activity") }),
 );
 
-export function ServerPreview({ handle, theme, dialogOpen = false }: ServerPreviewProps) {
+export function ServerPreview({ handle, theme, dialogOpen }: ServerPreviewProps) {
   const [activeTab, setActiveTab] = useState(0);
   const [provider, setProvider] = useState<Provider>("Codex");
   const [report] = useState<Report>(reports[0]);
@@ -286,6 +286,7 @@ export function ServerPreview({ handle, theme, dialogOpen = false }: ServerPrevi
 
   useEffect(() => {
     if (!demoActive) return;
+    setIdleAway(false);
     let timer = window.setTimeout(() => setIdleAway(true), IDLE_UNMOUNT_MS);
     function bump() {
       setIdleAway(false);
