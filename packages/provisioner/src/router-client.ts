@@ -1,13 +1,24 @@
-import { type HealthEventInput, type MachineTier, TenantRouteRecord } from "@turbostart/core";
-import * as Config from "effect/Config";
+import {
+  type HealthEventInput,
+  type MachineTier,
+  spriteNameForHandle,
+  TenantRouteRecord,
+} from "@turbostart/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const UpsertRouteResponseFromJson = Schema.fromJsonString(
   Schema.Struct({ route: TenantRouteRecord }),
+);
+
+const TeardownResponseFromJson = Schema.fromJsonString(
+  Schema.Struct({
+    tornDown: Schema.Literal(true),
+    handle: Schema.String,
+    spriteName: Schema.String,
+  }),
 );
 
 export class RouterClientError extends Schema.TaggedError<RouterClientError>()(
@@ -17,7 +28,13 @@ export class RouterClientError extends Schema.TaggedError<RouterClientError>()(
     status: Schema.optional(Schema.Number),
     detail: Schema.String,
   },
-) {}
+) {
+  override get message(): string {
+    return this.status
+      ? `Router ${this.operation} failed (${this.status}): ${this.detail}`
+      : `Router ${this.operation} failed: ${this.detail}`;
+  }
+}
 
 export interface RouterClientService {
   readonly upsertRoute: (input: {
@@ -28,6 +45,9 @@ export interface RouterClientService {
     readonly status?: "active" | "suspended";
   }) => Effect.Effect<TenantRouteRecord, RouterClientError>;
   readonly deleteRoute: (handle: string) => Effect.Effect<void, RouterClientError>;
+  readonly teardownInstance: (
+    handle: string,
+  ) => Effect.Effect<{ readonly handle: string; readonly spriteName: string }, RouterClientError>;
   readonly registerOrgInstance: (input: {
     readonly orgSlug: string;
     readonly handle: string;
@@ -69,7 +89,9 @@ export const makeRouterClientLive = (config: RouterClientConfig): Layer.Layer<Ro
           try: async () => {
             const headers = new Headers(init.headers);
             headers.set("authorization", `Bearer ${config.adminToken}`);
-            headers.set("content-type", "application/json");
+            if (init.body !== undefined) {
+              headers.set("content-type", "application/json");
+            }
             const response = await fetch(`${baseUrl}${path}`, {
               ...init,
               headers,
@@ -114,6 +136,21 @@ export const makeRouterClientLive = (config: RouterClientConfig): Layer.Layer<Ro
           method: "DELETE",
         }).pipe(Effect.asVoid),
 
+      teardownInstance: (handle) =>
+        requestText("teardownInstance", `/api/instances/${encodeURIComponent(handle)}/teardown`, {
+          method: "DELETE",
+        }).pipe(
+          Effect.flatMap((text) =>
+            Schema.decodeUnknownEffect(TeardownResponseFromJson)(text).pipe(
+              Effect.mapError(
+                (err) =>
+                  new RouterClientError({ operation: "teardownInstance", detail: String(err) }),
+              ),
+            ),
+          ),
+          Effect.map((res) => ({ handle: res.handle, spriteName: res.spriteName })),
+        ),
+
       registerOrgInstance: ({ orgSlug, ...payload }) =>
         requestText("registerOrgInstance", `/api/orgs/${encodeURIComponent(orgSlug)}/instances`, {
           method: "POST",
@@ -141,17 +178,26 @@ export const RouterClientDryRun: Layer.Layer<RouterClient> = Layer.succeed(
         updatedAt: new Date().toISOString(),
       }),
     deleteRoute: () => Effect.void,
+    teardownInstance: (handle) =>
+      Effect.succeed({ handle, spriteName: spriteNameForHandle(handle) }),
     registerOrgInstance: () => Effect.void,
     recordHealthEvent: () => Effect.void,
   }),
 );
 
-export const RouterClientLive: Layer.Layer<RouterClient> = Layer.unwrap(
+export const RouterClientLive: Layer.Layer<RouterClient, RouterClientError> = Layer.unwrap(
   Effect.gen(function* () {
-    const apiUrl = Option.getOrUndefined(yield* Config.option(Config.String("TURBOSTART_API_URL")));
-    const adminToken = Option.getOrUndefined(
-      yield* Config.option(Config.String("ROUTER_ADMIN_TOKEN")),
-    );
-    return apiUrl && adminToken ? makeRouterClientLive({ apiUrl, adminToken }) : RouterClientDryRun;
+    const { apiUrl, adminToken } = yield* Effect.sync(() => ({
+      apiUrl: process.env.TURBOSTART_API_URL?.trim(),
+      adminToken: process.env.ROUTER_ADMIN_TOKEN?.trim(),
+    }));
+    if (!apiUrl || !adminToken) {
+      return yield* new RouterClientError({
+        operation: "config",
+        detail:
+          "Missing TURBOSTART_API_URL or ROUTER_ADMIN_TOKEN. Set both for live router calls or pass --dry-run.",
+      });
+    }
+    return makeRouterClientLive({ apiUrl, adminToken });
   }),
-).pipe(Layer.orDie);
+);

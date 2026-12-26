@@ -391,21 +391,30 @@ export async function requestLoginEmail(input: { readonly email: string; readonl
 
 async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {
   const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
+  const flyToken = process.env.FLY_API_TOKEN?.trim();
   if (s2Token) {
-    await fetch(`https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`, {
-      method: "DELETE",
-      headers: {
-        authorization: `Bearer ${s2Token}`,
-        "Sprites-Api-Beta": "2026-12-01",
+    const res = await fetch(
+      `https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`,
+      {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${s2Token}`,
+          "Sprites-Api-Beta": "2026-12-01",
+        },
       },
-    }).catch(() => undefined);
+    );
+    if (res.status !== 404 && !res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(
+        `Sprites 2 delete(${spriteName}) failed (${res.status}): ${text.slice(0, 200)}`,
+      );
+    }
   }
-  if (process.env.FLY_API_TOKEN?.trim()) {
+  if (flyToken) {
     await Effect.runPromise(
       SpritesClient.pipe(
         Effect.flatMap((c) => c.deleteSprite(spriteName)),
         Effect.provide(SpritesClientLive),
-        Effect.ignore,
       ),
     );
   }
@@ -419,26 +428,54 @@ export async function deprovisionHandle(input: {
   readonly handle: string;
   readonly stage: DestructiveStage;
 }) {
+  const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
+  const flyToken = process.env.FLY_API_TOKEN?.trim();
+  if (!s2Token && !flyToken) {
+    throw new Error(
+      "Missing SPRITES2_API_TOKEN or FLY_API_TOKEN; refusing to erase DB/KV records without deleting Sprites.",
+    );
+  }
   const env = resolveCfEnv(input.stage);
   const handle = input.handle.trim().toLowerCase();
 
   const db = await remoteDatabase(env);
   const records = await db
-    .select({ name: sql<string | null>`${instances.spriteName}` })
+    .select({
+      name: sql<string | null>`${instances.spriteName}`,
+      provider: sql<string | null>`${instances.provider}`,
+    })
     .from(instances)
     .where(eq(instances.handle, handle))
     .unionAll(
       db
-        .select({ name: onboardingSessions.spriteName })
+        .select({
+          name: onboardingSessions.spriteName,
+          provider: sql<string | null>`NULL`,
+        })
         .from(onboardingSessions)
         .where(eq(onboardingSessions.handle, handle)),
     )
     .unionAll(
       db
-        .select({ name: warmSprites.spriteName })
+        .select({
+          name: warmSprites.spriteName,
+          provider: sql<string | null>`NULL`,
+        })
         .from(warmSprites)
         .where(eq(warmSprites.claimedByHandle, handle)),
     );
+  for (const row of records) {
+    if (row.provider === "fly-sprite-v2" && !s2Token) {
+      throw new Error(
+        "Missing SPRITES2_API_TOKEN for fly-sprite-v2 instance; refusing to erase DB/KV records.",
+      );
+    }
+    if (row.provider === "fly-sprite" && !flyToken) {
+      throw new Error(
+        "Missing FLY_API_TOKEN for fly-sprite instance; refusing to erase DB/KV records.",
+      );
+    }
+  }
   const spriteSet = new Set<string>();
   const fallbackSprite = spriteNameForStageHandle(handle, input.stage);
   if (spriteBelongsToStage(fallbackSprite, input.stage)) {
