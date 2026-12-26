@@ -117,9 +117,7 @@ test("teardown completes route deletion even if sprite deletion fails immediatel
       ensureSprite: () => Effect.die("unused"),
       getSprite: () => Effect.succeed(undefined),
       deleteSprite: (spriteName) =>
-        Effect.fail(
-          new SpritesApiError({ operation: "deleteSprite", spriteName, detail: "boom" }),
-        ),
+        Effect.fail(new SpritesApiError({ operation: "deleteSprite", spriteName, detail: "boom" })),
       writeFile: () => Effect.void,
       exec: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
       putService: () => Effect.void,
