@@ -392,11 +392,6 @@ export async function requestLoginEmail(input: { readonly email: string; readonl
 async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {
   const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
   const flyToken = process.env.FLY_API_TOKEN?.trim();
-  if (!s2Token && !flyToken) {
-    throw new Error(
-      "Missing SPRITES2_API_TOKEN or FLY_API_TOKEN; refusing to erase DB/KV records without deleting Sprites.",
-    );
-  }
   if (s2Token) {
     const res = await fetch(
       `https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`,

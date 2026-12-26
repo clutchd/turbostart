@@ -1035,16 +1035,36 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       .limit(1)
       .get();
 
-    const spriteName = instance?.sprite_name ?? session?.sprite_name ?? spriteNameForHandle(handle);
+    const route = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(handle), "json");
+    const spriteNames = [
+      ...new Set(
+        [instance?.sprite_name, session?.sprite_name, route?.spriteName].filter(
+          (name): name is string => Boolean(name),
+        ),
+      ),
+    ];
+    if (spriteNames.length === 0) {
+      spriteNames.push(spriteNameForHandle(handle));
+    }
+    const spriteName = spriteNames[0]!;
+
+    if (!deps.sprites2ApiToken && !deps.flyApiToken) {
+      return json(
+        {
+          error: "No Sprite backend credentials configured; database records were preserved.",
+        },
+        503,
+      );
+    }
 
     try {
-      if (deps.sprites2ApiToken) {
-        const sprites2 = new Sprites2Client(deps.sprites2ApiToken);
-        await sprites2.deleteSprite(spriteName);
-      }
-      if (deps.flyApiToken) {
-        const sprites = new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart");
-        await sprites.deleteSprite(spriteName);
+      const sprites2 = deps.sprites2ApiToken ? new Sprites2Client(deps.sprites2ApiToken) : null;
+      const sprites = deps.flyApiToken
+        ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart")
+        : null;
+      for (const name of spriteNames) {
+        if (sprites2) await sprites2.deleteSprite(name);
+        if (sprites) await sprites.deleteSprite(name);
       }
     } catch (cause) {
       return json(
@@ -1058,7 +1078,9 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
     await deps.kv.delete(routeKeyForHandle(handle));
     await deps.db.delete(instances).where(eq(instances.handle, handle)).run();
     await deps.db.delete(onboardingSessions).where(eq(onboardingSessions.handle, handle)).run();
-    await deps.db.delete(warmSprites).where(eq(warmSprites.spriteName, spriteName)).run();
+    for (const name of spriteNames) {
+      await deps.db.delete(warmSprites).where(eq(warmSprites.spriteName, name)).run();
+    }
 
     return json({ tornDown: true, handle, spriteName });
   }

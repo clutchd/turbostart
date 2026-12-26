@@ -77,10 +77,15 @@ const DRY_RUN_COMMANDS = new Set([
 
 const SUBCOMMAND_GROUPS = new Set(["pool", "auth", "db"]);
 
-const makeRuntimeLayer = (dryRun: boolean) =>
+const makeRuntimeLayer = (dryRun: boolean, requireRouter: boolean) =>
   dryRun
     ? Layer.mergeAll(SpritesClientDryRun, RouterClientDryRun)
-    : Layer.mergeAll(SpritesClientLive, RouterClientLive);
+    : Layer.mergeAll(
+        SpritesClientLive,
+        requireRouter
+          ? RouterClientLive
+          : RouterClientLive.pipe(Layer.catchTag("Router.ClientError", () => RouterClientDryRun)),
+      );
 
 export interface CliIo {
   readonly stdout?: (line: string) => void;
@@ -233,7 +238,8 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
 
   const baseDomain = values.domain ?? process.env.TURBOSTART_DOMAIN ?? "turbostart.dev";
   const spritesLayer = values["dry-run"] ? SpritesClientDryRun : SpritesClientLive;
-  const layer = makeRuntimeLayer(values["dry-run"]);
+  const strictLayer = makeRuntimeLayer(values["dry-run"], true);
+  const telemetryLayer = makeRuntimeLayer(values["dry-run"], false);
 
   switch (command) {
     case "provision": {
@@ -260,7 +266,7 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
           pairingTtl: values.ttl,
           registerInOrg: values["register-org"],
           bypassBilling: values["bypass-billing"],
-        }).pipe(Effect.provide(layer)),
+        }).pipe(Effect.provide(strictLayer)),
       );
 
       if (values.json) {
@@ -318,26 +324,30 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
     }
 
     case "health": {
-      const report = await Effect.runPromise(healthCheck(handle).pipe(Effect.provide(layer)));
+      const report = await Effect.runPromise(
+        healthCheck(handle).pipe(Effect.provide(telemetryLayer)),
+      );
       stdout(JSON.stringify(report, null, 2));
       return 0;
     }
 
     case "restart": {
-      const report = await Effect.runPromise(restartT3(handle).pipe(Effect.provide(layer)));
+      const report = await Effect.runPromise(
+        restartT3(handle).pipe(Effect.provide(telemetryLayer)),
+      );
       stdout(JSON.stringify(report, null, 2));
       return 0;
     }
 
     case "update": {
-      const result = await Effect.runPromise(updateT3(handle).pipe(Effect.provide(layer)));
+      const result = await Effect.runPromise(updateT3(handle).pipe(Effect.provide(telemetryLayer)));
       stdout(JSON.stringify(result, null, 2));
       return 0;
     }
 
     case "checkpoint": {
       const result = await Effect.runPromise(
-        createSnapshot({ handle, comment: values.comment }).pipe(Effect.provide(layer)),
+        createSnapshot({ handle, comment: values.comment }).pipe(Effect.provide(telemetryLayer)),
       );
       stdout(JSON.stringify(result, null, 2));
       return 0;
@@ -357,14 +367,18 @@ export async function runCli(argv: ReadonlyArray<string>, io?: CliIo): Promise<n
         return 1;
       }
       const result = await Effect.runPromise(
-        rollbackSnapshot({ handle, checkpointId: values.checkpoint }).pipe(Effect.provide(layer)),
+        rollbackSnapshot({ handle, checkpointId: values.checkpoint }).pipe(
+          Effect.provide(telemetryLayer),
+        ),
       );
       stdout(JSON.stringify(result, null, 2));
       return 0;
     }
 
     case "teardown": {
-      const result = await Effect.runPromise(teardownInstance(handle).pipe(Effect.provide(layer)));
+      const result = await Effect.runPromise(
+        teardownInstance(handle).pipe(Effect.provide(strictLayer)),
+      );
       stdout(JSON.stringify(result, null, 2));
       return 0;
     }

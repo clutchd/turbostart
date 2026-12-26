@@ -1132,6 +1132,7 @@ describe("control API auth & routes", () => {
   test("tearing down one handle keeps the organization and its other servers", async () => {
     const { sqlite, db: d1 } = testDatabase();
     const { kv } = testKv();
+    const originalFetch = globalThis.fetch;
     try {
       sqlite.exec(`
         PRAGMA foreign_keys = ON;
@@ -1143,22 +1144,40 @@ describe("control API auth & routes", () => {
                ('2', 'org', 'owner@example.com', 'other', 'Second', 'ts-other', '', '', 'now', 'now');
       `);
 
+      const deletedSprites: Array<string> = [];
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request) => {
+          deletedSprites.push(String(input));
+          return new Response(null, { status: 204 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
       const response = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/instances/acme/teardown", {
           method: "DELETE",
           headers: { authorization: "Bearer admin-secret" },
         }),
-        { kv, db: d1, adminToken: "admin-secret", stage: "test", baseDomain: "turbostart.dev" },
+        {
+          kv,
+          db: d1,
+          adminToken: "admin-secret",
+          sprites2ApiToken: "s2-token",
+          stage: "test",
+          baseDomain: "turbostart.dev",
+        },
       );
       expect(response.status).toBe(200);
+      expect(deletedSprites).toEqual(["https://api.sprites.dev/v1/sprites/ts-acme"]);
       expect(sqlite.query("SELECT handle FROM instances").all()).toEqual([{ handle: "other" }]);
       expect(sqlite.query("SELECT slug FROM organizations").get()).toEqual({ slug: "acme" });
     } finally {
+      globalThis.fetch = originalFetch;
       sqlite.close();
     }
   });
 
-  test("admin teardown preserves KV route and D1 records when sprite deletion fails", async () => {
+  test("admin teardown preserves KV route and D1 records when sprite deletion fails or credentials are missing", async () => {
     const { sqlite, db: d1 } = testDatabase();
     const { kv, store } = testKv();
     const originalFetch = globalThis.fetch;
@@ -1182,6 +1201,17 @@ describe("control API auth & routes", () => {
           updatedAt: "now",
         }),
       );
+
+      const missingCreds = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/instances/acme/teardown", {
+          method: "DELETE",
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        { kv, db: d1, adminToken: "admin-secret", stage: "test", baseDomain: "turbostart.dev" },
+      );
+      expect(missingCreds.status).toBe(503);
+      expect(store.has("route:acme")).toBe(true);
+      expect(sqlite.query("SELECT handle FROM instances").all()).toEqual([{ handle: "acme" }]);
 
       globalThis.fetch = Object.assign(
         async (input: string | URL | Request) => {

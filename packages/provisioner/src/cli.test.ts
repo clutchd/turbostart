@@ -114,6 +114,13 @@ describe("turbostart CLI guardrails", () => {
 
       delete process.env.TURBOSTART_API_URL;
       delete process.env.ROUTER_ADMIN_TOKEN;
+      await expect(
+        runCli(["teardown", "--handle", "alice"], {
+          stdout: () => {},
+          stderr: () => {},
+        }),
+      ).rejects.toThrow("TURBOSTART_API_URL");
+
       const dryRunCode = await runCli(
         [
           "provision",
