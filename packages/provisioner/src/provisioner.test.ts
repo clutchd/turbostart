@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { provisionInstance } from "./provisioner.ts";
+import { provisionInstance, teardownInstance } from "./provisioner.ts";
 import { RouterClient, RouterClientDryRun } from "./router-client.ts";
-import { SpritesClient, SpritesClientDryRun } from "./sprites.ts";
+import { SpritesApiError, SpritesClient, SpritesClientDryRun } from "./sprites.ts";
 
 test("provisionInstance registers the route, mints a pairing link, and records a provision event", async () => {
   const recordedRoutes: Array<{ handle: string; orgSlug: string; spriteUrl: string }> = [];
@@ -91,4 +91,48 @@ test("provisionInstance rejects reserved subdomains before touching Fly or Cloud
 
   expect(exit._tag).toBe("Failure");
   expect(touchedSprite).toBe(false);
+});
+
+test("teardown completes route deletion even if sprite deletion fails immediately", async () => {
+  let routeDeleted = false;
+  const slowRouter = Layer.succeed(
+    RouterClient,
+    RouterClient.of({
+      upsertRoute: () => Effect.die("unused"),
+      registerOrgInstance: () => Effect.die("unused"),
+      deleteRoute: () =>
+        Effect.sleep("30 millis").pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              routeDeleted = true;
+            }),
+          ),
+        ),
+      recordHealthEvent: () => Effect.void,
+    }),
+  );
+  const failingSprites = Layer.succeed(
+    SpritesClient,
+    SpritesClient.of({
+      ensureSprite: () => Effect.die("unused"),
+      getSprite: () => Effect.succeed(undefined),
+      deleteSprite: (spriteName) =>
+        Effect.fail(
+          new SpritesApiError({ operation: "deleteSprite", spriteName, detail: "boom" }),
+        ),
+      writeFile: () => Effect.void,
+      exec: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
+      putService: () => Effect.void,
+      restartService: () => Effect.void,
+      createCheckpoint: () => Effect.succeed({ id: "v1" }),
+      listCheckpoints: () => Effect.succeed([]),
+      restoreCheckpoint: () => Effect.void,
+    }),
+  );
+
+  const exit = await Effect.runPromiseExit(
+    teardownInstance("jake-ops").pipe(Effect.provide(Layer.mergeAll(failingSprites, slowRouter))),
+  );
+  expect(exit._tag).toBe("Failure");
+  expect(routeDeleted).toBe(true);
 });

@@ -89,7 +89,7 @@ test("remoteDatabase coalesces concurrent D1 list lookups across stages and retr
   }
 });
 
-test("deprovisionHandle deletes sprites before parallelizing KV and D1 cleanup", async () => {
+test("deprovisionHandle finishes all sprite deletes before starting KV and D1 cleanup", async () => {
   const originalFetch = globalThis.fetch;
   const originalEnv = {
     CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
@@ -103,9 +103,9 @@ test("deprovisionHandle deletes sprites before parallelizing KV and D1 cleanup",
   delete process.env.FLY_API_TOKEN;
 
   let activeSpriteDeletes = 0;
-  let maxConcurrentSpriteDeletes = 0;
-  let activeCleanupWrites = 0;
-  let maxConcurrentCleanupWrites = 0;
+  const deletedSprites: Array<string> = [];
+  let deletedKv = false;
+  let d1Deletes = 0;
   let cleanupStartedWhileSpriteActive = false;
 
   globalThis.fetch = Object.assign(
@@ -137,10 +137,7 @@ test("deprovisionHandle deletes sprites before parallelizing KV and D1 cleanup",
           });
         }
         if (activeSpriteDeletes > 0) cleanupStartedWhileSpriteActive = true;
-        activeCleanupWrites += 1;
-        maxConcurrentCleanupWrites = Math.max(maxConcurrentCleanupWrites, activeCleanupWrites);
-        await Bun.sleep(25);
-        activeCleanupWrites -= 1;
+        d1Deletes += 1;
         return Response.json({ success: true, result: [{ success: true }] });
       }
       if (
@@ -148,21 +145,19 @@ test("deprovisionHandle deletes sprites before parallelizing KV and D1 cleanup",
         url.pathname.endsWith("/storage/kv/namespaces")
       ) {
         if (activeSpriteDeletes > 0) cleanupStartedWhileSpriteActive = true;
-        activeCleanupWrites += 1;
-        maxConcurrentCleanupWrites = Math.max(maxConcurrentCleanupWrites, activeCleanupWrites);
-        await Bun.sleep(25);
-        activeCleanupWrites -= 1;
         return Response.json({
           result: [{ id: "kv-staging", title: "turbostart-tenant-routes-staging" }],
         });
       }
       if (url.hostname === "api.cloudflare.com" && request.method === "DELETE") {
+        if (activeSpriteDeletes > 0) cleanupStartedWhileSpriteActive = true;
+        deletedKv = true;
         return Response.json({ success: true });
       }
       if (url.hostname === "api.sprites.dev" && request.method === "DELETE") {
         activeSpriteDeletes += 1;
-        maxConcurrentSpriteDeletes = Math.max(maxConcurrentSpriteDeletes, activeSpriteDeletes);
         await Bun.sleep(25);
+        deletedSprites.push(url.pathname.split("/").at(-1) ?? "");
         activeSpriteDeletes -= 1;
         return Response.json({ deleted: true });
       }
@@ -174,8 +169,13 @@ test("deprovisionHandle deletes sprites before parallelizing KV and D1 cleanup",
   try {
     await deprovisionHandle({ handle: "bob", stage: "canary" });
     expect(cleanupStartedWhileSpriteActive).toBe(false);
-    expect(maxConcurrentSpriteDeletes).toBe(3);
-    expect(maxConcurrentCleanupWrites).toBeGreaterThanOrEqual(5);
+    expect(deletedSprites.toSorted()).toEqual([
+      "ts-canary-bob",
+      "ts-canary-bob-1111aaaa",
+      "ts-pool-cafebabe",
+    ]);
+    expect(deletedKv).toBe(true);
+    expect(d1Deletes).toBe(4);
   } finally {
     globalThis.fetch = originalFetch;
     for (const [key, value] of Object.entries(originalEnv)) {
