@@ -671,6 +671,7 @@ export async function handleDashboardRequest(
   };
   // --- Authenticated Dashboard, Teams, Servers, Metrics & Billing ---
   if (pathname === "/api/dashboard" && request.method === "GET") {
+    const summaryView = url.searchParams.get("view") === "summary";
     const teamStates = teams.map((team) => ({
       team,
       access: accessFor(team, account),
@@ -690,7 +691,7 @@ export async function handleDashboardRequest(
 
     let listSpritesTimer: ReturnType<typeof setTimeout> | undefined;
     const listSpritesWithTimeout =
-      unlockedIds.length > 0 && deps.sprites2ApiToken
+      !summaryView && unlockedIds.length > 0 && deps.sprites2ApiToken
         ? Promise.race([
             new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
             new Promise<never[]>((resolve) => {
@@ -730,7 +731,7 @@ export async function handleDashboardRequest(
       try {
         return await Promise.all([
           listSpritesWithTimeout,
-          unlockedIds.length
+          !summaryView && unlockedIds.length
             ? deps.db
                 .select(databaseFields(instanceTable))
                 .from(instanceTable)
@@ -743,7 +744,7 @@ export async function handleDashboardRequest(
                 .orderBy(desc(instanceTable.createdAt))
                 .all()
             : Promise.resolve([]),
-          unlockedSlugs.length
+          !summaryView && unlockedSlugs.length
             ? deps.db
                 .with(rankedPending)
                 .select()
@@ -752,7 +753,7 @@ export async function handleDashboardRequest(
                 .orderBy(desc(rankedPending.created_at))
                 .all()
             : Promise.resolve([]),
-          unlockedIds.length
+          !summaryView && unlockedIds.length
             ? deps.db
                 .select(databaseFields(memberTable))
                 .from(memberTable)
@@ -811,9 +812,20 @@ export async function handleDashboardRequest(
       billedBySlug.set(row.org_slug, prev);
     }
 
+    const withAgentOverlay = <T extends object>(teamView: T) =>
+      account.agent
+        ? {
+            ...teamView,
+            agentScopes: account.agent.scopes,
+            canProvision: account.agent.scopes.includes("provision"),
+            canInvite: account.agent.scopes.includes("members"),
+            canDeleteOwn: account.agent.scopes.includes("delete"),
+          }
+        : teamView;
+
     const hydratedTeams = teamStates.map(({ team, access, identity }) => {
-      if (access.locked)
-        return {
+      if (access.locked) {
+        const lockedTeam = {
           id: team.id,
           slug: team.slug,
           name: team.name,
@@ -828,9 +840,27 @@ export async function handleDashboardRequest(
           hasStripeSubscription: false,
           billableServers: 0,
           monthlyUsd: 0,
-          servers: [],
-          members: [],
         };
+        return summaryView ? lockedTeam : { ...lockedTeam, servers: [], members: [] };
+      }
+
+      const billed =
+        access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
+          ? billedBySlug.get(team.slug)
+          : undefined;
+      const baseTeam = {
+        id: team.id,
+        slug: team.slug,
+        name: team.name,
+        ...access,
+        identity,
+        subscriptionStatus: team.subscription_status,
+        hasStripeCustomer: Boolean(team.stripe_customer_id),
+        hasStripeSubscription: Boolean(team.stripe_subscription_id),
+        billableServers: billed?.total ?? 0,
+        monthlyUsd: billed?.monthlyUsd ?? 0,
+      };
+      if (summaryView) return withAgentOverlay(baseTeam);
 
       const instances = instancesByOrg.get(team.id) ?? [];
       const pendingForTeam = pendingBySlug.get(team.slug) ?? [];
@@ -888,21 +918,8 @@ export async function handleDashboardRequest(
       ];
 
       const callerRole = access.role;
-      const billed =
-        access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
-          ? billedBySlug.get(team.slug)
-          : undefined;
-      const teamView = {
-        id: team.id,
-        slug: team.slug,
-        name: team.name,
-        ...access,
-        identity,
-        subscriptionStatus: team.subscription_status,
-        hasStripeCustomer: Boolean(team.stripe_customer_id),
-        hasStripeSubscription: Boolean(team.stripe_subscription_id),
-        billableServers: billed?.total ?? 0,
-        monthlyUsd: billed?.monthlyUsd ?? 0,
+      return withAgentOverlay({
+        ...baseTeam,
         members: access.canSeeAll ? members : members.filter((m) => m.email === account.email),
         servers: [
           ...instList.map((inst) => {
@@ -950,17 +967,7 @@ export async function handleDashboardRequest(
             createdAt: sess.created_at,
           })),
         ],
-      };
-      if (account.agent) {
-        return {
-          ...teamView,
-          agentScopes: account.agent.scopes,
-          canProvision: account.agent.scopes.includes("provision"),
-          canInvite: account.agent.scopes.includes("members"),
-          canDeleteOwn: account.agent.scopes.includes("delete"),
-        };
-      }
-      return teamView;
+      });
     });
 
     return jsonWithCors(request, deps.baseDomain, {

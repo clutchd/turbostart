@@ -2363,4 +2363,202 @@ describe("control API auth & routes", () => {
       sqlite.close();
     }
   });
+
+  test("GET /api/dashboard?view=summary skips Fly inventory and per-team hydration while preserving billing, policy, scopes, and locked state", async () => {
+    const executedQueries: string[] = [];
+    const { sqlite, db: d1 } = testDatabase("control", {
+      onQuery: (sql) => executedQueries.push(sql),
+    });
+    const token = "ts_agent_" + "a".repeat(64);
+    const deps: ControlPlaneDeps = {
+      kv: testKv().kv,
+      db: d1,
+      adminToken: "admin-secret",
+      stage: "prod",
+      baseDomain: "turbostart.dev",
+      sprites2ApiToken: "s2-test-token",
+      workos: { apiKey: "sk_test", clientId: "client_test" },
+    };
+    const DashboardViewResponse = Schema.Struct({
+      account: Schema.JsonObject,
+      checkoutEnabled: Schema.Boolean,
+      emailDeliveryConfigured: Schema.Boolean,
+      spritesBackend: Schema.String,
+      teams: Schema.Array(Schema.JsonObject),
+    });
+    const originalFetch = globalThis.fetch;
+    let flyListCalls = 0;
+    globalThis.fetch = mockFetch(async (input) => {
+      const url = new URL(String(input));
+      if (url.href === "https://api.sprites.dev/v1/sprites") {
+        flyListCalls++;
+        return Response.json({
+          sprites: [
+            {
+              name: "ts-acme-one",
+              status: "running",
+              config: { max_cpus: 2, max_ram_gb: 4 },
+            },
+            {
+              name: "ts-acme-two",
+              status: "suspended",
+              config: { max_cpus: 4, max_ram_gb: 8 },
+            },
+          ],
+        });
+      }
+      throw new Error("Unexpected upstream request: " + url.href);
+    }, originalFetch);
+    try {
+      sqlite.exec(`
+        INSERT INTO accounts (id, email, created_at, updated_at)
+        VALUES ('acc-owner', 'owner@acme.example', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+               ('acc-member', 'member@acme.example', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+        INSERT INTO organizations
+          (id, slug, name, kind, owner_email, stripe_customer_id, stripe_subscription_id, subscription_status,
+           members_can_provision, members_see_all, members_can_delete, admins_can_invite,
+           login_policy, login_scope, login_hours, workos_org_id, created_at, updated_at)
+        VALUES
+          ('org-acme', 'acme', 'Acme Corp', 'business', 'owner@acme.example', 'cus_acme', 'sub_acme', 'active',
+           0, 0, 0, 1, 'sso', 'members', 4, 'org_workos_acme', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+        INSERT INTO members (id, org_id, email, role, created_at, workos_user_id)
+        VALUES ('m-owner', 'org-acme', 'owner@acme.example', 'owner', '2026-12-01T00:00:00Z', 'user_owner'),
+               ('m-admin', 'org-acme', 'admin@acme.example', 'admin', '2026-12-01T00:00:00Z', 'user_admin'),
+               ('m-member', 'org-acme', 'member@acme.example', 'member', '2026-12-01T00:00:00Z', 'user_member');
+        INSERT INTO onboarding_sessions
+          (id, access_token, handle, display_name, owner_email, org_slug, machine_tier, promo_code, status, sprite_name, created_at, updated_at)
+        VALUES
+          ('sess-1', 'tok-1', 'acmeone', 'Acme One', 'owner@acme.example', 'acme', 'starter', NULL, 'ready', 'ts-acme-one', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+          ('sess-2', 'tok-2', 'acmetwo', 'Acme Two', 'admin@acme.example', 'acme', 'standard', NULL, 'ready', 'ts-acme-two', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+          ('sess-3', 'tok-3', 'acmepending', 'Acme Pending', 'member@acme.example', 'acme', 'starter', 'INVITE', 'failed', 'ts-acme-pending', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+        INSERT INTO instances
+          (id, org_id, owner_email, handle, display_name, provider, machine_tier, sprite_name, sprite_url, public_url, status, t3_version, created_at, updated_at)
+        VALUES
+          ('inst-1', 'org-acme', 'owner@acme.example', 'acmeone', 'Acme One', 'fly-sprite-v2', 'starter', 'ts-acme-one', 'https://ts-acme-one.sprites.app', 'https://acmeone.turbostart.dev', 'running', 't3 v0.1.15', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+          ('inst-2', 'org-acme', 'admin@acme.example', 'acmetwo', 'Acme Two', 'fly-sprite-v2', 'standard', 'ts-acme-two', 'https://ts-acme-two.sprites.app', 'https://acmetwo.turbostart.dev', 'sleeping', 't3 v0.1.15', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+      `);
+      sqlite.run(
+        `INSERT INTO agent_keys (id, org_id, account_id, name, token_hash, suffix, scopes, created_at, expires_at)
+         VALUES ('key-1', 'org-acme', 'acc-owner', 'Agent', ?, 'aaaaaa', '["read","provision"]', unixepoch(), unixepoch() + 3600)`,
+        [await sha256Hex(token)],
+      );
+      sqlite.run(
+        `INSERT INTO account_sessions (id, account_id, token_hash, expires_at, created_at, last_seen_at)
+         VALUES ('sess-member', 'acc-member', ?, '2099-01-01', datetime('now'), 'now')`,
+        [await sha256Hex("member-session")],
+      );
+
+      const agentHeaders = { authorization: `Bearer ${token}` };
+      executedQueries.length = 0;
+      flyListCalls = 0;
+      const fullRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard", { headers: agentHeaders }),
+        deps,
+      );
+      expect(fullRes.status).toBe(200);
+      const fullQueryCount = executedQueries.length;
+      const fullFlyCalls = flyListCalls;
+      const fullText = await fullRes.text();
+
+      executedQueries.length = 0;
+      flyListCalls = 0;
+      const summaryRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard?view=summary", {
+          headers: agentHeaders,
+        }),
+        deps,
+      );
+      expect(summaryRes.status).toBe(200);
+      const summaryQueryCount = executedQueries.length;
+      const summaryFlyCalls = flyListCalls;
+      const summaryText = await summaryRes.text();
+
+      // Any view value other than exact "summary" keeps the full payload unchanged.
+      const otherViewRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard?view=full", {
+          headers: agentHeaders,
+        }),
+        deps,
+      );
+      expect(otherViewRes.status).toBe(200);
+      expect(await otherViewRes.text()).toBe(fullText);
+
+      const fullPayload = Schema.decodeUnknownSync(Schema.fromJsonString(DashboardViewResponse))(
+        fullText,
+      );
+      const summaryPayload = Schema.decodeUnknownSync(Schema.fromJsonString(DashboardViewResponse))(
+        summaryText,
+      );
+      const fullTeam = fullPayload.teams[0]!;
+      const summaryTeam = summaryPayload.teams[0]!;
+
+      expect(fullFlyCalls).toBe(1);
+      expect(summaryFlyCalls).toBe(0);
+      expect(fullQueryCount).toBe(7);
+      expect(summaryQueryCount).toBe(4);
+      expect(Buffer.byteLength(summaryText)).toBeLessThan(Buffer.byteLength(fullText) / 2);
+
+      expect("servers" in fullTeam).toBe(true);
+      expect("members" in fullTeam).toBe(true);
+      expect("servers" in summaryTeam).toBe(false);
+      expect("members" in summaryTeam).toBe(false);
+      expect(summaryTeam.servers).toBeUndefined();
+      expect(summaryTeam.members).toBeUndefined();
+
+      const { servers: _servers, members: _members, ...fullTeamWithoutCollections } = fullTeam;
+      expect(summaryTeam).toEqual(fullTeamWithoutCollections);
+      expect(summaryTeam).toMatchObject({
+        subscriptionStatus: "active",
+        hasStripeSubscription: true,
+        billableServers: 2,
+        monthlyUsd: 44,
+        membersCanProvision: false,
+        membersSeeAll: false,
+        membersCanDelete: false,
+        adminsCanInvite: true,
+        loginPolicy: "sso",
+        loginScope: "members",
+        loginHours: 4,
+        agentScopes: ["read", "provision"],
+        canProvision: true,
+        canInvite: false,
+        canDeleteOwn: false,
+      });
+
+      // Locked members keep locked team fields and leak no workspace data under ?view=summary.
+      flyListCalls = 0;
+      const lockedRes = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard?view=summary", {
+          headers: { cookie: `${sessionCookieName("prod", false)}=member-session` },
+        }),
+        deps,
+      );
+      expect(lockedRes.status).toBe(200);
+      expect(flyListCalls).toBe(0);
+      const lockedText = await lockedRes.text();
+      expect(lockedText).not.toMatch(/owner@acme\.example|acmeone|acmetwo|tok-1/);
+      const lockedPayload = Schema.decodeUnknownSync(Schema.fromJsonString(DashboardViewResponse))(
+        lockedText,
+      );
+      const lockedAcme = lockedPayload.teams.find((t) => t.slug === "acme");
+      expect(lockedAcme).toMatchObject({
+        slug: "acme",
+        locked: true,
+        canProvision: false,
+        canInvite: false,
+        canSeeAll: false,
+        canDeleteOwn: false,
+        subscriptionStatus: "",
+        hasStripeCustomer: false,
+        hasStripeSubscription: false,
+        billableServers: 0,
+        monthlyUsd: 0,
+      });
+      expect(lockedAcme && "servers" in lockedAcme).toBe(false);
+      expect(lockedAcme && "members" in lockedAcme).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
 });

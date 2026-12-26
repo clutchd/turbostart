@@ -183,13 +183,36 @@ test("dashboard reads include WorkOS policy but withhold service internals and p
     ...server,
     publicUrl: "https://legacy-name.turbostart.dev",
   });
+  expect(await client.run("list_servers", { workspace })).toEqual({
+    servers: [{ ...server, publicUrl: "https://legacy-name.turbostart.dev" }],
+  });
   expect(await client.run("get_access", { workspace })).toEqual({
     slug: workspace,
     ...policy,
     dashboardUrl: "https://canary.turbostart.dev/dashboard",
   });
-  expect(client.calls[0]?.url).toBe("https://api.canary.turbostart.dev/api/dashboard");
   await expect(client.run("list_members", { workspace: "other" })).rejects.toThrow();
+  expect(client.calls.map((call) => call.url)).toEqual([
+    "https://api.canary.turbostart.dev/api/dashboard?view=summary",
+    "https://api.canary.turbostart.dev/api/dashboard",
+    "https://api.canary.turbostart.dev/api/dashboard",
+    "https://api.canary.turbostart.dev/api/dashboard?view=summary",
+    "https://api.canary.turbostart.dev/api/dashboard",
+  ]);
+
+  const summaryOnly = fixture({ teams: [{ ...summary, ...policy }] }, 200, { stage: "canary" });
+  expect(await summaryOnly.run("list_workspaces", {})).toEqual({ teams: [summary] });
+  expect(await summaryOnly.run("get_access", { workspace })).toEqual({
+    slug: workspace,
+    ...policy,
+    dashboardUrl: "https://canary.turbostart.dev/dashboard",
+  });
+  await expect(summaryOnly.run("list_servers", { workspace })).rejects.toThrow(
+    "Unexpected TurboStart response",
+  );
+  await expect(summaryOnly.run("list_members", { workspace })).rejects.toThrow(
+    "Unexpected TurboStart response",
+  );
 });
 
 test("confirmed member and server changes send only the requested action and return filtered summaries", async () => {
