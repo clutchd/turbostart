@@ -84,7 +84,11 @@ import { handleOperatorRequest } from "./operator-api.ts";
 import { privateServerClient } from "./private-server.ts";
 import { serverUpdate, updateInstance } from "./server-updates.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
-import { Sprites2Client, collectSpriteLiveMetrics } from "./sprites2-worker.ts";
+import {
+  Sprites2Client,
+  type Sprites2ListItem,
+  collectSpriteLiveMetrics,
+} from "./sprites2-worker.ts";
 import {
   acquireBillingLock,
   syncTeamStripeQuantity,
@@ -671,14 +675,19 @@ export async function handleDashboardRequest(
   };
   // --- Authenticated Dashboard, Teams, Servers, Metrics & Billing ---
   if (pathname === "/api/dashboard" && request.method === "GET") {
-    const listSpritesWithTimeout = deps.sprites2ApiToken
+    let listSpritesTimer: ReturnType<typeof setTimeout> | undefined;
+    const liveSpriteMapPromise: Promise<Map<string, Sprites2ListItem>> = deps.sprites2ApiToken
       ? Promise.race([
           new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
-          new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+          new Promise<never[]>((resolve) => {
+            listSpritesTimer = setTimeout(() => resolve([]), 1200);
+          }),
         ])
-      : Promise.resolve([]);
-    const liveSprites = await listSpritesWithTimeout;
-    const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
+          .finally(() => {
+            if (listSpritesTimer !== undefined) clearTimeout(listSpritesTimer);
+          })
+          .then((liveSprites) => new Map(liveSprites.map((item) => [item.name, item])))
+      : Promise.resolve(new Map<string, Sprites2ListItem>());
 
     const hydratedTeams = await Promise.all(
       teams.map(async (team) => {
@@ -786,6 +795,7 @@ export async function handleDashboardRequest(
           access.canSeeAll && team.stripe_subscription_id && team.subscription_status !== "canceled"
             ? await billableServers(deps.db, team.slug)
             : undefined;
+        const liveSpriteMap = await liveSpriteMapPromise;
         const teamView = {
           id: team.id,
           slug: team.slug,

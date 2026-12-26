@@ -1,8 +1,9 @@
+import type { SQLQueryBindings } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import type * as cf from "@cloudflare/workers-types";
 import { accountSessions } from "@turbostart/core/schema";
-import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { Schema } from "effect";
 import { ensureAccountForEmail, resolveAppHost, sha256Hex, sessionCookieName } from "./auth.ts";
 import { GOLDEN_T3_VERSION } from "./blueprint.ts";
@@ -36,6 +37,24 @@ const OrgSubscriptionRow = Schema.Struct({
   subscription_status: Schema.String,
 });
 
+const DashboardLiveServerResponse = Schema.Struct({
+  teams: Schema.Array(
+    Schema.Struct({
+      slug: Schema.String,
+      servers: Schema.Array(
+        Schema.Struct({
+          handle: Schema.String,
+          spriteName: Schema.String,
+          status: Schema.String,
+          specs: Schema.Struct({
+            cpus: Schema.Number,
+            ramGb: Schema.Number,
+          }),
+        }),
+      ),
+    }),
+  ),
+});
 const DashboardTeamsListResponse = Schema.Struct({
   teams: Schema.Array(
     Schema.Struct({
@@ -2065,6 +2084,151 @@ describe("control API auth & routes", () => {
       expect(suspendedRoute.status).toBe("suspended");
       expect(suspendedRoute.originSecret).toBe(writtenSecret);
       expect(events.slice(-2)).toEqual(["url-auth:sprite", "suspend"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+
+  test("GET /api/dashboard overlaps Fly sprite inventory with D1 per-team hydration", async () => {
+    const { sqlite, binding, db: rawDb } = testDatabase();
+    const { kv } = testKv();
+    const flyDelayMs = 120;
+    const d1DelayMs = 80;
+
+    sqlite.exec(`
+      INSERT INTO organizations
+        (id,slug,name,kind,owner_email,subscription_status,created_at,updated_at)
+        VALUES
+          ('org-alpha','alpha','Alpha Team','personal','owner@overlap.example','active','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z'),
+          ('org-beta','beta','Beta Team','business','owner@overlap.example','active','2026-12-02T00:00:00Z','2026-12-02T00:00:00Z');
+      INSERT INTO instances
+        (id,org_id,owner_email,handle,display_name,provider,machine_tier,sprite_name,sprite_url,public_url,status,created_at,updated_at)
+        VALUES
+          ('inst-alpha','org-alpha','owner@overlap.example','alpha-box','Alpha Box','fly-sprite-v2','starter','ts-alpha','https://ts-alpha.sprites.app','https://alpha-box.turbostart.dev','sleeping','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z'),
+          ('inst-beta','org-beta','owner@overlap.example','beta-box','Beta Box','fly-sprite-v2','starter','ts-beta','https://ts-beta.sprites.app','https://beta-box.turbostart.dev','running','2026-12-02T00:00:00Z','2026-12-02T00:00:00Z');
+    `);
+
+    const cookie = await legacyCookie(rawDb, "owner@overlap.example");
+
+    let flyFetchCount = 0;
+    let flyStartedAt = 0;
+    let flyResolved = false;
+    let flyResolvedAt = 0;
+    const d1HydrationStarts: number[] = [];
+    let d1StartedBeforeFlyResolved = 0;
+
+    const wrapStatement = (
+      statement: cf.D1PreparedStatement,
+      shouldDelay: boolean,
+    ): cf.D1PreparedStatement => {
+      const pause = async () => {
+        if (!shouldDelay) return;
+        d1HydrationStarts.push(performance.now());
+        if (!flyResolved) d1StartedBeforeFlyResolved += 1;
+        await new Promise((resolve) => setTimeout(resolve, d1DelayMs));
+      };
+      const wrapped = {
+        bind: (...values: SQLQueryBindings[]) =>
+          wrapStatement(statement.bind(...values), shouldDelay),
+        raw: async (options?: { columnNames?: boolean }) => {
+          await pause();
+          return options?.columnNames ? statement.raw({ columnNames: true }) : statement.raw();
+        },
+        all: async <T>() => {
+          await pause();
+          return statement.all<T>();
+        },
+        run: async <T>() => {
+          await pause();
+          return statement.run<T>();
+        },
+      };
+      // SAFETY: wrapped implements the bind/raw/all/run subset of D1PreparedStatement exercised by drizzle-orm/d1.
+      return wrapped as cf.D1PreparedStatement;
+    };
+
+    const delayedDbStub: Pick<cf.D1Database, "prepare" | "batch"> = {
+      batch: (statements) => binding.batch(statements),
+      prepare: (sql) =>
+        wrapStatement(
+          binding.prepare(sql),
+          sql.includes('"instances"') || sql.includes('"onboarding_sessions"'),
+        ),
+    };
+    // SAFETY: delayedDbStub implements the prepare/batch subset of D1Database exercised by drizzle-orm/d1.
+    const delayedDb = drizzle(delayedDbStub as cf.D1Database);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === "api.sprites.dev" && url.pathname === "/v1/sprites") {
+        flyFetchCount += 1;
+        flyStartedAt = performance.now();
+        await new Promise((resolve) => setTimeout(resolve, flyDelayMs));
+        flyResolved = true;
+        flyResolvedAt = performance.now();
+        return Response.json({
+          sprites: [
+            {
+              name: "ts-alpha",
+              status: "running",
+              config: { max_cpus: 4, max_ram_gb: 16 },
+            },
+            {
+              name: "ts-beta",
+              status: "suspended",
+              config: { max_cpus: 8, max_ram_gb: 32 },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url.toString()}`);
+    }, originalFetch);
+
+    try {
+      const res = await handleControlRequest(
+        new Request("https://api.turbostart.dev/api/dashboard", {
+          headers: { cookie, origin: "https://turbostart.dev" },
+        }),
+        {
+          kv,
+          db: delayedDb,
+          adminToken: "admin-secret",
+          sprites2ApiToken: "s2_test_token",
+          stage: "test",
+          baseDomain: "turbostart.dev",
+        },
+      );
+      const overlapElapsedMs = performance.now() - flyStartedAt;
+
+      expect(res.status).toBe(200);
+      const body = Schema.decodeUnknownSync(DashboardLiveServerResponse)(await res.json());
+
+      expect(flyFetchCount).toBe(1);
+      expect(d1HydrationStarts.length).toBeGreaterThanOrEqual(4);
+      expect(d1StartedBeforeFlyResolved).toBe(d1HydrationStarts.length);
+      expect(Math.max(...d1HydrationStarts)).toBeLessThan(flyResolvedAt);
+      expect(overlapElapsedMs).toBeLessThan(flyDelayMs + d1DelayMs - 25);
+
+      const alphaTeam = body.teams.find((t) => t.slug === "alpha");
+      const betaTeam = body.teams.find((t) => t.slug === "beta");
+      expect(alphaTeam?.servers).toEqual([
+        {
+          handle: "alpha-box",
+          spriteName: "ts-alpha",
+          status: "running",
+          specs: { cpus: 4, ramGb: 16 },
+        },
+      ]);
+      expect(betaTeam?.servers).toEqual([
+        {
+          handle: "beta-box",
+          spriteName: "ts-beta",
+          status: "sleeping",
+          specs: { cpus: 8, ramGb: 32 },
+        },
+      ]);
     } finally {
       globalThis.fetch = originalFetch;
       sqlite.close();
