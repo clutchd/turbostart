@@ -22,6 +22,7 @@ import {
 } from "react";
 import {
   type AccountInfo,
+  type DashboardPayload,
   STATUS_URL,
   STUDIO_DEMO_URL,
   fetchCurrentAccount,
@@ -31,6 +32,11 @@ import {
   prefetchDashboard,
   readCachedAccount,
 } from "./api.ts";
+import {
+  type EdgeStatus,
+  shouldFetchAccountOnEffect,
+  shouldFetchHealthOnEffect,
+} from "./bootstrap.ts";
 import { requestedApproval } from "./components/AgentApproval.tsx";
 import { Canopy } from "./components/Canopy.tsx";
 import {
@@ -139,7 +145,7 @@ export function App() {
       : "";
   });
   const [handleTouched, setHandleTouched] = useState(false);
-  const [edgeStatus, setEdgeStatus] = useState<"unknown" | "online" | "offline">("unknown");
+  const [edgeStatus, setEdgeStatus] = useState<EdgeStatus>("unknown");
   const [checkoutEnabled, setCheckoutEnabled] = useState<boolean | null>(null);
   const [tier, setTier] = useState<MachineTier>(() => {
     const value = new URLSearchParams(window.location.search).get("tier");
@@ -159,6 +165,8 @@ export function App() {
   const heroInputRef = useRef<HTMLInputElement>(null);
   const heroSubmitRef = useRef<HTMLButtonElement>(null);
   const themeButtonRef = useRef<HTMLButtonElement>(null);
+  const accountCheckedRef = useRef(false);
+  const onDashboard = route.kind === "dashboard";
 
   useEffect(() => {
     function onPopState() {
@@ -169,10 +177,14 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!shouldFetchAccountOnEffect({ onDashboard, accountChecked: accountCheckedRef.current })) {
+      return;
+    }
     let active = true;
     fetchCurrentAccount()
       .then((res) => {
         if (active) {
+          accountCheckedRef.current = true;
           setAccount(res.account);
         }
       })
@@ -180,7 +192,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [onDashboard]);
 
   useEffect(() => {
     if (edgeStatus === "offline") {
@@ -188,7 +200,9 @@ export function App() {
       window.addEventListener("online", retry);
       return () => window.removeEventListener("online", retry);
     }
-    if (edgeStatus !== "unknown") return;
+    if (!shouldFetchHealthOnEffect({ edgeStatus, onDashboard, modalOpen: modalState.open })) {
+      return;
+    }
     let active = true;
     fetch(`${getApiBaseUrl()}/api/health`, { signal: AbortSignal.timeout(8000) })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error("unhealthy"))))
@@ -205,7 +219,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [edgeStatus]);
+  }, [edgeStatus, onDashboard, modalState.open]);
 
   useEffect(() => {
     if (route.kind === "home" && !checkoutCanceled) countSignupStep("visit");
@@ -240,6 +254,21 @@ export function App() {
     window.scrollTo(0, 0);
   }, []);
 
+  const handleSignedIn = useCallback((signedIn: AccountInfo) => {
+    accountCheckedRef.current = true;
+    setAccount(signedIn);
+  }, []);
+
+  const handleDashboardLoaded = useCallback(
+    (payload: Pick<DashboardPayload, "account" | "checkoutEnabled">) => {
+      accountCheckedRef.current = true;
+      setAccount(payload.account);
+      setCheckoutEnabled(Boolean(payload.checkoutEnabled));
+      setEdgeStatus("online");
+    },
+    [],
+  );
+
   const openOnboarding = useCallback(
     (input: { readonly id: string; readonly token: string }) => {
       const nextUrl = `/onboarding?id=${encodeURIComponent(input.id)}&token=${encodeURIComponent(input.token)}`;
@@ -247,7 +276,10 @@ export function App() {
       setCheckoutCanceled(false);
       navigateTo(nextUrl, { kind: "onboarding", id: input.id, token: input.token });
       void fetchCurrentAccount()
-        .then((res) => setAccount(res.account))
+        .then((res) => {
+          accountCheckedRef.current = true;
+          setAccount(res.account);
+        })
         .catch(() => undefined);
     },
     [navigateTo],
@@ -279,6 +311,8 @@ export function App() {
   );
 
   const requireDashboardLogin = useCallback(() => {
+    accountCheckedRef.current = true;
+    setAccount(null);
     const params = new URLSearchParams(window.location.search);
     const approvalId = requestedApproval(params);
     const target = params.get("connect");
@@ -494,7 +528,7 @@ export function App() {
               <LoginPage
                 initialEmail={current.initialEmail}
                 onAuthenticated={(signedIn) => {
-                  setAccount(signedIn);
+                  handleSignedIn(signedIn);
                   if (current.nextPath) {
                     navigateTo(current.nextPath, { kind: "dashboard" });
                   } else {
@@ -516,9 +550,11 @@ export function App() {
                   }
                 >
                   <DashboardPage
-                    onSignedIn={setAccount}
+                    onSignedIn={handleSignedIn}
+                    onDashboardLoaded={handleDashboardLoaded}
                     onRequireLogin={requireDashboardLogin}
                     onSignedOut={() => {
+                      accountCheckedRef.current = true;
                       setAccount(null);
                       goHome();
                     }}
@@ -865,7 +901,7 @@ export function App() {
       <OnboardingModal
         key={String(modalState.open)}
         account={account}
-        onSignedIn={setAccount}
+        onSignedIn={handleSignedIn}
         offline={edgeStatus === "offline"}
         onRetry={() => setEdgeStatus("unknown")}
         open={modalState.open}

@@ -68,6 +68,9 @@ const DevToolsPanel = lazy(() =>
 
 interface DashboardPageProps {
   readonly onSignedIn: (account: AccountInfo) => void;
+  readonly onDashboardLoaded: (
+    payload: Pick<DashboardPayload, "account" | "checkoutEnabled">,
+  ) => void;
   readonly onRequireLogin: () => void;
   readonly onSignedOut: () => void;
   readonly onOpenOnboarding: (input: { readonly id: string; readonly token: string }) => void;
@@ -207,6 +210,7 @@ function showDialog(dialog: HTMLDialogElement | null) {
 
 export function DashboardPage({
   onSignedIn,
+  onDashboardLoaded,
   onRequireLogin,
   onSignedOut,
   onOpenOnboarding,
@@ -303,6 +307,10 @@ export function DashboardPage({
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    if (data) onDashboardLoaded(data);
+  }, [data, onDashboardLoaded]);
 
   // Only reveal subtle text indicator on cold cache if network exceeds 180ms.
   useEffect(() => {
