@@ -30,8 +30,12 @@
     "test": {
       "dependsOn": ["^build"]
     },
+    "transit": {
+      "dependsOn": ["^transit"]
+    },
     "typecheck": {
-      "dependsOn": []
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/tsconfig.base.json"]
     },
     "//#typecheck:root": {
       "inputs": [
