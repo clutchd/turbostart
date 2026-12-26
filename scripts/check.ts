@@ -17,10 +17,11 @@ const env = {
 const lanes: readonly CheckLane[] = [
   { name: "format", cmd: ["oxfmt", "--check", "."] },
   { name: "lint", cmd: ["oxlint", "--deny-warnings", "."] },
-  { name: "typecheck:root", cmd: ["tsc", "-p", "tsconfig.json"] },
   {
-    name: includeBuild ? "typecheck+build:workspaces" : "typecheck:workspaces",
-    cmd: includeBuild ? ["turbo", "run", "typecheck", "build"] : ["turbo", "run", "typecheck"],
+    name: includeBuild ? "typecheck+build" : "typecheck",
+    cmd: includeBuild
+      ? ["turbo", "run", "typecheck", "typecheck:root", "build"]
+      : ["turbo", "run", "typecheck", "typecheck:root"],
   },
   { name: "test", cmd: ["bun", "test"] },
   {
