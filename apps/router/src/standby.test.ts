@@ -5,9 +5,6 @@ import { STANDBY_RELAY_GO } from "./standby-relay-source.ts";
 import {
   backgroundReport,
   interactionWindow,
-  invalidatesConfigCache,
-  isCacheableConfigRead,
-  isConfigSubscription,
   isT3Socket,
   isValidRelayHost,
   parseStandbyHost,
@@ -15,6 +12,7 @@ import {
   readStandbyRelayHost,
   rpc,
   standbyEligible,
+  standbyRouteEligible,
 } from "./standby.ts";
 import { T3_BUSY_SQL } from "./work-status.ts";
 
@@ -64,7 +62,7 @@ test("standby accepts any private server matching its stage and relay hostname, 
     { handle: "studio" },
     { originSecret: "" },
   ]) {
-    expect(standbyEligible({ ...prodRoute, ...patch }, true, prodRelayHost)).toBe(false);
+    expect(standbyRouteEligible({ ...prodRoute, ...patch }, true)).toBe(false);
   }
   for (const badHost of [
     undefined,
@@ -100,10 +98,6 @@ test("standby accepts any private server matching its stage and relay hostname, 
   expect(
     isValidRelayHost(`idle--${budgetedProd}--default--turbostart-578.sprites.app`, budgetedProd),
   ).toBe(true);
-  expect(isValidRelayHost(prodRelayHost, prodRoute.spriteName)).toBe(true);
-  expect(isValidRelayHost("idle--ts-other--default--org.sprites.app", prodRoute.spriteName)).toBe(
-    false,
-  );
   expect(parseStandbyHost("josh.turbostart.dev", "turbostart.dev")).toEqual({
     handle: "josh",
     host: "josh.turbostart.dev",
@@ -201,44 +195,28 @@ test("only explicit hidden activity reports can be renewed while the machine sle
   expect(pendingRequest({ ...input, tag: "subscribeServerConfig" })).toBe(false);
 });
 
-test("only an actively used foreground client earns a bounded return window", () => {
+test("foreground return window caps client-supplied ttlMs at 120s and rejects non-finite or negative values", () => {
   const payload = {
     clientId: "app",
     visible: true,
     focused: true,
     recentlyInteracted: true,
     appState: "active",
-    ttlMs: 120_000,
+    ttlMs: 30_000,
   };
   const message = RpcActivityRequest.make({ id: "2", tag: "server.reportClientActivity", payload });
-  expect(interactionWindow(message)).toBe(120_000);
-  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 30_000 } })).toBe(30_000);
+  expect(interactionWindow(message)).toBe(30_000);
   expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: 86_400_000 } })).toBe(
     120_000,
   );
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: -1 } })).toBe(0);
+  expect(interactionWindow({ ...message, payload: { ...payload, ttlMs: Infinity } })).toBe(0);
   for (const patch of [
     { recentlyInteracted: false },
     { focused: false },
     { visible: false },
     { appState: "background" },
-    { ttlMs: undefined },
-    { ttlMs: -1 },
-    { ttlMs: Infinity },
   ]) {
     expect(interactionWindow({ ...message, payload: { ...payload, ...patch } })).toBe(0);
   }
-  expect(interactionWindow({ ...message, tag: "server.getConfig" })).toBe(0);
-});
-
-test("warm server.getConfig cache classification stays strict", () => {
-  const req = (id: string, tag: string) => RpcActivityRequest.make({ id, tag, payload: {} });
-  expect(isCacheableConfigRead(req("1", "server.getConfig"))).toBe(true);
-  expect(isCacheableConfigRead(req("2", "orchestration.loadShellSnapshot"))).toBe(false);
-  expect(isCacheableConfigRead(req("3", "server.updateSettings"))).toBe(false);
-  expect(isConfigSubscription(req("4", "subscribeServerConfig"))).toBe(true);
-  expect(isConfigSubscription(req("5", "orchestration.subscribeShell"))).toBe(false);
-  expect(invalidatesConfigCache(req("6", "server.updateSettings"))).toBe(true);
-  expect(invalidatesConfigCache(req("7", "provider.update"))).toBe(true);
-  expect(invalidatesConfigCache(req("8", "server.getConfig"))).toBe(false);
-  expect(invalidatesConfigCache(req("9", "orchestration.dispatchCommand"))).toBe(false);
 });

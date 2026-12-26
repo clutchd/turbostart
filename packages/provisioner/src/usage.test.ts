@@ -58,8 +58,8 @@ test("treats a sleeping demo as healthy, accounts for deleted VMs and flags runa
   expect(report.alerts.join("\n")).toContain("ts-studio: demo cost exceeded");
   expect(report.alerts.join("\n")).toContain("ts-studio: idle suspension");
   expect(report.alerts.join("\n")).toContain("no registration");
-  expect(report.alerts.join("\n")).toContain("idle suspension");
-  expect(report.alerts.join("\n")).toContain("continuously running");
+  expect(report.alerts.join("\n")).toContain("ts-clutchd: idle suspension");
+  expect(report.alerts.join("\n")).toContain("ts-clutchd: continuously running");
   expect(report.alerts.join("\n")).toContain("daily budget");
 });
 

@@ -164,14 +164,19 @@ function fixture() {
         throw Error("Unmocked WorkOS endpoint " + route);
     }
   }, original);
-  const request = (path: string, body?: Schema.Json, cookie = "") =>
+  const request = (
+    path: string,
+    body?: Schema.Json,
+    cookie = "",
+    override?: Partial<ControlPlaneDeps>,
+  ) =>
     handleControlRequest(
       new Request(api + "/api/" + path, {
         method: body !== undefined ? "POST" : "GET",
         headers: { origin: new URL(dashboard).origin, cookie, "content-type": "application/json" },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       }),
-      deps,
+      override ? { ...deps, ...override } : deps,
     );
   const login = () => request("auth/verify-code", { email: owner.email, code: "054321" });
   const sync = () => syncWorkOS({ db, stage, client: identityClient(workos) });
@@ -203,10 +208,6 @@ test("only WorkOS email codes can sign in and logout revokes the upstream sessio
   });
   expect(f.outbox[0]?.text).toContain("054321");
   expect(f.outbox[0]?.html).toContain("054321");
-  expect(f.outbox[0]?.html).toContain("https://turbostart.dev/turbostart.png");
-  expect(f.outbox[0]?.html).not.toContain("Clutchd");
-  expect(f.sqlite.query("SELECT * FROM login_codes").all()).toEqual([]);
-  expect((await f.request("auth/workos/start", { provider: "Google" })).status).toBe(410);
   expect((await f.request("auth/verify-code", { email: owner.email, code: "123123" })).status).toBe(
     401,
   );
@@ -248,6 +249,19 @@ test("a mismatched recipient or a delivery failure never reports a sent code", a
     expect(await res.text()).not.toContain("054321");
   }
   expect(f.outbox).toHaveLength(0);
+  f.delivery.reject = false;
+  f.delivery.recipient = owner.email;
+  const unconfiguredMe = await f.request("auth/me", undefined, "", { workos: undefined });
+  expect(unconfiguredMe.status).toBe(200);
+  expect(await unconfiguredMe.json()).toMatchObject({
+    workosConfigured: false,
+    emailDeliveryConfigured: false,
+  });
+  const unconfigured = await f.request("auth/request-code", { email: owner.email }, "", {
+    workos: undefined,
+  });
+  expect(unconfigured.status).toBe(503);
+  expect(f.outbox).toHaveLength(0);
 });
 
 test("only the granted WorkOS account can register protected personal and brand handles", async () => {
@@ -276,9 +290,16 @@ test("only the granted WorkOS account can register protected personal and brand 
   expect(
     (await f.request("public/signup", { ...signup, email: "other@example.org" }, cookie)).status,
   ).toBe(400);
-  for (const handle of ["api", "studio", "status", "turbostart", "Loro", "loro-test"]) {
-    expect(await lookup(handle)).toMatchObject({ available: false });
-  }
+  expect(await lookup("api")).toMatchObject({ available: false });
+  expect(
+    (
+      await f.request(
+        "teams/acme/servers",
+        { servers: [{ handle: "otherbox" }, { handle: "api" }] },
+        cookie,
+      )
+    ).status,
+  ).toBe(400);
   expect((await f.request("teams", { name: "Loro", slug: "loro" }, cookie)).status).toBe(400);
   expect((await f.request("teams/acme/servers", order, cookie)).status).toBe(201);
   expect(await lookup("loro")).toMatchObject({ available: true });

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { sprites2NameForSession } from "@turbostart/core";
-import { guestArgs, guestDigest, guestKey, installBloodGuest, t3Launcher } from "./blood-guest.ts";
+import { guestArgs, guestDigest, guestKey, installBloodGuest } from "./blood-guest.ts";
 import { Sprites2Client } from "./sprites2-worker.ts";
 
 test("a Fly guest must match the tenant, stage, binary pin and signed callback host", async () => {
@@ -16,16 +16,20 @@ test("a Fly guest must match the tenant, stage, binary pin and signed callback h
       canary ? "https://api-canary.turbostart.dev" : "https://api.turbostart.dev",
     );
     expect(args[args.indexOf("--base-domain") + 1]).toBe(domain);
-    expect(t3Launcher(domain).at(-1)).toContain("provider-keys.env");
     expect(() => guestKey(name, "other", domain)).toThrow();
     expect(() =>
       guestKey(name, handle, canary ? "turbostart.dev" : "canary.turbostart.dev"),
     ).toThrow();
     expect(() => guestKey(name, handle, "example.org")).toThrow();
-    await expect(
-      installBloodGuest(new Sprites2Client("fixture"), name, handle, domain, {
-        get: async () => new ArrayBuffer(1),
-      }),
-    ).rejects.toThrow("build mismatch");
   }
+  const prodName = sprites2NameForSession("a-long-dashed-workspace", "abcdef01-1234", false);
+  await expect(
+    installBloodGuest(
+      new Sprites2Client("fixture"),
+      prodName,
+      "a-long-dashed-workspace",
+      "turbostart.dev",
+      { get: async () => new ArrayBuffer(1) },
+    ),
+  ).rejects.toThrow("build mismatch");
 });

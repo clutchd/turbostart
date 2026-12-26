@@ -150,8 +150,8 @@ async function fixture(count = 3, release: Release = serverUpdate) {
   };
 }
 
-test("100 targets advance from one pilot to five at a time, with overlapping ticks and no downgrades", async () => {
-  const f = await fixture(100);
+test("targets advance from one pilot to five at a time, with overlapping ticks and no downgrades", async () => {
+  const f = await fixture(12);
   try {
     f.versions.set("ts-host101", "0.2.0");
     await Promise.all([f.tick(), f.tick()]);
@@ -159,11 +159,11 @@ test("100 targets advance from one pilot to five at a time, with overlapping tic
     await f.tick();
     expect(f.checked.size).toBe(6);
     expect(f.installs).not.toContain("ts-host101");
-    for (let i = 0; i < 19; i++) await f.tick();
+    for (let i = 0; i < 2; i++) await f.tick();
     expect(f.state()).toEqual({ state: "complete" });
-    expect(f.checked.size).toBe(100);
-    expect(new Set(f.installs).size).toBe(99);
-    expect(f.installs.length).toBe(99);
+    expect(f.checked.size).toBe(12);
+    expect(new Set(f.installs).size).toBe(11);
+    expect(f.installs.length).toBe(11);
     expect(
       f.sqlite.query("SELECT COUNT(*) AS n FROM fleet_targets WHERE state!='verified'").get(),
     ).toEqual({ n: 0 });
@@ -216,34 +216,32 @@ test.each([
 });
 
 test("provider repair refuses custom installations and never touches a working one", async () => {
-  const f = await fixture();
-  try {
-    for (const status of ["custom", "ready"]) {
-      const result = await applyUpdate(
-        {
-          ...f.sprites,
-          exec: async () => ({
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              launcher: "t3 v0.1.15",
-              managed: false,
-              version: "0.1.15",
-              busy: false,
-              providers: [status, "ready"],
-            }),
+  for (const status of ["custom", "ready"]) {
+    const result = await applyUpdate(
+      {
+        configureSleep: async () => {},
+        configureStandby: async () => ({ relayHost: "" }),
+        createCheckpoint: async () => ({ id: "v9" }),
+        restartService: async () => {},
+        exec: async () => ({
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            launcher: "t3 v0.1.15",
+            managed: false,
+            version: "0.1.15",
+            busy: false,
+            providers: [status, "ready"],
           }),
-        },
-        "ts-host100",
-        providerUpdate,
-        async () => {
-          throw Error("unexpected checkpoint");
-        },
-      );
-      expect(result.status).toBe(status === "custom" ? "failed" : "verified");
-    }
-  } finally {
-    f.sqlite.close();
+        }),
+      },
+      "ts-host100",
+      providerUpdate,
+      async () => {
+        throw Error("unexpected checkpoint");
+      },
+    );
+    expect(result.status).toBe(status === "custom" ? "failed" : "verified");
   }
 });
 

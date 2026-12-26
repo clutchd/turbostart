@@ -113,19 +113,21 @@ async function workspace(sprites2ApiToken?: string) {
       },
     });
   };
-  const dashboard = async (user: string, key?: string) => {
+  const dashboardRaw = async (user: string, key?: string) => {
     const res = await api(user, "dashboard", "GET", undefined, key);
     expect(res.status).toBe(200);
-    const { teams } = Schema.decodeUnknownSync(DashboardTeamsResponse)(await res.json());
-    return teams;
+    const raw = await res.text();
+    const { teams } = Schema.decodeUnknownSync(Schema.fromJsonString(DashboardTeamsResponse))(raw);
+    return { teams, raw };
   };
+  const dashboard = async (user: string, key?: string) => (await dashboardRaw(user, key)).teams;
   const issue = async (scopes: string[]) => {
     const res = await api("owner", "teams/acme/keys", "POST", { name: "Test", days: 7, scopes });
     expect(res.status).toBe(201);
     const { token } = Schema.decodeUnknownSync(IssuedTokenResponse)(await res.json());
     return token;
   };
-  return { api, sqlite, dashboard, issue, providers };
+  return { api, sqlite, dashboard, dashboardRaw, issue, providers };
 }
 
 const settings = "teams/acme/settings";
@@ -165,11 +167,14 @@ test("only the owner can change policy, set provisioning overrides and grant adm
 });
 
 test("a restricted member sees only their own roster entry, servers and pending setup", async () => {
-  const { api, dashboard, sqlite } = await workspace();
+  const { api, dashboard, dashboardRaw, sqlite } = await workspace();
   sqlite.run(
     "UPDATE organizations SET stripe_subscription_id='sub',subscription_status='active' WHERE id='team'",
   );
-  const [team] = await dashboard("member");
+  const {
+    teams: [team],
+    raw: memberRaw,
+  } = await dashboardRaw("member");
   expect(team!.servers.map((s) => s.handle).sort()).toEqual(["memberbox", "memberdraft"]);
   expect(team!.members.map((m) => m.email)).toEqual(["member@example.org"]);
   expect(team).toMatchObject({ billableServers: 0, monthlyUsd: 0 });
@@ -181,7 +186,7 @@ test("a restricted member sees only their own roster entry, servers and pending 
     "ownerbox",
     "ownerdraft",
   ]);
-  expect(JSON.stringify(team)).not.toContain("owner-secret");
+  expect(memberRaw).not.toContain("owner-secret");
   expect((await api("member", "servers/ownerbox/actions", "POST", { action: "pair" })).status).toBe(
     403,
   );
@@ -190,9 +195,12 @@ test("a restricted member sees only their own roster entry, servers and pending 
     (await api("member", "servers/memberbox", "PATCH", { ownerEmail: "other@example.org" })).status,
   ).toBe(403);
   expect((await api("owner", settings, "PATCH", { membersSeeAll: true })).status).toBe(200);
-  const [shared] = await dashboard("member");
+  const {
+    teams: [shared],
+    raw: sharedRaw,
+  } = await dashboardRaw("member");
   expect(shared!.servers).toHaveLength(4);
-  expect(JSON.stringify(shared)).not.toContain("owner-secret");
+  expect(sharedRaw).not.toContain("owner-secret");
 });
 
 test("individual allow, deny and inherit are enforced by the server creation route", async () => {
@@ -219,11 +227,14 @@ test("individual allow, deny and inherit are enforced by the server creation rou
 });
 
 test("required SSO hides workspace data and setup links until a current WorkOS membership is verified", async () => {
-  const { sqlite, api, dashboard } = await workspace();
+  const { sqlite, api, dashboard, dashboardRaw } = await workspace();
   sqlite.exec(
     "UPDATE organizations SET login_policy='sso',login_scope='members',login_hours=4 WHERE id='team'",
   );
-  const [locked] = await dashboard("member");
+  const {
+    teams: [locked],
+    raw: lockedRaw,
+  } = await dashboardRaw("member");
   expect(locked).toMatchObject({
     locked: true,
     canProvision: false,
@@ -231,7 +242,7 @@ test("required SSO hides workspace data and setup links until a current WorkOS m
     servers: [],
     members: [],
   });
-  expect(JSON.stringify(locked)).not.toMatch(/@example.org|secret|memberbox/);
+  expect(lockedRaw).not.toMatch(/owner@example\.org|secret|memberbox/);
   expect(
     (await api("member", "servers/memberbox/actions", "POST", { action: "pair" })).status,
   ).toBe(403);
@@ -316,11 +327,11 @@ test("removal requires reassignment and cuts off the previous member's session i
 });
 
 test("agent keys cannot inherit the owner's cookie, enterprise controls, pairing or other workspaces", async () => {
-  const { api, issue, dashboard } = await workspace();
+  const { api, issue, dashboardRaw } = await workspace();
   const read = await issue([]);
-  const teams = await dashboard("owner", read);
+  const { teams, raw } = await dashboardRaw("owner", read);
   expect(teams.map((t) => t.slug)).toEqual(["acme"]);
-  expect(JSON.stringify(teams)).not.toMatch(/secret|onboardingToken/);
+  expect(raw).not.toMatch(/secret|onboardingToken/);
   expect((await api("owner", servers, "POST", { handle: "newbox" }, read)).status).toBe(403);
   expect((await api("owner", settings, "PATCH", { name: "Denied" }, read)).status).toBe(403);
   expect(
@@ -728,6 +739,7 @@ test("pairing verifies route ownership and origin, and revokeAll / reassignment 
     );
 
     // Reassigning with revokeExistingAccess wipes T3 access on the Sprite too.
+    const commandsBeforeReassign = commands.length;
     const reassignRes = await api("owner", "servers/memberbox", "PATCH", {
       ownerEmail: "owner@example.org",
       revokeExistingAccess: true,
@@ -738,6 +750,7 @@ test("pairing verifies route ownership and origin, and revokeAll / reassignment 
       ownerEmail: "owner@example.org",
       accessRevoked: true,
     });
+    expect(commands.length).toBeGreaterThan(commandsBeforeReassign);
     expect(commands.at(-1)?.at(-1)).toBe("all");
   } finally {
     globalThis.fetch = original;

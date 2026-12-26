@@ -273,9 +273,6 @@ describe("platform operator dev tools API", () => {
         deps,
       );
     try {
-      for (const cookie of ["op-legacy-cookie", "cust-workos-cookie", "unknown"]) {
-        expect((await read(cookie)).status).toBe(404);
-      }
       const at = now - 5_000;
       const save = (req: Request, status: number, offset: number) =>
         recordOperatorActivity(
@@ -352,17 +349,7 @@ describe("platform operator dev tools API", () => {
       throw new Error("Unexpected fetch: " + req.url);
     }, originalFetch);
     try {
-      // Unauthenticated -> 404
-      expect(
-        (
-          await handleControlRequest(
-            new Request("https://api.turbostart.dev/api/operator/overview"),
-            deps,
-          )
-        ).status,
-      ).toBe(404);
-
-      // Customer org owner -> no operator flag on /api/auth/me or /api/dashboard, and 404 on /api/operator/*
+      // Customer org owner -> no operator flag on /api/auth/me
       const custMe = await handleControlRequest(
         new Request("https://api.turbostart.dev/api/auth/me", {
           headers: { cookie: "__Host-turbostart_session=cust-workos-cookie" },
@@ -373,64 +360,23 @@ describe("platform operator dev tools API", () => {
       const custMeBody = Schema.decodeUnknownSync(MeAccountResponse)(await custMe.json());
       expect(custMeBody.account.isPlatformOperator).toBeUndefined();
 
-      expect(
-        (
-          await handleControlRequest(
-            new Request("https://api.turbostart.dev/api/operator/overview", {
-              headers: { cookie: "__Host-turbostart_session=cust-workos-cookie" },
-            }),
-            deps,
-          )
-        ).status,
-      ).toBe(404);
-
-      // Operator with legacy non-WorkOS session -> 404
-      expect(
-        (
-          await handleControlRequest(
-            new Request("https://api.turbostart.dev/api/operator/overview", {
-              headers: { cookie: "__Host-turbostart_session=op-legacy-cookie" },
-            }),
-            deps,
-          )
-        ).status,
-      ).toBe(404);
-
-      // Operator agent API key -> 404
-      expect(
-        (
-          await handleControlRequest(
-            new Request("https://api.turbostart.dev/api/operator/overview", {
-              headers: { authorization: "Bearer ts_agent_operator_key_12345" },
-            }),
-            deps,
-          )
-        ).status,
-      ).toBe(404);
-
-      // Operator session passed as Bearer instead of cookie -> 404
-      expect(
-        (
-          await handleControlRequest(
-            new Request("https://api.turbostart.dev/api/operator/overview", {
-              headers: { authorization: "Bearer op-workos-cookie" },
-            }),
-            deps,
-          )
-        ).status,
-      ).toBe(404);
-
-      // Fail closed when PLATFORM_OPERATOR_EMAILS is unset/empty
-      expect(
-        (
-          await handleControlRequest(
-            new Request("https://api.turbostart.dev/api/operator/overview", {
-              headers: { cookie: "__Host-turbostart_session=op-workos-cookie" },
-            }),
-            { ...deps, operatorEmails: [] },
-          )
-        ).status,
-      ).toBe(404);
+      for (const [headers, overrideDeps] of [
+        [{}, deps],
+        [{ cookie: "__Host-turbostart_session=cust-workos-cookie" }, deps],
+        [{ cookie: "__Host-turbostart_session=op-legacy-cookie" }, deps],
+        [{ authorization: "Bearer ts_agent_operator_key_12345" }, deps],
+        [{ authorization: "Bearer op-workos-cookie" }, deps],
+        [{ cookie: "__Host-turbostart_session=op-workos-cookie" }, { ...deps, operatorEmails: [] }],
+      ] as const) {
+        expect(
+          (
+            await handleControlRequest(
+              new Request("https://api.turbostart.dev/api/operator/overview", { headers }),
+              overrideDeps,
+            )
+          ).status,
+        ).toBe(404);
+      }
     } finally {
       globalThis.fetch = originalFetch;
       sqlite.close();
@@ -469,30 +415,12 @@ describe("platform operator dev tools API", () => {
           ],
         });
       }
-      if (url.pathname.endsWith("/fs/write")) {
-        calls.push("write:" + (url.searchParams.get("path") ?? ""));
-        return new Response("");
-      }
       if (url.pathname.endsWith("/exec")) {
-        const cmd = url.searchParams.getAll("cmd").join(" ");
-        if (cmd.includes("test -x")) calls.push("check-runner");
-        else if (cmd.includes("go build")) calls.push("go-build");
-        else if (cmd.includes("chmod 600") && cmd.includes("origin-secret"))
-          calls.push("install-secret");
-        else calls.push("health");
         return Response.json({
           type: "exec",
           exit_status: 0,
           stdout: JSON.stringify({ serverVersion: "0.1.16" }),
         });
-      }
-      if (url.pathname.endsWith("/services/http")) {
-        calls.push("put-service");
-        return new Response("");
-      }
-      if (url.pathname.endsWith("/services/http/restart")) {
-        calls.push("restart");
-        return new Response("");
       }
       if (url.pathname === "/v1/sprites/ts-acmebox" && req.method === "PUT") {
         const body = Schema.decodeUnknownSync(SpriteUrlSettingsBody)(await req.json());

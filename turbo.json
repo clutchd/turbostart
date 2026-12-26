@@ -30,8 +30,11 @@
     "test": {
       "dependsOn": ["^build"]
     },
+    "transit": {
+      "dependsOn": ["^transit"]
+    },
     "typecheck": {
-      "dependsOn": ["^build", "^typecheck"]
+      "dependsOn": ["transit"]
     }
   }
 }

@@ -390,6 +390,26 @@ test("warm per-peer config cache isolates peers, invalidates on push, and clears
         `D${idA}:{"_tag":"Exit","requestId":"cfg3","exit":{"_tag":"Success","value":{"version":"0.1.17"}}}`,
       );
 
+      // Mutating RPC invalidation: both server.* writes and provider.* writes clear cached config.
+      for (const [mutId, mutTag, readId] of [
+        ["mut1", "server.updateSettings", "cfg3b"],
+        ["mut2", "provider.update", "cfg3c"],
+      ] as const) {
+        await relay.webSocketMessage(
+          peerA.ws,
+          makeRpc(mutId, mutTag, { patch: { environmentName: "updated" } }),
+        );
+        activeMux!.emitMessage(
+          `D${idA}:{"_tag":"Exit","requestId":"${mutId}","exit":{"_tag":"Success","value":null}}`,
+        );
+        const sentBeforeMutated = activeMux!.sent.length;
+        await relay.webSocketMessage(peerA.ws, makeRpc(readId, "server.getConfig"));
+        expect(activeMux!.sent.length).toBe(sentBeforeMutated + 1);
+        activeMux!.emitMessage(
+          `D${idA}:{"_tag":"Exit","requestId":"${readId}","exit":{"_tag":"Success","value":{"version":"0.1.17"}}}`,
+        );
+      }
+
       // Park the tunnel: cached config is cleared so a revoked peerA is closed instead of receiving stale config.
       await relay.webSocketMessage(
         peerA.ws,

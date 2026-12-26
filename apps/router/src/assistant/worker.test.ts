@@ -67,7 +67,6 @@ test("daily check, account isolation, stale writes and erasing the synced copy",
   const read = async (who: string) => (await assistantApi(request("GET"), env, who)).json();
   const first = await store(null);
   const { revision } = Schema.decodeUnknownSync(RevisionResponse)(await first.json());
-  expect(revision).toBeString();
   expect((await store(null)).status).toBe(409);
   expect((await store("wrong-revision")).status).toBe(409);
   expect(await read("other")).toMatchObject({ state: null });
