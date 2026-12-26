@@ -35,47 +35,62 @@ const stages = args.flatMap((arg, i) =>
 );
 if (stages.length > 1) throw new Error("Choose one environment.");
 const stage = stages.length ? stages[0] : process.env.ALCHEMY_STAGE;
-const isDestroy = args[0] === "destroy";
-if (stage === "canary" || stage === "staging") {
-  if (args.some((arg) => arg === "--include" || arg.startsWith("--include=")))
-    throw new Error("Use --with-router to include the Canary API with the web app.");
+const valueFlags = new Set([
+  "--log-level",
+  "--log-format",
+  "--env-file",
+  "--stage",
+  "--config",
+  "-c",
+]);
+let command: string | undefined;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (!arg || arg === "--") break;
+  if (valueFlags.has(arg)) {
+    i++;
+    continue;
+  }
+  if (!arg.startsWith("-")) {
+    command = arg;
+    break;
+  }
+}
+const isDestroy = command === "destroy";
+const hasDetectDrift = args.some((arg) => /^--detect-drift(?:=(?:true|yes|on|1|y))?$/i.test(arg));
+const isSelectionCommand = command === "deploy" || command === "plan";
+const setStage = (target: string) => {
   const index = args.findIndex((arg) => arg === "--stage" || arg.startsWith("--stage="));
   if (index !== -1) args.splice(index, args[index] === "--stage" ? 2 : 1);
-  args.push("--stage", "staging", "--include", "Web", "--include", "VerifyDeployment");
-  const router = args.indexOf("--with-router");
-  if (router !== -1) args.splice(router, 1);
-  if (router !== -1 || process.env.WITH_ROUTER === "true") {
-    process.env.WITH_ROUTER = "true";
-    args.push(
-      "--include",
-      "Router",
-      "--include",
-      "CanaryTenantRoute",
-      "--include",
-      "CanaryTenantDns",
-      "--include",
-      "CanaryCallbackDns",
-      "--include",
-      "BloodCanaryRoute",
-      "--include",
-      "BloodWake",
-      "--include",
-      "BloodTestWebhook",
-    );
-    for (const handle of (process.env.CANARY_SERVER_HANDLES ?? "").split(",")) {
-      if (handle.trim())
-        args.push(
-          "--include",
-          "CanaryServerRoute-" + handle.trim(),
-          "--include",
-          "CanaryServer-" + handle.trim() + "Dns",
-        );
+  args.push("--stage", target);
+};
+if (stage === "canary" || stage === "staging") {
+  if (args.some((arg) => /^--(?:include|exclude)(?:=|$)/.test(arg)))
+    throw new Error("Use --with-router to include the Canary API with the web app.");
+  setStage("staging");
+  let withRouter = false;
+  for (let i = args.length - 1; i >= 0; i--) {
+    if (args[i] === "--with-router") {
+      args.splice(i, 1);
+      withRouter = true;
     }
   }
-} else if ((stage === "prod" || stage === "production") && !isDestroy) {
-  const key = process.env.SPRITES2_API_TOKEN;
-  if (!key) throw Error("Production standby relay requires SPRITES2_API_TOKEN.");
-  process.env.STANDBY_RELAY_TOKEN = await attenuateStandbyToken(key);
+  const enableRouter = withRouter || process.env.WITH_ROUTER === "true";
+  if ((hasDetectDrift || command === "drift") && !isDestroy && !enableRouter) {
+    throw new Error("Staging drift checks require --with-router.");
+  }
+  if (isSelectionCommand && !isDestroy && !hasDetectDrift) {
+    // VerifyDeployment pulls in the router, routes and DNS through its dependencies.
+    args.push("--include", "Web", "--include", "VerifyDeployment");
+  }
+  process.env.WITH_ROUTER = String(enableRouter);
+} else if (stage === "prod" || stage === "production") {
+  setStage("prod");
+  if (!isDestroy) {
+    const key = process.env.SPRITES2_API_TOKEN;
+    if (!key) throw Error("Production standby relay requires SPRITES2_API_TOKEN.");
+    process.env.STANDBY_RELAY_TOKEN = await attenuateStandbyToken(key);
+  }
 }
 const child = spawn(["alchemy", ...args], {
   env: { ...process.env },

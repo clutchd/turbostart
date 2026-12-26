@@ -1,16 +1,17 @@
-import assert from "node:assert/strict";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Fly from "@alchemy.run/fly";
 import * as Stripe from "@alchemy.run/stripe";
 import * as Alchemy from "alchemy";
+import type { Input } from "alchemy/Input";
 import * as Output from "alchemy/Output";
-import { isActionState, State } from "alchemy/State";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
+import { canaryDomains, inspectCanary } from "./apps/router/src/infra/access.ts";
 import {
   CanaryEdgeRoutes,
   ControlPlaneDb,
@@ -20,105 +21,17 @@ import {
   TenantRoutes,
   WildcardEdgeRouting,
 } from "./apps/router/src/infra/resources.ts";
-import { StageSettings } from "./apps/router/src/infra/stage.ts";
+import { ProtectedApi, StageSettings } from "./apps/router/src/infra/stage.ts";
+import {
+  canaryIssuer,
+  checkHealth,
+  deploymentVerification,
+  probeCredentials,
+  requireRevision,
+  requireVerifiedCanary,
+} from "./apps/router/src/infra/verify.ts";
 import * as RouterWorker from "./apps/router/src/worker.ts";
 import { prepareHostedWeb } from "./scripts/prepare-hosted-web.ts";
-
-const get = (url: string, headers?: HeadersInit) =>
-  fetch(url, { redirect: "manual", headers, signal: AbortSignal.timeout(15000) });
-
-async function checkHealth(stage: string, domain: string, revision?: string) {
-  if (stage === "prod") {
-    const [api, web] = await Promise.all([
-      get(`https://api.${domain}/api/health`),
-      get(`https://${domain}/`),
-    ]);
-    assert(api.ok, "Router health failed");
-    assert.partialDeepStrictEqual(
-      await api.json(),
-      revision
-        ? { ok: true, service: "turbostart-router", stage: "prod", revision, domain }
-        : { ok: true, service: "turbostart-router", stage: "prod", domain },
-    );
-    assert.equal(web.status, 200);
-  } else {
-    const accessClientId = process.env.CF_ACCESS_CLIENT_ID?.trim();
-    const accessClientSecret = process.env.CF_ACCESS_CLIENT_SECRET?.trim();
-    const hasAnyAccess = Boolean(accessClientId || accessClientSecret);
-    if (hasAnyAccess) {
-      assert(
-        accessClientId && accessClientSecret,
-        "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set for Canary health checks.",
-      );
-    }
-
-    const unauthUrls = [`https://canary.${domain}/`, `https://api.canary.${domain}/api/health`];
-    const [unauthResponses, api] = await Promise.all([
-      Promise.all(unauthUrls.map((url) => get(url))),
-      accessClientId && accessClientSecret
-        ? get(`https://api.canary.${domain}/api/health`, {
-            "CF-Access-Client-Id": accessClientId,
-            "CF-Access-Client-Secret": accessClientSecret,
-          })
-        : Promise.resolve(undefined),
-    ]);
-
-    for (const [index, res] of unauthResponses.entries()) {
-      assert(
-        res.status === 403 ||
-          (res.status === 302 &&
-            /^https:\/\/[^/]+\.cloudflareaccess\.com\//.test(res.headers.get("location") ?? "")),
-        `Expected Access on ${unauthUrls[index]}`,
-      );
-    }
-
-    if (!api) {
-      console.warn(
-        "Skipping authenticated Canary health check: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are not set.",
-      );
-      return;
-    }
-
-    assert(api.ok, `Authenticated Canary router health failed (${api.status})`);
-    assert.partialDeepStrictEqual(
-      await api.json(),
-      revision
-        ? { ok: true, service: "turbostart-router", revision, domain }
-        : { ok: true, service: "turbostart-router", domain },
-    );
-  }
-}
-
-const VerifyDeployment = Alchemy.Action(
-  "VerifyDeployment",
-  Effect.fn(function* (input: {
-    stage: string;
-    revision: string;
-    run: string;
-    web: string;
-    domain: string;
-    router?: string;
-  }) {
-    yield* Effect.tryPromise(() =>
-      checkHealth(input.stage, input.domain, input.router ? input.revision : undefined),
-    ).pipe(Effect.retry({ times: 5, schedule: Schedule.spaced("3 seconds") }));
-    return input.router ? input.revision : null;
-  }),
-);
-
-const verifyCanary = Effect.fn(function* (revision: string, domain: string) {
-  assert.match(revision, /^[a-f0-9]{40}$/);
-  const { name } = yield* Alchemy.Stack;
-  const state = yield* Option.getOrThrow(yield* Effect.serviceOption(State));
-  const verified = yield* state
-    .get({ stack: name, stage: "staging", fqn: VerifyDeployment.Type })
-    .pipe(Effect.orDie);
-  assert(
-    isActionState(verified) && verified.status === "ran" && verified.output === revision,
-    "Release the revision that passed canary health checks.",
-  );
-  yield* Effect.tryPromise(() => checkHealth("canary", domain, revision)).pipe(Effect.orDie);
-});
 
 export default Alchemy.Stack(
   "turbostart",
@@ -136,7 +49,7 @@ export default Alchemy.Stack(
     const {
       stage,
       hostedWeb,
-      safeStage,
+      webWorkerName,
       dev,
       production,
       canary,
@@ -147,19 +60,18 @@ export default Alchemy.Stack(
       attachCustomDomains,
       attachLiveDomains,
     } = yield* StageSettings;
+    if (!dev && ((canary && stage !== "staging") || (production && stage !== "prod")))
+      throw new Error("Use the deploy wrapper so each environment has a single Alchemy state key.");
     if (!dev && (production || canary)) {
       const required = production
         ? ["STRIPE_API_KEY", "WORKOS_PROD_CLIENT_ID", "WORKOS_PROD_API_KEY"]
-        : [
-            "CANARY_ACCESS_AUD",
-            "CANARY_ACCESS_ISSUER",
-            "WORKOS_CANARY_CLIENT_ID",
-            "WORKOS_CANARY_API_KEY",
-          ];
+        : ["WORKOS_CANARY_CLIENT_ID", "WORKOS_CANARY_API_KEY"];
       for (const name of [
         "CLOUDFLARE_ACCOUNT_ID",
         "CLOUDFLARE_API_TOKEN",
         "SPRITES2_API_TOKEN",
+        "CANARY_ACCESS_AUD",
+        "CANARY_ACCESS_ISSUER",
         ...required,
       ]) {
         const value = yield* Config.Redacted(name);
@@ -168,14 +80,41 @@ export default Alchemy.Stack(
       }
     }
     const revision = yield* Config.String("DEPLOY_REVISION").pipe(Config.withDefault("local"));
-    const deployment = yield* Config.String("DEPLOY_ID").pipe(Config.withDefault(revision));
-    if (production && !dev) yield* verifyCanary(revision, baseDomain);
+    const deployment = yield* Config.String("DEPLOY_ID").pipe(
+      Config.withDefault(new Date().toISOString()),
+    );
+    // The wrapper always sets this. An unfiltered staging deploy must not omit the native routes.
+    const withRouter =
+      production || (attachCustomDomains && (yield* Config.Boolean("WITH_ROUTER")));
+    if (attachCustomDomains && baseDomain !== "turbostart.dev")
+      throw new Error("Unexpected TurboStart zone.");
+    if (attachCustomDomains && withRouter) {
+      requireRevision(revision);
+      yield* probeCredentials;
+    }
+    if (production && !dev) {
+      yield* requireVerifiedCanary(revision, baseDomain);
+      if (!(yield* inspectCanary()))
+        throw new Error("Enroll the dedicated canary Access applications before promotion.");
+      yield* checkHealth("staging", baseDomain, revision).pipe(
+        Effect.retry({
+          times: 3,
+          while: Predicate.not(Predicate.isTagged("ConfigError")),
+          schedule: Schedule.spaced("3 seconds"),
+        }),
+        Effect.orDie,
+      );
+    }
+    const protectedHosts = canary && !dev ? yield* canaryDomains(withRouter) : undefined;
 
     if (hostedWeb !== "off") yield* Effect.promise(prepareHostedWeb);
     const routesKv = yield* TenantRoutes;
     const controlDb = yield* ControlPlaneDb;
     const adminToken = yield* RouterAdminSecret;
-    const router = yield* RouterWorker.Router;
+    const routerLayer = RouterWorker.Router.pipe(Effect.provide(RouterWorker.layer));
+    const router = yield* protectedHosts?.api
+      ? routerLayer.pipe(Effect.provideService(ProtectedApi, protectedHosts.api))
+      : routerLayer;
 
     const relayToken = yield* Config.option(Config.Redacted("STANDBY_RELAY_TOKEN"));
     if (production && !dev && Option.isNone(relayToken)) {
@@ -232,7 +171,6 @@ export default Alchemy.Stack(
     }
 
     // Static marketing & onboarding site hosted on Cloudflare Workers Assets.
-    const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
     const posthogKey = yield* Config.String("VITE_POSTHOG_KEY").pipe(Config.withDefault(""));
     interface StaticSiteBase {
       name: string;
@@ -244,7 +182,7 @@ export default Alchemy.Stack(
         runWorkerFirst: string[];
       };
       dev: { command: string };
-      domain?: string;
+      domain?: Input<string>;
     }
     const webBase: StaticSiteBase = {
       name: webWorkerName,
@@ -260,7 +198,7 @@ export default Alchemy.Stack(
       dev: { command: "bun run dev" },
     };
     if (attachCustomDomains && webDomain) {
-      webBase.domain = webDomain;
+      webBase.domain = protectedHosts?.web ?? webDomain;
     }
     const web =
       canary && !dev
@@ -277,8 +215,10 @@ export default Alchemy.Stack(
               }),
               AI: Cloudflare.Workers.AI(),
               ASSISTANT_ORIGIN: "https://" + webDomain,
-              ACCESS_AUD: yield* Config.String("CANARY_ACCESS_AUD"),
-              ACCESS_ISSUER: yield* Config.String("CANARY_ACCESS_ISSUER"),
+              ACCESS_AUD: Redacted.make(
+                Redacted.value(yield* Config.Redacted("CANARY_ACCESS_AUD")).trim(),
+              ),
+              ACCESS_ISSUER: yield* canaryIssuer,
               GOOGLE_CLIENT_ID: yield* Config.String("CANARY_GOOGLE_CLIENT_ID").pipe(
                 Config.withDefault(""),
               ),
@@ -297,15 +237,15 @@ export default Alchemy.Stack(
     // Attach *.turbostart.dev wildcard DNS + Worker route in production.
     const wildcard = attachLiveDomains ? yield* WildcardEdgeRouting(router.workerName) : undefined;
 
-    // Attach exact-host routes for canary.turbostart.dev & api.canary.turbostart.dev so they override *.turbostart.dev/*.
-    const canaryRoutes =
-      canary && !dev ? yield* CanaryEdgeRoutes(webWorkerName, router.workerName) : undefined;
+    const canaryRoutes = protectedHosts?.api
+      ? yield* CanaryEdgeRoutes(web.workerName, router.workerName, protectedHosts.enroll)
+      : undefined;
 
     // Onboard native Cloudflare Email Sending subdomain (mail.turbostart.dev) when enabled.
     const emailSending = yield* OptionalCloudflareEmailSending;
 
     // Bind the managed catalog and signing secret only when the key matches this stage.
-    // Keep the existing Stripe test webhook and its Access exception on the original alias.
+    // Stripe still targets the legacy alias. Its signed callback must not redirect.
     const webhookBaseUrl =
       attachCustomDomains && apiDomain ? `https://${legacyApiDomain ?? apiDomain}` : router.url;
     const stripe = yield* OptionalStripeBilling(webhookBaseUrl);
@@ -329,15 +269,20 @@ export default Alchemy.Stack(
     }
 
     if (attachCustomDomains) {
-      const withRouter =
-        production || (yield* Config.Boolean("WITH_ROUTER").pipe(Config.withDefault(false)));
+      const VerifyDeployment = deploymentVerification(
+        Effect.gen(function* () {
+          if (protectedHosts) yield* protectedHosts.verify;
+          if (canaryRoutes) yield* canaryRoutes.verify;
+        }),
+      );
       yield* VerifyDeployment({
-        stage: production ? "prod" : "canary",
+        stage: production ? "prod" : "staging",
         revision,
         run: deployment,
         domain: baseDomain,
         web: web.workerName,
         router: withRouter ? router.workerName : undefined,
+        edgeReady: canaryRoutes?.ready,
       });
     }
 
@@ -402,5 +347,5 @@ export default Alchemy.Stack(
       output.stripePortalConfigId = stripe.portalId;
     }
     return output;
-  }).pipe(Effect.provide(RouterWorker.layer)),
+  }),
 );

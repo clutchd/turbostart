@@ -1,7 +1,13 @@
 import { validateManagedHandle } from "@turbostart/core";
 import * as Alchemy from "alchemy";
+import type { Output } from "alchemy/Output";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+
+export class ProtectedApi extends Context.Service<ProtectedApi, Output<string>>()(
+  "turbostart/ProtectedApi",
+) {}
 
 export const COMPATIBILITY = {
   date: "2026-05-22",
@@ -25,6 +31,7 @@ export const StageSettings = Effect.gen(function* () {
   const canary = stage === "staging" || stage === "canary";
   const safeStage = sanitizeStage(stage);
   const workerName = production ? "turbostart-router" : `turbostart-router-${safeStage}`;
+  const webWorkerName = production ? "turbostart-web" : `turbostart-web-${safeStage}`;
   const webDomain = production ? baseDomain : canary ? `canary.${baseDomain}` : undefined;
   const apiDomain = production
     ? `api.${baseDomain}`
@@ -59,6 +66,7 @@ export const StageSettings = Effect.gen(function* () {
     canary,
     baseDomain,
     workerName,
+    webWorkerName,
     webDomain,
     apiDomain,
     legacyApiDomain: canary ? `api-canary.${baseDomain}` : undefined,

@@ -2,6 +2,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { KVNamespace } from "@cloudflare/workers-types";
 import { TenantRouteRecord, routeKeyForHandle } from "@turbostart/core";
 import { healthEvents, onboardingSessions, subscriptionCheckouts } from "@turbostart/core/schema";
+import type { Input } from "alchemy/Input";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
@@ -27,7 +28,7 @@ import {
   TenantRoutes,
   WorkspaceEncryptionKey,
 } from "./infra/resources.ts";
-import { COMPATIBILITY, StageSettings } from "./infra/stage.ts";
+import { COMPATIBILITY, ProtectedApi, StageSettings } from "./infra/stage.ts";
 import { pruneOperatorActivity, recordOperatorActivity } from "./operator-activity.ts";
 import {
   buildPublicDemoUpstreamRequest,
@@ -77,13 +78,8 @@ interface RouterWorkerConfig {
     runWorkerFirst: boolean;
     htmlHandling: "none";
   };
-  domain?:
-    | string
-    | {
-        name: string;
-        aliases: string[];
-        zoneName: string;
-      };
+  workersDev?: boolean;
+  domain?: Input<string>;
 }
 
 const toEffectResponse = (webResponse: Response): HttpServerResponse.HttpServerResponse => {
@@ -182,29 +178,53 @@ export const proxyTenantUpstream = ({
     return upstreamResponse;
   });
 
+/** Redirects non-callback requests on Canary's legacy alias or any `.workers.dev` host to the Access-protected API host. */
+export function canaryHostRedirect(
+  url: URL,
+  method: string,
+  apiDomain?: string,
+  legacyApiDomain?: string,
+): string | undefined {
+  if (!apiDomain || !legacyApiDomain) return undefined;
+  // The machine has no human Access session. Only the signed wake endpoint
+  // and Stripe webhook are served directly on Canary's callback host.
+  const callback = url.hostname === legacyApiDomain && method === "POST";
+  const wakeCallback = callback && url.pathname === WAKE_PATH;
+  const stripeCallback = callback && url.pathname === "/api/webhooks/stripe";
+  if (
+    (url.hostname === legacyApiDomain && !stripeCallback && !wakeCallback) ||
+    url.hostname.endsWith(".workers.dev")
+  ) {
+    const redirected = new URL(url.toString());
+    redirected.hostname = apiDomain;
+    return redirected.toString();
+  }
+  return undefined;
+}
+
 export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
 
 export const layer = Router.make(
-  StageSettings.pipe(
-    Effect.map(({ workerName, hostedWeb, apiDomain, attachCustomDomains }) => {
-      const config: RouterWorkerConfig = {
-        name: workerName,
-        main: import.meta.filename,
-        compatibility: COMPATIBILITY,
+  Effect.gen(function* () {
+    const { workerName, hostedWeb, apiDomain, attachCustomDomains, canary } = yield* StageSettings;
+    const config: RouterWorkerConfig = {
+      name: workerName,
+      main: import.meta.filename,
+      compatibility: COMPATIBILITY,
+    };
+    if (hostedWeb !== "off") {
+      config.assets = {
+        directory: webAssetsDir,
+        runWorkerFirst: true,
+        htmlHandling: "none",
       };
-      if (hostedWeb !== "off") {
-        config.assets = {
-          directory: webAssetsDir,
-          runWorkerFirst: true,
-          htmlHandling: "none",
-        };
-      }
-      if (attachCustomDomains && apiDomain) {
-        config.domain = apiDomain;
-      }
-      return config;
-    }),
-  ),
+    }
+    if (attachCustomDomains && apiDomain) {
+      config.domain = Option.getOrElse(yield* Effect.serviceOption(ProtectedApi), () => apiDomain);
+      if (canary) config.workersDev = false;
+    }
+    return config;
+  }),
   Effect.gen(function* () {
     const { stage, baseDomain, production, apiDomain, legacyApiDomain, webDomain, hostedWeb } =
       yield* StageSettings;
@@ -316,22 +336,14 @@ export const layer = Router.make(
           : undefined;
 
         const incomingUrl = new URL(request.url);
-        // The machine has no human Access session. Only the signed wake endpoint
-        // and Stripe webhook are served directly on Canary's callback host.
-        const wakeCallback =
-          incomingUrl.hostname === legacyApiDomain &&
-          incomingUrl.pathname === WAKE_PATH &&
-          request.method === "POST";
-        if (
-          apiDomain &&
-          legacyApiDomain &&
-          ((incomingUrl.hostname === legacyApiDomain &&
-            incomingUrl.pathname !== "/api/webhooks/stripe" &&
-            !wakeCallback) ||
-            incomingUrl.hostname.endsWith(".workers.dev"))
-        ) {
-          incomingUrl.hostname = apiDomain;
-          return toEffectResponse(Response.redirect(incomingUrl.toString(), 308));
+        const canaryRedirect = canaryHostRedirect(
+          incomingUrl,
+          request.method,
+          apiDomain,
+          legacyApiDomain,
+        );
+        if (canaryRedirect) {
+          return toEffectResponse(Response.redirect(canaryRedirect, 308));
         }
         if (incomingUrl.hostname.toLowerCase() === `www.${baseDomain.toLowerCase()}`) {
           incomingUrl.hostname = baseDomain;
@@ -351,7 +363,8 @@ export const layer = Router.make(
           }
           if (
             incomingUrl.pathname === WAKE_PATH &&
-            (incomingUrl.hostname === apiDomain || wakeCallback) &&
+            (incomingUrl.hostname === apiDomain ||
+              (incomingUrl.hostname === legacyApiDomain && request.method === "POST")) &&
             sprites2ApiToken
           ) {
             const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
