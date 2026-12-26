@@ -82,17 +82,48 @@ export function resolveCfEnv(stage = "prod"): CfEnv {
   return { accountId, apiToken, stage: stage === "canary" ? "staging" : stage, apiBaseUrl };
 }
 
+const d1ListCache = new WeakMap<
+  typeof fetch,
+  Map<string, Promise<ReadonlyArray<{ readonly uuid: string; readonly name: string }>>>
+>();
+
+function accountCacheKey(env: CfEnv): string {
+  return `${env.accountId}\0${env.apiToken}`;
+}
+
+function listD1Databases(env: CfEnv) {
+  const fetcher = globalThis.fetch;
+  let perAccount = d1ListCache.get(fetcher);
+  if (!perAccount) {
+    perAccount = new Map();
+    d1ListCache.set(fetcher, perAccount);
+  }
+  const key = accountCacheKey(env);
+  const existing = perAccount.get(key);
+  if (existing) return existing;
+
+  const pending = (async () => {
+    const res = await fetcher(`${CF_API}/accounts/${env.accountId}/d1/database?per_page=50`, {
+      headers: { authorization: `Bearer ${env.apiToken}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Cloudflare D1 list failed (${res.status})`);
+    }
+    const data = Schema.decodeUnknownSync(D1ListResponse)(await res.json());
+    return data.result ?? [];
+  })();
+  perAccount.set(key, pending);
+  pending.catch(() => {
+    if (perAccount.get(key) === pending) perAccount.delete(key);
+  });
+  return pending;
+}
+
 async function resolveD1DatabaseId(env: CfEnv): Promise<string> {
   const expectedName =
     env.stage === "prod" ? "turbostart-control-plane" : `turbostart-control-plane-${env.stage}`;
-  const res = await fetch(`${CF_API}/accounts/${env.accountId}/d1/database?per_page=50`, {
-    headers: { authorization: `Bearer ${env.apiToken}` },
-  });
-  if (!res.ok) {
-    throw new Error(`Cloudflare D1 list failed (${res.status})`);
-  }
-  const data = Schema.decodeUnknownSync(D1ListResponse)(await res.json());
-  const found = data.result?.find((db) => db.name === expectedName);
+  const databases = await listD1Databases(env);
+  const found = databases.find((db) => db.name === expectedName);
   if (!found) {
     throw new Error(`D1 database '${expectedName}' not found`);
   }
@@ -228,10 +259,11 @@ export async function warmPoolSprites(input: {
 }) {
   const env = resolveCfEnv(input.stage);
   const pkg = input.pkg ?? "t3code";
-  const setupScript = await readFile(resolve(BLUEPRINT_DIR, "setup.sh"), "utf8");
-  const agentsMd = await readFile(resolve(BLUEPRINT_DIR, "skills-template/AGENTS.md"), "utf8");
-
-  const db = await remoteDatabase(env);
+  const [setupScript, agentsMd, db] = await Promise.all([
+    readFile(resolve(BLUEPRINT_DIR, "setup.sh"), "utf8"),
+    readFile(resolve(BLUEPRINT_DIR, "skills-template/AGENTS.md"), "utf8"),
+    remoteDatabase(env),
+  ]);
   const warmOne = async () => {
     const startedAt = Date.now();
     const spriteName = randomPoolName();
@@ -248,18 +280,23 @@ export async function warmPoolSprites(input: {
           ],
         });
 
-        yield* sprites.writeFile({
-          name: sprite.name,
-          path: "/home/sprite/.turbostart/setup.sh",
-          content: setupScript,
-          mode: "0755",
-        });
-        yield* sprites.writeFile({
-          name: sprite.name,
-          path: "/home/sprite/workspace/AGENTS.md",
-          content: agentsMd,
-          mode: "0644",
-        });
+        yield* Effect.all(
+          [
+            sprites.writeFile({
+              name: sprite.name,
+              path: "/home/sprite/.turbostart/setup.sh",
+              content: setupScript,
+              mode: "0755",
+            }),
+            sprites.writeFile({
+              name: sprite.name,
+              path: "/home/sprite/workspace/AGENTS.md",
+              content: agentsMd,
+              mode: "0644",
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
 
         const boot = yield* sprites.exec({
           name: sprite.name,
@@ -292,7 +329,7 @@ export async function warmPoolSprites(input: {
           cmd: [
             "bash",
             "-c",
-            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && t3 --version && exit 0; sleep 0.5; done; exit 1`,
+            `export HOME=/home/sprite PATH="$HOME/.local/bin:$PATH"; deadline=$((SECONDS + 10)); while [ "$SECONDS" -lt "$deadline" ]; do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && t3 --version && exit 0; sleep 0.2; done; exit 1`,
           ],
         });
         if (health.exitCode !== 0) {
@@ -391,24 +428,33 @@ export async function requestLoginEmail(input: { readonly email: string; readonl
 
 async function deleteSpriteAnyBackend(spriteName: string): Promise<void> {
   const s2Token = process.env.SPRITES2_API_TOKEN?.trim();
+  const tasks: Array<Promise<void>> = [];
   if (s2Token) {
-    await fetch(`https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`, {
-      method: "DELETE",
-      headers: {
-        authorization: `Bearer ${s2Token}`,
-        "Sprites-Api-Beta": "2026-12-01",
-      },
-    }).catch(() => undefined);
-  }
-  if (process.env.FLY_API_TOKEN?.trim()) {
-    await Effect.runPromise(
-      SpritesClient.pipe(
-        Effect.flatMap((c) => c.deleteSprite(spriteName)),
-        Effect.provide(SpritesClientLive),
-        Effect.ignore,
+    tasks.push(
+      fetch(`https://api.sprites.dev/v1/sprites/${encodeURIComponent(spriteName)}`, {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${s2Token}`,
+          "Sprites-Api-Beta": "2026-12-01",
+        },
+      }).then(
+        () => undefined,
+        () => undefined,
       ),
     );
   }
+  if (process.env.FLY_API_TOKEN?.trim()) {
+    tasks.push(
+      Effect.runPromise(
+        SpritesClient.pipe(
+          Effect.flatMap((c) => c.deleteSprite(spriteName)),
+          Effect.provide(SpritesClientLive),
+          Effect.ignore,
+        ),
+      ),
+    );
+  }
+  await Promise.all(tasks);
 }
 
 /**
@@ -451,15 +497,15 @@ export async function deprovisionHandle(input: {
   }
   const spriteNames = [...spriteSet];
 
-  for (const spriteName of spriteNames) {
-    await deleteSpriteAnyBackend(spriteName);
-  }
+  await Promise.all(spriteNames.map(deleteSpriteAnyBackend));
 
-  await deleteKvKey(env, routeKeyForHandle(handle));
-  await db.delete(instances).where(eq(instances.handle, handle));
-  await db.delete(onboardingSessions).where(eq(onboardingSessions.handle, handle));
-  await db.delete(warmSprites).where(eq(warmSprites.claimedByHandle, handle));
-  await db.delete(healthEvents).where(eq(healthEvents.instanceHandle, handle));
+  await Promise.all([
+    deleteKvKey(env, routeKeyForHandle(handle)),
+    db.delete(instances).where(eq(instances.handle, handle)),
+    db.delete(onboardingSessions).where(eq(onboardingSessions.handle, handle)),
+    db.delete(warmSprites).where(eq(warmSprites.claimedByHandle, handle)),
+    db.delete(healthEvents).where(eq(healthEvents.instanceHandle, handle)),
+  ]);
 
   return {
     ok: true,

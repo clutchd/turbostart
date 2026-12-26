@@ -176,36 +176,46 @@ export const provisionInstance = Effect.fn("Provisioner.provisionInstance")(func
   });
 
   // 2. Upload blueprint setup script and friendly default AGENTS.md.
-  const setupScript = yield* Effect.tryPromise({
-    try: () => readFile(SETUP_SCRIPT_LOCAL, "utf8"),
-    catch: (cause) =>
-      new SpritesApiError({
-        operation: "readSetupScript",
-        spriteName,
-        detail: cause instanceof Error ? cause.message : String(cause),
+  const [setupScript, agentsMd] = yield* Effect.all(
+    [
+      Effect.tryPromise({
+        try: () => readFile(SETUP_SCRIPT_LOCAL, "utf8"),
+        catch: (cause) =>
+          new SpritesApiError({
+            operation: "readSetupScript",
+            spriteName,
+            detail: cause instanceof Error ? cause.message : String(cause),
+          }),
       }),
-  });
-  yield* sprites.writeFile({
-    name: sprite.name,
-    path: REMOTE_SETUP_PATH,
-    content: setupScript,
-    mode: "0755",
-  });
+      req.skillsRepo
+        ? Effect.succeed("")
+        : Effect.tryPromise({
+            try: () => readFile(DEFAULT_AGENTS_MD_LOCAL, "utf8"),
+            catch: () => "",
+          }).pipe(Effect.orElseSucceed(() => "")),
+    ],
+    { concurrency: "unbounded" },
+  );
 
-  if (!req.skillsRepo) {
-    const agentsMd = yield* Effect.tryPromise({
-      try: () => readFile(DEFAULT_AGENTS_MD_LOCAL, "utf8"),
-      catch: () => "",
-    }).pipe(Effect.orElseSucceed(() => ""));
-    if (agentsMd.length > 0) {
-      yield* sprites.writeFile({
+  const uploads = [
+    sprites.writeFile({
+      name: sprite.name,
+      path: REMOTE_SETUP_PATH,
+      content: setupScript,
+      mode: "0755",
+    }),
+  ];
+  if (agentsMd.length > 0) {
+    uploads.push(
+      sprites.writeFile({
         name: sprite.name,
         path: "/home/sprite/workspace/AGENTS.md",
         content: agentsMd,
         mode: "0644",
-      });
-    }
+      }),
+    );
   }
+  yield* Effect.all(uploads, { concurrency: "unbounded" });
 
   // 3. Run idempotent official T3 Code bootstrap inside the Sprite.
   const t3Version = yield* runCheckedExec({
@@ -233,7 +243,7 @@ export const provisionInstance = Effect.fn("Provisioner.provisionInstance")(func
     cmd: [
       "bash",
       "-lc",
-      `for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 1; done; exit 1`,
+      `deadline=$((SECONDS + 30)); while [ "$SECONDS" -lt "$deadline" ]; do curl -fsS --max-time 2 http://127.0.0.1:${T3_SERVICE_PORT}${T3_HEALTH_PATH} >/dev/null && exit 0; sleep 0.2; done; exit 1`,
     ],
   });
 
@@ -527,8 +537,11 @@ export const teardownInstance = Effect.fn("Provisioner.teardownInstance")(functi
   const sprites = yield* SpritesClient;
   const router = yield* RouterClient;
 
-  yield* router.deleteRoute(handle).pipe(Effect.ignore);
-  yield* sprites.deleteSprite(spriteName);
+  const [, spriteExit] = yield* Effect.all(
+    [router.deleteRoute(handle).pipe(Effect.ignore), Effect.exit(sprites.deleteSprite(spriteName))],
+    { concurrency: "unbounded" },
+  );
+  yield* spriteExit;
   yield* router
     .recordHealthEvent(handle, {
       eventType: "teardown",
