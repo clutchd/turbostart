@@ -7,7 +7,8 @@ interface CheckStep {
   readonly requireEmptyStdout?: boolean;
 }
 
-const binDir = resolve(import.meta.dir, "../node_modules/.bin");
+const rootDir = resolve(import.meta.dir, "..");
+const binDir = resolve(rootDir, "node_modules/.bin");
 const stepEnv = {
   ...process.env,
   PATH: process.env.PATH ? `${binDir}${delimiter}${process.env.PATH}` : binDir,
@@ -28,6 +29,7 @@ const steps: readonly CheckStep[] = [
 async function runStep(step: CheckStep) {
   const startedAt = performance.now();
   const proc = spawn([...step.command], {
+    cwd: rootDir,
     env: stepEnv,
     stdout: "pipe",
     stderr: "pipe",
