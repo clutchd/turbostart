@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import type * as cf from "@cloudflare/workers-types";
+import type { TenantRouteRecord } from "@turbostart/core";
 import { accountSessions } from "@turbostart/core/schema";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { Schema } from "effect";
@@ -20,6 +21,7 @@ import {
   decoratePublicDemoResponse,
   isAllowedPublicDemoRequest,
   isTenantAuthHandshakeRequest,
+  privateTenantRobotsResponse,
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
@@ -286,6 +288,78 @@ describe("edge host classification & proxying", () => {
     const html = await res.text();
     const head = html.match(/<head>([\s\S]*?)<\/head>/)?.[1];
     expect(head).toContain('<link rel="icon" href="data:,">');
+  });
+
+  test("answers GET and HEAD /robots.txt for private tenants at the edge without touching demos or other routes", async () => {
+    const privateRoute: TenantRouteRecord = {
+      handle: "jake",
+      orgSlug: "acme",
+      spriteName: "ts-jake",
+      spriteUrl: "https://ts-jake.sprites.app",
+      status: "active",
+      updatedAt: "2026-12-26T00:00:00Z",
+    };
+
+    const getRes = privateTenantRobotsResponse(
+      new Request("https://jake.turbostart.dev/robots.txt"),
+      privateRoute,
+    );
+    expect(getRes).toBeDefined();
+    expect(getRes?.status).toBe(200);
+    expect(getRes?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(getRes?.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(await getRes?.text()).toBe("User-agent: *\nDisallow: /\n");
+
+    const headRes = privateTenantRobotsResponse(
+      new Request("https://jake.turbostart.dev/robots.txt", { method: "HEAD" }),
+      privateRoute,
+    );
+    expect(headRes).toBeDefined();
+    expect(headRes?.status).toBe(200);
+    expect(headRes?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(headRes?.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(headRes?.body).toBeNull();
+    expect(await headRes?.text()).toBe("");
+
+    expect(
+      privateTenantRobotsResponse(
+        new Request("https://jake.turbostart.dev/robots.txt", { method: "OPTIONS" }),
+        privateRoute,
+      ),
+    ).toBeUndefined();
+
+    const demoWithToken: TenantRouteRecord = {
+      ...privateRoute,
+      handle: "studio",
+      publicDemo: true,
+      demoBearerToken: "demo-ro-secret",
+    };
+    const demoWithoutToken: TenantRouteRecord = {
+      ...privateRoute,
+      handle: "studio",
+      publicDemo: true,
+    };
+    expect(
+      privateTenantRobotsResponse(
+        new Request("https://studio.turbostart.dev/robots.txt"),
+        demoWithToken,
+      ),
+    ).toBeUndefined();
+    expect(
+      privateTenantRobotsResponse(
+        new Request("https://studio.turbostart.dev/robots.txt"),
+        demoWithoutToken,
+      ),
+    ).toBeUndefined();
+
+    for (const path of ["/robots.txt/extra", "/pair", "/"]) {
+      expect(
+        privateTenantRobotsResponse(
+          new Request(`https://jake.turbostart.dev${path}`),
+          privateRoute,
+        ),
+      ).toBeUndefined();
+    }
   });
 });
 

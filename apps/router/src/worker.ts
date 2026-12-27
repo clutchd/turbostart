@@ -37,6 +37,7 @@ import {
   hasTenantCredential,
   isAllowedPublicDemoRequest,
   isTenantAuthHandshakeRequest,
+  privateTenantRobotsResponse,
   renderStatusPage,
   shouldAllowTenantRequest,
 } from "./routing.ts";
@@ -524,6 +525,9 @@ export const layer = Router.make(
             );
           }
         }
+
+        const robotsResponse = privateTenantRobotsResponse(request, route);
+        if (robotsResponse) return toEffectResponse(robotsResponse);
 
         const runtime = yield* RuntimeContext;
         const webAssets =
