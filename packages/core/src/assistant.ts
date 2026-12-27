@@ -4,6 +4,30 @@ import * as Predicate from "effect/Predicate";
 import * as S from "effect/Schema";
 import { applicationIds } from "./companions.ts";
 
+const CLOCK_CACHE_MAX = 32;
+const clockFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function clockFormatter(timeZone: string) {
+  let formatter = clockFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    if (clockFormatters.size >= CLOCK_CACHE_MAX) {
+      const oldest = clockFormatters.keys().next().value;
+      if (oldest !== undefined) clockFormatters.delete(oldest);
+    }
+    clockFormatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
 const clean = S.String.check(
   S.isBetweenLength(1, 80),
   S.isPattern(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u),
@@ -42,7 +66,7 @@ const Assistant = S.Struct({
     }
     if (daily) {
       try {
-        new Intl.DateTimeFormat("en", { timeZone: daily.zone });
+        clockFormatter(daily.zone);
       } catch {
         return false;
       }
@@ -90,20 +114,34 @@ export function addItems(items: Assistant["items"], names: readonly string[]) {
 
 // Compare calendar days in the selected zone so a DST shift doesn't delay a reminder.
 function clock(ms: number, timeZone: string) {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone,
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(ms);
-  const p = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  let year = "";
+  let month = "";
+  let day = "";
+  let hour = "";
+  let minute = "";
+  for (const part of clockFormatter(timeZone).formatToParts(ms)) {
+    switch (part.type) {
+      case "year":
+        year = part.value;
+        break;
+      case "month":
+        month = part.value;
+        break;
+      case "day":
+        day = part.value;
+        break;
+      case "hour":
+        hour = part.value;
+        break;
+      case "minute":
+        minute = part.value;
+        break;
+    }
+  }
   return {
-    date: p.year + "-" + p.month + "-" + p.day,
-    time: p.hour + ":" + p.minute,
-    day: Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day)) / 86400000,
+    date: year + "-" + month + "-" + day,
+    time: hour + ":" + minute,
+    day: Date.UTC(Number(year), Number(month) - 1, Number(day)) / 86400000,
   };
 }
 export function dueItems(state: Assistant, now: number) {

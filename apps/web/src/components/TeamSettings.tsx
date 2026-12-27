@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   type DashboardMember,
   type DashboardTeam,
@@ -81,6 +81,16 @@ function Members({ team, account, onProvision, onServer, reload }: Props) {
   const [share, setShare] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
   const { run, busy, notice, clear } = useMutation();
+  const serversByOwner = useMemo(() => {
+    const map = new Map<string, DashboardTeam["servers"][number][]>();
+    for (const server of team.servers) {
+      if (server.ownerEmail === undefined) continue;
+      const list = map.get(server.ownerEmail);
+      if (list) list.push(server);
+      else map.set(server.ownerEmail, [server]);
+    }
+    return map;
+  }, [team.servers]);
   const members = team.members.filter((m) =>
     m.email.toLowerCase().includes(query.trim().toLowerCase()),
   );
@@ -186,7 +196,7 @@ function Members({ team, account, onProvision, onServer, reload }: Props) {
           const mine = member.email === account.email;
           const editable =
             member.role !== "owner" && (owner || (team.canInvite && member.role === "member"));
-          const servers = team.servers.filter((s) => s.ownerEmail === member.email);
+          const servers = serversByOwner.get(member.email) ?? [];
           const allowed =
             member.role !== "member" || (member.provisionOverride ?? team.membersCanProvision);
           return (
