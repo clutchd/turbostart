@@ -316,6 +316,17 @@ const mapStripeStatus = (raw: string | undefined): SubscriptionStatus => {
   }
 };
 
+const ROUTE_SYNC_KV_BULK_LIMIT = 100;
+const ROUTE_SYNC_CONCURRENCY = 5;
+
+const PreservedRouteFields = Schema.Struct({
+  originSecret: Schema.optionalKey(Schema.String),
+  publicDemo: Schema.optionalKey(Schema.Boolean),
+  demoBearerToken: Schema.optionalKey(Schema.String),
+});
+
+const decodePreservedRoute = Schema.decodeUnknownOption(PreservedRouteFields);
+
 const syncOrgRouteStatus = async (
   deps: ControlPlaneDeps,
   orgId: string,
@@ -353,38 +364,107 @@ const syncOrgRouteStatus = async (
     )
     .all();
 
+  if (rows.length === 0) return;
+
   const now = new Date().toISOString();
   const routeStatus = entitled ? "active" : "suspended";
+  const urlAuth = entitled ? "public" : "sprite";
   const s2 = deps.sprites2ApiToken ? new Sprites2Client(deps.sprites2ApiToken) : undefined;
   const s1 = deps.flyApiToken
     ? new WorkerSpritesClient(deps.flyApiToken, deps.flyOrg ?? "turbostart")
     : undefined;
-  for (const row of rows) {
-    const existing = await deps.kv.get<TenantRouteRecord>(routeKeyForHandle(row.handle), "json");
-    let record: TenantRouteRecord = {
-      handle: row.handle,
-      orgSlug,
-      spriteName: row.sprite_name,
-      spriteUrl: row.sprite_url,
-      status: routeStatus,
-      updatedAt: now,
-    };
-    if (existing?.originSecret) record = { ...record, originSecret: existing.originSecret };
-    if (existing?.publicDemo) record = { ...record, publicDemo: existing.publicDemo };
-    if (existing?.demoBearerToken)
-      record = { ...record, demoBearerToken: existing.demoBearerToken };
-    await deps.kv.put(routeKeyForHandle(row.handle), JSON.stringify(record));
-    // Enforce suspension/reactivation at Fly's edge too so direct *.sprites.app access cannot bypass billing.
-    const urlAuth = entitled ? "public" : "sprite";
-    if (row.provider === "fly-sprite-v2" && s2) {
-      await s2.setUrlAuth(row.sprite_name, urlAuth).catch(() => undefined);
-      if (!entitled) {
-        await s2.suspendSprite(row.sprite_name).catch(() => undefined);
+
+  // Bulk-read existing KV route records as raw text (chunks of 100) so one malformed JSON
+  // record never fails its neighbors or gets silently overwritten without its preserved secrets.
+  const rawRoutes = new Map<string, string | null>();
+  const unreadableKeys = new Map<string, Error>();
+  const allKeys = rows.map((row) => routeKeyForHandle(row.handle));
+  const toError = (cause: unknown) => (cause instanceof Error ? cause : new Error(String(cause)));
+  for (let i = 0; i < allKeys.length; i += ROUTE_SYNC_KV_BULK_LIMIT) {
+    const chunk = allKeys.slice(i, i + ROUTE_SYNC_KV_BULK_LIMIT);
+    try {
+      const chunkMap = await deps.kv.get(chunk, "text");
+      for (const key of chunk) {
+        rawRoutes.set(key, chunkMap.get(key) ?? null);
       }
-    } else if (row.provider === "fly-sprite" && s1) {
-      await s1.setUrlAuth(row.sprite_name, urlAuth).catch(() => undefined);
+    } catch (error) {
+      const err = toError(error);
+      for (const key of chunk) {
+        unreadableKeys.set(key, err);
+      }
     }
   }
+
+  let firstError: Error | undefined;
+  const recordError = (error: Error) => {
+    if (firstError === undefined) firstError = error;
+  };
+
+  let cursor = 0;
+  const workerCount = Math.min(ROUTE_SYNC_CONCURRENCY, rows.length);
+  const runWorker = async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= rows.length) return;
+      const row = rows[index]!;
+      const key = routeKeyForHandle(row.handle);
+
+      const readError = unreadableKeys.get(key);
+      if (readError) {
+        recordError(readError);
+        continue;
+      }
+
+      const raw = rawRoutes.get(key) ?? null;
+      let existing: typeof PreservedRouteFields.Type | undefined;
+      if (raw !== null) {
+        try {
+          const decoded = decodePreservedRoute(JSON.parse(raw));
+          if (Option.isNone(decoded)) {
+            recordError(new Error(`Invalid KV route record for ${row.handle}`));
+            continue;
+          }
+          existing = decoded.value;
+        } catch {
+          recordError(new Error(`Invalid KV route record for ${row.handle}`));
+          continue;
+        }
+      }
+
+      let record: TenantRouteRecord = {
+        handle: row.handle,
+        orgSlug,
+        spriteName: row.sprite_name,
+        spriteUrl: row.sprite_url,
+        status: routeStatus,
+        updatedAt: now,
+      };
+      if (existing?.originSecret) record = { ...record, originSecret: existing.originSecret };
+      if (existing?.publicDemo) record = { ...record, publicDemo: existing.publicDemo };
+      if (existing?.demoBearerToken)
+        record = { ...record, demoBearerToken: existing.demoBearerToken };
+
+      try {
+        await deps.kv.put(key, JSON.stringify(record));
+      } catch (error) {
+        recordError(toError(error));
+        continue;
+      }
+
+      // Enforce suspension/reactivation at Fly's edge too so direct *.sprites.app access cannot bypass billing.
+      if (row.provider === "fly-sprite-v2" && s2) {
+        await s2.setUrlAuth(row.sprite_name, urlAuth).catch(() => undefined);
+        if (!entitled) {
+          await s2.suspendSprite(row.sprite_name).catch(() => undefined);
+        }
+      } else if (row.provider === "fly-sprite" && s1) {
+        await s1.setUrlAuth(row.sprite_name, urlAuth).catch(() => undefined);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (firstError !== undefined) throw firstError;
 };
 
 export async function handleControlRequest(request: Request, deps: ControlPlaneDeps) {
@@ -1249,7 +1329,7 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
       .where(eq(organizations.id, existing.id))
       .run();
 
-    if (nextStatus !== existing.subscription_status) {
+    if (parsed.value.subscriptionStatus !== undefined) {
       await syncOrgRouteStatus(deps, existing.id, existing.slug, nextStatus);
     }
 
