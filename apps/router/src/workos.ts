@@ -120,17 +120,60 @@ async function authenticate(
   }
 }
 
+const WORKOS_PAGE_LIMIT = 100;
+
 async function activeSession(client: WorkOS, userId: string, sessionId: string) {
-  const page = await client.userManagement.listSessions(userId);
-  return (await page.autoPagination()).find(
-    (s) =>
-      s.id === sessionId &&
-      s.status === "active" &&
-      s.authMethod === "magic_code" &&
-      s.userId === userId &&
-      !s.impersonator &&
-      s.expiresAt.getTime() > Date.now(),
-  );
+  let after: string | undefined;
+  const seenCursors = new Set<string>();
+  for (;;) {
+    const page = await client.userManagement.listSessions(userId, {
+      limit: WORKOS_PAGE_LIMIT,
+      order: "desc",
+      after,
+    });
+    const next = page.listMetadata.after ?? undefined;
+    if (next && seenCursors.has(next)) throw new Error("Repeated WorkOS pagination cursor");
+    const match = page.data.find(
+      (s) =>
+        s.id === sessionId &&
+        s.status === "active" &&
+        s.authMethod === "magic_code" &&
+        s.userId === userId &&
+        !s.impersonator &&
+        s.expiresAt.getTime() > Date.now(),
+    );
+    if (match) return match;
+    if (!next) return undefined;
+    seenCursors.add(next);
+    after = next;
+  }
+}
+
+async function activeOrganizationIds(client: WorkOS, userId: string, organizationId?: string) {
+  const activeOrgIds = new Set<string>();
+  let after: string | undefined;
+  const seenCursors = new Set<string>();
+  for (;;) {
+    const page = await client.userManagement.listOrganizationMemberships({
+      userId,
+      organizationId,
+      statuses: ["active"],
+      limit: WORKOS_PAGE_LIMIT,
+      after,
+    });
+    for (const m of page.data) {
+      if (m.userId === userId && m.status === "active") {
+        if (!organizationId || m.organizationId === organizationId) {
+          activeOrgIds.add(m.organizationId);
+        }
+      }
+    }
+    const next = page.listMetadata.after ?? undefined;
+    if (!next) return activeOrgIds;
+    if (seenCursors.has(next)) throw new Error("Repeated WorkOS pagination cursor");
+    seenCursors.add(next);
+    after = next;
+  }
 }
 
 export async function verifyEmailCode(
@@ -181,14 +224,10 @@ export async function verifiedAccount(request: Request, deps: DashboardDeps) {
   const client = identityClient(deps.workos);
   const userId = account.workosUserId;
   try {
-    const [session, user, memberships] = await Promise.all([
+    const [session, user, activeOrgIds] = await Promise.all([
       account.workosSessionId ? activeSession(client, userId, account.workosSessionId) : undefined,
       client.userManagement.getUser(userId),
-      client.userManagement.listOrganizationMemberships({
-        userId,
-        organizationId: account.workosOrgId,
-        statuses: ["active"],
-      }),
+      activeOrganizationIds(client, userId, account.workosOrgId),
     ]);
     if (
       user.id !== userId ||
@@ -196,11 +235,6 @@ export async function verifiedAccount(request: Request, deps: DashboardDeps) {
       (account.workosSessionId && (!session || !user.emailVerified))
     )
       return null;
-    const activeOrgIds = new Set(
-      (await memberships.autoPagination())
-        .filter((m) => m.userId === userId && m.status === "active")
-        .map((m) => m.organizationId),
-    );
     if (account.workosOrgId && !activeOrgIds.has(account.workosOrgId)) return null;
     return { ...account, activeOrgIds };
   } catch {
