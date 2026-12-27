@@ -17,6 +17,19 @@ export const webRelease = {
   clientHash: "3a391f2ed19a3661b8813a950f12fe1d08369dd0c2876099ef37c080f7a25f75",
 };
 
+const immutableAssetCacheControl = "public, max-age=31536000, immutable";
+
+function hasExpectedAssetType(pathname: string, contentType: string | null) {
+  const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (pathname.endsWith(".js")) {
+    return mediaType === "application/javascript" || mediaType === "text/javascript";
+  }
+  if (pathname.endsWith(".css")) {
+    return mediaType === "text/css";
+  }
+  return false;
+}
+
 // The binding receives static paths only. Never pass tenant headers, cookies or query strings.
 export async function hostedAsset(request: Request, assets: WebAssets) {
   if (request.method !== "GET" || request.headers.has("range")) return;
@@ -24,7 +37,19 @@ export async function hostedAsset(request: Request, assets: WebAssets) {
   if (!webAssetPath.test(pathname)) return;
   try {
     const asset = await assets.fetch(new Request("https://assets.invalid" + pathname));
-    if (asset.status === 200) return asset;
+    if (
+      asset.status !== 200 ||
+      !hasExpectedAssetType(pathname, asset.headers.get("content-type"))
+    ) {
+      return;
+    }
+    const headers = new Headers(asset.headers);
+    headers.set("cache-control", immutableAssetCacheControl);
+    return new Response(asset.body, {
+      status: asset.status,
+      statusText: asset.statusText,
+      headers,
+    });
   } catch {
     // A missing chunk or unavailable binding falls through to the original host.
   }
