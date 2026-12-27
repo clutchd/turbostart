@@ -60,8 +60,10 @@ async function team<T extends { slug: string }>(
   api: Api,
   slug: string,
   schema: S.ConstraintDecoder<T>,
+  view?: "summary",
 ) {
-  const result = await api.send(S.Struct({ teams: S.Array(schema) }), "/dashboard");
+  const path = view === "summary" ? "/dashboard?view=summary" : "/dashboard";
+  const result = await api.send(S.Struct({ teams: S.Array(schema) }), path);
   const selected = result.teams.find((item) => item.slug === slug);
   if (!selected)
     throw new ClientError(
@@ -177,7 +179,10 @@ const catalog = [
     ["read"],
     nothing,
     (api) =>
-      api.send(S.Struct({ teams: S.Array(S.Struct(fields.workspaceSummary)) }), "/dashboard"),
+      api.send(
+        S.Struct({ teams: S.Array(S.Struct(fields.workspaceSummary)) }),
+        "/dashboard?view=summary",
+      ),
   ),
   operation(
     "get_access",
@@ -185,7 +190,7 @@ const catalog = [
     ["read"],
     inWorkspace,
     async (api, { workspace: slug }) => ({
-      ...(await team(api, slug, S.Struct({ slug: workspace, ...fields.access }))),
+      ...(await team(api, slug, S.Struct({ slug: workspace, ...fields.access }), "summary")),
       dashboardUrl: api.dashboardUrl,
     }),
   ),

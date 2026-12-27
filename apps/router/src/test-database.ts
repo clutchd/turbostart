@@ -42,7 +42,14 @@ function databaseTemplate(schema: "control" | "assistant"): Uint8Array {
   return serialized;
 }
 
-export function testDatabase(schema: "control" | "assistant" = "control") {
+export interface TestDatabaseOptions {
+  readonly onQuery?: (sql: string) => void;
+}
+
+export function testDatabase(
+  schema: "control" | "assistant" = "control",
+  options?: TestDatabaseOptions,
+) {
   const sqlite = Database.deserialize(databaseTemplate(schema));
   const dbStub: Pick<cf.D1Database, "prepare" | "batch"> = {
     async batch<T>(statements: cf.D1PreparedStatement[]): Promise<cf.D1Result<T>[]> {
@@ -52,9 +59,16 @@ export function testDatabase(schema: "control" | "assistant" = "control") {
     prepare(sql: string) {
       const bind = (...args: SQLQueryBindings[]): cf.D1PreparedStatement => {
         const statement = {
-          raw: async () => sqlite.query(sql).values(...args),
-          all: async <T>() => d1Result(sqlite.query<T, SQLQueryBindings[]>(sql).all(...args), 0),
+          raw: async () => {
+            options?.onQuery?.(sql);
+            return sqlite.query(sql).values(...args);
+          },
+          all: async <T>() => {
+            options?.onQuery?.(sql);
+            return d1Result(sqlite.query<T, SQLQueryBindings[]>(sql).all(...args), 0);
+          },
           run: <T>() => {
+            options?.onQuery?.(sql);
             const { changes } = sqlite.query(sql).run(...args);
             return Promise.resolve(d1Result<T>([], changes));
           },
