@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { KVNamespace } from "@cloudflare/workers-types";
 import { T3_RELEASE } from "@turbostart/core";
+import { drizzle } from "drizzle-orm/d1";
 import { runFleetBatch } from "./fleet.ts";
 import {
   applyUpdate,
@@ -13,7 +14,7 @@ import {
   standbyRelay,
   type Release,
 } from "./server-updates.ts";
-import { testDatabase } from "./test-database.ts";
+import { testDatabase, testKv } from "./test-database.ts";
 
 async function fixture(count = 3, release: Release = serverUpdate) {
   const { sqlite, db } = testDatabase();
@@ -427,5 +428,43 @@ test("the standby rollout writes sprite-scoped standby KV without touching route
     expect(f.installs).toEqual([]);
   } finally {
     f.sqlite.close();
+  }
+});
+
+test("runFleetBatch claim query uses the fleet_one_open partial index", async () => {
+  const { sqlite, binding } = testDatabase();
+  try {
+    const queries: string[] = [];
+    const db = drizzle(binding, {
+      logger: {
+        logQuery(query) {
+          queries.push(query);
+        },
+      },
+    });
+    const { kv } = testKv();
+    await runFleetBatch({
+      db,
+      kv,
+      production: true,
+      tenantDomain: "example.test",
+      sprites: {
+        listSprites: async () => [],
+        exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+        restartService: async () => {},
+        createCheckpoint: async () => ({ id: "v0" }),
+        configureSleep: async () => {},
+      },
+    });
+    const claimSql = queries.find((q) => /^update\s+"fleet_rollouts"/i.test(q));
+    expect(claimSql).toBeDefined();
+    if (!claimSql) throw new Error("Expected runFleetBatch to execute UPDATE fleet_rollouts");
+    const plan = sqlite
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${claimSql}`)
+      .all()
+      .map((row) => row.detail);
+    expect(plan.some((detail) => detail.includes("USING INDEX fleet_one_open"))).toBe(true);
+  } finally {
+    sqlite.close();
   }
 });

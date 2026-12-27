@@ -87,7 +87,12 @@ export async function runFleetBatch(fleet: Fleet) {
     .update(fleetRollouts)
     .set({ nextBatchAt: sql<number>`UNIXEPOCH() + 90` })
     .where(
-      and(eq(fleetRollouts.state, "running"), lte(fleetRollouts.nextBatchAt, sql`UNIXEPOCH()`)),
+      and(
+        // Match the fleet_one_open partial index predicate so idle ticks never scan historical rollouts.
+        inArray(fleetRollouts.state, ["staging", "running", "paused"]).inlineParams(),
+        eq(fleetRollouts.state, "running"),
+        lte(fleetRollouts.nextBatchAt, sql`UNIXEPOCH()`),
+      ),
     )
     .returning({
       id: fleetRollouts.id,
