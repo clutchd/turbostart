@@ -1,4 +1,5 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import type { KVNamespace } from "@cloudflare/workers-types";
 import { TenantRouteRecord, routeKeyForHandle } from "@turbostart/core";
 import { healthEvents, onboardingSessions, subscriptionCheckouts } from "@turbostart/core/schema";
 import { RuntimeContext } from "alchemy/RuntimeContext";
@@ -94,6 +95,91 @@ const toEffectResponse = (webResponse: Response): HttpServerResponse.HttpServerR
   }
   return HttpServerResponse.fromWeb(webResponse);
 };
+
+const isSpeculativeStandbyPath = (pathname: string): boolean =>
+  pathname === "/" ||
+  pathname === "/api/auth/session" ||
+  pathname.startsWith("/api/auth/websocket-ticket");
+
+const isStandbyApiWakePath = (pathname: string): boolean =>
+  pathname.startsWith("/api/") && pathname !== T3_HEALTH_PATH;
+
+export interface TenantStandbyProxyInput {
+  readonly request: Request;
+  readonly incomingUrl: URL;
+  readonly upstreamRequest: Request;
+  readonly route: TenantRouteRecord;
+  readonly production: boolean;
+  readonly kv: Pick<KVNamespace, "get">;
+  readonly getStandbyBinding: () => Effect.Effect<StandbyService | undefined>;
+  readonly waitUntil: (promise: Promise<void>) => void;
+  readonly onUpstreamError: (detail: string) => Response;
+  readonly fetchUpstream?: (request: Request) => Promise<Response>;
+}
+
+export const proxyTenantUpstream = ({
+  request,
+  incomingUrl,
+  upstreamRequest,
+  route,
+  production,
+  kv,
+  getStandbyBinding,
+  waitUntil,
+  onUpstreamError,
+  fetchUpstream = fetch,
+}: TenantStandbyProxyInput): Effect.Effect<Response> =>
+  Effect.gen(function* () {
+    const isSocket = isT3Socket(request);
+    const wantsSpeculativeWake =
+      !isSocket && hasTenantCredential(request) && isSpeculativeStandbyPath(incomingUrl.pathname);
+    const wantsApiWake = isStandbyApiWakePath(incomingUrl.pathname);
+    const standbyBinding =
+      standbyRouteEligible(route, production) && (isSocket || wantsSpeculativeWake || wantsApiWake)
+        ? yield* getStandbyBinding()
+        : undefined;
+    const standbyPromise = standbyBinding
+      ? readStandbyRelayHost(kv, route, production).then(
+          (relayHost) => (relayHost ? standbyBinding : undefined),
+          () => undefined,
+        )
+      : undefined;
+    const scheduleStandbyWake = () => {
+      if (!standbyPromise) return;
+      waitUntil(
+        standbyPromise.then((standby) =>
+          standby ? notifyStandby(standby, incomingUrl.host) : undefined,
+        ),
+      );
+    };
+
+    if (standbyPromise && wantsSpeculativeWake) {
+      // Speculatively wake and pre-open the shared /mux tunnel while the HTTP handshake runs.
+      scheduleStandbyWake();
+    }
+
+    const upstreamResponse = yield* Effect.tryPromise({
+      try: async () => {
+        if (standbyPromise && isSocket) {
+          const standby = await standbyPromise;
+          if (standby) {
+            const relay = await standby.fetch(upstreamRequest).catch(() => undefined);
+            // Fallback is restricted to the WebSocket handshake. Never retry an RPC.
+            if (relay?.status === 101) return relay;
+          }
+        }
+        return fetchUpstream(upstreamRequest);
+      },
+      // Fetch errors can include signed URLs, file names and WebSocket tickets.
+      catch: (cause) => (cause instanceof Error ? cause.name : "Upstream fetch failed"),
+    }).pipe(Effect.catch((detail) => Effect.succeed(onUpstreamError(detail))));
+
+    if (standbyPromise && upstreamResponse.ok && wantsApiWake) {
+      scheduleStandbyWake();
+    }
+
+    return upstreamResponse;
+  });
 
 export class Router extends Cloudflare.Worker<Router, {}>()("Router") {}
 
@@ -463,48 +549,17 @@ export const layer = Router.make(
               )
             : buildUpstreamRequest(request, route.spriteUrl, upstreamOptions);
 
-        const isSocket = isT3Socket(request);
-        const wantsStandbyWake =
-          (hasTenantCredential(request) &&
-            (incomingUrl.pathname === "/" ||
-              incomingUrl.pathname === "/api/auth/session" ||
-              incomingUrl.pathname.startsWith("/api/auth/websocket-ticket"))) ||
-          (incomingUrl.pathname.startsWith("/api/") && incomingUrl.pathname !== T3_HEALTH_PATH);
-        const standbyBinding =
-          standbyRouteEligible(route, production) && (isSocket || wantsStandbyWake)
-            ? yield* runtime.get<StandbyService>("STANDBY")
-            : undefined;
-        const standby =
-          standbyBinding &&
-          (yield* Effect.promise(() => readStandbyRelayHost(kv, route, production)))
-            ? standbyBinding
-            : undefined;
-        if (
-          standby &&
-          !isSocket &&
-          hasTenantCredential(request) &&
-          (incomingUrl.pathname === "/" ||
-            incomingUrl.pathname === "/api/auth/session" ||
-            incomingUrl.pathname.startsWith("/api/auth/websocket-ticket"))
-        ) {
-          // Speculatively wake and pre-open the shared /mux tunnel while the HTTP handshake runs.
-          execCtx.raw.waitUntil(notifyStandby(standby, incomingUrl.host));
-        }
-        const upstreamResponse = yield* Effect.tryPromise({
-          try: async () => {
-            if (standby && isSocket) {
-              const relay = await standby.fetch(upstreamRequest).catch(() => undefined);
-              // Fallback is restricted to the WebSocket handshake. Never retry an RPC.
-              if (relay?.status === 101) return relay;
-            }
-            return fetch(upstreamRequest);
-          },
-          catch: (cause) => cause,
-        }).pipe(
-          Effect.catch((cause) => {
+        const upstreamResponse = yield* proxyTenantUpstream({
+          request,
+          incomingUrl,
+          upstreamRequest,
+          route,
+          production,
+          kv,
+          getStandbyBinding: () => runtime.get<StandbyService>("STANDBY"),
+          waitUntil: (promise) => execCtx.raw.waitUntil(promise),
+          onUpstreamError: (detail) => {
             proxyFailed = true;
-            // Fetch errors can include signed URLs, file names and WebSocket tickets.
-            const detail = cause instanceof Error ? cause.name : "Upstream fetch failed";
             const latencyMs = Date.now() - startedAt;
             execCtx.raw.waitUntil(
               db
@@ -521,19 +576,17 @@ export const layer = Router.make(
                 .run()
                 .catch(() => undefined),
             );
-            return Effect.succeed(
-              renderStatusPage({
-                status: 502,
-                title: "Workspace is waking up",
-                actionHref: `https://status.${baseDomain}/`,
-                actionLabel: "Check service status",
-                message:
-                  "Your cloud workspace did not answer yet. Refresh in a few seconds, or use turbostart recovery to restart T3 Code.",
-                detail: `${route.handle}.${tenantDomain}`,
-              }),
-            );
-          }),
-        );
+            return renderStatusPage({
+              status: 502,
+              title: "Workspace is waking up",
+              actionHref: `https://status.${baseDomain}/`,
+              actionLabel: "Check service status",
+              message:
+                "Your cloud workspace did not answer yet. Refresh in a few seconds, or use turbostart recovery to restart T3 Code.",
+              detail: `${route.handle}.${tenantDomain}`,
+            });
+          },
+        });
 
         if (isPublicDemo) {
           const decorated = yield* Effect.promise(() =>
@@ -550,15 +603,6 @@ export const layer = Router.make(
           execCtx.raw.waitUntil(
             observeServerVersion(db, route, upstreamResponse).catch(() => undefined),
           );
-        }
-
-        if (
-          standby &&
-          upstreamResponse.ok &&
-          incomingUrl.pathname.startsWith("/api/") &&
-          incomingUrl.pathname !== T3_HEALTH_PATH
-        ) {
-          execCtx.raw.waitUntil(notifyStandby(standby, incomingUrl.host));
         }
         observe(proxyFailed ? "proxy" : "upstream", upstreamResponse.status);
         const edgeEvent = classifyEdgeConnectionEvent(
