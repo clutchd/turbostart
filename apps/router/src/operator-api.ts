@@ -5,7 +5,7 @@ import {
   type OperatorHealthEvent,
   type OperatorInstanceView,
   type OperatorOverviewPayload,
-  type TenantRouteRecord,
+  TenantRouteRecord,
   routeKeyForHandle,
 } from "@turbostart/core";
 import {
@@ -32,6 +32,18 @@ import { hardenSpriteOrigin } from "./origin-hardening.ts";
 import { WorkerSpritesClient } from "./sprites-worker.ts";
 import { Sprites2Client, type Sprites2ListItem } from "./sprites2-worker.ts";
 import { verifiedAccount } from "./workos.ts";
+
+const decodeRoute = Schema.decodeUnknownOption(TenantRouteRecord);
+const KV_BULK_LIMIT = 100;
+
+function parseRouteJson(raw: string | null | undefined): TenantRouteRecord | null {
+  if (!raw) return null;
+  try {
+    return Option.getOrNull(decodeRoute(JSON.parse(raw)));
+  } catch {
+    return null;
+  }
+}
 
 const OperatorActionPayload = Schema.Struct({
   serverId: Schema.String,
@@ -230,7 +242,7 @@ export async function handleOperatorRequest(
             eq(scheduledWakes.spriteName, instanceTable.spriteName),
           ),
         )
-        .where(ne(instanceTable.status, "deleted"))
+        .where(ne(instanceTable.status, "deleted").inlineParams())
         .orderBy(desc(instanceTable.createdAt))
         .limit(500)
         .all(),
@@ -243,16 +255,27 @@ export async function handleOperatorRequest(
         : Promise.resolve(new Map<string, Sprites2ListItem>()),
     ]);
 
-    const routes = await Promise.all(
-      rows.map((row) =>
-        deps.kv.get<TenantRouteRecord>(routeKeyForHandle(row.handle), "json").catch(() => null),
+    const routeKeys = rows.map((row) => routeKeyForHandle(row.handle));
+    const routeChunks: string[][] = [];
+    for (let i = 0; i < routeKeys.length; i += KV_BULK_LIMIT) {
+      routeChunks.push(routeKeys.slice(i, i + KV_BULK_LIMIT));
+    }
+    const rawRouteMaps = await Promise.all(
+      routeChunks.map((chunk) =>
+        deps.kv.get(chunk, "text").catch(() => new Map<string, string | null>()),
       ),
     );
+    const routesByKey = new Map<string, TenantRouteRecord | null>();
+    for (const chunkMap of rawRouteMaps) {
+      for (const [key, raw] of chunkMap) {
+        routesByKey.set(key, parseRouteJson(raw));
+      }
+    }
 
     const workspaceIds = new Set<string>();
-    const instances: OperatorInstanceView[] = rows.map((row, index) => {
+    const instances: OperatorInstanceView[] = rows.map((row) => {
       workspaceIds.add(row.org_id);
-      const route = routes[index] ?? null;
+      const route = routesByKey.get(routeKeyForHandle(row.handle)) ?? null;
       const live = liveInventory.get(row.sprite_name);
       const liveStatus = live?.status ?? null;
       const effectiveStatus =

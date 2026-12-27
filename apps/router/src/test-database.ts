@@ -87,13 +87,36 @@ export function testKv(options?: TestKvOptions) {
     key: string,
     type: "json" | { type: "json"; cacheTtl?: number },
   ): Promise<ExpectedValue | null>;
+  function get(
+    keys: string[],
+    type?: "text" | { type?: "text"; cacheTtl?: number },
+  ): Promise<Map<string, string | null>>;
+  function get<ExpectedValue>(
+    keys: string[],
+    type: "json" | { type: "json"; cacheTtl?: number },
+  ): Promise<Map<string, ExpectedValue | null>>;
   async function get<ExpectedValue>(
-    key: string,
+    keyOrKeys: string | string[],
     type?: "text" | "json" | { type?: "text" | "json"; cacheTtl?: number },
-  ): Promise<string | ExpectedValue | null> {
-    const value = store.get(key) ?? null;
-    if (value === null) return null;
+  ): Promise<string | ExpectedValue | null | Map<string, string | ExpectedValue | null>> {
     const resolved = Predicate.isObject(type) ? type.type : type;
+    if (Array.isArray(keyOrKeys)) {
+      const out = new Map<string, string | ExpectedValue | null>();
+      for (const k of keyOrKeys) {
+        const value = store.get(k) ?? null;
+        if (value === null) {
+          out.set(k, null);
+        } else if (resolved === "json") {
+          // SAFETY: callers supply the ExpectedValue type matching the JSON serialized into the test KV store.
+          out.set(k, JSON.parse(value) as ExpectedValue);
+        } else {
+          out.set(k, value);
+        }
+      }
+      return out;
+    }
+    const value = store.get(keyOrKeys) ?? null;
+    if (value === null) return null;
     if (resolved === "json") {
       // SAFETY: callers supply the ExpectedValue type matching the JSON serialized into the test KV store.
       return JSON.parse(value) as ExpectedValue;
