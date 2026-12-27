@@ -242,7 +242,7 @@ export async function handleOperatorRequest(
             eq(scheduledWakes.spriteName, instanceTable.spriteName),
           ),
         )
-        .where(ne(instanceTable.status, "deleted"))
+        .where(ne(instanceTable.status, "deleted").inlineParams())
         .orderBy(desc(instanceTable.createdAt))
         .limit(500)
         .all(),

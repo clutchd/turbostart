@@ -642,6 +642,26 @@ describe("platform operator dev tools API", () => {
       expect(broken?.originHardened).toBe(false);
       expect(neighbor?.originHardened).toBe(true);
       expect(secondChunk?.originHardened).toBe(true);
+
+      // Verify operator overview uses the partial index (no temp sort) and migration 0024 is idempotent.
+      const plan = sqlite
+        .query(
+          `EXPLAIN QUERY PLAN
+           SELECT instances.id FROM instances
+           INNER JOIN organizations ON organizations.id = instances.org_id
+           LEFT JOIN scheduled_wakes ON scheduled_wakes.instance_id = instances.id AND scheduled_wakes.sprite_name = instances.sprite_name
+           WHERE instances.status <> 'deleted'
+           ORDER BY instances.created_at DESC
+           LIMIT 500`,
+        )
+        .all();
+      const planText = JSON.stringify(plan);
+      expect(planText).toContain("idx_instances_active_created");
+      expect(planText).not.toContain("TEMP B-TREE");
+      const migrationSql = await Bun.file(
+        new URL("../../../migrations/0024_runtime_indexes.sql", import.meta.url),
+      ).text();
+      expect(() => sqlite.exec(migrationSql)).not.toThrow();
     } finally {
       globalThis.fetch = originalFetch;
       sqlite.close();

@@ -688,12 +688,16 @@ export async function handleDashboardRequest(
       )
       .map(({ team }) => team.slug);
 
-    const listSpritesWithTimeout = deps.sprites2ApiToken
-      ? Promise.race([
-          new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
-          new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1200)),
-        ])
-      : Promise.resolve([]);
+    let listSpritesTimer: ReturnType<typeof setTimeout> | undefined;
+    const listSpritesWithTimeout =
+      unlockedIds.length > 0 && deps.sprites2ApiToken
+        ? Promise.race([
+            new Sprites2Client(deps.sprites2ApiToken).listSprites().catch(() => []),
+            new Promise<never[]>((resolve) => {
+              listSpritesTimer = setTimeout(() => resolve([]), 1200);
+            }),
+          ])
+        : Promise.resolve([]);
 
     const unlockedIdList = deps.db
       .select({ value: sql<string>`value` })
@@ -722,57 +726,63 @@ export async function handleDashboardRequest(
         ),
     );
 
-    const [liveSprites, allInstances, allPending, allMembers, allBilledRows] = await Promise.all([
-      listSpritesWithTimeout,
-      unlockedIds.length
-        ? deps.db
-            .select(databaseFields(instanceTable))
-            .from(instanceTable)
-            .where(
-              and(
-                inArray(instanceTable.orgId, unlockedIdList),
-                ne(instanceTable.status, "deleted"),
-              ),
-            )
-            .orderBy(desc(instanceTable.createdAt))
-            .all()
-        : Promise.resolve([]),
-      unlockedSlugs.length
-        ? deps.db
-            .with(rankedPending)
-            .select()
-            .from(rankedPending)
-            .where(sql`${rankedPending.rn} <= 20`)
-            .orderBy(desc(rankedPending.created_at))
-            .all()
-        : Promise.resolve([]),
-      unlockedIds.length
-        ? deps.db
-            .select(databaseFields(memberTable))
-            .from(memberTable)
-            .where(inArray(memberTable.orgId, unlockedIdList))
-            .orderBy(asc(memberTable.createdAt))
-            .all()
-        : Promise.resolve([]),
-      billedSlugs.length
-        ? deps.db
-            .select({
-              org_slug: onboardingSessions.orgSlug,
-              machine_tier: onboardingSessions.machineTier,
-              total: rowCount(),
-            })
-            .from(onboardingSessions)
-            .where(
-              and(
-                inArray(onboardingSessions.orgSlug, billedSlugList),
-                isNull(onboardingSessions.promoCode),
-                notInArray(onboardingSessions.status, ["awaiting_payment", "deleting"]),
-              ),
-            )
-            .groupBy(onboardingSessions.orgSlug, onboardingSessions.machineTier)
-            .all()
-        : Promise.resolve([]),
-    ]);
+    const [liveSprites, allInstances, allPending, allMembers, allBilledRows] = await (async () => {
+      try {
+        return await Promise.all([
+          listSpritesWithTimeout,
+          unlockedIds.length
+            ? deps.db
+                .select(databaseFields(instanceTable))
+                .from(instanceTable)
+                .where(
+                  and(
+                    inArray(instanceTable.orgId, unlockedIdList),
+                    ne(instanceTable.status, "deleted"),
+                  ),
+                )
+                .orderBy(desc(instanceTable.createdAt))
+                .all()
+            : Promise.resolve([]),
+          unlockedSlugs.length
+            ? deps.db
+                .with(rankedPending)
+                .select()
+                .from(rankedPending)
+                .where(sql`${rankedPending.rn} <= 20`)
+                .orderBy(desc(rankedPending.created_at))
+                .all()
+            : Promise.resolve([]),
+          unlockedIds.length
+            ? deps.db
+                .select(databaseFields(memberTable))
+                .from(memberTable)
+                .where(inArray(memberTable.orgId, unlockedIdList))
+                .orderBy(asc(memberTable.createdAt))
+                .all()
+            : Promise.resolve([]),
+          billedSlugs.length
+            ? deps.db
+                .select({
+                  org_slug: onboardingSessions.orgSlug,
+                  machine_tier: onboardingSessions.machineTier,
+                  total: rowCount(),
+                })
+                .from(onboardingSessions)
+                .where(
+                  and(
+                    inArray(onboardingSessions.orgSlug, billedSlugList),
+                    isNull(onboardingSessions.promoCode),
+                    notInArray(onboardingSessions.status, ["awaiting_payment", "deleting"]),
+                  ),
+                )
+                .groupBy(onboardingSessions.orgSlug, onboardingSessions.machineTier)
+                .all()
+            : Promise.resolve([]),
+        ]);
+      } finally {
+        if (listSpritesTimer !== undefined) clearTimeout(listSpritesTimer);
+      }
+    })();
 
     const liveSpriteMap = new Map(liveSprites.map((item) => [item.name, item]));
     const instancesByOrg = new Map<string, (typeof allInstances)[number][]>();

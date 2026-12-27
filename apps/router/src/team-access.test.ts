@@ -845,3 +845,41 @@ test("batched dashboard preserves per-team pending limits and billing counts acr
     sqlite.close();
   }
 });
+
+test("dashboard skips Fly sprite inventory when all teams are SSO-locked", async () => {
+  const { sqlite, providers } = await workspace();
+  const original = globalThis.fetch;
+  let flyCalls = 0;
+  try {
+    sqlite.run(
+      "UPDATE organizations SET workos_org_id='org_sso', workos_verified_at='2026-01-01T00:00:00Z', login_policy='sso', login_scope='members' WHERE id='team'",
+    );
+    globalThis.fetch = mockFetch(async (input) => {
+      if (String(input).includes("api.sprites.dev")) {
+        flyCalls += 1;
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }, original);
+
+    const res = await handleControlRequest(
+      new Request("https://api.turbostart.dev/api/dashboard", {
+        headers: {
+          origin: "https://turbostart.dev",
+          cookie: "turbostart_session=member",
+        },
+      }),
+      {
+        ...providers,
+        adminToken: "test",
+        baseDomain: "turbostart.dev",
+        stage: "prod",
+        sprites2ApiToken: "s2-token",
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(flyCalls).toBe(0);
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});
