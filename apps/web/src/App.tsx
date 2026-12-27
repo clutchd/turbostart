@@ -10,7 +10,16 @@ import {
 import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Component,
+  type ReactNode,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   type AccountInfo,
   STATUS_URL,
@@ -24,7 +33,6 @@ import {
 } from "./api.ts";
 import { requestedApproval } from "./components/AgentApproval.tsx";
 import { Canopy } from "./components/Canopy.tsx";
-import { DashboardPage } from "./components/DashboardPage.tsx";
 import {
   ActivityIcon,
   ArrowRightIcon,
@@ -47,6 +55,41 @@ import "./home.css";
 import { flashPressed, isEditableTarget } from "./keyboard.ts";
 
 const GITHUB_URL = "https://github.com/clutchd/turbostart";
+
+const preloadDashboardPage = () => import("./components/DashboardPage.tsx");
+
+const DashboardPage = lazy(() =>
+  preloadDashboardPage().then((m) => ({ default: m.DashboardPage })),
+);
+
+class DashboardLoadBoundary extends Component<
+  { readonly children: ReactNode },
+  { readonly failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  override render() {
+    if (this.state.failed) {
+      return (
+        <section className="mx-auto flex min-h-[40vh] max-w-md flex-col items-center justify-center gap-3 py-16 text-center">
+          <p className="text-sm text-[var(--ink-secondary)]">Could not load the dashboard.</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="btn-secondary h-9 cursor-pointer px-4"
+          >
+            Reload page
+          </button>
+        </section>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const HealthResponseSchema = Schema.Struct({
   checkoutEnabled: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
@@ -189,6 +232,9 @@ export function App() {
   }, []);
 
   const navigateTo = useCallback((nextPath: string, nextRoute: AppRoute) => {
+    if (nextRoute.kind === "dashboard") {
+      void preloadDashboardPage().catch(() => undefined);
+    }
     window.history.pushState({}, "", nextPath);
     setRoute(nextRoute);
     window.scrollTo(0, 0);
@@ -365,10 +411,16 @@ export function App() {
               <a
                 href={account ? "/dashboard" : "/login"}
                 onMouseEnter={() => {
-                  if (account) prefetchDashboard();
+                  if (account) {
+                    prefetchDashboard();
+                    void preloadDashboardPage().catch(() => undefined);
+                  }
                 }}
                 onFocus={() => {
-                  if (account) prefetchDashboard();
+                  if (account) {
+                    prefetchDashboard();
+                    void preloadDashboardPage().catch(() => undefined);
+                  }
                 }}
                 onClick={(e) => {
                   e.preventDefault();
@@ -453,15 +505,27 @@ export function App() {
               />
             ),
             dashboard: () => (
-              <DashboardPage
-                onSignedIn={setAccount}
-                onRequireLogin={requireDashboardLogin}
-                onSignedOut={() => {
-                  setAccount(null);
-                  goHome();
-                }}
-                onOpenOnboarding={openOnboarding}
-              />
+              <DashboardLoadBoundary>
+                <Suspense
+                  fallback={
+                    <section className="flex min-h-[40vh] items-center justify-center py-16">
+                      <p aria-live="polite" className="tui-label inline-flex items-center">
+                        Loading dashboard…
+                      </p>
+                    </section>
+                  }
+                >
+                  <DashboardPage
+                    onSignedIn={setAccount}
+                    onRequireLogin={requireDashboardLogin}
+                    onSignedOut={() => {
+                      setAccount(null);
+                      goHome();
+                    }}
+                    onOpenOnboarding={openOnboarding}
+                  />
+                </Suspense>
+              </DashboardLoadBoundary>
             ),
             home: () => (
               <>
