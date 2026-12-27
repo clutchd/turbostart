@@ -30,6 +30,7 @@ import {
   spinDownServer,
 } from "../api.ts";
 import { isEditableTarget } from "../keyboard.ts";
+import { startVisibleInterval } from "../lib/visibleInterval.ts";
 import { AgentApproval, requestedApproval } from "./AgentApproval.tsx";
 import {
   ActivityIcon,
@@ -363,10 +364,9 @@ export function DashboardPage({
   );
   useEffect(() => {
     if (!hasProvisioningServer) return;
-    const id = window.setInterval(() => {
+    return startVisibleInterval(() => {
       void reload();
     }, 2500);
-    return () => window.clearInterval(id);
   }, [hasProvisioningServer, reload]);
 
   const openNewServerModal = useCallback(
