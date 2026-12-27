@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import type { KVNamespace } from "@cloudflare/workers-types";
 import { TURBOSTART_KEEPALIVE_SCRIPT } from "./blueprint.ts";
@@ -201,6 +201,27 @@ test("a failed start retries and completion cannot clear a newer registration", 
         .query("SELECT status_code FROM health_events WHERE event_type='wake' ORDER BY rowid")
         .all(),
     ).toEqual([{ status_code: 503 }, { status_code: 200 }, { status_code: 200 }]);
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("wakeScheduledServers drives from scheduled_wakes_due without a temp B-tree", async () => {
+  const f = fixture();
+  try {
+    const querySpy = spyOn(f.sqlite, "query");
+    await f.tick(now);
+    const executed = querySpy.mock.calls.map(([sql]) => sql);
+    querySpy.mockRestore();
+    const [selectSql] = executed;
+    expect(selectSql).toBeDefined();
+    if (!selectSql) return;
+    const plan = f.sqlite
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${selectSql}`)
+      .all()
+      .map((row) => row.detail);
+    expect(plan[0]).toContain("SEARCH scheduled_wakes USING INDEX scheduled_wakes_due");
+    expect(plan.join("\n")).not.toContain("TEMP B-TREE");
   } finally {
     f.sqlite.close();
   }
