@@ -516,8 +516,6 @@ const dispatch = async (request: Request, deps: ControlPlaneDeps): Promise<Respo
         commerceRuntime: deps.commerce?.runtime(),
         payments: deps.commerce && deps.stripeApiKey ? "stripe-test" : undefined,
         spritesBackend: deps.sprites2ApiToken ? "sprites2" : "sprites1",
-        notice:
-          "Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.",
       }),
       {
         status: 200,

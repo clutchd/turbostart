@@ -140,7 +140,7 @@ pub fn panel_handle(mut state:PanelState, req:PanelRequest) -> PanelReply {
 }
 
 pub fn panel_health() -> str {
-    "{\"ok\":true,\"service\":\"turbostart-blood-edge\",\"stage\":\"preview\",\"revision\":\"${TURBOSTART_VERSION}\",\"runtime\":\"blood-wasm\",\"checkoutEnabled\":true,\"spritesBackend\":\"sprites2\",\"sandbox\":true,\"domain\":\"turbostart-blood-preview.clutchd.workers.dev\",\"notice\":\"Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.\"}"
+    "{\"ok\":true,\"service\":\"turbostart-blood-edge\",\"stage\":\"preview\",\"revision\":\"${TURBOSTART_VERSION}\",\"runtime\":\"blood-wasm\",\"checkoutEnabled\":true,\"spritesBackend\":\"sprites2\",\"sandbox\":true,\"domain\":\"turbostart-blood-preview.clutchd.workers.dev\"}"
 }
 
 pub const PANEL_CSP:str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"

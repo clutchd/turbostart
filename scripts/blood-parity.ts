@@ -62,7 +62,6 @@ const health = S.decodeUnknownSync(
     domain: S.String,
     checkoutEnabled: S.Boolean,
     spritesBackend: S.Literals(["sprites1", "sprites2"]),
-    notice: S.String,
   }),
 );
 const me = S.decodeUnknownSync(

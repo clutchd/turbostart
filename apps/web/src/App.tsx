@@ -896,11 +896,6 @@ export function App() {
               </span>
             </div>
           )}
-
-          <p className="mt-4 max-w-[92ch] text-xs leading-[1.55] text-[var(--ink-muted)]">
-            turbostart is an independent hosting service for the MIT-licensed T3 Code project. It is
-            not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
-          </p>
         </div>
       </footer>
 
