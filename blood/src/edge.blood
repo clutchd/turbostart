@@ -276,7 +276,7 @@ priv fn handle_control_request(
         let hits: u64 = metrics.cache_hits.load(std.sync.Ordering.Relaxed)
         let rc: u64 = metrics.route_count.load(std.sync.Ordering.Relaxed)
         let managed = if cfg.preview_control { "true" } else { "false" }
-        let body: str = "{\"ok\":true,\"service\":\"turbostart-blood\",\"stage\":\"${cfg.stage}\",\"revision\":\"${TURBOSTART_VERSION}\",\"domain\":\"${cfg.base_domain}\",\"checkoutEnabled\":${managed},\"sandbox\":${managed},\"spritesBackend\":\"sprites2\",\"runtime\":\"blood\",\"uptimeMs\":${uptime_ms},\"routes\":${rc},\"requests\":${total},\"proxied\":${proxied},\"blockedWakes\":${blocked},\"standbyCacheHits\":${hits},\"notice\":\"Unofficial managed hosting infrastructure for official T3 Code by Clutchd, LLC. Not affiliated with T3 Tools, Inc.\"}"
+        let body: str = "{\"ok\":true,\"service\":\"turbostart-blood\",\"stage\":\"${cfg.stage}\",\"revision\":\"${TURBOSTART_VERSION}\",\"domain\":\"${cfg.base_domain}\",\"checkoutEnabled\":${managed},\"sandbox\":${managed},\"spritesBackend\":\"sprites2\",\"runtime\":\"blood\",\"uptimeMs\":${uptime_ms},\"routes\":${rc},\"requests\":${total},\"proxied\":${proxied},\"blockedWakes\":${blocked},\"standbyCacheHits\":${hits}}"
         let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Cache-Control", value: "no-store" }]
         if cfg.preview_control { hdrs.push(HttpHeader { name: "X-Turbostart-Sandbox", value: "simulated" }) }
         let _ = try write_http_response_for(fd, req.method, 200u16, "application/json; charset=utf-8", hdrs.view_of(), body, req.keep_alive)

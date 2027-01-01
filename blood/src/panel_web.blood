@@ -107,7 +107,6 @@ priv fn web_layout(title:str,content:str,signed_in:bool,home:bool,banner:str) ->
 <a class='desk' href='https://github.com/clutchd/turbostart' rel='noreferrer'>GitHub ↗</a><span class='push'>${account_link}</span></nav>
 <main class='wrap'>${content}</main>
 <footer class='wrap'><div class='row between'>${brand}<div class='row'><span>By Clutchd, LLC</span><a href='https://github.com/clutchd/turbostart' rel='noreferrer'>GitHub ↗</a><a href='https://status.turbostart.dev' rel='noreferrer'>Status ↗</a></div></div>
-<p>Turbostart is an independent host for the MIT-licensed T3 Code project. T3 Tools, Inc. does not maintain or endorse this service.</p>
 </footer></div></body></html>"
 }
 

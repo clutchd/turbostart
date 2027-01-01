@@ -26,7 +26,7 @@ pub fn managed_dispatch(mut io:ManagedIO,req:ManagedRequest) -> ManagedReply fai
     let get=req.method=="GET"
     let billing=!io.env.starter.is_empty() && !io.env.webhook_secret.is_empty()
     if get && req.path=="/api/health" {
-        return ManagedReply{body:"{\"ok\":true,\"stage\":\"canary\",\"runtime\":\"blood\",\"sandbox\":false,\"service\":\"turbostart-blood\",\"revision\":\"0.3.0-blood-preview\",\"domain\":\"canary.turbostart.dev\",\"checkoutEnabled\":${billing},\"spritesBackend\":\"sprites2\",\"notice\":\"Independent managed hosting for official T3 Code.\"}"}
+        return ManagedReply{body:"{\"ok\":true,\"stage\":\"canary\",\"runtime\":\"blood\",\"sandbox\":false,\"service\":\"turbostart-blood\",\"revision\":\"0.3.0-blood-preview\",\"domain\":\"canary.turbostart.dev\",\"checkoutEnabled\":${billing},\"spritesBackend\":\"sprites2\"}"}
     }
     if io.env.app_domain!="blood.canary.turbostart.dev" || io.env.domain!="canary.turbostart.dev" || !is_hex64(req.random) || req.now==0u64 {
         return managed_error(503u16,"Canary configuration is unavailable.")
