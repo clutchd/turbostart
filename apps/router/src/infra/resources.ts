@@ -1,17 +1,20 @@
 import * as NodeURL from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Stripe from "@alchemy.run/stripe";
+import { listRoutes, type RoutesListResultItem } from "@distilled.cloud/cloudflare/workers";
 import { MACHINE_TIER_SPECS, type MachineTier } from "@turbostart/core";
 import * as Alchemy from "alchemy";
 import { adopt } from "alchemy/AdoptPolicy";
 import type { Input } from "alchemy/Input";
 import * as Output from "alchemy/Output";
 import { retain } from "alchemy/RemovalPolicy";
+import { isResourceState, State } from "alchemy/State";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { StageSettings } from "./stage.ts";
 
 const migrationsDir = NodeURL.fileURLToPath(new URL("../../../../migrations", import.meta.url));
@@ -148,9 +151,13 @@ const nativeCanaryTunnel = Effect.gen(function* () {
       {
         headers: { authorization: `Bearer ${Redacted.value(token)}` },
         redirect: "error",
+        signal: AbortSignal.timeout(15000),
       },
     );
-    if (!response.ok) throw new Error("Cannot read native Canary tunnels.");
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("Cannot read native Canary tunnels.");
+    }
     const { result } = Schema.decodeUnknownSync(
       Schema.Struct({
         result: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
@@ -163,63 +170,161 @@ const nativeCanaryTunnel = Effect.gen(function* () {
     return `${id}.cfargotunnel.com`;
   });
 });
-/**
- * Exact-host Worker Routes for Canary (`canary.<baseDomain>/*` and `api.canary.<baseDomain>/*`)
- * so they cleanly take precedence over production's `*.<baseDomain>/*` wildcard Worker Route.
- */
-export const CanaryEdgeRoutes = (webWorkerName: Input<string>, routerWorkerName: Input<string>) =>
+
+export function checkCanaryRoutes(
+  routes: readonly RoutesListResultItem[],
+  expected: readonly { pattern: string; script?: string }[],
+) {
+  const host = (pattern: string) =>
+    pattern
+      .replace(/^https?:\/\//i, "")
+      .split("/")[0]
+      ?.toLowerCase()
+      .replace(/\*+$/, "")
+      .replace(/\.$/, "");
+  const hosts = new Set<string>();
+  const suffixes: string[] = [];
+  for (const { pattern } of expected) {
+    const h = host(pattern);
+    if (!h) continue;
+    hosts.add(h);
+    if (h.startsWith("*.")) suffixes.push(h.slice(1));
+  }
+  const covered = (h?: string) => {
+    if (!h) return false;
+    if (hosts.has(h) || suffixes.some((suffix) => h.endsWith(suffix))) return true;
+    if (h.startsWith("*") && !h.startsWith("*.")) {
+      const tail = h.slice(1);
+      return tail.length > 0 && [...hosts].some((expectedHost) => expectedHost.endsWith(tail));
+    }
+    return false;
+  };
+  const pending = new Map(expected.map(({ pattern, script }) => [pattern, script]));
+  const problem = "Review the staging Worker routes and native tunnel overrides.";
+  for (const { pattern, script } of routes) {
+    if (!covered(host(pattern))) continue;
+    // An extra, more specific route could intercept the probe or a signed callback.
+    if (!pending.has(pattern) || pending.get(pattern) !== (script || undefined))
+      throw new Error(problem);
+    pending.delete(pattern);
+  }
+  if (pending.size) throw new Error(problem);
+}
+
+export const CanaryEdgeRoutes = (
+  webWorker: Input<string>,
+  routerWorker: Input<string>,
+  enroll: boolean,
+) =>
   Effect.gen(function* () {
-    const { webDomain, apiDomain, legacyApiDomain, canaryServers } = yield* StageSettings;
-    if (!webDomain || !apiDomain || !legacyApiDomain) return undefined;
-    const zone = yield* TurboStartZone;
+    const {
+      baseDomain,
+      webDomain,
+      apiDomain,
+      legacyApiDomain,
+      canaryServers,
+      webWorkerName,
+      workerName,
+    } = yield* StageSettings;
+    if (!webDomain || !apiDomain || !legacyApiDomain) throw new Error("Missing staging domains.");
+    // Staging reads the production-owned zone. Never orphan a deletable zone binding.
+    const { accountId } = yield* Cloudflare.CloudflareEnvironment.current;
+    const zone = yield* Cloudflare.Zone.findZoneByName({ accountId, name: baseDomain }).pipe(
+      Effect.orDie,
+    );
+    const configured = (yield* Config.String("TURBOSTART_ZONE_ID").pipe(
+      Config.withDefault(""),
+    )).trim();
+    if (!zone || (configured && zone.id !== configured))
+      throw new Error("Cannot verify the TurboStart zone.");
+    const zoneId = zone.id;
+    const { name, stage } = yield* Alchemy.Stack;
+    const state = yield* Option.getOrThrow(yield* Effect.serviceOption(State));
+    const prior = yield* state
+      .get({ stack: name, stage, fqn: "TurboStartZone" })
+      .pipe(Effect.orDie);
+    if (
+      prior &&
+      !(
+        isResourceState(prior) &&
+        prior.resourceType === Cloudflare.Zone.Zone.Type &&
+        prior.removalPolicy === "retain" &&
+        prior.attr?.zoneId === zoneId &&
+        prior.attr.accountId === accountId
+      )
+    )
+      throw new Error("Review the previous staging zone binding and its retain policy.");
 
+    const webPattern = `${webDomain}/*`;
+    const apiPattern = `${apiDomain}/*`;
+    const legacyPattern = `${legacyApiDomain}/*`;
+    // Scriptless routes override the production wildcard and forward to the connector.
+    const native = [
+      ["CanaryTenantRoute", `*.${webDomain}/*`],
+      ["BloodCanaryRoute", `blood.${webDomain}/*`],
+      ["BloodWake", `${legacyApiDomain}/api/hosting/next-wake`],
+      ["BloodTestWebhook", `${legacyApiDomain}/api/webhooks/stripe`],
+      ...canaryServers.flatMap(({ handle, hostname }) =>
+        handle === "blood" ? [] : [[`CanaryServerRoute-${handle}`, `${hostname}/*`] as const],
+      ),
+    ] as const;
+    const verify = listRoutes.items({ zoneId }).pipe(
+      Stream.runCollect,
+      Effect.mapError(() => new Error("Cannot read staging Worker routes.")),
+      Effect.orDie,
+      Effect.map((routes) =>
+        checkCanaryRoutes(routes, [
+          { pattern: webPattern, script: webWorkerName },
+          { pattern: apiPattern, script: workerName },
+          { pattern: legacyPattern, script: workerName },
+          ...native.map(([, pattern]) => ({ pattern })),
+        ]),
+      ),
+    );
+    if (enroll) yield* verify;
     const webRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryWebRoute", {
-      zoneId: zone.zoneId,
-      pattern: `${webDomain}/*`,
-      script: webWorkerName,
-    }).pipe(adopt(true));
-
-    yield* Cloudflare.Workers.WorkerRoute("CanaryApiRoute", {
-      zoneId: zone.zoneId,
-      pattern: `${legacyApiDomain}/*`,
-      script: routerWorkerName,
-    }).pipe(adopt(true));
+      zoneId,
+      pattern: webPattern,
+      script: webWorker,
+    }).pipe(adopt(enroll), Alchemy.RemovalPolicy.protect());
+    const legacyRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryApiRoute", {
+      zoneId,
+      pattern: legacyPattern,
+      script: routerWorker,
+    }).pipe(adopt(enroll), Alchemy.RemovalPolicy.protect());
     const apiRoute = yield* Cloudflare.Workers.WorkerRoute("CanaryNestedApiRoute", {
-      zoneId: zone.zoneId,
-      pattern: `${apiDomain}/*`,
-      script: routerWorkerName,
-    }).pipe(adopt(true));
+      zoneId,
+      pattern: apiPattern,
+      script: routerWorker,
+    }).pipe(adopt(enroll), Alchemy.RemovalPolicy.protect());
 
-    // A route without a script overrides the parent production wildcard.
-    // Cloudflare terminates TLS and forwards directly to the private connector.
     const tunnel = yield* nativeCanaryTunnel;
     const aliases = [
       ["CanaryTenant", `*.${webDomain}`],
       ["CanaryCallback", legacyApiDomain],
       ...canaryServers.map(({ handle, hostname }) => [`CanaryServer-${handle}`, hostname] as const),
     ] as const;
+    const dependencies = [webRoute.pattern, legacyRoute.pattern, apiRoute.pattern];
     for (const [id, name] of aliases) {
-      yield* Cloudflare.DNS.Record(id + "Dns", {
-        zoneId: zone.zoneId,
+      // Access enrollment does not authorize taking over an untracked CNAME.
+      const dns = yield* Cloudflare.DNS.Record(id + "Dns", {
+        zoneId,
         name,
         type: "CNAME",
         content: tunnel,
         proxied: true,
         comment: "Turbostart native Canary",
-      }).pipe(adopt(true));
+      }).pipe(adopt(false));
+      dependencies.push(dns.recordId);
     }
-    for (const [id, pattern] of [
-      ["CanaryTenantRoute", `*.${webDomain}/*`],
-      ["BloodCanaryRoute", `blood.${webDomain}/*`],
-      ["BloodWake", `${legacyApiDomain}/api/hosting/next-wake`],
-      ["BloodTestWebhook", `${legacyApiDomain}/api/webhooks/stripe`],
-      ...canaryServers.map(
-        ({ handle, hostname }) => [`CanaryServerRoute-${handle}`, `${hostname}/*`] as const,
-      ),
-    ] as const) {
-      yield* Cloudflare.Workers.WorkerRoute(id, { zoneId: zone.zoneId, pattern }).pipe(adopt(true));
+    for (const [id, pattern] of native) {
+      const route = yield* Cloudflare.Workers.WorkerRoute(id, { zoneId, pattern }).pipe(
+        adopt(enroll),
+      );
+      dependencies.push(route.pattern);
     }
-    return { webRoute, apiRoute };
+    const ready = Output.map(Output.all(...dependencies), () => true);
+    return { webRoute, apiRoute, ready, verify };
   });
 
 /** Each server size has the same price for personal and business use, with separate tax codes. */

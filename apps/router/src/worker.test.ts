@@ -7,7 +7,7 @@ import {
 } from "@turbostart/core";
 import * as Effect from "effect/Effect";
 import type { StandbyService } from "./standby.ts";
-import { proxyTenantUpstream } from "./worker.ts";
+import { canaryHostRedirect, proxyTenantUpstream } from "./worker.ts";
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -313,4 +313,41 @@ test("speculative wake on credentialed / survives a fast HTTP response via waitU
   failedSession.kvDeferred.resolve(VALID_RELAY_RECORD);
   await Promise.all(failedSession.waitUntilTasks);
   expect(failedSession.standbyRequests).toHaveLength(1);
+});
+
+test("canaryHostRedirect allows only POST Stripe and wake callbacks on the legacy alias", () => {
+  const api = "api.canary.turbostart.dev";
+  const legacy = "api-canary.turbostart.dev";
+
+  expect(
+    canaryHostRedirect(new URL(`https://${legacy}/api/webhooks/stripe`), "POST", api, legacy),
+  ).toBeUndefined();
+  expect(
+    canaryHostRedirect(new URL(`https://${legacy}/api/hosting/next-wake`), "POST", api, legacy),
+  ).toBeUndefined();
+
+  expect(
+    canaryHostRedirect(new URL(`https://${legacy}/api/webhooks/stripe`), "GET", api, legacy),
+  ).toBe(`https://${api}/api/webhooks/stripe`);
+  expect(
+    canaryHostRedirect(new URL(`https://${legacy}/api/hosting/next-wake`), "GET", api, legacy),
+  ).toBe(`https://${api}/api/hosting/next-wake`);
+  expect(canaryHostRedirect(new URL(`https://${legacy}/api/health?x=1`), "POST", api, legacy)).toBe(
+    `https://${api}/api/health?x=1`,
+  );
+  expect(
+    canaryHostRedirect(
+      new URL("https://turbostart-router-staging.example.workers.dev/api/health"),
+      "GET",
+      api,
+      legacy,
+    ),
+  ).toBe(`https://${api}/api/health`);
+
+  expect(
+    canaryHostRedirect(new URL(`https://${api}/api/health`), "GET", api, legacy),
+  ).toBeUndefined();
+  expect(
+    canaryHostRedirect(new URL(`https://${legacy}/api/health`), "GET", "api.turbostart.dev"),
+  ).toBeUndefined();
 });
